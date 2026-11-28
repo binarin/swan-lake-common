@@ -1581,19 +1581,60 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     assert!(log.contains("swl bump: nothing to bump"), "{log}");
     assert!(!log.contains(section), "{log}");
 
-    // The bump moves common's master lock: common's open MRs are listed;
-    // the consumers' bump MRs wait for CI, so their bases did not move yet.
+    // The bump moves common's master lock, but the promotion branch is the
+    // owner's: the run stops at common, and lists common's open MRs.
     t.f.commit_on_forge("zwanenzang", "master", "z2");
+    let common_stale = format!(
+        "{section}├─ swan-lake-common#6 ({held}): swl refresh --workspace SL-0040-held\n└─ \
+         swan-lake-common#8 ({away}): swl start --from nixos-config#7, then swl refresh\n"
+    );
+    t.protect(COMMON, Some("current"));
+    let out = t.bump(&[]);
+    failed(&out, 3, "waits for the owner: promote: git -C");
+    failed(&out, 3, &common_stale);
+    t.protect(COMMON, None);
+
+    // A dry run lists them too, after its plan.
+    let log = stdout(&t.bump(&["--dry-run"]));
+    assert!(
+        log.contains(&format!(
+            "└─ dry run, nothing was written; then: current has swan-lake-common master, and \
+             its declared source too; then the bump MRs of nixos-config, swan-lake\n\
+             {}",
+            common_stale.trim_end()
+        )),
+        "{log}"
+    );
+
+    // swl status in the workspace agrees: common#6's CI tested the old
+    // lock, so refresh comes first, for swan-lake#5 too.
+    let status = stdout(&t.f.swl_env(
+        &t.f.root,
+        &["status", "--workspace", &ws.display().to_string()],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    ));
+    let row = |prefix: &str| {
+        status
+            .lines()
+            .find(|l| {
+                l.trim_start_matches(['│', '├', '└', '─', ' '])
+                    .starts_with(prefix)
+            })
+            .unwrap_or_else(|| panic!("no row {prefix:?} in\n{status}"))
+    };
+    assert!(
+        row("swan-lake ").ends_with("waits: anyone  next: swl refresh"),
+        "{status}"
+    );
+    assert!(
+        row("lib: swan-lake-common@lib ").ends_with("waits: anyone  next: swl refresh"),
+        "{status}"
+    );
+
+    // The consumers' bump MRs wait for CI, so their bases did not move yet.
     let out = t.bump(&[]);
     failed(&out, 5, "waits for CI, then it merges");
-    failed(
-        &out,
-        5,
-        &format!(
-            "{section}├─ swan-lake-common#6 ({held}): swl refresh --workspace SL-0040-held\n└─ \
-             swan-lake-common#8 ({away}): swl start --from nixos-config#7, then swl refresh\n"
-        ),
-    );
+    failed(&out, 5, &common_stale);
 
     // The bump MRs merge: the consumers' change MRs are listed too, after
     // the consumers' sections.
@@ -1628,4 +1669,19 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     let log = stdout(&t.bump(&[]));
     assert!(!log.contains("SL-0040-held"), "{log}");
     assert!(log.contains("nixos-config#7 (sl-0041-away)"), "{log}");
+
+    // An MR whose head cannot be fetched is a warning there; the run's
+    // outcome stays.
+    let gone = "1".repeat(40);
+    t.f.api
+        .set_pr(COMMON, 9, "open", "sl-0042-gone", &gone, None);
+    let log = stdout(&t.bump(&[]));
+    assert!(
+        log.contains(
+            "├─ swan-lake-common#9: not checked (its head 111111111111 cannot be fetched from \
+             origin)\n"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("swl bump: nothing to bump"), "{log}");
 }

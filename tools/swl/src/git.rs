@@ -122,12 +122,13 @@ pub struct Behind {
 
 impl Behind {
     /// `behind <base> by N`, and when the base moved `flake.lock` since the
-    /// merge base, `; <base> moved flake.lock since the merge base (a bump)`.
+    /// merge base, `; <base> moved flake.lock since the merge base (a bump
+    /// or a landing)`.
     pub fn describe(&self, base: &str) -> String {
         let mut s = format!("behind {base} by {}", self.commits);
         if self.lock_moved {
             s.push_str(&format!(
-                "; {base} moved flake.lock since the merge base (a bump)"
+                "; {base} moved flake.lock since the merge base (a bump or a landing)"
             ));
         }
         s
@@ -135,7 +136,7 @@ impl Behind {
 }
 
 /// How far `head` is behind `base` in the repository at `dir`: `None` when
-/// `head` contains `base`, or when that cannot be told (either unknown).
+/// `head` contains `base`, or when either ref is unknown.
 pub fn behind(dir: &Path, head: &str, base: &str) -> Option<Behind> {
     let count = git_ok(dir, &["rev-list", "--count", &format!("{head}..{base}")])?;
     let commits: u64 = count.parse().ok()?;

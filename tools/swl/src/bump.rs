@@ -1426,10 +1426,32 @@ impl Bumper<'_> {
         let groups = open_mrs::groups(changes.clone());
         let names: Vec<String> = consumers.iter().map(|c| c.name.clone()).collect();
         let holders = self.holders();
-        let mut tips = BTreeMap::new();
+        // Each repo's base tip, fetched once; `None` when it cannot be read,
+        // which is warned of once.
+        let mut tips: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
         let mut stale = Vec::new();
         for mr in &changes {
-            match self.mr_base_lock_moved(mr, &mut tips) {
+            let into_base = self
+                .config
+                .repo(&mr.repo)
+                .is_ok_and(|rc| mr.info.base_ref.as_deref() == Some(base_branch(rc.base())));
+            if !into_base {
+                continue;
+            }
+            let tip = tips.entry(mr.repo.clone()).or_insert_with(|| {
+                self.base_tip(&mr.repo)
+                    .map_err(|e| {
+                        unchecked.push(format!(
+                            "{}: its base is not read ({e:#}); its open MRs are not checked",
+                            mr.repo
+                        ))
+                    })
+                    .ok()
+            });
+            let Some((remote, tip)) = tip else {
+                continue;
+            };
+            match self.mr_base_lock_moved(mr, remote, tip) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(e) => {
@@ -1453,38 +1475,37 @@ impl Bumper<'_> {
         (stale, unchecked)
     }
 
-    /// Whether the base of the open MR `mr`, an MR into its repo's base
-    /// branch, moved `flake.lock` since its merge base with the MR's head:
-    /// the base branch fetched afresh (bump's merges move it) once per repo,
-    /// its tip kept in `tips`; the head's pull ref fetched when the source
-    /// lacks it. An MR into another branch is not stale.
-    fn mr_base_lock_moved(&self, mr: &OpenMr, tips: &mut BTreeMap<String, String>) -> Result<bool> {
-        let rc = self.config.repo(&mr.repo)?;
+    /// The remote of `repo`'s base and the base branch's tip there, fetched
+    /// afresh: bump's merges move it.
+    fn base_tip(&self, repo: &str) -> Result<(String, String)> {
+        let rc = self.config.repo(repo)?;
         let (source, base) = (&rc.source, rc.base());
         let branch = base_branch(base);
-        if mr.info.base_ref.as_deref() != Some(branch) {
-            return Ok(false);
-        }
         let Some(remote) = base_remote(source, base)? else {
-            bail!("its base {base} names no remote of {}", source.display());
+            bail!("{base} names no remote of {}", source.display());
         };
-        if !tips.contains_key(&mr.repo) {
-            let tracking = format!("refs/remotes/{remote}/{branch}");
-            let refspec = format!("+refs/heads/{branch}:{tracking}");
-            git(source, &["fetch", "--quiet", &remote, &refspec])?;
-            let tip = rev_parse(source, &tracking)
-                .ok_or_else(|| anyhow!("{base} is not known in {}", source.display()))?;
-            tips.insert(mr.repo.clone(), tip);
-        }
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        let refspec = format!("+refs/heads/{branch}:{tracking}");
+        git(source, &["fetch", "--quiet", &remote, &refspec])?;
+        let tip = rev_parse(source, &tracking)
+            .ok_or_else(|| anyhow!("{base} is not known in {}", source.display()))?;
+        Ok((remote, tip))
+    }
+
+    /// Whether the base tip `tip` of the open MR `mr` moved `flake.lock`
+    /// since its merge base with the MR's head, which is fetched by its pull
+    /// ref from `remote` when the source lacks it.
+    fn mr_base_lock_moved(&self, mr: &OpenMr, remote: &str, tip: &str) -> Result<bool> {
+        let source = &self.config.repo(&mr.repo)?.source;
         let head = mr.info.head_sha.as_str();
         if rev_parse(source, head).is_none() {
             let pull = format!("refs/pull/{}/head", mr.info.number);
-            let _ = git(source, &["fetch", "--quiet", &remote, &pull]);
+            let _ = git(source, &["fetch", "--quiet", remote, &pull]);
         }
         if rev_parse(source, head).is_none() {
             bail!("its head {} cannot be fetched from {remote}", short(head));
         }
-        base_lock_moved(source, head, &tips[&mr.repo])
+        base_lock_moved(source, head, tip)
     }
 
     /// The local workspaces, by directory name, with the MRs each holds as

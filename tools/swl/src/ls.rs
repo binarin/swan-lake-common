@@ -53,6 +53,7 @@ fn unknown(e: &anyhow::Error) -> Verdict {
         next: "rerun swl status".to_string(),
         waits: Waits::Nobody,
         landable: false,
+        base_lock_moved: false,
     }
 }
 
@@ -88,6 +89,7 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
             next: "-".to_string(),
             waits: Waits::Nobody,
             landable: false,
+            base_lock_moved: false,
         };
     }
     let roots: Vec<&Row> = rows.iter().filter(|r| r.under.is_empty()).collect();
@@ -319,6 +321,7 @@ mod tests {
                 next: next.into(),
                 waits: Waits::Anyone,
                 landable: false,
+                base_lock_moved: false,
             },
             details: Vec::new(),
             facts: RowFacts::None,

@@ -309,6 +309,7 @@ mod tests {
                 next: next.into(),
                 waits,
                 landable: false,
+                base_lock_moved: false,
             },
             details: vec![format!("{name} detail")],
             facts: RowFacts::None,

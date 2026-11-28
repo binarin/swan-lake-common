@@ -1128,16 +1128,28 @@ fn status_shows_a_branch_behind_its_base_and_refresh_once_the_base_lock_moved() 
         detail(&out, "behind origin/master"),
         "behind origin/master by 1"
     );
-    // Common's master moves on too: its checkout's branch is behind.
+    // Common's master moves on too: its checkout's branch, merged, is in
+    // the base, so it is not said to be behind; with a commit of its own it
+    // is.
     let c3 = t.f.commit_on_forge("swan-lake-common", "master", "c3");
     t.f.git(&forge_common, &["update-ref", "refs/heads/current", &c3]);
+    let shared_behind = |out: &str| {
+        out.lines()
+            .skip_while(|l| !l.contains(&format!("lib: {common}")))
+            .map(unglyphed)
+            .find(|l| l.starts_with("behind "))
+            .map(str::to_string)
+    };
     let out = t.status(true);
-    let shared = out
-        .lines()
-        .skip_while(|l| !l.contains(&format!("lib: {common}")))
-        .map(unglyphed)
-        .find(|l| l.starts_with("behind "));
-    assert_eq!(shared, Some("behind origin/master by 1"), "{out}");
+    assert_eq!(shared_behind(&out), None, "{out}");
+    t.commit(&t.common, "c4");
+    let out = t.status(true);
+    assert_eq!(
+        shared_behind(&out).as_deref(),
+        Some("behind origin/master by 1"),
+        "{out}"
+    );
+    t.f.git(&t.common, &["reset", "-q", "--hard", &c2]);
 
     // A bump on the consumer's master moves its lock: the MR's green CI
     // tested the old one, so swl refresh comes first.
@@ -1149,14 +1161,14 @@ fn status_shows_a_branch_behind_its_base_and_refresh_once_the_base_lock_moved() 
     assert_row(&out, consumer, "CI green", "swl refresh", "anyone");
     assert_eq!(
         detail(&out, "behind origin/master by 2"),
-        "behind origin/master by 2; origin/master moved flake.lock since the merge base (a bump)"
+        "behind origin/master by 2; origin/master moved flake.lock since the merge base (a bump or a landing)"
     );
     // The same from the published MR alone.
     let out = t.status_from("swan-lake#2");
     assert_row(&out, consumer, "CI green", "swl refresh", "anyone");
     assert!(
         detail(&out, "behind origin/master by 2")
-            .ends_with("moved flake.lock since the merge base (a bump)"),
+            .ends_with("moved flake.lock since the merge base (a bump or a landing)"),
         "{out}"
     );
 }

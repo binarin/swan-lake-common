@@ -443,7 +443,9 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
     // Why the push reruns CI: a moved lock is what the old head's green CI
     // did not test.
     let why = match lock_moved {
-        true => format!("{which}: {base} moved flake.lock since the merge base (a bump)"),
+        true => {
+            format!("{which}: {base} moved flake.lock since the merge base (a bump or a landing)")
+        }
         false => {
             let n = git(
                 source,
@@ -453,8 +455,8 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         }
     };
     l.report.step(match l.dry_run() {
-        true => format!("{why}: it would be rebased, and CI rerun"),
-        false => format!("{why}: rebasing, CI will rerun"),
+        true => format!("{why}: it would be rebased (CI reruns once pushed)"),
+        false => format!("{why}: rebasing it (CI reruns once pushed)"),
     });
     if !l.act(&format!("refresh {which}"), &what)? {
         return Ok(Step::Planned(format!(

@@ -120,6 +120,9 @@ pub struct Verdict {
     /// A shared change the consumer can land now: promoted, and in the
     /// declared source as far as known.
     pub landable: bool,
+    /// The next step is `swl refresh`: an open MR whose base moved
+    /// `flake.lock` since the merge base, so its CI tested the old lock.
+    pub base_lock_moved: bool,
 }
 
 fn verdict(stage: Stage, next: impl Into<String>, waits: Waits) -> Verdict {
@@ -128,6 +131,19 @@ fn verdict(stage: Stage, next: impl Into<String>, waits: Waits) -> Verdict {
         next: next.into(),
         waits,
         landable: false,
+        base_lock_moved: false,
+    }
+}
+
+/// `v` with `swl refresh` as its next step (anyone), for an open MR whose
+/// base moved `flake.lock` since the merge base: its CI tested the old
+/// lock, and the rebase reruns it.
+fn refresh_first(v: Verdict) -> Verdict {
+    Verdict {
+        next: "swl refresh".to_string(),
+        waits: Waits::Anyone,
+        base_lock_moved: true,
+        ..v
     }
 }
 
@@ -208,6 +224,9 @@ pub struct SharedFacts {
     /// Consumers that use a changed HEAD without a swl.toml entry for it.
     pub missing_entry: Vec<String>,
     pub mr: MrFacts,
+    /// HEAD is behind the base, which moved flake.lock since their merge
+    /// base: an open MR's CI tested the old lock.
+    pub base_lock_moved: bool,
 }
 
 fn open_verdict(
@@ -404,6 +423,12 @@ pub fn shared_verdict(f: &SharedFacts) -> Verdict {
             format!("check {}#{number} on the forge ({why})", f.repo),
             Waits::Anyone,
         ),
+        MrFacts::Read {
+            number,
+            read: read @ MrRead::Open { .. },
+        } if f.base_lock_moved => {
+            refresh_first(mr_verdict(&format!("{}#{number}", f.repo), read, consumer))
+        }
         MrFacts::Read { number, read } => {
             mr_verdict(&format!("{}#{number}", f.repo), read, consumer)
         }
@@ -434,7 +459,7 @@ pub struct ConsumerFacts {
     /// The unpushed commits change flake.lock (a local `finalize` commit).
     pub local_lock_change: bool,
     /// HEAD is behind the base, which moved flake.lock since their merge
-    /// base (a bump): the MR's green CI tested the old lock.
+    /// base (a bump or a landing): the MR's green CI tested the old lock.
     pub base_lock_moved: bool,
     /// The remote branch has no pending swl.toml entries, removed some, and
     /// changes flake.lock: the landing commit is pushed.
@@ -619,6 +644,16 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             MrFacts::Read {
                 read: MrRead::Open { ci, .. },
                 ..
+            } if f.base_lock_moved => refresh_first(verdict(
+                Stage::LandingPushed {
+                    ci_failing: matches!(ci, Ok(Some(CiState::Failing(_)))),
+                },
+                "-",
+                Waits::Anyone,
+            )),
+            MrFacts::Read {
+                read: MrRead::Open { ci, .. },
+                ..
             } => match ci {
                 Ok(Some(CiState::Failing(_))) => verdict(
                     Stage::LandingPushed { ci_failing: true },
@@ -691,6 +726,11 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     if own.waits == Waits::Anyone {
         return own;
     }
+    // An entry's open MR whose base lock moved: refresh rebases it (and
+    // this MR) first.
+    if f.entries.iter().any(|(_, v)| v.base_lock_moved) {
+        return refresh_first(own);
+    }
     if let Some((which, v)) = f.entries.iter().find(|(_, v)| !v.landable) {
         return Verdict {
             next: format!("wait for {which} ({})", v.next),
@@ -701,14 +741,14 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     // A base whose lock moved: refresh first, for CI to test the new lock;
     // a base that merely moved on is rebased by land itself.
     if !f.entries.is_empty() {
-        return Verdict {
-            next: match f.base_lock_moved {
-                true => "swl refresh",
-                false => "swl land",
-            }
-            .to_string(),
+        let land = Verdict {
+            next: "swl land".to_string(),
             waits: Waits::Anyone,
             ..own
+        };
+        return match f.base_lock_moved {
+            true => refresh_first(land),
+            false => land,
         };
     }
     own
@@ -1287,9 +1327,11 @@ fn shared_row(
             _ => None,
         };
         let head_in_base = ancestor(&c.dir, &head, &base) == Ok(true);
-        if branch.is_some()
-            && let Some(b) = behind(&c.dir, &head, &base)
-        {
+        let behind_base = branch
+            .as_ref()
+            .filter(|_| !head_in_base)
+            .and_then(|_| behind(&c.dir, &head, &base));
+        if let Some(b) = &behind_base {
             details.push(b.describe(&base));
         }
         let consumer_hops: Vec<&&Hop> = mine.iter().filter(|h| h.target_is_consumer).collect();
@@ -1355,6 +1397,7 @@ fn shared_row(
             consumers,
             missing_entry,
             mr,
+            base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
         };
         Ok((shared_verdict(&facts), follows, facts))
     })();
@@ -1466,7 +1509,10 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             _ => None,
         };
         let head_in_base = ancestor(&c.dir, &head, &base) == Ok(true);
-        let behind_base = on.as_ref().and_then(|_| behind(&c.dir, &head, &base));
+        let behind_base = on
+            .as_ref()
+            .filter(|_| !head_in_base)
+            .and_then(|_| behind(&c.dir, &head, &base));
         if let Some(b) = &behind_base {
             details.push(b.describe(&base));
         }
@@ -1759,9 +1805,20 @@ fn mr_row(
         return row;
     }
     let read = ctx.read_mr(&entry.repo, entry.mr, Some((dir.as_deref(), declared)));
+    let mut details = vec![format!("{consumer}: {path}"), describe_mr(&which, &read)];
+    let mut verdict = mr_verdict(&which, &read, consumer);
+    // An open MR's head, when the source has it, against the base.
+    if let (Some(dir), MrRead::Open { info, .. }) = (&dir, &read)
+        && let Some(b) = behind(dir, &info.head_sha, ctx.config.base_for(&entry.repo))
+    {
+        details.push(b.describe(ctx.config.base_for(&entry.repo)));
+        if b.lock_moved {
+            verdict = refresh_first(verdict);
+        }
+    }
     Row {
-        details: vec![format!("{consumer}: {path}"), describe_mr(&which, &read)],
-        verdict: mr_verdict(&which, &read, consumer),
+        details,
+        verdict,
         follows: Some(which.clone()),
         under: vec![(consumer.to_string(), path.to_string())],
         name: which,
@@ -2013,7 +2070,9 @@ pub fn collect_from(
     let read = ctx.read_mr(&consumer, n, None);
     details.push(describe_mr(&which, &read));
     let head_in_base = ancestor(&source, &head, &base) == Ok(true);
-    let behind_base = behind(&source, &head, &base);
+    let behind_base = (!head_in_base)
+        .then(|| behind(&source, &head, &base))
+        .flatten();
     if let Some(b) = &behind_base {
         details.push(b.describe(&base));
     }
@@ -2127,6 +2186,7 @@ mod tests {
             consumers: vec!["swan-lake".into()],
             missing_entry: Vec::new(),
             mr: MrFacts::None,
+            base_lock_moved: false,
         }
     }
 
@@ -2714,6 +2774,43 @@ mod tests {
     }
 
     #[test]
+    fn an_open_shared_mr_whose_base_lock_moved_is_refreshed_first() {
+        for (draft, ci) in [
+            (false, Some(CiState::Green)),
+            (false, Some(CiState::Pending)),
+            (true, None),
+        ] {
+            let f = SharedFacts {
+                mr: open(draft, ci),
+                base_lock_moved: true,
+                ..shared()
+            };
+            let v = shared_verdict(&f);
+            assert_eq!((v.next.as_str(), v.waits), ("swl refresh", Waits::Anyone));
+            assert!(v.base_lock_moved);
+        }
+        // Behind without a lock move: the MR's own step.
+        assert_eq!(
+            sv(SharedFacts {
+                mr: open(false, Some(CiState::Green)),
+                ..shared()
+            })
+            .1,
+            "merge swan-lake-common#1"
+        );
+        // A merged MR needs no refresh.
+        assert_eq!(
+            sv(SharedFacts {
+                mr: merged(Ok(false), None),
+                base_lock_moved: true,
+                ..shared()
+            })
+            .1,
+            "promote swan-lake-current"
+        );
+    }
+
+    #[test]
     fn a_consumer_mr_waits_for_its_entries_then_lands() {
         let waiting = verdict(Stage::Merged, "promote swan-lake-current", Waits::Owner);
         let f = ConsumerFacts {
@@ -2753,6 +2850,32 @@ mod tests {
             };
             assert_eq!(cv(moved).1, "swl refresh");
         }
+        // So does an entry's open MR whose base lock moved, while the
+        // consumer's own step waits for CI or the owner.
+        let stale = shared_verdict(&SharedFacts {
+            mr: open(false, Some(CiState::Green)),
+            base_lock_moved: true,
+            ..shared()
+        });
+        let with_stale = ConsumerFacts {
+            entries: vec![("swan-lake-common#1".into(), stale)],
+            ..f.clone()
+        };
+        assert_eq!(
+            cv(with_stale),
+            ("CI green".into(), "swl refresh".into(), Waits::Anyone)
+        );
+        // A pushed landing on a base whose lock moved is stale: refresh
+        // makes it anew.
+        assert_eq!(
+            cv(ConsumerFacts {
+                landing_pushed: true,
+                base_lock_moved: true,
+                mr: open(false, Some(CiState::Green)),
+                ..consumer()
+            }),
+            ("landing pushed".into(), "swl refresh".into(), Waits::Anyone)
+        );
         // A draft or failing CI is the consumer's own step first.
         let draft = ConsumerFacts {
             mr: open(true, Some(CiState::Green)),

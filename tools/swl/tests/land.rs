@@ -1544,7 +1544,9 @@ fn land_makes_the_consumer_landing_anew_on_a_master_whose_lock_moved() {
     assert!(!log.contains("finalized anew"), "{log}");
     // It says why the push reruns CI.
     assert!(
-        log.contains("├─ sl-0020-land is behind origin/master by 1: rebasing, CI will rerun\n"),
+        log.contains(
+            "├─ sl-0020-land is behind origin/master by 1: rebasing it (CI reruns once pushed)\n"
+        ),
         "{log}"
     );
     let head = t.forge_head("swan-lake", "sl-0020-land");
@@ -1612,8 +1614,8 @@ fn land_makes_the_consumer_landing_anew_on_a_master_whose_lock_moved() {
     );
     assert!(
         log.contains(
-            "├─ origin/master moved flake.lock since the merge base (a bump): rebasing, CI will \
-             rerun\n├─ rebase sl-0020-land of swan-lake#2 (2 commits, without swl's landing commit"
+            "├─ origin/master moved flake.lock since the merge base (a bump or a landing): \
+             rebasing it (CI reruns once pushed)\n├─ rebase sl-0020-land of swan-lake#2 (2 commits, without swl's landing commit"
         ),
         "{log}"
     );
@@ -2033,7 +2035,8 @@ fn refresh_warns_when_swl_env_fails_after_a_rebase_moved_a_lock() {
     assert!(
         log.contains(
             "swl refresh: swan-lake-common#1\n├─ origin/master moved flake.lock since the merge \
-             base (a bump): rebasing, CI will rerun\n├─ rebase sl-0020-land of swan-lake-common#1"
+             base (a bump or a landing): rebasing it (CI reruns once pushed)\n├─ rebase \
+             sl-0020-land of swan-lake-common#1"
         ) && log.contains("├─ pushed sl-0020-land at"),
         "{log}"
     );

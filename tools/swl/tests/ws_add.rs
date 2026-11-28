@@ -230,7 +230,7 @@ fn ws_add_warns_about_a_shared_branch_behind_its_base() {
     assert!(
         out.contains(
             "swl ws add: warning: swan-lake-common@other: other is behind origin/master by 2; \
-             origin/master moved flake.lock since the merge base (a bump); rebase it onto \
+             origin/master moved flake.lock since the merge base (a bump or a landing); rebase it onto \
              origin/master (swl refresh does, once its MR is open)"
         ),
         "{out}"
