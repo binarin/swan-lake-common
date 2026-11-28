@@ -18,6 +18,7 @@ use crate::{
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace},
+    ws_add::behind_warning,
 };
 
 /// A branch to bring to origin, checked before anything is pushed.
@@ -331,6 +332,10 @@ pub fn run(
         }
         let branch = publishable(checkout, base)?;
         refuse_merged(checkout, repo, &branch, reader)?;
+        if let Some(w) = behind_warning(&branch.name, &checkout.dir, base) {
+            report.section(&checkout.name);
+            report.warn(format!("warning: {w}"));
+        }
         shared.push((checkout, repo.as_str(), paths, branch));
     }
     fetch_base(target, config.base_for(consumer))?;

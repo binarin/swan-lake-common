@@ -22,7 +22,7 @@
 //! removed at the end. `--dry-run` writes nothing.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -36,20 +36,27 @@ use crate::{
     check,
     config::{Config, RepoConfig},
     forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, pr_url, slug},
-    git::{git, git_ok, is_rev, short, valid_branch},
+    git::{base_lock_moved, git, git_ok, is_rev, short, valid_branch},
     land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
-    lock_change, lock_rules,
+    lock_change, lock_rules, ls,
     nix::Nix,
+    open_mrs::{self, Held, OpenMr},
     pin_policy,
     report::Report,
     start,
     status::Waits,
     style::{self, Tone},
     tempdir::TempDir,
+    workspace::Workspace,
+    workspace_location::directories,
     ws_add::{Fetcher, base_remote},
 };
 
 const CMD: &str = "swl bump";
+
+/// The section of [`Bumper::refresh_hints`].
+const REFRESH_SECTION: &str =
+    "open MRs whose base flake.lock moved since their merge base (refresh them)";
 
 /// The shared repo whose inputs are bumped, and which the consumers pin.
 pub const COMMON_REPO: &str = "swan-lake-common";
@@ -1377,6 +1384,130 @@ impl Bumper<'_> {
         )
     }
 
+    /// After the run: the open change MRs (not bump's own) of common and of
+    /// `consumers` whose base moved `flake.lock` since their merge base, by
+    /// whatever moved it (this run, an earlier one, a landing), from the
+    /// forge's list of open MRs that `swl ls` reads; each with the command
+    /// that refreshes it. What cannot be read is a warning: it does not
+    /// change the run.
+    fn refresh_hints(&self, consumers: &[Consumer]) {
+        let report = self.report();
+        report.section(REFRESH_SECTION);
+        let (stale, unchecked) = self.stale_mrs(consumers);
+        unchecked.iter().for_each(|w| report.warn(w));
+        if let Some((last, rest)) = stale.split_last() {
+            rest.iter().for_each(|l| report.step(l));
+            report.end(Tone::Plain, last);
+        }
+        report.leave();
+    }
+
+    /// The lines of [`Bumper::refresh_hints`]: `<repo>#<n> (<branch>):
+    /// <command>` per stale MR, and what was not checked, with why.
+    fn stale_mrs(&self, consumers: &[Consumer]) -> (Vec<String>, Vec<String>) {
+        let repos: Vec<&str> = std::iter::once(COMMON_REPO)
+            .chain(consumers.iter().map(|c| c.name.as_str()))
+            .collect();
+        let listing = open_mrs::list(self.config, self.reader);
+        let mut unchecked: Vec<String> = listing
+            .unread
+            .iter()
+            .filter(|(repo, _)| repos.contains(&repo.as_str()))
+            .map(|(repo, why)| format!("{repo}: its open MRs are not read ({why})"))
+            .collect();
+        let changes: Vec<OpenMr> = listing
+            .mrs
+            .into_iter()
+            .filter(|m| repos.contains(&m.repo.as_str()) && !m.is_bump())
+            .collect();
+        if changes.is_empty() {
+            return (Vec::new(), unchecked);
+        }
+        let groups = open_mrs::groups(changes.clone());
+        let names: Vec<String> = consumers.iter().map(|c| c.name.clone()).collect();
+        let holders = self.holders();
+        let mut tips = BTreeMap::new();
+        let mut stale = Vec::new();
+        for mr in &changes {
+            match self.mr_base_lock_moved(mr, &mut tips) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => {
+                    unchecked.push(format!("{}: not checked ({e:#})", mr.which()));
+                    continue;
+                }
+            }
+            let how = match holders.iter().find(|(_, held)| held.holds(mr)) {
+                Some((name, _)) => format!("swl refresh --workspace {name}"),
+                None => {
+                    let from = groups
+                        .iter()
+                        .find(|g| g.mrs.contains(mr))
+                        .and_then(|g| g.start_from(&names))
+                        .map_or_else(|| mr.which(), |(from, _)| from.which());
+                    format!("swl start --from {from}, then swl refresh")
+                }
+            };
+            stale.push(format!("{} ({}): {how}", mr.which(), mr.info.head_ref));
+        }
+        (stale, unchecked)
+    }
+
+    /// Whether the base of the open MR `mr`, an MR into its repo's base
+    /// branch, moved `flake.lock` since its merge base with the MR's head:
+    /// the base branch fetched afresh (bump's merges move it) once per repo,
+    /// its tip kept in `tips`; the head's pull ref fetched when the source
+    /// lacks it. An MR into another branch is not stale.
+    fn mr_base_lock_moved(&self, mr: &OpenMr, tips: &mut BTreeMap<String, String>) -> Result<bool> {
+        let rc = self.config.repo(&mr.repo)?;
+        let (source, base) = (&rc.source, rc.base());
+        let branch = base_branch(base);
+        if mr.info.base_ref.as_deref() != Some(branch) {
+            return Ok(false);
+        }
+        let Some(remote) = base_remote(source, base)? else {
+            bail!("its base {base} names no remote of {}", source.display());
+        };
+        if !tips.contains_key(&mr.repo) {
+            let tracking = format!("refs/remotes/{remote}/{branch}");
+            let refspec = format!("+refs/heads/{branch}:{tracking}");
+            git(source, &["fetch", "--quiet", &remote, &refspec])?;
+            let tip = rev_parse(source, &tracking)
+                .ok_or_else(|| anyhow!("{base} is not known in {}", source.display()))?;
+            tips.insert(mr.repo.clone(), tip);
+        }
+        let head = mr.info.head_sha.as_str();
+        if rev_parse(source, head).is_none() {
+            let pull = format!("refs/pull/{}/head", mr.info.number);
+            let _ = git(source, &["fetch", "--quiet", &remote, &pull]);
+        }
+        if rev_parse(source, head).is_none() {
+            bail!("its head {} cannot be fetched from {remote}", short(head));
+        }
+        base_lock_moved(source, head, &tips[&mr.repo])
+    }
+
+    /// The local workspaces, by directory name, with the MRs each holds as
+    /// `swl ls` tells them; none when they cannot be read.
+    fn holders(&self) -> Vec<(String, Held)> {
+        let dirs = match self.config.workspaces().and_then(|root| directories(&root)) {
+            Ok(dirs) => dirs,
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), "no workspaces hold an MR");
+                return Vec::new();
+            }
+        };
+        dirs.iter()
+            .filter_map(|dir| {
+                let ws = Workspace::scan(dir).ok()?;
+                let mut held = Held::default();
+                ls::hold(&ws, &mut held);
+                let name = dir.file_name()?.to_string_lossy().into_owned();
+                Some((name, held))
+            })
+            .collect()
+    }
+
     fn run(&self) -> Result<ExitCode> {
         let common_rc = self.config.repo(COMMON_REPO)?;
         let consumers = consumers(self.config, &self.fetcher)?;
@@ -1389,13 +1520,16 @@ impl Bumper<'_> {
         let target = match self.common(&promoted, &mirrors)? {
             Common::Ready(target) => target,
             Common::Stopped(Step::Planned(then)) => {
-                return Ok(land::planned(
+                let code = land::planned(
                     self.report(),
                     &format!("{then}; then the bump MRs of {}", names.join(", ")),
-                ));
+                );
+                self.refresh_hints(&consumers);
+                return Ok(code);
             }
             Common::Stopped(Step::Stop(waits, msg)) => {
                 land::say_waits(self.report(), waits, &msg);
+                self.refresh_hints(&consumers);
                 return Ok(self.end(&[waits], &[]));
             }
             Common::Stopped(step) => bail!("common stopped at an unexpected step: {step:?}"),
@@ -1429,6 +1563,7 @@ impl Bumper<'_> {
                 }
             }
         }
+        self.refresh_hints(&consumers);
         if stops.is_empty() && !planned && errors.is_empty() {
             let msg = if self.lander.wrote() {
                 format!(

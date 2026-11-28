@@ -518,6 +518,35 @@ swl publish: swan-lake
     assert_eq!(w.creates(), 2);
 }
 
+#[test]
+fn publish_warns_about_a_shared_branch_behind_its_base_and_publishes_it() {
+    let w = World::new("publish-behind");
+    let ws = w.ws.display().to_string();
+    let publish = ["publish", "--workspace", &ws, "swan-lake"];
+    // Common's master moves on after feature branched off.
+    let forge_common = w.forge_repo("swan-lake-common");
+    let other = w.root.join("other");
+    w.git(
+        &w.root,
+        &["clone", "-q", &forge_common.display().to_string(), "other"],
+    );
+    fs::write(other.join("other.txt"), "o").unwrap();
+    w.git(&other, &["add", "other.txt"]);
+    w.git(&other, &["commit", "-qm", "common: other"]);
+    w.git(&other, &["push", "-q", "origin", "master"]);
+    let log = stdout(&w.swl(&w.root, &publish, &[]));
+    assert!(
+        log.contains(
+            "swl publish: swan-lake-common@lib\n├─ warning: feature is behind origin/master by \
+             1; rebase it onto origin/master (swl refresh does, once its MR is open)\n├─ pushed \
+             feature"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("opened MR swan-lake-common#1"), "{log}");
+    assert!(log.contains("opened MR swan-lake#1"), "{log}");
+}
+
 /// An open MR that swl cannot read, as fj could not read swan-lake#53: no
 /// head sha, and null lists.
 fn set_malformed(api: &FakeApi, repo: &str, n: u64, head_ref: &str) {

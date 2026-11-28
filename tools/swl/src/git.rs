@@ -110,6 +110,52 @@ fn changes_something(dir: &Path, sha: &str) -> Result<bool> {
     }
 }
 
+/// How far a head is behind its base ([`behind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Behind {
+    /// The commits of the base that the head lacks.
+    pub commits: u64,
+    /// The base changes `flake.lock` since its merge base with the head
+    /// ([`base_lock_moved`]).
+    pub lock_moved: bool,
+}
+
+impl Behind {
+    /// `behind <base> by N`, and when the base moved `flake.lock` since the
+    /// merge base, `; <base> moved flake.lock since the merge base (a bump)`.
+    pub fn describe(&self, base: &str) -> String {
+        let mut s = format!("behind {base} by {}", self.commits);
+        if self.lock_moved {
+            s.push_str(&format!(
+                "; {base} moved flake.lock since the merge base (a bump)"
+            ));
+        }
+        s
+    }
+}
+
+/// How far `head` is behind `base` in the repository at `dir`: `None` when
+/// `head` contains `base`, or when that cannot be told (either unknown).
+pub fn behind(dir: &Path, head: &str, base: &str) -> Option<Behind> {
+    let count = git_ok(dir, &["rev-list", "--count", &format!("{head}..{base}")])?;
+    let commits: u64 = count.parse().ok()?;
+    if commits == 0 {
+        return None;
+    }
+    let lock_moved = base_lock_moved(dir, head, base).unwrap_or(false);
+    Some(Behind {
+        commits,
+        lock_moved,
+    })
+}
+
+/// Whether `base` changes `flake.lock` since its merge base with `head`: a
+/// bump (or a landing) that the head's CI did not test.
+pub fn base_lock_moved(dir: &Path, head: &str, base: &str) -> Result<bool> {
+    let mb = git(dir, &["merge-base", head, base])?;
+    Ok(!git(dir, &["diff", "--name-only", &mb, base, "--", "flake.lock"])?.is_empty())
+}
+
 /// A full revision: 40 lower-case hex digits.
 pub fn is_rev(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

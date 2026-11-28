@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use crate::{
     config::Config,
     env,
-    git::{git, git_ok, short, unpushed, valid_branch},
+    git::{behind, git, git_ok, short, unpushed, valid_branch},
     report::Report,
     style::Tone,
     workspace::{Workspace, parse_shared_name},
@@ -441,7 +441,24 @@ pub fn add(
     };
     let head = git(&dest, &["rev-parse", "--short", "HEAD"])?;
     println!("{}: {how} ({head})", dest.display());
+    if let Start::Branch(b) = start
+        && parse_shared_name(name)?.is_some()
+        && let Some(w) = behind_warning(b, &dest, base)
+    {
+        report.say(Tone::Warn, format!("warning: {name}: {w}"));
+    }
     Ok(dest)
+}
+
+/// What to warn of when a shared checkout at `dir`, on `branch`, is behind
+/// its `base`: it is built and tested against an old base (and its lock)
+/// until it is rebased. A warning, not a refusal.
+pub fn behind_warning(branch: &str, dir: &Path, base: &str) -> Option<String> {
+    let b = behind(dir, "HEAD", base)?;
+    Some(format!(
+        "{branch} is {}; rebase it onto {base} (swl refresh does, once its MR is open)",
+        b.describe(base)
+    ))
 }
 
 /// The repo of a checkout name, refusing names that are not a checkout.

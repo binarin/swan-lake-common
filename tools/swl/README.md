@@ -147,6 +147,14 @@ terminal.
     strictly behind `<remote>/B`; else B is created at `<remote>/B` with that
     upstream, to join a published branch; else B is created at `base`
     without an upstream.
+  - A shared checkout (`<repo>@<input>`) whose branch B is then behind its
+    base is added all the same, with a warning: `swl ws add: warning:
+    <checkout>: B is behind <base> by N; rebase it onto <base> (swl refresh
+    does, once its MR is open)`, and, when the base moved `flake.lock` since
+    the merge base, `<base> moved flake.lock since the merge base (a bump)`
+    before the advice. Until it is rebased, the dev shell and CI build it
+    against the old base and its old lock. `start` warns likewise for the
+    shared checkouts it adds on a branch.
   - An existing local B that has diverged from `<remote>/B` (a stale
     branch, left at its old head when the MR was rebased and force-pushed)
     is reset to `<remote>/B`, and said so (`swl ws add: reset the branch B
@@ -452,6 +460,11 @@ below it are the local facts:
   there, and HEAD ahead/behind of that rev.
 - Under a consumer, its `swl.toml` entries, and the overridden inputs that
   are changed without an entry.
+- For a checkout on a branch (shared or consumer, published or not),
+  `behind <base> by N` when HEAD lacks N commits of its base; with `; <base>
+  moved flake.lock since the merge base (a bump)` when the base's
+  `flake.lock` differs from that of its merge base with HEAD. `--from`
+  shows the same for the MR head.
 - Where the remote branch is, when it is not at HEAD, and what the forge says
   about the MR: open (draft), its head and CI; or merged, whether the merge
   commit is in the branch the consumer's `flake.nix` declares, and whether the
@@ -528,11 +541,16 @@ When no consumer holds a change (each is `no change` or `not a change`), a
 line after the rows says so. A consumer MR with entries is not merged on its
 own: while its own step waits for the owner (merge) or nobody (CI), its next
 step waits for the entries' rows, then is `swl land` (see
-[Landing](#landing)). A draft or failing CI is its own step first.
+[Landing](#landing)). A draft or failing CI is its own step first. When
+its base moved `flake.lock` since the merge base (a bump, as the `behind`
+detail line says), that step is `swl refresh` (anyone) instead: the MR's
+green CI tested the old lock, and the rebase reruns it (see
+[Refresh](#refresh)); then it is `swl land` again. A branch that is merely
+behind its base keeps `swl land`, which rebases it anyway.
 
 The next steps are `swl publish <consumer>` (anyone), `mark <repo>#N ready`
 (anyone), wait for CI (nobody), `merge <repo>#N` (owner),
-`promote <branch>` (owner), `swl land` (anyone), `open the MR` (anyone) and
+`promote <branch>` (owner), `swl refresh` and `swl land` (anyone), `open the MR` (anyone) and
 `request merge when checks succeed` (owner) once the landing is pushed
 (`fix CI`, anyone, while it fails), and `close <consumer>#N` (anyone) for an
 obsolete consumer MR.
@@ -904,7 +922,11 @@ From a workspace, for the consumer checkout `<consumer>`:
    whose HEAD differs from the rev the consumer locks: push its branch to
    `origin`, fast-forward only. A HEAD already in the repo's base (config
    `base`, default `origin/master`, fetched first) is a lock bump or merged
-   work, not an MR, and is skipped.
+   work, not an MR, and is skipped. A branch behind the base is published
+   all the same, with a warning in its section: `warning: <branch> is
+   behind <base> by N; rebase it onto <base> (swl refresh does, once its MR
+   is open)`, naming a `flake.lock` that the base moved since the merge base
+   as `ws add` does.
 2. Find the open MR from that branch into the base branch, in the forge's
    list of open MRs (`GET /repos/{owner}/{repo}/pulls?state=open`, by its
    head and base branch; an open MR swl cannot read is skipped with a
@@ -1152,8 +1174,10 @@ whom. Rerun it to continue. The steps:
    as `swl refresh` does (see [Refresh](#refresh)): in a scratch worktree,
    then its workspace checkout is moved to the pushed head; an MR without a
    checkout in the workspace (or, in a `--from` dry run, without a
-   workspace) needs none. Its CI is then pending, so its merge is scheduled
-   below.
+   workspace) needs none. It says why first: `<base> moved flake.lock since
+   the merge base (a bump): rebasing, CI will rerun`, or `<branch> is behind
+   <base> by N: rebasing, CI will rerun`. Its CI is then pending, so its
+   merge is scheduled below.
    When the MR is not the change's own (into another branch, from a fork),
    the checkout does not allow it (changes or untracked files, another
    branch, a HEAD other than the remote branch's), the branch has merge
@@ -1234,10 +1258,11 @@ whom. Rerun it to continue. The steps:
    only: other unpushed commits are refused, `swl publish` them first), and
    after the forge has seen the new head, its merge is requested as above.
    Before finalizing, a consumer branch at its remote head that does not
-   contain its base's tip is rebased as a shared MR is (a landing commit not
-   pushed yet is pushed first, and rebased in the next pass); swl's own landing
-   commit at its tip is made anew when the base moved `flake.lock` (see
-   [Refresh](#refresh)).
+   contain its base's tip is rebased as a shared MR is, saying why likewise
+   (a landing commit not pushed yet is pushed first, and rebased in the next
+   pass); swl's own landing commit at its tip is made anew when the base
+   moved `flake.lock` (see [Refresh](#refresh)). This needs no `swl refresh`
+   first, also when `status` suggests one.
    The consumer MR (found by the pull ref at the branch head) must be open,
    for that branch, and at the remote branch head; else it stops for anyone
    to check it on the forge. A draft is marked ready. A consumer without
@@ -1344,8 +1369,13 @@ of it. Per MR:
    branch head (nothing unpushed, nothing new on the remote). Otherwise it
    waits for anyone, with the reason; nothing is written. A shared MR
    without a checkout in the workspace needs none.
-4. In a scratch worktree of the source, detached at the head, `git rebase
-   <base tip>` (`--no-autosquash`, `--no-update-refs`). A conflict is
+4. It says why the push reruns CI: `<base> moved flake.lock since the merge
+   base (a bump): rebasing, CI will rerun` when the base's `flake.lock`
+   differs from that of its merge base with the head, else `<branch> is
+   behind <base> by N: rebasing, CI will rerun` (with `--dry-run`, `it would
+   be rebased, and CI rerun`). In a scratch worktree of the source, detached
+   at the head, `git rebase <base tip>` (`--no-autosquash`,
+   `--no-update-refs`). A conflict is
    aborted (`git rebase --abort`) and waits for anyone, naming the repo,
    the commit and the conflicting files; the checkout and the remote branch
    are left as they were. A branch with nothing left after the rebase (all
@@ -1572,6 +1602,25 @@ mirror, and goes on from there.
   between that read and the push, or after the MR is opened: then the MR is
   rebuilt (or found obsolete and closed) by the next run.
 - Nothing new anywhere: `nothing to bump`, and nothing is written.
+- Last, after the consumers (or after common, when the run stops there),
+  also in a dry run: the open change MRs whose base `flake.lock` moved since
+  their merge base, under `open MRs whose base flake.lock moved since their
+  merge base (refresh them)`, one line each, `<repo>#<n> (<branch>):
+  <command>`. Their green CI tested the old lock (see [Status](#status)).
+  They are the open MRs of common and of the consumers, from the forge's
+  list of open MRs that `swl ls` reads, into their base branch, other than
+  `swl-bump-common`; each base branch is fetched afresh, and an MR head the
+  source lacks by its pull ref. The test is stateless: it lists a lock moved
+  by this run, by an earlier one (a bump MR whose scheduled merge happened
+  since), or by anything else, such as another change's landing. The
+  command is `swl refresh --workspace <name>` when a local workspace holds
+  the MR (as `swl ls` tells it: a checkout on its branch, or a `swl.toml`
+  entry naming it), else `swl start --from <consumer>#<MR>, then swl
+  refresh`, with the consumer MR of the same change (as `swl ls` groups
+  them; common's own MR for a change of common alone). A repo whose MRs
+  cannot be listed, or an MR that cannot be checked, is a warning line
+  there; neither changes the exit status. Nothing is listed when no MR is
+  stale.
 - At the end of a run that exits 0, but for a dry run, `swl views` runs
   quietly, as at the end of `land` (see [Landing](#landing)).
 
@@ -1696,9 +1745,7 @@ are not.
   refused push. It refuses branches with merge commits rather than
   linearizing them. It rebases with the user's git identity and signing
   configuration, as a rebase by hand does. A consumer's CI that ran against
-  a shared MR's old head is not rerun by the shared MR's push. `status`
-  does not show that a branch is behind its base; `refresh --dry-run`
-  does.
+  a shared MR's old head is not rerun by the shared MR's push.
 - `land` tells a landed consumer from the forge's pull refs and its
   remote-tracking branch, or, once the merge deleted the branch, from the
   MR of the branch (`GET /repos/{owner}/{repo}/pulls/{base}/{branch}`): a

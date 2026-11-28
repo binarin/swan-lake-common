@@ -8,7 +8,8 @@
 //! disagree on the promotion branch; a lagging mirror; a bump branch not
 //! needed any more, closed and deleted; an obsolete bump MR in `status` and
 //! `land`, rebuilt when common moves first; a consumer started over when its
-//! base moves before the push.
+//! base moves before the push; the open MRs whose base lock moved, listed
+//! with how to refresh them.
 //!
 //! Ported from scripts/test-relock-chain.py: its first run (each pin
 //! relocked, committed, pushed and promoted) is `bump_runs_to_the_end_over_reruns`,
@@ -1520,4 +1521,111 @@ fn bump_fast_forwards_the_views_at_the_end_of_a_successful_run() {
     // Up to date: nothing to say.
     let log = stdout(&t.bump(&[]));
     assert!(!log.contains("swan-lake: fast-forwarded"), "{log}");
+}
+
+#[test]
+fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
+    let t = Bump::new("bump-refresh");
+    t.f.follow_pull_refs(COMMON);
+    let work = t.f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    // A local workspace holds swan-lake-common#6 and swan-lake#5, which
+    // names it in its swl.toml.
+    stdout(&t.f.swl(
+        &work,
+        &["start", "SL-0040-held", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let ws = work.join("SL-0040-held");
+    let held = "sl-0040-held";
+    for (repo, dir, n) in [
+        (COMMON, ws.join("swan-lake-common@lib"), 6),
+        ("swan-lake", ws.join("swan-lake"), 5),
+    ] {
+        fs::write(dir.join("value.txt"), format!("{repo}-held")).unwrap();
+        if repo == "swan-lake" {
+            fs::write(
+                dir.join("swl.toml"),
+                "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 6\n",
+            )
+            .unwrap();
+            t.f.git(&dir, &["add", "swl.toml"]);
+        }
+        // Without the sources' hooks, which refuse commits.
+        t.f.git(
+            &dir,
+            &["-c", "core.hooksPath=/dev/null", "commit", "-qam", "held"],
+        );
+        t.f.git(&dir, &["push", "-q", "origin", held]);
+        let head = t.f.git(&dir, &["rev-parse", "HEAD"]);
+        t.f.git(
+            &t.f.forge_repo(repo),
+            &["update-ref", &format!("refs/pull/{n}/head"), &head],
+        );
+        t.f.api.set_pr(repo, n, "open", held, &head, None);
+    }
+    // nixos-config#7 and swan-lake-common#8, one change in no workspace.
+    let away = "sl-0041-away";
+    for (repo, n) in [("nixos-config", 7), (COMMON, 8)] {
+        let head = t.f.commit_on_forge(repo, away, &format!("{repo}-away"));
+        t.f.git(
+            &t.f.forge_repo(repo),
+            &["update-ref", &format!("refs/pull/{n}/head"), &head],
+        );
+        t.f.api.set_pr(repo, n, "open", away, &head, None);
+    }
+    let section =
+        "swl bump: open MRs whose base flake.lock moved since their merge base (refresh them)\n";
+
+    // Nothing moved any base's lock: no list.
+    let log = stdout(&t.bump(&[]));
+    assert!(log.contains("swl bump: nothing to bump"), "{log}");
+    assert!(!log.contains(section), "{log}");
+
+    // The bump moves common's master lock: common's open MRs are listed;
+    // the consumers' bump MRs wait for CI, so their bases did not move yet.
+    t.f.commit_on_forge("zwanenzang", "master", "z2");
+    let out = t.bump(&[]);
+    failed(&out, 5, "waits for CI, then it merges");
+    failed(
+        &out,
+        5,
+        &format!(
+            "{section}├─ swan-lake-common#6 ({held}): swl refresh --workspace SL-0040-held\n└─ \
+             swan-lake-common#8 ({away}): swl start --from nixos-config#7, then swl refresh\n"
+        ),
+    );
+
+    // The bump MRs merge: the consumers' change MRs are listed too, after
+    // the consumers' sections.
+    for c in CONSUMERS {
+        t.f.api.set_status(c, &t.rev(c, BRANCH), "success");
+    }
+    let log = stdout(&t.bump(&[]));
+    assert!(
+        log.contains(&format!(
+            "{section}├─ nixos-config#7 ({away}): swl start --from nixos-config#7, then swl \
+             refresh\n├─ swan-lake#5 ({held}): swl refresh --workspace SL-0040-held\n├─ \
+             swan-lake-common#6 ({held}): swl refresh --workspace SL-0040-held\n└─ \
+             swan-lake-common#8 ({away}): swl start --from nixos-config#7, then swl refresh\n\
+             swl bump: nothing to bump"
+        )),
+        "{log}"
+    );
+
+    // Refreshed: listed no more.
+    let out = t.f.swl_env(
+        &t.f.root,
+        &[
+            "refresh",
+            "--workspace",
+            &ws.display().to_string(),
+            "--timeout",
+            "0",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    stdout(&out);
+    let log = stdout(&t.bump(&[]));
+    assert!(!log.contains("SL-0040-held"), "{log}");
+    assert!(log.contains("nixos-config#7 (sl-0041-away)"), "{log}");
 }

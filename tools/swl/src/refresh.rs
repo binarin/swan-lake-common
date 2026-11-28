@@ -20,7 +20,7 @@ use crate::{
     config::Config,
     env, finalize,
     forge::{PrInfo, PrReader, slug},
-    git::{git, git_ok, short, valid_branch},
+    git::{base_lock_moved, git, git_ok, short, valid_branch},
     land::{
         self, DryRunWriter, Lander, Options, Rejection, Step, push_rejection, say_waits, stop,
         waits_code,
@@ -212,16 +212,6 @@ fn rebase(dir: &Path, onto: &str) -> Result<Option<String>> {
     )))
 }
 
-/// Whether `base_tip` changes `flake.lock` since its merge base with `head`.
-fn lock_moved(dir: &Path, head: &str, base_tip: &str) -> Result<bool> {
-    let mb = git(dir, &["merge-base", head, base_tip])?;
-    Ok(!git(
-        dir,
-        &["diff", "--name-only", &mb, base_tip, "--", "flake.lock"],
-    )?
-    .is_empty())
-}
-
 /// Reruns `swl env` for the workspace at `root`, for checkouts whose
 /// `flake.lock` moved; a failure is a warning.
 fn rerun_env(report: &Report, root: &Path, config: &Config) {
@@ -411,10 +401,8 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         true => finalize::own_landing(source, &observed)?,
         false => None,
     };
-    let landed = match landed {
-        Some(paths) if lock_moved(source, &observed, &base_tip)? => Some(paths),
-        _ => None,
-    };
+    let lock_moved = base_lock_moved(source, &observed, &base_tip)?;
+    let landed = landed.filter(|_| lock_moved);
     let drop_landing = landed.is_some();
     let start = match drop_landing {
         true => rev(source, &format!("{observed}^"))?,
@@ -452,6 +440,22 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         },
         short(&observed)
     );
+    // Why the push reruns CI: a moved lock is what the old head's green CI
+    // did not test.
+    let why = match lock_moved {
+        true => format!("{which}: {base} moved flake.lock since the merge base (a bump)"),
+        false => {
+            let n = git(
+                source,
+                &["rev-list", "--count", &format!("{observed}..{base_tip}")],
+            )?;
+            format!("{which}: {branch} is behind {base} by {n}")
+        }
+    };
+    l.report.step(match l.dry_run() {
+        true => format!("{why}: it would be rebased, and CI rerun"),
+        false => format!("{why}: rebasing, CI will rerun"),
+    });
     if !l.act(&format!("refresh {which}"), &what)? {
         return Ok(Step::Planned(format!(
             "CI runs on the new head of {which}, then its merge is requested"

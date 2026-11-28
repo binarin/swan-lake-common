@@ -1054,3 +1054,109 @@ fn status_says_a_branch_whose_mr_merged_without_its_commits_is_merged() {
         "anyone",
     );
 }
+
+#[test]
+fn status_shows_a_branch_behind_its_base_and_refresh_once_the_base_lock_moved() {
+    let f = Forge::new("status-behind");
+    f.api.make_private("swan-lake");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &[
+            "start",
+            "SL-0015-behind",
+            "swan-lake",
+            "swan-lake-common@lib",
+        ],
+    ));
+    let ws = work.join("SL-0015-behind");
+    let t = Change {
+        consumer: ws.join("swan-lake"),
+        common: ws.join("swan-lake-common@lib"),
+        ws,
+        f,
+        keys,
+    };
+    let (common, consumer) = ("swan-lake-common@lib", "swan-lake");
+    let branch = "sl-0015-behind";
+    // common#1, merged and promoted at its head; the consumer's swan-lake#2
+    // names it, with green CI: next, swl land.
+    let c2 = t.commit(&t.common, "c2");
+    t.f.git(&t.common, &["push", "-q", "origin", branch]);
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    for r in [
+        "refs/pull/1/head",
+        "refs/heads/master",
+        "refs/heads/current",
+    ] {
+        t.f.git(&forge_common, &["update-ref", r, &c2]);
+    }
+    t.f.api.set_pr(
+        "swan-lake-common",
+        1,
+        "merged",
+        "refs/pull/1/head",
+        &c2,
+        Some(&c2),
+    );
+    t.commit(&t.consumer, "consumer-2");
+    fs::write(
+        t.consumer.join("swl.toml"),
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+    )
+    .unwrap();
+    t.f.git(&t.consumer, &["add", "swl.toml"]);
+    t.f.git(&t.consumer, &["commit", "-qm", "swl: manifest"]);
+    t.f.git(&t.consumer, &["push", "-q", "origin", branch]);
+    let head = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    t.f.git(&forge_consumer, &["update-ref", "refs/pull/2/head", &head]);
+    t.f.api.set_pr("swan-lake", 2, "open", branch, &head, None);
+    t.f.api.set_status("swan-lake", &head, "success");
+    let out = t.status(true);
+    assert_row(&out, consumer, "CI green", "swl land", "anyone");
+    assert!(!out.contains("behind origin/master"), "{out}");
+
+    // The consumer's master moves on, without its lock: behind, but land
+    // rebases it anyway.
+    t.f.commit_file_on_forge("swan-lake", "master", "other.txt", "o");
+    let out = t.status(true);
+    assert_row(&out, consumer, "CI green", "swl land", "anyone");
+    assert_eq!(
+        detail(&out, "behind origin/master"),
+        "behind origin/master by 1"
+    );
+    // Common's master moves on too: its checkout's branch is behind.
+    let c3 = t.f.commit_on_forge("swan-lake-common", "master", "c3");
+    t.f.git(&forge_common, &["update-ref", "refs/heads/current", &c3]);
+    let out = t.status(true);
+    let shared = out
+        .lines()
+        .skip_while(|l| !l.contains(&format!("lib: {common}")))
+        .map(unglyphed)
+        .find(|l| l.starts_with("behind "));
+    assert_eq!(shared, Some("behind origin/master by 1"), "{out}");
+
+    // A bump on the consumer's master moves its lock: the MR's green CI
+    // tested the old one, so swl refresh comes first.
+    let bumper = t.f.clone_elsewhere("swan-lake", "bumper");
+    stdout(&t.f.nix(&bumper, &["flake", "update", "lib"]));
+    t.f.git(&bumper, &["commit", "-qam", "swl: bump common to c3"]);
+    t.f.git(&bumper, &["push", "-q", "origin", "HEAD:master"]);
+    let out = t.status(true);
+    assert_row(&out, consumer, "CI green", "swl refresh", "anyone");
+    assert_eq!(
+        detail(&out, "behind origin/master by 2"),
+        "behind origin/master by 2; origin/master moved flake.lock since the merge base (a bump)"
+    );
+    // The same from the published MR alone.
+    let out = t.status_from("swan-lake#2");
+    assert_row(&out, consumer, "CI green", "swl refresh", "anyone");
+    assert!(
+        detail(&out, "behind origin/master by 2")
+            .ends_with("moved flake.lock since the merge base (a bump)"),
+        "{out}"
+    );
+}

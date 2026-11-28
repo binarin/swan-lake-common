@@ -1,6 +1,6 @@
 //! `swl ws add` on a disposable forge: it fetches the source first, joins a
-//! published branch, fast-forwards or resets a stale local one, and runs
-//! `swl env`.
+//! published branch, fast-forwards or resets a stale local one, warns about
+//! a shared branch behind its base, and runs `swl env`.
 
 mod support;
 
@@ -188,6 +188,73 @@ fn ws_add_joins_a_published_branch_and_fast_forwards_a_stale_one() {
         .output()
         .unwrap();
     assert!(!upstream.status.success());
+}
+
+#[test]
+fn ws_add_warns_about_a_shared_branch_behind_its_base() {
+    let f = Forge::new("add-behind");
+    let ws = f.root.join("ws");
+    let ws_s = ws.display().to_string();
+    let add = |name: &str, branch: &str| {
+        stdout(&f.swl(
+            &f.root,
+            &[
+                "ws",
+                "add",
+                name,
+                "--workspace",
+                &ws_s,
+                "--branch",
+                branch,
+                "--no-env",
+            ],
+        ))
+    };
+    let warning = "swl ws add: warning: swan-lake-common@";
+    f.commit_on_forge("swan-lake-common", "feature", "c2");
+    f.commit_on_forge("swan-lake-common", "other", "o2");
+    // Not behind: no warning.
+    let out = add("swan-lake-common@lib", "feature");
+    assert!(!out.contains(warning), "{out}");
+
+    // Master moves on by two commits, the second a change of the lock.
+    f.commit_file_on_forge("swan-lake-common", "master", "other.txt", "o");
+    let lock = fs::read_to_string(ws.join("swan-lake-common@lib/flake.lock")).unwrap();
+    f.commit_file_on_forge(
+        "swan-lake-common",
+        "master",
+        "flake.lock",
+        &format!("{lock}\n"),
+    );
+    let out = add("swan-lake-common@other", "other");
+    assert!(
+        out.contains(
+            "swl ws add: warning: swan-lake-common@other: other is behind origin/master by 2; \
+             origin/master moved flake.lock since the merge base (a bump); rebase it onto \
+             origin/master (swl refresh does, once its MR is open)"
+        ),
+        "{out}"
+    );
+    assert!(ws.join("swan-lake-common@other").is_dir(), "added anyway");
+
+    // A consumer checkout behind its base, or a shared one detached: no
+    // warning.
+    f.commit_on_forge("swan-lake", "feature", "consumer-2");
+    f.commit_file_on_forge("swan-lake", "master", "other.txt", "o");
+    let out = add("swan-lake", "feature");
+    assert!(!out.contains("warning"), "{out}");
+    let out = stdout(&f.swl(
+        &f.root,
+        &[
+            "ws",
+            "add",
+            "swan-lake-common@extra",
+            "--workspace",
+            &ws_s,
+            "--no-env",
+        ],
+    ));
+    assert!(!out.contains("warning"), "{out}");
 }
 
 #[test]

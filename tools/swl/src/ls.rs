@@ -119,7 +119,7 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
 /// the workspace's branch (its name lower-cased, as `swl start` names
 /// branches) in its consumers' repos, also with the checkout detached or on
 /// another branch, and its consumers' `swl.toml` entries.
-fn hold(ws: &Workspace, held: &mut Held) {
+pub(crate) fn hold(ws: &Workspace, held: &mut Held) {
     let ws_branch = ws
         .root
         .file_name()

@@ -232,6 +232,11 @@ impl Lander<'_> {
         !self.done.borrow().is_empty()
     }
 
+    /// `--dry-run`: nothing is written.
+    pub(crate) fn dry_run(&self) -> bool {
+        self.opts.dry_run
+    }
+
     /// Says what is (or with `--dry-run` would be) done. `Ok(false)` in a dry
     /// run; a [`Repeated`] error when this run did the same already.
     pub(crate) fn act(&self, key: &str, what: &str) -> Result<bool> {

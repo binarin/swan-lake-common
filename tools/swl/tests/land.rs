@@ -1542,6 +1542,11 @@ fn land_makes_the_consumer_landing_anew_on_a_master_whose_lock_moved() {
         "{log}"
     );
     assert!(!log.contains("finalized anew"), "{log}");
+    // It says why the push reruns CI.
+    assert!(
+        log.contains("├─ sl-0020-land is behind origin/master by 1: rebasing, CI will rerun\n"),
+        "{log}"
+    );
     let head = t.forge_head("swan-lake", "sl-0020-land");
     assert_eq!(subjects(&t, "swan-lake", "sl-0020-land"), landed);
     assert_eq!(t.f.git(&t.consumer, &["rev-parse", "HEAD~3"]), m1);
@@ -1603,6 +1608,13 @@ fn land_makes_the_consumer_landing_anew_on_a_master_whose_lock_moved() {
     );
     assert!(
         log.contains("├─ finalized anew: swl: land swan-lake-common#1 (lib)"),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "├─ origin/master moved flake.lock since the merge base (a bump): rebasing, CI will \
+             rerun\n├─ rebase sl-0020-land of swan-lake#2 (2 commits, without swl's landing commit"
+        ),
         "{log}"
     );
     // swl env ran again for the moved lock.
@@ -2020,7 +2032,8 @@ fn refresh_warns_when_swl_env_fails_after_a_rebase_moved_a_lock() {
     let log = stdout(&out);
     assert!(
         log.contains(
-            "swl refresh: swan-lake-common#1\n├─ rebase sl-0020-land of swan-lake-common#1"
+            "swl refresh: swan-lake-common#1\n├─ origin/master moved flake.lock since the merge \
+             base (a bump): rebasing, CI will rerun\n├─ rebase sl-0020-land of swan-lake-common#1"
         ) && log.contains("├─ pushed sl-0020-land at"),
         "{log}"
     );

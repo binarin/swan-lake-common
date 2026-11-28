@@ -25,7 +25,7 @@ use crate::{
     bump::{COMMON_REPO, promotion_target},
     config::Config,
     forge::{CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState},
-    git::{git, git_ok, short},
+    git::{behind, git, git_ok, short},
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
     nix::Nix,
@@ -433,6 +433,9 @@ pub struct ConsumerFacts {
     pub remote_in_base: bool,
     /// The unpushed commits change flake.lock (a local `finalize` commit).
     pub local_lock_change: bool,
+    /// HEAD is behind the base, which moved flake.lock since their merge
+    /// base (a bump): the MR's green CI tested the old lock.
+    pub base_lock_moved: bool,
     /// The remote branch has no pending swl.toml entries, removed some, and
     /// changes flake.lock: the landing commit is pushed.
     pub landing_pushed: bool,
@@ -695,9 +698,15 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             ..own
         };
     }
+    // A base whose lock moved: refresh first, for CI to test the new lock;
+    // a base that merely moved on is rebased by land itself.
     if !f.entries.is_empty() {
         return Verdict {
-            next: "swl land".to_string(),
+            next: match f.base_lock_moved {
+                true => "swl refresh",
+                false => "swl land",
+            }
+            .to_string(),
             waits: Waits::Anyone,
             ..own
         };
@@ -1278,6 +1287,11 @@ fn shared_row(
             _ => None,
         };
         let head_in_base = ancestor(&c.dir, &head, &base) == Ok(true);
+        if branch.is_some()
+            && let Some(b) = behind(&c.dir, &head, &base)
+        {
+            details.push(b.describe(&base));
+        }
         let consumer_hops: Vec<&&Hop> = mine.iter().filter(|h| h.target_is_consumer).collect();
         let in_locked = !consumer_hops.is_empty()
             && consumer_hops.iter().all(|h| {
@@ -1452,6 +1466,10 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             _ => None,
         };
         let head_in_base = ancestor(&c.dir, &head, &base) == Ok(true);
+        let behind_base = on.as_ref().and_then(|_| behind(&c.dir, &head, &base));
+        if let Some(b) = &behind_base {
+            details.push(b.describe(&base));
+        }
         let state = remote_state(&c.dir, &head, remote_head.as_deref());
         let mut unpublished_inputs = Vec::new();
         for h in hops.iter().filter(|h| h.target == c.name) {
@@ -1657,6 +1675,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             remote: state,
             remote_in_base,
             local_lock_change,
+            base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
             landing_pushed,
             obsolete,
             unpublished_inputs,
@@ -1994,6 +2013,10 @@ pub fn collect_from(
     let read = ctx.read_mr(&consumer, n, None);
     details.push(describe_mr(&which, &read));
     let head_in_base = ancestor(&source, &head, &base) == Ok(true);
+    let behind_base = behind(&source, &head, &base);
+    if let Some(b) = &behind_base {
+        details.push(b.describe(&base));
+    }
     let obsolete = matches!(read, MrRead::Open { .. })
         && !head_in_base
         && change_in_base(&source, &head, &base);
@@ -2016,6 +2039,7 @@ pub fn collect_from(
             },
             remote_in_base: head_in_base,
             local_lock_change: false,
+            base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
             landing_pushed,
             obsolete,
             unpublished_inputs: Vec::new(),
@@ -2307,6 +2331,7 @@ mod tests {
             remote: RemoteBranch::Same,
             remote_in_base: false,
             local_lock_change: false,
+            base_lock_moved: false,
             landing_pushed: false,
             obsolete: false,
             unpublished_inputs: Vec::new(),
@@ -2718,7 +2743,16 @@ mod tests {
             mr: open(false, Some(CiState::Pending)),
             ..f.clone()
         };
-        assert_eq!(cv(pending).1, "swl land");
+        assert_eq!(cv(pending.clone()).1, "swl land");
+        // A base whose lock moved since the merge base: refresh first, so
+        // that CI tests the new lock.
+        for f in [f.clone(), pending] {
+            let moved = ConsumerFacts {
+                base_lock_moved: true,
+                ..f
+            };
+            assert_eq!(cv(moved).1, "swl refresh");
+        }
         // A draft or failing CI is the consumer's own step first.
         let draft = ConsumerFacts {
             mr: open(true, Some(CiState::Green)),
