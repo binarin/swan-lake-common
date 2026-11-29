@@ -195,11 +195,41 @@
 (bind-key "<f21>" 'project-eshell)
 
 
+;;; Without labelDetailsSupport, rust-analyzer appends import hints to
+;;; the label (e.g. "foo(use crate::Foo)"), and eglot uses the label
+;;; as the text inserted into the buffer.
+(defun b/eglot-label-details-capability (caps)
+  (let* ((td (plist-get caps :textDocument))
+         (comp (plist-get td :completion))
+         (ci (plist-put (copy-sequence (plist-get comp :completionItem))
+                        :labelDetailsSupport t)))
+    (setq comp (plist-put (copy-sequence comp) :completionItem ci))
+    (setq td (plist-put (copy-sequence td) :completion comp))
+    (plist-put (copy-sequence caps) :textDocument td)))
+
+;;; `eglot--dumb-tryc' never returns t for a unique exact match, so
+;;; corfu treats a sole candidate as "completion can continue": it
+;;; inserts the candidate but doesn't call the :exit-function, so the
+;;; textEdit/additionalTextEdits (e.g. auto-imports) are only applied
+;;; when the popup is explicitly confirmed.
+(defun b/eglot-dumb-tryc (pat table pred point)
+  (let ((probe (funcall table (substring pat 0 point) pred t)))
+    (cond ((and probe (null (cdr probe)))
+           (if (string= pat (car probe))
+               t
+             (cons (car probe) (length (car probe)))))
+          ((and (null probe) (funcall table pat pred 'lambda))
+           t)
+          (t (cons pat point)))))
+
 (use-package eglot
   :ensure nil
   :bind (:map eglot-mode-map
 	      ("<f23>" . eglot-code-actions))
   :config
+  (advice-add 'eglot-client-capabilities :filter-return
+              #'b/eglot-label-details-capability)
+  (advice-add 'eglot--dumb-tryc :override #'b/eglot-dumb-tryc)
   (add-to-list 'eglot-server-programs
              '((rust-ts-mode rust-mode) .
                ("rust-analyzer"
