@@ -1212,20 +1212,20 @@ fn remove_workspace(
         if let Some(r) = base_remote(&c.dir, base)? {
             git(&c.dir, &["fetch", "--quiet", "--prune", &r])?;
         }
-        let how = match ws_prune::judge_checkout(c, repo, base, reader)? {
+        let judged = match ws_prune::judge_checkout(c, repo, base, reader)? {
             Judgement::Keep(why) => {
                 report.warn(format!("keeping {}: {why}", c.dir.display()));
                 kept.push(c.name.clone());
                 continue;
             }
-            Judgement::Remove(how) => how,
+            Judgement::Remove(judged) => judged,
         };
         let removal = Removal {
             checkout: c,
             repo: repo.to_string(),
             source: rc.source.clone(),
             base: base.to_string(),
-            how,
+            judged,
         };
         if !ws_prune::remove_checkout(report, &removal, dry_run)? {
             kept.push(c.name.clone());

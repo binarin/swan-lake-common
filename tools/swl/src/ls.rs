@@ -187,7 +187,7 @@ fn workspace_line(
         Ok(rows) => summary(&ws, &rows),
         Err(e) => unknown(&e),
     };
-    let removable = match ws_prune::keep_reason(&ws, config, reader) {
+    let removable = match ws_prune::keep_reason(dir, &ws, config, reader) {
         Ok(None) => true,
         Ok(Some(why)) => {
             tracing::debug!(target: "swl::ls", %why, "kept");

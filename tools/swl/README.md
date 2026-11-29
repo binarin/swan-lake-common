@@ -252,14 +252,22 @@ terminal.
   - First it fetches (and prunes) each checkout's base remote, each source
     once, as `ls` does; `--no-fetch` skips that and does not ask the forge,
     judging by the refs already known.
-  - A workspace goes when it has checkouts and every one of them:
+  - An entry of the workspaces directory that is a symbolic link is kept,
+    not followed. Otherwise a workspace goes when it has checkouts and
+    every one of them:
+    - is of a repo in the repos config, and a linked worktree of its
+      configured source, there and not through a symbolic link, not the
+      source's main working tree, and not locked (as for `ws remove`);
     - shows no changes and no untracked files in `git status --porcelain`,
       but swl's own generated `.envrc.local` (the one with the generated
       marker, as swl writes it, also where git does not ignore it). Ignored
       files do not count: they are deleted with the checkout, as git
       ignores them for a reason, and named (`deleting the ignored files of
       <checkout>: …`), but the generated `.envrc.local`, `.direnv/`,
-      `result*` links and `.swl`;
+      `result*` links and `.swl`. So a hand-written `.envrc.local` that
+      git ignores (a global ignore, say) is deleted too. An ignored entry
+      that holds a git repository (a `.git` at any depth) keeps the
+      checkout, as its commits would go with it;
     - has its HEAD in its base (`no change` or `landed` in `status`; a
       checkout detached at the base too), its branch gone on the remote or
       in the base, and its branch merged into its upstream when that ref
@@ -269,34 +277,47 @@ terminal.
       its base but: its branch gone on the remote, its MR (of the branch
       into the base's branch, looked up on the forge in any state, also
       once the branch is deleted, see [Forge access](#forge-access))
-      merged, and every commit of HEAD not in the base matched by a
-      patch-equivalent one there (`git cherry <base> HEAD` shows no `+`).
-      A forge that cannot be asked (also with `--no-fetch`) keeps it, said
-      so; so do commits without an equivalent (`MR <repo>#<n> merged but
-      <k> local commits not in <base>`).
-
-    Each checkout must also be a linked worktree of its repo's configured
-    source, as for `ws remove`, else the workspace is kept.
-  - Then per checkout: its branch is deleted, the checkout detached at its
-    base first: with `git branch -d`, or `git branch -D` for a branch merged
-    rebased (said so). A branch that git refuses to delete keeps its
-    checkout (switched back to it), and the workspace stays. Then the
-    generated `.envrc.local` goes, and the worktree with `git worktree
-    remove` from its source, its ignored files with it.
+      merged, no merge commits in `<base>..HEAD` (`git cherry` does not
+      compare them), and every commit of HEAD not in the base matched by a
+      patch-equivalent one there (`git cherry <base> HEAD` shows `-`), but
+      an empty commit, which matches none. A forge that cannot be asked
+      (also with `--no-fetch`) keeps it, said so; so does an MR open or
+      closed without merging, and so do commits without an equivalent
+      (`MR <repo>#<n> merged but <k> local commits not in <base>`).
+  - Then per checkout, when it is still as it was judged (its HEAD, branch
+    and files; else it is kept, said so, for a rerun): a branch merged in
+    its base is deleted first with `git branch -d`, the checkout detached at
+    its base; a branch that git refuses to delete keeps its checkout
+    (switched back to it), and the workspace stays. Then the generated
+    `.envrc.local` goes, and, the checkout checked once more, the worktree
+    with `git worktree remove` from its source, its ignored files with it.
+    A branch merged rebased goes after its worktree, in the source, and
+    only from the HEAD that was judged (`git update-ref -d`, as `git branch
+    -D` would delete it, said so); one that moved meanwhile is kept, said
+    so. A deleted branch is said so with its short sha (`(was <sha>)`).
   - When every checkout is removed, `.swl` and the directory go. A
     directory with other files (anything but its checkouts and `.swl`) is
-    kept, said so with them, and is never emptied.
-  - Last `git worktree prune` runs in each configured source that exists;
-    a failure is only a warning. Run from inside a workspace that it
-    removes, it says to `cd` out of it.
-  - `--dry-run` says what it would remove (`would remove …`) and writes
-    nothing.
+    kept, said so with them (`removed its checkouts, kept <dir>, which has
+    other files: …`), and is never emptied.
+  - Last, in each configured source that exists: a workspace checkout that
+    is a worktree of it but registered elsewhere (its workspace was moved
+    or renamed below the workspaces directory) is reattached with `git
+    worktree repair`, said so, so that it is removable on the next run;
+    then each registration whose directory is gone is dropped as `ws add`
+    drops one (see `ws add` above): a detached one's commits pushed nowhere
+    are kept on the branch `swl-kept/<workspace>-<checkout>` first, said
+    so; one it cannot keep so (that branch invalid or taken) is left
+    registered, with a warning. Its failures are only warnings. Run from
+    inside a workspace that it removes, it says to `cd` out of it.
+  - `--dry-run` says what it would remove (`would remove …`) and removes
+    nothing (the fetch, unless `--no-fetch`, still updates the
+    remote-tracking refs); it neither reattaches nor drops registrations.
 
   ```
   swl ws prune: workspace /ws/SL-0001-landed
-  ├─ deleted the merged branch sl-0001-landed of swan-lake
+  ├─ deleted the merged branch sl-0001-landed of swan-lake (was 6f3c0a1d2b4e)
   ├─ removed /ws/SL-0001-landed/swan-lake
-  ├─ deleted the merged branch sl-0001-landed of swan-lake-common
+  ├─ deleted the merged branch sl-0001-landed of swan-lake-common (was 0d9e8a7b6c5f)
   ├─ deleting the ignored files of swan-lake-common@lib: build/
   ├─ removed /ws/SL-0001-landed/swan-lake-common@lib
   └─ removed /ws/SL-0001-landed
@@ -710,14 +731,17 @@ be read, `unknown (<reason>)`. The workspaces are read one after another,
 with one fetch per source (as `status` fetches) for all of them.
 
 A workspace that `swl ws prune` would remove is marked `removable`, by the
-same rule (see `ws prune` in [Commands](#commands)): each of its checkouts
-has its HEAD in its base (also detached at the base), its branch is gone on
-the remote or in the base (and merged into its upstream, for `git branch
--d`), and `git status --porcelain` shows no changes and no untracked files
-but swl's own generated `.envrc.local` (the one with the generated marker;
-ignored files do not count); or its branch, rebased before it landed, is
-gone on the remote, its MR merged, and its commits all have patch-equivalent
-ones in the base. A workspace without checkouts is not removable. This reads
+same rule (see `ws prune` in [Commands](#commands)): it is not a symbolic
+link, and each of its checkouts is a worktree to remove of its repo's
+configured source (as for `ws remove`), has its HEAD in its base (also
+detached at the base), its branch is gone on the remote or in the base (and
+merged into its upstream, for `git branch -d`), and `git status
+--porcelain` shows no changes and no untracked files but swl's own
+generated `.envrc.local` (the one with the generated marker; ignored files
+do not count, but one that holds a git repository); or its branch, rebased
+before it landed, is gone on the remote, its MR merged, and its commits all
+have patch-equivalent ones in the base (none a merge or empty). A workspace
+without checkouts is not removable. This reads
 the refs as the fetch left them; the forge only for such a rebased branch's
 MR (with `--no-fetch`, not at all: such a workspace is not removable).
 
@@ -1372,17 +1396,19 @@ whom. Rerun it to continue. The steps:
    `--keep`, by the rule of `swl ws prune` (see [Commands](#commands)),
    after a pruning fetch of each checkout's base remote, so that the merges
    are in the bases and the merged branches gone: each checkout that holds
-   nothing not in its base is removed from its source with `git worktree
-   remove`, after its now merged local branch is deleted with `git branch
-   -d` (`-D` for a branch merged rebased; the checkout is detached at the
-   base first), its ignored files with it (named, but the generated
-   `.envrc.local`, `.direnv/`, `result*` links and `.swl`). A checkout
-   with uncommitted changes or untracked files (but the generated
-   `.envrc.local`), or whose HEAD is not in its base (but merged rebased),
-   is kept, and said so; so is one whose branch git refuses to delete.
-   Then, when every checkout is removed, `.swl` and the directory go; a
-   directory with other files is kept, and said so. A workspace where no consumer landed through a
-   merged MR (its MR merged, also once the merge deleted its branch and a
+   nothing not in its base, and is still as it was judged, is removed from
+   its source with `git worktree remove`, its ignored files with it (named,
+   but the generated `.envrc.local`, `.direnv/`, `result*` links and
+   `.swl`), after its now merged local branch is deleted with `git branch
+   -d` (the checkout is detached at the base first; a branch merged rebased
+   goes after the worktree, from the HEAD judged only). A checkout with
+   uncommitted changes or untracked files (but the generated
+   `.envrc.local`), an ignored git repository, or whose HEAD is not in its
+   base (but merged rebased), or that is not a worktree to remove (as for
+   `ws remove`), is kept, and said so; so is one whose branch git refuses
+   to delete. Then, when every checkout is removed, `.swl` and the
+   directory go; a directory with other files is kept, and said so. A
+   workspace where no consumer landed through a merged MR (its MR merged, also once the merge deleted its branch and a
    fetch pruned it, or its pushed branch, now in the base, the head of a
    merged MR) has nothing to land and stays.
 5. After a run that exits 0, but for a dry run, it runs `swl views`

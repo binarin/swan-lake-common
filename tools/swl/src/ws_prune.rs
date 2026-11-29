@@ -16,31 +16,44 @@ use crate::{
     config::Config,
     env::GENERATED_MARKER,
     forge::{PrReader, PrState},
-    git::{STATUS_PORCELAIN, git, git_ok, short},
+    git::{STATUS_PORCELAIN, changes_something, git, git_ok, short},
     report::Report,
+    start::common_dir,
     style::Tone,
     workspace::{Checkout, Workspace},
     workspace_location::directories,
-    ws_add::{Fetcher, base_remote},
+    ws_add::{Fetcher, base_remote, prune_stale_worktrees, worktrees},
     ws_remove::not_removable,
 };
 
-/// How a checkout that [`judge_checkout`] lets go is removed.
+/// How the branch of a checkout that [`judge_checkout`] lets go is deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Removable {
+pub(crate) enum Merged {
     /// Its HEAD is in its base: its branch goes with `git branch -d`.
     InBase,
     /// Its HEAD is not in its base, but its branch's MR, this one, merged
     /// and every commit of it has a patch-equivalent one in the base (it
-    /// was rebased before it landed): its branch goes with `git branch -D`.
-    MergedRebased(u64),
+    /// was rebased before it landed): its branch goes as `git branch -D`
+    /// would delete it, but only from the HEAD that was judged.
+    Rebased(u64),
+}
+
+/// A checkout that [`judge_checkout`] lets go, as it was judged: removing
+/// it checks that it is still so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Judged {
+    pub merged: Merged,
+    /// Its HEAD, full sha.
+    pub head: String,
+    /// The branch checked out, if any.
+    pub branch: Option<String>,
 }
 
 /// Whether a checkout is kept, and why, or how it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Judgement {
     Keep(String),
-    Remove(Removable),
+    Remove(Judged),
 }
 
 /// A checkout to remove: of `repo`, a worktree of `source`, its base `base`.
@@ -49,7 +62,7 @@ pub(crate) struct Removal<'a> {
     pub repo: String,
     pub source: PathBuf,
     pub base: String,
-    pub how: Removable,
+    pub judged: Judged,
 }
 
 /// The repo of a checkout: its name, or for a shared one the repo before
@@ -61,8 +74,9 @@ fn repo_of(c: &Checkout) -> &str {
 }
 
 /// The workspace's checkouts as removals, or why it is kept: of the first
-/// checkout that [`judge_checkout`] keeps, or that is not in the repos
-/// config, `<checkout>: <why>`. A workspace without checkouts is kept.
+/// checkout that is not in the repos config, that is not a worktree to
+/// remove from its source ([`not_removable`]), or that [`judge_checkout`]
+/// keeps, `<checkout>: <why>`. A workspace without checkouts is kept.
 pub(crate) fn judge<'a>(
     ws: &'a Workspace,
     config: &Config,
@@ -78,27 +92,46 @@ pub(crate) fn judge<'a>(
             Ok(rc) => rc,
             Err(e) => return Ok(Err(format!("{}: {e:#}", c.name))),
         };
+        if let Some(n) = not_removable(c, &rc.source)? {
+            return Ok(Err(format!("{}: {}{}", c.name, n.why, n.remedy)));
+        }
         match judge_checkout(c, repo, rc.base(), reader)? {
             Judgement::Keep(why) => return Ok(Err(format!("{}: {why}", c.name))),
-            Judgement::Remove(how) => removals.push(Removal {
+            Judgement::Remove(judged) => removals.push(Removal {
                 checkout: c,
                 repo: repo.to_string(),
                 source: rc.source.clone(),
                 base: rc.base().to_string(),
-                how,
+                judged,
             }),
         }
     }
     Ok(Ok(removals))
 }
 
-/// Why `swl ws prune` keeps the workspace, or `None` when it removes it:
-/// what `swl ls` marks `removable`.
+/// Why the workspace directory `dir` (an entry of the workspaces
+/// directory) is kept before it is read, if it is: a symbolic link is not
+/// followed.
+fn entry_keep_reason(dir: &Path) -> Option<String> {
+    let link = fs::read_link(dir).ok()?;
+    Some(format!(
+        "a symbolic link to {}, which is not followed",
+        link.display()
+    ))
+}
+
+/// Why `swl ws prune` keeps the workspace `ws` at the entry `dir` of the
+/// workspaces directory, or `None` when it removes it: what `swl ls` marks
+/// `removable`.
 pub fn keep_reason(
+    dir: &Path,
     ws: &Workspace,
     config: &Config,
     reader: &dyn PrReader,
 ) -> Result<Option<String>> {
+    if let Some(why) = entry_keep_reason(dir) {
+        return Ok(Some(why));
+    }
     Ok(judge(ws, config, reader)?.err())
 }
 
@@ -161,14 +194,38 @@ pub fn ignored_files(dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Whether `path`, not through symbolic links, is or holds a `.git` (a
+/// repository, a worktree's or submodule's link to one), at any depth.
+fn holds_git(path: &Path) -> bool {
+    if path.file_name().is_some_and(|n| n == ".git") {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.is_dir()
+        && fs::read_dir(path).is_ok_and(|entries| entries.flatten().any(|e| holds_git(&e.path())))
+}
+
+/// The first ignored entry of the checkout at `dir`, as `git status
+/// --porcelain --ignored` shows it, that holds a git repository: removing
+/// the checkout would delete it, with commits of its own.
+fn ignored_repository(dir: &Path) -> Result<Option<String>> {
+    Ok(git(dir, &[&STATUS_PORCELAIN[..], &["--ignored"]].concat())?
+        .lines()
+        .filter_map(|l| l.strip_prefix("!! "))
+        .find(|path| holds_git(&dir.join(path.trim_end_matches('/'))))
+        .map(str::to_string))
+}
+
 /// Whether the checkout `c` of `repo` holds something not in `base`, and
 /// so is kept, or how it goes. It goes when `git status --porcelain` shows
 /// no changes and no untracked files (but swl's generated `.envrc.local`;
-/// ignored files do not count), its HEAD is in the base (also detached at
-/// the base), its branch is gone on the remote or in the base, and `git
-/// branch -d` would delete its branch (merged into its upstream, when that
-/// is known here). Or its HEAD is not in the base, but see
-/// [`merged_rebased`].
+/// ignored files do not count, unless one holds a git repository), its
+/// HEAD is in the base (also detached at the base), its branch is gone on
+/// the remote or in the base, and `git branch -d` would delete its branch
+/// (merged into its upstream, when that is known here). Or its HEAD is not
+/// in the base, but see [`merged_rebased`].
 pub(crate) fn judge_checkout(
     c: &Checkout,
     repo: &str,
@@ -215,44 +272,60 @@ pub(crate) fn judge_checkout(
         }),
         _ => None,
     };
-    if !in_base(dir, &head, base) {
+    let merged = if in_base(dir, &head, base) {
+        if let Some(t) = &tracking
+            && !in_base(dir, &format!("refs/remotes/{t}"), base)
+        {
+            return keep(format!("{t} has commits not in {base}"));
+        }
+        if let Some(b) = &branch
+            && let Some(upstream) = git_ok(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--abbrev-ref",
+                    &format!("{b}@{{upstream}}"),
+                ],
+            )
+            && !in_base(dir, &head, &format!("{b}@{{upstream}}"))
+        {
+            return keep(format!(
+                "{b} is not merged into its upstream {upstream}, so git branch -d would refuse it"
+            ));
+        }
+        Merged::InBase
+    } else {
         let not_in = format!("HEAD {} is not in {base}", short(&head));
-        return match (&branch, &remote, &tracking) {
-            (Some(b), Some(_), None) => merged_rebased(dir, repo, base, b, &not_in, reader),
-            _ => keep(not_in),
+        let (Some(b), Some(_), None) = (&branch, &remote, &tracking) else {
+            return keep(not_in);
         };
-    }
-    if let Some(t) = &tracking
-        && !in_base(dir, &format!("refs/remotes/{t}"), base)
-    {
-        return keep(format!("{t} has commits not in {base}"));
-    }
-    if let Some(b) = &branch
-        && let Some(upstream) = git_ok(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--abbrev-ref",
-                &format!("{b}@{{upstream}}"),
-            ],
-        )
-        && !in_base(dir, &head, &format!("{b}@{{upstream}}"))
-    {
+        match merged_rebased(dir, repo, base, b, &not_in, reader)? {
+            Ok(n) => Merged::Rebased(n),
+            Err(why) => return keep(why),
+        }
+    };
+    if let Some(path) = ignored_repository(dir)? {
         return keep(format!(
-            "{b} is not merged into its upstream {upstream}, so git branch -d would refuse it"
+            "the ignored {path} holds a git repository, which removing the checkout would delete"
         ));
     }
-    Ok(Judgement::Remove(Removable::InBase))
+    Ok(Judgement::Remove(Judged {
+        merged,
+        head,
+        branch,
+    }))
 }
 
 /// Whether the checkout at `dir`, clean, on `branch`, which is gone on the
 /// remote, with HEAD not in `base` (`not_in` says so), landed rebased: the
-/// forge has an MR of `branch` into the base's branch that merged, and
-/// every commit of HEAD that is not in the base has a patch-equivalent one
-/// there (`git cherry` shows no `+`). A forge that cannot be asked keeps
-/// it.
+/// number of its MR, or why not. The forge has an MR of `branch` into the
+/// base's branch that merged, HEAD has no merge commits that the base
+/// lacks (`git cherry` does not compare them), and every commit of HEAD
+/// that the base lacks has a patch-equivalent one there (`git cherry`
+/// shows `-`), but an empty one (all empty commits are the same patch). A
+/// forge that cannot be asked keeps it.
 fn merged_rebased(
     dir: &Path,
     repo: &str,
@@ -260,77 +333,99 @@ fn merged_rebased(
     branch: &str,
     not_in: &str,
     reader: &dyn PrReader,
-) -> Result<Judgement> {
-    let keep = |why: String| Ok(Judgement::Keep(why));
+) -> Result<Result<u64, String>> {
     let base_branch = base.split_once('/').map_or(base, |(_, b)| b);
     let info = match reader.pr_of_branch(repo, base_branch, branch) {
         Ok(Some(info)) => info,
         Ok(None) => {
-            return keep(format!(
+            return Ok(Err(format!(
                 "{not_in}, and {repo} has no MR of {branch} ({})",
                 reader.not_found()
-            ));
+            )));
         }
         Err(e) => {
-            return keep(format!(
+            return Ok(Err(format!(
                 "{not_in}, and the MR of {branch} cannot be looked up: {e:#}"
-            ));
+            )));
         }
     };
     let mr = format!("{repo}#{}", info.number);
     if !matches!(info.state, PrState::Merged { .. }) {
-        return keep(format!(
+        return Ok(Err(format!(
             "{not_in}, and its MR {mr} is {}",
             info.state.describe()
-        ));
+        )));
     }
-    let left = git(dir, &["cherry", base, "HEAD"])?
-        .lines()
-        .filter(|l| l.starts_with('+'))
-        .count();
+    if !git(dir, &["rev-list", "--merges", &format!("{base}..HEAD")])?.is_empty() {
+        return Ok(Err(format!(
+            "MR {mr} merged but HEAD has merge commits not in {base}"
+        )));
+    }
+    let mut left = 0;
+    for line in git(dir, &["cherry", base, "HEAD"])?.lines() {
+        match line.split_once(' ') {
+            Some(("-", sha)) if changes_something(dir, sha)? => {}
+            Some(_) => left += 1,
+            None => {}
+        }
+    }
     if left > 0 {
         let commits = if left == 1 { "commit" } else { "commits" };
-        return keep(format!(
+        return Ok(Err(format!(
             "MR {mr} merged but {left} local {commits} not in {base}"
-        ));
+        )));
     }
-    Ok(Judgement::Remove(Removable::MergedRebased(info.number)))
+    Ok(Ok(info.number))
 }
 
-/// Removes the checkout of `r`, which [`judge_checkout`] lets go: its
-/// branch (off it, detached at the base: with `git branch -d`, so that git
-/// checks it merged, or `git branch -D` for a branch merged rebased), swl's
-/// generated `.envrc.local`, then the worktree with `git worktree remove`
-/// from its source, its ignored files with it (named, but routine ones).
-/// Whether it was removed: a checkout that is not a worktree to remove
-/// ([`not_removable`]), whose branch git does not delete (it is switched
-/// back to it), or whose worktree git does not remove is kept, and said so.
-/// A dry run says what it would do.
+/// Whether the checkout at `dir` is at `head`, on `branch`, with no
+/// changes and no untracked files ([`uncommitted`]).
+fn still(dir: &Path, head: &str, branch: Option<&str>) -> Result<bool> {
+    Ok(git(dir, &["rev-parse", "HEAD"])? == head
+        && git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).as_deref() == branch
+        && uncommitted(dir)?.is_empty())
+}
+
+/// Removes the checkout of `r`, which [`judge_checkout`] let go, when it is
+/// still as judged (its HEAD, branch and files; else it is kept, and said
+/// so). A branch merged in its base is deleted first with `git branch -d`,
+/// off it, detached at the base, so that git checks it merged. Then swl's
+/// generated `.envrc.local` goes, and, the checkout checked once more, the
+/// worktree with `git worktree remove` from its source, its ignored files
+/// with it (named, but routine ones). Then a branch merged rebased is
+/// deleted in the source, from the HEAD that was judged only (`git
+/// update-ref -d`). A deleted branch is said so with its sha. Whether it was
+/// removed: a checkout that is not a worktree to remove ([`not_removable`]),
+/// whose branch git does not delete (it is switched back to it), or whose
+/// worktree git does not remove is kept, and said so. A dry run says what
+/// it would do.
 pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Result<bool> {
     let c = r.checkout;
     let dir = &c.dir;
+    let j = &r.judged;
+    let keep = |why: String| {
+        report.warn(format!("keeping {}: {why}", c.name));
+        Ok(false)
+    };
+    let changed = "it changed after it was checked (its HEAD, branch or files); rerun";
     if let Some(n) = not_removable(c, &r.source)? {
-        report.warn(format!("keeping {}: {}{}", c.name, n.why, n.remedy));
-        return Ok(false);
+        return keep(format!("{}{}", n.why, n.remedy));
+    }
+    if !still(dir, &j.head, j.branch.as_deref())? {
+        return keep(changed.to_string());
     }
     let ignored = ignored_files(dir)?;
-    let branch = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let (delete, how) = match r.how {
-        Removable::InBase => ("-d", String::new()),
-        Removable::MergedRebased(n) => (
-            "-D",
-            format!(" (git branch -D: {}#{n} merged it rebased)", r.repo),
-        ),
-    };
+    let was = format!("was {}", short(&j.head));
+    let rebased = |n: u64| format!("{}#{n} merged it rebased", r.repo);
     if dry_run {
-        report.step(format!(
-            "would remove {}{}",
-            dir.display(),
-            branch
-                .as_deref()
-                .map(|b| format!(" and its branch {b}{how}"))
-                .unwrap_or_default()
-        ));
+        let branch = match (&j.branch, j.merged) {
+            (None, _) => String::new(),
+            (Some(b), Merged::InBase) => format!(" and its branch {b}"),
+            (Some(b), Merged::Rebased(n)) => {
+                format!(" and its branch {b} (git branch -D: {})", rebased(n))
+            }
+        };
+        report.step(format!("would remove {}{branch}", dir.display()));
         if !ignored.is_empty() {
             report.step(format!(
                 "would delete the ignored files of {}: {}",
@@ -340,22 +435,21 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
         }
         return Ok(true);
     }
-    if let Some(b) = &branch {
+    let (mut head, mut branch) = (j.head.clone(), j.branch.as_deref());
+    if let (Merged::InBase, Some(b)) = (j.merged, &j.branch) {
         git(dir, &["switch", "--quiet", "--detach", &r.base])?;
-        if let Err(e) = git(dir, &["branch", "--quiet", delete, b]) {
+        if let Err(e) = git(dir, &["branch", "--quiet", "-d", b]) {
             git(dir, &["switch", "--quiet", b])
                 .with_context(|| format!("switching {} back to {b}", dir.display()))?;
-            report.warn(format!(
-                "keeping {}: git branch {delete} {b} refused: {e:#}",
-                c.name
-            ));
-            return Ok(false);
+            return keep(format!("git branch -d {b} refused: {e:#}"));
         }
-        let merged = match r.how {
-            Removable::InBase => format!("deleted the merged branch {b} of {}", r.repo),
-            Removable::MergedRebased(_) => format!("deleted the branch {b} of {}{how}", r.repo),
-        };
-        report.outcome(Tone::Good, merged);
+        report.outcome(
+            Tone::Good,
+            format!("deleted the merged branch {b} of {} ({was})", r.repo),
+        );
+        // Detached at the base, as it was just switched.
+        head = git(dir, &["rev-parse", &format!("{}^{{commit}}", r.base)])?;
+        branch = None;
     }
     if !ignored.is_empty() {
         report.step(format!(
@@ -365,11 +459,30 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
         ));
     }
     remove_generated_envrc(dir)?;
+    if !still(dir, &head, branch)? {
+        return keep(changed.to_string());
+    }
     if let Err(e) = git(&r.source, &["worktree", "remove", &dir.to_string_lossy()]) {
-        report.warn(format!("keeping {}: {e:#}", c.name));
-        return Ok(false);
+        return keep(format!("{e:#}"));
     }
     report.outcome(Tone::Good, format!("removed {}", dir.display()));
+    if let (Merged::Rebased(n), Some(b)) = (j.merged, &j.branch) {
+        let branch_ref = format!("refs/heads/{b}");
+        match git(&r.source, &["update-ref", "-d", &branch_ref, &j.head]) {
+            Ok(_) => report.outcome(
+                Tone::Good,
+                format!(
+                    "deleted the branch {b} of {} ({was}): {}",
+                    r.repo,
+                    rebased(n)
+                ),
+            ),
+            Err(e) => report.warn(format!(
+                "kept the branch {b} of {}, which moved after it was checked: {e:#}",
+                r.repo
+            )),
+        }
+    }
     Ok(true)
 }
 
@@ -391,15 +504,25 @@ fn leftovers(ws: &Workspace) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// What became of a workspace's directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryOutcome {
+    /// Removed (or would be, in a dry run).
+    Removed,
+    /// Its checkouts are removed, but other files keep it.
+    OtherFiles,
+    /// Some checkouts are kept, and it with them.
+    Kept,
+}
+
 /// Removes the workspace's checkouts (`removals`), then, when they are
-/// all removed, its directory ([`remove_directory`]). Whether the
-/// directory was removed (or would be, in a dry run).
+/// all removed, its directory ([`remove_directory`]).
 fn remove_workspace(
     report: &Report,
     ws: &Workspace,
     removals: &[Removal],
     dry_run: bool,
-) -> Result<bool> {
+) -> Result<DirectoryOutcome> {
     let root = ws.root.display();
     report.section(format!("workspace {root}"));
     let mut kept = Vec::new();
@@ -424,31 +547,34 @@ fn remove_workspace(
             Tone::Warn,
             format!("kept {} and the workspace {root}", kept.join(", ")),
         );
-        return Ok(false);
+        return Ok(DirectoryOutcome::Kept);
     }
     remove_directory(report, ws, dry_run)
 }
 
 /// Removes the directory of the workspace, whose checkouts are removed:
 /// `.swl`, then the directory, which other files keep (it is not emptied).
-/// Whether it was removed (or would be, in a dry run). It ends the
-/// workspace's section.
-pub(crate) fn remove_directory(report: &Report, ws: &Workspace, dry_run: bool) -> Result<bool> {
+/// It ends the workspace's section.
+pub(crate) fn remove_directory(
+    report: &Report,
+    ws: &Workspace,
+    dry_run: bool,
+) -> Result<DirectoryOutcome> {
     let root = ws.root.display();
     let others = leftovers(ws)?;
     if dry_run {
         if others.is_empty() {
             report.end(Tone::Plain, format!("would remove {root}"));
-            return Ok(true);
+            return Ok(DirectoryOutcome::Removed);
         }
         report.end(
             Tone::Warn,
             format!(
-                "would keep {root}, which has other files: {}",
+                "would remove its checkouts, but keep {root}, which has other files: {}",
                 others.join(", ")
             ),
         );
-        return Ok(false);
+        return Ok(DirectoryOutcome::OtherFiles);
     }
     let dot_swl = ws.root.join(".swl");
     if dot_swl.exists() {
@@ -457,7 +583,7 @@ pub(crate) fn remove_directory(report: &Report, ws: &Workspace, dry_run: bool) -
     match fs::remove_dir(&ws.root) {
         Ok(()) => {
             report.end(Tone::Good, format!("removed {root}"));
-            Ok(true)
+            Ok(DirectoryOutcome::Removed)
         }
         Err(e) => {
             let why = if others.is_empty() {
@@ -467,9 +593,9 @@ pub(crate) fn remove_directory(report: &Report, ws: &Workspace, dry_run: bool) -
             };
             report.end(
                 Tone::Warn,
-                format!("kept {root}, which has other files: {why}"),
+                format!("removed its checkouts, kept {root}, which has other files: {why}"),
             );
-            Ok(false)
+            Ok(DirectoryOutcome::OtherFiles)
         }
     }
 }
@@ -478,12 +604,62 @@ fn count(n: usize) -> String {
     format!("{n} workspace{}", if n == 1 { "" } else { "s" })
 }
 
+/// Reattaches the checkouts at `dirs` that are worktrees of `source` but
+/// registered elsewhere (their workspace was moved): `git worktree repair`,
+/// said so; so that [`prune_stale_worktrees`] does not drop their
+/// registrations. A failure is a warning.
+fn reattach(report: &Report, source: &Path, dirs: &[&Path]) {
+    let registered: Vec<PathBuf> = match worktrees(source) {
+        Ok(all) => all
+            .iter()
+            .filter_map(|w| w.path.canonicalize().ok())
+            .collect(),
+        Err(e) => {
+            report.say(
+                Tone::Warn,
+                format!(
+                    "warning: cannot list the worktrees of {}: {e:#}",
+                    source.display()
+                ),
+            );
+            return;
+        }
+    };
+    let common = common_dir(source);
+    for dir in dirs {
+        if registered.iter().any(|r| r == dir) || common.is_none() || common_dir(dir) != common {
+            continue;
+        }
+        match git(source, &["worktree", "repair", &dir.to_string_lossy()]) {
+            Ok(_) => report.say(
+                Tone::Plain,
+                format!(
+                    "reattached the worktree {} to {}, which had it elsewhere (git worktree \
+                     repair)",
+                    dir.display(),
+                    source.display()
+                ),
+            ),
+            Err(e) => report.say(
+                Tone::Warn,
+                format!(
+                    "warning: cannot reattach the worktree {} to {}: {e:#}",
+                    dir.display(),
+                    source.display()
+                ),
+            ),
+        }
+    }
+}
+
 /// `swl ws prune [--dry-run] [--no-fetch]`, from `cwd`: every workspace
-/// below the repos config's `workspaces` directory that [`judge`] lets go
-/// is removed, the others are named with why they are kept. The checkouts'
-/// base remotes are fetched first, each source once (unless `--no-fetch`);
-/// afterwards `git worktree prune` runs in each configured source that
-/// exists, a failure only a warning.
+/// below the repos config's `workspaces` directory that [`keep_reason`]
+/// lets go is removed, the others are named with why they are kept. The
+/// checkouts' base remotes are fetched first, each source once (unless
+/// `--no-fetch`). Afterwards, in each configured source that exists, the
+/// workspaces' checkouts that were moved are reattached ([`reattach`]),
+/// then the registrations whose directories are gone are dropped
+/// ([`prune_stale_worktrees`]); a failure is only a warning.
 pub fn run(
     config: &Config,
     cwd: &Path,
@@ -498,14 +674,18 @@ pub fn run(
         report.say(Tone::Plain, format!("no workspaces in {}", root.display()));
         return Ok(());
     }
-    let scanned: Vec<(String, Result<Workspace>)> = dirs
+    let scanned: Vec<(String, Result<Workspace, String>)> = dirs
         .iter()
         .map(|d| {
             let name = d.file_name().map_or_else(
                 || d.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            (name, Workspace::scan(d))
+            let ws = match entry_keep_reason(d) {
+                Some(why) => Err(why),
+                None => Workspace::scan(d).map_err(|e| format!("{e:#}")),
+            };
+            (name, ws)
         })
         .collect();
     for ws in scanned.iter().filter_map(|(_, ws)| ws.as_ref().ok()) {
@@ -518,25 +698,13 @@ pub fn run(
     }
     let cwd = cwd.canonicalize().ok();
     let mut left: Option<PathBuf> = None;
-    let (mut removed, mut kept) = (0, 0);
+    let (mut removed, mut emptied, mut kept) = (0, 0, 0);
     for (name, ws) in &scanned {
-        let judged = match ws {
-            Ok(ws) => judge(ws, config, reader)
+        let judged = ws.as_ref().map_err(String::clone).and_then(|ws| {
+            judge(ws, config, reader)
                 .unwrap_or_else(|e| Err(format!("{e:#}")))
-                .and_then(|removals| {
-                    for r in &removals {
-                        match not_removable(r.checkout, &r.source) {
-                            Ok(None) => {}
-                            Ok(Some(n)) => {
-                                return Err(format!("{}: {}{}", r.checkout.name, n.why, n.remedy));
-                            }
-                            Err(e) => return Err(format!("{}: {e:#}", r.checkout.name)),
-                        }
-                    }
-                    Ok((ws, removals))
-                }),
-            Err(e) => Err(format!("{e:#}")),
-        };
+                .map(|removals| (ws, removals))
+        });
         let (ws, removals) = match judged {
             Ok(j) => j,
             Err(why) => {
@@ -555,17 +723,25 @@ pub fn run(
                 .with_context(|| format!("changing to {}", root.display()))?;
             left = Some(cwd.clone());
         }
-        if remove_workspace(&report, ws, &removals, dry_run)? {
-            removed += 1;
-        } else {
-            kept += 1;
+        match remove_workspace(&report, ws, &removals, dry_run)? {
+            DirectoryOutcome::Removed => removed += 1,
+            DirectoryOutcome::OtherFiles => emptied += 1,
+            DirectoryOutcome::Kept => kept += 1,
         }
     }
+    let emptied = if emptied > 0 {
+        format!(
+            ", the checkouts of {} (other files keep the directory)",
+            count(emptied)
+        )
+    } else {
+        String::new()
+    };
     if dry_run {
         report.say(
             Tone::Plain,
             format!(
-                "dry run, nothing was written: would remove {}, keep {kept}",
+                "dry run, nothing was removed: would remove {}{emptied}, keep {kept}",
                 count(removed)
             ),
         );
@@ -575,16 +751,30 @@ pub fn run(
         if !rc.source.exists() {
             continue;
         }
-        if let Err(e) = git(&rc.source, &["worktree", "prune"]) {
+        let dirs: Vec<&Path> = scanned
+            .iter()
+            .filter_map(|(_, ws)| ws.as_ref().ok())
+            .flat_map(|ws| &ws.checkouts)
+            .filter(|c| repo_of(c) == repo && c.dir.exists())
+            .map(|c| c.dir.as_path())
+            .collect();
+        reattach(&report, &rc.source, &dirs);
+        let remote = base_remote(&rc.source, rc.base()).ok().flatten();
+        if let Err(e) =
+            prune_stale_worktrees(&rc.source, remote.as_deref(), "swl ws prune", &report)
+        {
             report.say(
                 Tone::Warn,
-                format!("warning: git worktree prune in the source of {repo} failed: {e:#}"),
+                format!(
+                    "warning: cannot prune the worktrees of {}: {e:#}",
+                    rc.source.display()
+                ),
             );
         }
     }
     report.say(
         if removed > 0 { Tone::Good } else { Tone::Plain },
-        format!("removed {}, kept {kept}", count(removed)),
+        format!("removed {}{emptied}, kept {kept}", count(removed)),
     );
     if let Some(dir) = left
         && !dir.exists()
@@ -610,6 +800,34 @@ mod tests {
         git::GIT,
         tempdir::TempDir,
     };
+
+    /// A forge whose every branch has the merged MR 7.
+    struct MergedForge;
+
+    impl PrReader for MergedForge {
+        fn pr(&self, _: &str, _: u64) -> Result<Option<PrInfo>> {
+            anyhow::bail!("not asked")
+        }
+
+        fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
+            anyhow::bail!("not asked")
+        }
+
+        fn pr_of_branch(&self, _: &str, _: &str, _: &str) -> Result<Option<PrInfo>> {
+            Ok(Some(PrInfo {
+                number: 7,
+                state: PrState::Merged {
+                    merge_commit: "0".repeat(40),
+                },
+                head_sha: "0".repeat(40),
+                head_ref: "refs/pull/7/head".into(),
+                title: "t".into(),
+                draft: false,
+                base_ref: Some("master".into()),
+                head_repo: None,
+            }))
+        }
+    }
 
     /// A forge that cannot be asked, and has no lookup by branch.
     struct NoForge;
@@ -661,8 +879,8 @@ mod tests {
     fn keep(c: &Checkout) -> Option<String> {
         match judge_checkout(c, "swan-lake", "origin/master", &NoForge).unwrap() {
             Judgement::Keep(why) => Some(why),
-            Judgement::Remove(how) => {
-                assert_eq!(how, Removable::InBase);
+            Judgement::Remove(judged) => {
+                assert_eq!(judged.merged, Merged::InBase);
                 None
             }
         }
@@ -780,5 +998,73 @@ mod tests {
         fs::write(d.join(".envrc.local"), format!("{GENERATED_MARKER} x\n")).unwrap();
         assert!(routine_ignored(d, ".envrc.local"));
         assert!(generated_envrc(d, ".envrc.local"));
+    }
+
+    #[test]
+    fn a_branch_merged_rebased_goes_but_for_merge_or_empty_commits() {
+        let tmp = TempDir::new("swl-ws-prune-test").unwrap();
+        let c = checkout(&tmp);
+        let judge = || judge_checkout(&c, "swan-lake", "origin/master", &MergedForge).unwrap();
+        g(&c.dir, &["switch", "-q", "-c", "sl-1-x"]);
+        fs::write(c.dir.join("a.txt"), "a").unwrap();
+        g(&c.dir, &["add", "a.txt"]);
+        g(&c.dir, &["commit", "-q", "-m", "a"]);
+        // Master moves on, then gets the change rebased, and an empty
+        // commit.
+        g(&c.dir, &["switch", "-q", "--detach", "origin/master"]);
+        fs::write(c.dir.join("o.txt"), "o").unwrap();
+        g(&c.dir, &["add", "o.txt"]);
+        g(&c.dir, &["commit", "-q", "-m", "o"]);
+        g(&c.dir, &["cherry-pick", "sl-1-x"]);
+        g(&c.dir, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        g(&c.dir, &["push", "-q", "origin", "HEAD:master"]);
+        g(&c.dir, &["fetch", "-q", "origin"]);
+        g(&c.dir, &["switch", "-q", "sl-1-x"]);
+        let head = g(&c.dir, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            judge(),
+            Judgement::Remove(Judged {
+                merged: Merged::Rebased(7),
+                head,
+                branch: Some("sl-1-x".into()),
+            })
+        );
+        // An empty commit is matched by none, also with one in the base.
+        g(&c.dir, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        assert_eq!(
+            judge(),
+            Judgement::Keep("MR swan-lake#7 merged but 1 local commit not in origin/master".into())
+        );
+        g(&c.dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        // A merge commit is not compared by git cherry: kept.
+        g(
+            &c.dir,
+            &["merge", "-q", "--no-ff", "-m", "m", "origin/master~2"],
+        );
+        assert_eq!(
+            judge(),
+            Judgement::Keep(
+                "MR swan-lake#7 merged but HEAD has merge commits not in origin/master".into()
+            )
+        );
+    }
+
+    #[test]
+    fn an_ignored_git_repository_keeps_a_checkout() {
+        let tmp = TempDir::new("swl-ws-prune-test").unwrap();
+        let c = checkout(&tmp);
+        fs::write(c.dir.join(".git/info/exclude"), "vendor/\n").unwrap();
+        fs::create_dir_all(c.dir.join("vendor/foo/src")).unwrap();
+        fs::write(c.dir.join("vendor/foo/src/x"), "x").unwrap();
+        assert_eq!(keep(&c), None);
+        fs::create_dir_all(c.dir.join("vendor/foo/.git")).unwrap();
+        fs::write(c.dir.join("vendor/foo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(
+            keep(&c).as_deref(),
+            Some(
+                "the ignored vendor/ holds a git repository, which removing the checkout would \
+                 delete"
+            )
+        );
     }
 }
