@@ -140,16 +140,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1792818383,
-        "narHash": "sha256-199i7ubVSXTMl+0AAlL7cVCXSjcI+jWByMcimYjeMX0=",
+        "lastModified": 1795827905,
+        "narHash": "sha256-Udjs2j0EkvK+qGXKHRIQwXWRgzNBIl4oXSUktuOzbmQ=",
         "owner": "binarin",
         "repo": "home-manager",
-        "rev": "24f2190587513b9c2f73db112a17844ae912d965",
+        "rev": "5f5abf5eb8de62d954232f3797b5bf4505656b91",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current/release-26.05",
+        "ref": "swan-lake-next/master",
         "repo": "home-manager",
         "type": "github"
       }
@@ -199,32 +199,32 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1795370043,
-        "narHash": "sha256-s/0jq8usZtLVOolYBwmyUmd3JsfAu7w3FU+a0dgMqSY=",
+        "lastModified": 1795925868,
+        "narHash": "sha256-goWatB2okBx/aT52TMG8Q/0k4Jjer+90eTsmaKylD9s=",
         "owner": "binarin",
         "repo": "nixpkgs",
-        "rev": "0dc498bfe49baeb18b0f9891e800b53bb2603193",
+        "rev": "113c61690ba6e41a3ad5d24e97c0e34f87667543",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current/nixos-26.05",
+        "ref": "swan-lake-next/nixos-26.11",
         "repo": "nixpkgs",
         "type": "github"
       }
     },
     "nixpkgs-unstable": {
       "locked": {
-        "lastModified": 1793439035,
-        "narHash": "sha256-ocEjuJ1VuAJ3++oxUffll4ic1O3q57ocoD/9CSVxnTA=",
+        "lastModified": 1795897506,
+        "narHash": "sha256-8omOVUM/+vAkYC4l6/ahB3tEN8S4+nAvGnVrnP8Dw+Q=",
         "owner": "binarin",
         "repo": "nixpkgs",
-        "rev": "2341ce0afcbce7aaa3e3bb10f5ab2d442d9ec246",
+        "rev": "9de57ddbd4f8f6001f08020a2db0187e2e499888",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current/nixpkgs-unstable",
+        "ref": "swan-lake-next/nixpkgs-unstable",
         "repo": "nixpkgs",
         "type": "github"
       }

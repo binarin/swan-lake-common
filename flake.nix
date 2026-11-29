@@ -5,8 +5,8 @@
     flake-parts.url = "github:binarin/flake-parts/swan-lake-current";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
 
-    nixpkgs.url = "github:binarin/nixpkgs/swan-lake-current/nixos-26.05";
-    nixpkgs-unstable.url = "github:binarin/nixpkgs/swan-lake-current/nixpkgs-unstable";
+    nixpkgs.url = "github:binarin/nixpkgs/swan-lake-next/nixos-26.11";
+    nixpkgs-unstable.url = "github:binarin/nixpkgs/swan-lake-next/nixpkgs-unstable";
 
     import-tree.url = "github:binarin/import-tree/swan-lake-current";
 
@@ -17,7 +17,7 @@
     disko.url = "github:binarin/disko/swan-lake-current";
     disko.inputs.nixpkgs.follows = "nixpkgs";
 
-    home-manager.url = "github:binarin/home-manager/swan-lake-current/release-26.05";
+    home-manager.url = "github:binarin/home-manager/swan-lake-next/master";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
     sops-nix.url = "github:binarin/sops-nix/swan-lake-current";

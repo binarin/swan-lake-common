@@ -159,7 +159,6 @@
           # key file uses one up: typos over SSH must not end the boot.
           boot.initrd.luks.devices.cryptroot.crypttabExtraOpts = [ "tries=0" ];
 
-          boot.initrd.systemd.enable = true;
           # Only these settings: boot.initrd.network.enable would add the
           # stage 2 networking.* interfaces to the initrd.
           boot.initrd.systemd.network = {
@@ -250,7 +249,6 @@
         }) config.boot.initrd.luks.devices;
         grubDevices = config.boot.loader.grub.devices;
         diskDevice = config.disko.devices.disk.main.device;
-        systemdInitrd = config.boot.initrd.systemd.enable;
         initrdNetworks = lib.mapAttrs (_: n: {
           inherit (n) matchConfig networkConfig dhcpV4Config;
         }) config.boot.initrd.systemd.network.networks;
@@ -328,7 +326,6 @@
           };
           grubDevices = [ device ];
           diskDevice = device;
-          systemdInitrd = true;
           initrdNetworks."10-initrd-ethernet" = {
             matchConfig = {
               Type = "ether";
