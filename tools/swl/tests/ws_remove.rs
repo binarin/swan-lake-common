@@ -56,7 +56,7 @@ fn ws_remove_removes_a_pushed_workspace_from_inside_it() {
     let t = workspace("remove-pushed");
     assert!(t.consumer.join(".envrc.local").is_file());
     // Ignored files do not keep it: they are deleted, and listed but for
-    // disposable ones.
+    // routine ones.
     let exclude = t.f.source("swan-lake-common").join("info/exclude");
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     fs::write(&exclude, "build/\n.direnv/\n").unwrap();

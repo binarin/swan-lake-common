@@ -28,7 +28,6 @@
 use std::{
     cell::RefCell,
     collections::BTreeSet,
-    fs,
     path::Path,
     process::ExitCode,
     thread,
@@ -41,13 +40,12 @@ use crate::{
     ancestry,
     bump::COMMON_REPO,
     config::Config,
-    env::GENERATED_MARKER,
     finalize::{self, Landing},
     forge::{
         CiState, CloseOutcome, ForgeWriter, MergeOutcome, MergeWhen, PrInfo, PrReader, PrState,
         ready_title,
     },
-    git::{STATUS_PORCELAIN, git, git_ok, short, valid_branch},
+    git::{git, git_ok, short, valid_branch},
     manifest::{Entry, MANIFEST_FILE, Manifest},
     refresh::{self, Part, Place},
     report::Report,
@@ -59,6 +57,7 @@ use crate::{
     style::Tone,
     workspace::{Checkout, Workspace},
     ws_add::{Fetcher, base_remote},
+    ws_prune::{self, Judgement, Removal},
 };
 
 /// Exit status when the next step waits for the owner (a merge or a
@@ -1131,20 +1130,6 @@ impl Lander<'_> {
     }
 }
 
-/// Whether an untracked (`??`) or ignored (`!!`) path of `git status
-/// --porcelain --ignored` is one that removing the checkout may delete:
-/// swl's generated `.envrc.local`, direnv's `.direnv/`, `result*` links and
-/// `.swl`.
-pub(crate) fn disposable(dir: &Path, path: &str, ignored: bool) -> bool {
-    if path == ".envrc.local" {
-        return fs::read_to_string(dir.join(path)).is_ok_and(|t| t.starts_with(GENERATED_MARKER));
-    }
-    ignored
-        && (path == ".direnv/"
-            || path == ".swl/"
-            || (path.starts_with("result") && !path.trim_end_matches('/').contains('/')))
-}
-
 impl Lander<'_> {
     /// Whether a consumer of the workspace landed through a merged MR: the
     /// forge says its MR is merged, or its pushed branch, now in the base, is
@@ -1202,50 +1187,19 @@ impl Lander<'_> {
     }
 }
 
-/// Why a checkout is kept rather than removed, if it is: uncommitted,
-/// untracked or ignored files (but [`disposable`] ones), or commits in
-/// neither the base nor its remote branch.
-fn keep_reason(c: &Checkout, base: &str) -> Result<Option<String>> {
-    let status = git(&c.dir, &[&STATUS_PORCELAIN[..], &["--ignored"]].concat())?;
-    let mut changed = Vec::new();
-    let mut ignored = Vec::new();
-    for line in status.lines() {
-        let (code, path) = line.split_at(line.len().min(3));
-        match code.trim() {
-            "??" if disposable(&c.dir, path, false) => {}
-            "!!" if disposable(&c.dir, path, true) => {}
-            "!!" => ignored.push(path),
-            _ => changed.push(line),
-        }
-    }
-    if !changed.is_empty() {
-        return Ok(Some(format!(
-            "uncommitted or untracked files: {}",
-            changed.join(", ")
-        )));
-    }
-    if !ignored.is_empty() {
-        return Ok(Some(format!(
-            "ignored files that removing it would delete: {}",
-            ignored.join(", ")
-        )));
-    }
-    let head = git(&c.dir, &["rev-parse", "HEAD"])?;
-    let mut contained = git_ok(&c.dir, &["merge-base", "--is-ancestor", &head, base]).is_some();
-    if let Some(b) = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        && let Some(r) = base_remote(&c.dir, base)?
-    {
-        let tracking = format!("refs/remotes/{r}/{b}");
-        contained |= git_ok(&c.dir, &["merge-base", "--is-ancestor", &head, &tracking]).is_some();
-    }
-    Ok((!contained).then(|| format!("HEAD {} has unpushed commits", short(&head))))
-}
-
-/// Step 4: removes the workspace's checkouts (`git worktree remove` from
-/// their sources), their merged local branches (`git branch -d`), `.swl`
-/// and the directory. Dirty checkouts and those with unpushed commits are
-/// kept, and said so.
-fn remove_workspace(report: &Report, ws: &Workspace, config: &Config, dry_run: bool) -> Result<()> {
+/// Step 4: removes the workspace's checkouts that hold nothing not in
+/// their bases, by the rule of `swl ws prune` ([`ws_prune::judge_checkout`],
+/// after a pruning fetch, so that the merges are in the bases and the
+/// merged branches gone): `git worktree remove` from their sources, their
+/// branches with them; then, when they are all removed, `.swl` and the
+/// directory. The other checkouts are kept, and said so.
+fn remove_workspace(
+    report: &Report,
+    ws: &Workspace,
+    config: &Config,
+    reader: &dyn PrReader,
+    dry_run: bool,
+) -> Result<()> {
     report.section(format!("workspace {}", ws.root.display()));
     let mut kept = Vec::new();
     for c in &ws.checkouts {
@@ -1256,47 +1210,26 @@ fn remove_workspace(report: &Report, ws: &Workspace, config: &Config, dry_run: b
         let rc = config.repo(repo)?;
         let base = rc.base();
         if let Some(r) = base_remote(&c.dir, base)? {
-            git(&c.dir, &["fetch", "--quiet", &r])?;
+            git(&c.dir, &["fetch", "--quiet", "--prune", &r])?;
         }
-        if let Some(why) = keep_reason(c, base)? {
-            report.warn(format!("keeping {}: {why}", c.dir.display()));
-            kept.push(c.name.clone());
-            continue;
-        }
-        let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-        if dry_run {
-            report.step(format!(
-                "would remove {}{}",
-                c.dir.display(),
-                branch
-                    .as_deref()
-                    .map(|b| format!(" and its branch {b}"))
-                    .unwrap_or_default()
-            ));
-            continue;
-        }
-        let envrc = c.dir.join(".envrc.local");
-        if fs::read_to_string(&envrc).is_ok_and(|t| t.starts_with(GENERATED_MARKER)) {
-            fs::remove_file(&envrc).with_context(|| format!("removing {}", envrc.display()))?;
-        }
-        if let Some(b) = &branch {
-            // Off the branch, at the base that contains it, so that
-            // `git branch -d` sees it merged.
-            git(&c.dir, &["switch", "--quiet", "--detach", base])?;
-            match git(&c.dir, &["branch", "--quiet", "-d", b]) {
-                Ok(_) => report.outcome(
-                    Tone::Good,
-                    format!("deleted the merged branch {b} of {repo}"),
-                ),
-                Err(e) => report.warn(format!("kept the branch {b} of {repo}: {e:#}")),
+        let how = match ws_prune::judge_checkout(c, repo, base, reader)? {
+            Judgement::Keep(why) => {
+                report.warn(format!("keeping {}: {why}", c.dir.display()));
+                kept.push(c.name.clone());
+                continue;
             }
+            Judgement::Remove(how) => how,
+        };
+        let removal = Removal {
+            checkout: c,
+            repo: repo.to_string(),
+            source: rc.source.clone(),
+            base: base.to_string(),
+            how,
+        };
+        if !ws_prune::remove_checkout(report, &removal, dry_run)? {
+            kept.push(c.name.clone());
         }
-        git(
-            &rc.source,
-            &["worktree", "remove", &c.dir.to_string_lossy()],
-        )
-        .with_context(|| format!("removing the worktree {}", c.dir.display()))?;
-        report.outcome(Tone::Good, format!("removed {}", c.dir.display()));
     }
     if !kept.is_empty() {
         report.end(
@@ -1309,21 +1242,7 @@ fn remove_workspace(report: &Report, ws: &Workspace, config: &Config, dry_run: b
         );
         return Ok(());
     }
-    if dry_run {
-        report.end(Tone::Plain, format!("would remove {}", ws.root.display()));
-        return Ok(());
-    }
-    let dot_swl = ws.root.join(".swl");
-    if dot_swl.exists() {
-        fs::remove_dir_all(&dot_swl).with_context(|| format!("removing {}", dot_swl.display()))?;
-    }
-    match fs::remove_dir(&ws.root) {
-        Ok(()) => report.end(Tone::Good, format!("removed {}", ws.root.display())),
-        Err(e) => report.end(
-            Tone::Warn,
-            format!("kept {}, which has other files: {e}", ws.root.display()),
-        ),
-    }
+    ws_prune::remove_directory(report, ws, dry_run)?;
     Ok(())
 }
 
@@ -1446,7 +1365,7 @@ pub fn run(
                         format!("keeping the workspace {} (--keep)", ws.root.display()),
                     );
                 } else {
-                    remove_workspace(report, &ws, config, opts.dry_run)?;
+                    remove_workspace(report, &ws, config, reader, opts.dry_run)?;
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1630,26 +1549,6 @@ mod tests {
             push_rejection("fatal: unable to access 'https://x/': Could not resolve host"),
             None
         );
-    }
-
-    #[test]
-    fn disposable_files() {
-        let tmp = crate::tempdir::TempDir::new("swl-land-test").unwrap();
-        let d = tmp.path();
-        for (path, ignored, ok) in [
-            (".direnv/", true, true),
-            ("result", true, true),
-            ("result-1", true, true),
-            (".swl/", true, true),
-            ("progress.md", true, false),
-            ("sub/result", true, false),
-            (".direnv/", false, false),
-            (".envrc.local", false, false),
-        ] {
-            assert_eq!(disposable(d, path, ignored), ok, "{path}");
-        }
-        fs::write(d.join(".envrc.local"), format!("{GENERATED_MARKER} x\n")).unwrap();
-        assert!(disposable(d, ".envrc.local", false));
     }
 
     #[test]

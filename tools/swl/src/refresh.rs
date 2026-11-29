@@ -22,8 +22,7 @@ use crate::{
     forge::{PrInfo, PrReader, slug},
     git::{base_lock_moved, git, git_ok, short, valid_branch},
     land::{
-        self, DryRunWriter, Lander, Options, Rejection, Step, push_rejection, say_waits, stop,
-        waits_code,
+        DryRunWriter, Lander, Options, Rejection, Step, push_rejection, say_waits, stop, waits_code,
     },
     manifest::MANIFEST_FILE,
     report::Report,
@@ -31,6 +30,7 @@ use crate::{
     style::Tone,
     workspace::Workspace,
     ws_add::{Fetcher, base_remote},
+    ws_prune,
 };
 
 /// Where a part's branch is rebased from.
@@ -130,7 +130,7 @@ fn changed_files(dir: &Path) -> Result<Option<String>> {
     let status = git(dir, &["status", "--porcelain"])?;
     let changed: Vec<&str> = status
         .lines()
-        .filter(|l| !(l.starts_with("?? ") && land::disposable(dir, &l[3..], false)))
+        .filter(|l| !(l.starts_with("?? ") && ws_prune::generated_envrc(dir, &l[3..])))
         .collect();
     Ok((!changed.is_empty()).then(|| changed.join(", ")))
 }
