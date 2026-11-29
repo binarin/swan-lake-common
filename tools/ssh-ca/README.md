@@ -17,6 +17,10 @@ ssh-ca sign ~/.ssh/id_ed25519.pub --ca hsm-tz-ca --ca-agent "$TREZOR_AGENT_SOCK"
 
 # Exact principals, nothing inferred.
 ssh-ca sign key.pub --ca hsm-tz-ca --ca-agent "$TREZOR_AGENT_SOCK" --principal custom
+
+# Explicit principals beside targets: the certificate carries both.
+ssh-ca session --ca hsm-yk-usb-c-5-nfc --ca-key ~/.ssh/id_ed25519_sk_rk \
+  --policy manifest.json --principal custom --cartesian server-a,server-b binarin
 ```
 
 The manifest is exported by the consumer flake (nixos-config:
@@ -29,10 +33,13 @@ custom or legacy server policy.
 - One subject and one certificate per run. `--target` and each `--cartesian
   MACHINES ACCOUNTS` group are expanded separately and united; groups are never
   multiplied with each other. At most 256 targets.
+- `--principal` values are certified as given and infer nothing. Combined with
+  targets, the certificate carries the union of both; at most 256 principals.
 - With a manifest, unknown targets fail. A target's scoped default principal
   is used; a target without one uses its first accepted principal, which is
-  shared. Shared principals, and principals other manifest targets also accept,
-  need `--allow-shared-principals`. The certificate authorizes every host that
+  shared. Shared principals, and principals (explicit ones included) that
+  manifest targets other than the requested ones also accept, need
+  `--allow-shared-principals`. The certificate authorizes every host that
   accepts its principals; the target list and key id restrict nothing.
 - `--plan` prints the plan and exits without touching a device, agent or file.
   Otherwise the plan is shown and must be confirmed (`--yes` for automation).

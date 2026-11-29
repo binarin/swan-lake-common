@@ -21,7 +21,7 @@ use ssh_key::{HashAlg, PublicKey};
 
 use crate::issue::{Request, Signer};
 use crate::policy::{CaIdentity, Manifest, Registry};
-use crate::targets::{Resolution, Target};
+use crate::targets::{Resolution, Target, TargetResolution};
 
 /// Clock skew allowance: certificates start this many seconds in the past.
 const BACKDATE_SECS: u64 = 300;
@@ -128,12 +128,9 @@ struct Common {
     #[arg(long, num_args = 2, value_names = ["MACHINES", "ACCOUNTS"], action = clap::ArgAction::Append)]
     cartesian: Vec<String>,
 
-    /// Certify exactly these principals, inferring nothing. Repeatable.
-    #[arg(
-        long = "principal",
-        value_name = "NAME",
-        conflicts_with_all = ["targets", "cartesian", "default_principals"]
-    )]
+    /// Also certify this principal as given, in addition to those resolved
+    /// from the targets; nothing is inferred from it. Repeatable.
+    #[arg(long = "principal", value_name = "NAME")]
     principals: Vec<String>,
 
     /// Accept principals that other machines or accounts also accept.
@@ -275,17 +272,15 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
     };
 
     let mut notes = Vec::new();
-    let requested: BTreeSet<Target>;
-    let resolution = if !common.principals.is_empty() {
-        requested = BTreeSet::new();
-        targets::resolve_raw(&common.principals)?
+    let groups: Vec<Vec<String>> = common.cartesian.chunks(2).map(<[String]>::to_vec).collect();
+    let requested: BTreeSet<Target> = targets::expand(&common.targets, &groups)?;
+    if requested.is_empty() && common.principals.is_empty() {
+        bail!("nothing to certify: give --target, --cartesian or --principal");
+    }
+    let target_resolution = if requested.is_empty() {
+        None
     } else {
-        let groups: Vec<Vec<String>> = common.cartesian.chunks(2).map(<[String]>::to_vec).collect();
-        requested = targets::expand(&common.targets, &groups)?;
-        if requested.is_empty() {
-            bail!("nothing to certify: give --target, --cartesian or --principal");
-        }
-        match (&manifest, common.default_principals) {
+        Some(match (&manifest, common.default_principals) {
             (Some(m), _) => targets::resolve_manifest(m, &requested)?,
             (None, true) => {
                 notes.push(
@@ -297,8 +292,9 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
             (None, false) => {
                 bail!("target mode needs --policy MANIFEST or an explicit --default-principals")
             }
-        }
+        })
     };
+    let resolution = Resolution::new(&common.principals, target_resolution)?;
     let principals = resolution.principals();
 
     let mut shared = Vec::new();
@@ -314,19 +310,18 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
                 }
             }
         }
-        None if matches!(resolution, Resolution::Raw { .. }) => {
+        None if !resolution.explicit.is_empty() => {
             notes.push("no manifest: which servers accept these principals is unknown".to_string())
         }
         None => {}
     }
-    let legacy: Vec<String> = match &resolution {
-        Resolution::Targets { grants, .. } => grants
-            .iter()
-            .filter(|g| g.legacy)
-            .map(|g| g.target.to_string())
-            .collect(),
-        Resolution::Raw { .. } => Vec::new(),
-    };
+    let legacy: Vec<String> = resolution
+        .targets
+        .iter()
+        .flat_map(|t| &t.grants)
+        .filter(|g| g.legacy)
+        .map(|g| g.target.to_string())
+        .collect();
     if (!legacy.is_empty() || !shared.is_empty()) && !common.allow_shared_principals {
         let why = if legacy.is_empty() {
             let names: Vec<&str> = shared.iter().map(|(p, _)| p.as_str()).collect();
@@ -466,14 +461,14 @@ fn render(plan: &Plan, subject_fp: Option<&str>) -> String {
             );
         }
     }
-    match &plan.resolution {
-        Resolution::Raw { .. } => {
+    match &plan.resolution.targets {
+        None => {
             let _ = writeln!(w, "Targets:     none inferred (explicit principals)");
         }
-        Resolution::Targets {
+        Some(TargetResolution {
             grants,
             from_manifest,
-        } => {
+        }) => {
             let _ = writeln!(
                 w,
                 "Targets:     {} ({})",
@@ -495,6 +490,13 @@ fn render(plan: &Plan, subject_fp: Option<&str>) -> String {
                 let _ = writeln!(w);
             }
         }
+    }
+    if !plan.resolution.explicit.is_empty() {
+        let _ = writeln!(
+            w,
+            "Explicit:    {} (as given, not from targets)",
+            plan.resolution.explicit.join(",")
+        );
     }
     let _ = writeln!(w, "Principals:  {}", plan.principals.join(","));
     if !plan.shared.is_empty() {

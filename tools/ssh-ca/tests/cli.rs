@@ -386,6 +386,15 @@ fn target_resolution_failures() {
             "--allow-shared-principals",
         ),
         (&["--policy", &m], "nothing to certify"),
+        // Targets beside explicit principals still need a manifest or default principals.
+        (
+            &["--principal", "x", "--target", "alpha/root"],
+            "needs --policy",
+        ),
+        (
+            &["--principal", "x", "--cartesian", "alpha", "root"],
+            "needs --policy",
+        ),
     ];
     for (args, want) in cases {
         let o = f.sign(args);
@@ -393,9 +402,6 @@ fn target_resolution_failures() {
         assert!(stderr(&o).contains(want), "{args:?}: {}", stderr(&o));
         assert!(!f.cert().exists());
     }
-    // Raw principals and targets are separate modes.
-    let o = f.sign(&["--principal", "x", "--target", "alpha/root"]);
-    assert_eq!(o.status.code(), Some(2));
 }
 
 #[test]
@@ -437,6 +443,157 @@ fn raw_principals_exactly() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(inspect(&f.cert()).0, vec!["eta", "zeta"]);
     assert!(stderr(&o).contains("which servers accept these principals is unknown"));
+}
+
+#[test]
+fn explicit_principals_with_targets_plan_and_union() {
+    let f = Fixture::new();
+    let m = f.manifest();
+    let args = [
+        "--policy",
+        &m,
+        "--principal",
+        "zeta",
+        "--principal",
+        "eta",
+        "--cartesian",
+        "alpha,gamma",
+        "root",
+    ];
+    let missing = f.path("no-such-agent");
+    let mut plan = vec![
+        "session",
+        "--ca",
+        "test-ca",
+        "--ca-agent",
+        missing.to_str().unwrap(),
+        "--agent",
+        missing.to_str().unwrap(),
+        "--plan",
+    ];
+    plan.extend_from_slice(&args);
+    let o = f.run(&plan);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(stdout.contains("Targets:     2 (manifest)\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("  {:<32} -> alpha--root\n", "alpha/root")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("  {:<32} -> gamma--root\n", "gamma/root")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Explicit:    eta,zeta (as given, not from targets)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Principals:  alpha--root,eta,gamma--root,zeta\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("which servers accept"), "{stdout}");
+
+    let o = f.sign(&args);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        inspect(&f.cert()).0,
+        vec!["alpha--root", "eta", "gamma--root", "zeta"]
+    );
+    assert!(
+        stderr(&o).contains("Explicit:    eta,zeta"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn explicit_principals_with_default_principals() {
+    let f = Fixture::new();
+    let o = f.sign(&[
+        "--default-principals",
+        "--principal",
+        "root",
+        "--target",
+        "a/root",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(inspect(&f.cert()).0, vec!["a--root", "root"]);
+    let err = stderr(&o);
+    assert!(err.contains("Targets:     1 (default principals)"), "{err}");
+    assert!(
+        err.contains("assuming each target accepts MACHINE--ACCOUNT"),
+        "{err}"
+    );
+    assert!(
+        err.contains("which servers accept these principals is unknown"),
+        "{err}"
+    );
+
+    // Without targets, --default-principals has nothing to resolve.
+    fs::remove_file(f.cert()).unwrap();
+    let o = f.sign(&["--default-principals", "--principal", "x"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(inspect(&f.cert()).0, vec!["x"]);
+}
+
+#[test]
+fn explicit_principals_beside_targets_are_checked_for_sharing() {
+    let f = Fixture::new();
+    let m = f.manifest();
+    // gamma/root accepts gamma--root, but only alpha/root is requested.
+    let o = f.sign(&[
+        "--policy",
+        &m,
+        "--target",
+        "alpha/root",
+        "--principal",
+        "gamma--root",
+    ]);
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("principals gamma--root are also accepted elsewhere"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!f.cert().exists());
+
+    let o = f.sign(&[
+        "--policy",
+        &m,
+        "--target",
+        "alpha/root",
+        "--principal",
+        "gamma--root",
+        "--allow-shared-principals",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(inspect(&f.cert()).0, vec!["alpha--root", "gamma--root"]);
+    assert!(
+        stderr(&o).contains("gamma--root: gamma/root"),
+        "{}",
+        stderr(&o)
+    );
+
+    // Accepted only by requested targets: nothing is shared.
+    let o = f.sign(&[
+        "--policy",
+        &m,
+        "--target",
+        "alpha/root",
+        "--target",
+        "gamma/root",
+        "--principal",
+        "gamma--root",
+        "--force",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(inspect(&f.cert()).0, vec!["alpha--root", "gamma--root"]);
+    assert!(
+        stderr(&o).contains("Sharing:     no other manifest target accepts these principals"),
+        "{}",
+        stderr(&o)
+    );
 }
 
 #[test]
