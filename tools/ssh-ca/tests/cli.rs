@@ -442,7 +442,12 @@ fn raw_principals_exactly() {
     ]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(inspect(&f.cert()).0, vec!["eta", "zeta"]);
-    assert!(stderr(&o).contains("which servers accept these principals is unknown"));
+    let err = stderr(&o);
+    assert!(err.contains("which servers accept these principals is unknown"));
+    assert!(
+        err.contains("Targets:     none inferred (explicit principals)\nPrincipals:  eta,zeta\n"),
+        "{err}"
+    );
 }
 
 #[test]

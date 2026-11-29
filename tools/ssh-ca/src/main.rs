@@ -491,7 +491,7 @@ fn render(plan: &Plan, subject_fp: Option<&str>) -> String {
             }
         }
     }
-    if !plan.resolution.explicit.is_empty() {
+    if plan.resolution.targets.is_some() && !plan.resolution.explicit.is_empty() {
         let _ = writeln!(
             w,
             "Explicit:    {} (as given, not from targets)",
