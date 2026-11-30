@@ -99,9 +99,25 @@ impl Fixture {
     /// A new key in `keygen/`: ed25519 certify/sign primary key plus, with
     /// `encrypt`, a cv25519 encryption subkey. Returns its fingerprint.
     fn generate(&self, uid: &str, encrypt: bool) -> String {
-        run(self
-            .gpg("keygen")
-            .args(["--quick-gen-key", uid, "ed25519", "cert,sign", "never"]));
+        self.generate_with(&[], uid, encrypt.then_some("never"))
+    }
+    /// Like `generate` with `encrypt`, but made on 2020-01-01 with an
+    /// encryption subkey that expired a day later.
+    fn generate_expired(&self, uid: &str) -> String {
+        self.generate_with(
+            &["--faked-system-time", "20200101T000000!"],
+            uid,
+            Some("1d"),
+        )
+    }
+    fn generate_with(&self, gpg_args: &[&str], uid: &str, encrypt_expiry: Option<&str>) -> String {
+        run(self.gpg("keygen").args(gpg_args).args([
+            "--quick-gen-key",
+            uid,
+            "ed25519",
+            "cert,sign",
+            "never",
+        ]));
         let listing = run(self
             .gpg("keygen")
             .args(["--with-colons", "--list-keys", uid]));
@@ -112,16 +128,33 @@ impl Fixture {
             .unwrap()
             .trim_end_matches(':')
             .to_owned();
-        if encrypt {
-            run(self.gpg("keygen").args([
+        if let Some(expiry) = encrypt_expiry {
+            run(self.gpg("keygen").args(gpg_args).args([
                 "--quick-add-key",
                 &fingerprint,
                 "cv25519",
                 "encr",
-                "never",
+                expiry,
             ]));
         }
         fingerprint
+    }
+    /// The revocation certificate gpg made with key `fingerprint` in
+    /// `keygen/`, armored and ready to import.
+    fn revocation_certificate(&self, fingerprint: &str) -> Vec<u8> {
+        let stored =
+            fs::read_to_string(self.p(&format!("keygen/openpgp-revocs.d/{fingerprint}.rev")))
+                .unwrap();
+        // gpg puts a colon before the armor header against accidental use.
+        stored.replace("\n:-----", "\n-----").into_bytes()
+    }
+    /// Revokes key `fingerprint` in `keygen/`.
+    fn revoke(&self, fingerprint: &str) {
+        self.put("revocation.asc", &self.revocation_certificate(fingerprint));
+        run(self
+            .gpg("keygen")
+            .arg("--import")
+            .arg(self.p("revocation.asc")));
     }
     fn export(&self, fingerprint: &str) -> Vec<u8> {
         run(self
@@ -359,6 +392,9 @@ fn unusable_or_missing_committed_key_is_refused_without_asking() {
     let fingerprint = f.generate("Admin <admin@test.invalid>", true);
     let other = f.generate("Other <other@test.invalid>", true);
     let sign_only = f.generate("Signer <signer@test.invalid>", false);
+    let revoked = f.generate("Revoked <revoked@test.invalid>", true);
+    f.revoke(&revoked);
+    let expired = f.generate_expired("Expired <expired@test.invalid>");
     f.put("secrets/values/secret", PLAINTEXT);
     for (recipient, armored, reason) in [
         (
@@ -369,6 +405,16 @@ fn unusable_or_missing_committed_key_is_refused_without_asking() {
         (
             &sign_only,
             f.export(&sign_only),
+            "has no usable encryption (sub)key".to_owned(),
+        ),
+        (
+            &revoked,
+            f.export(&revoked),
+            "has no usable encryption (sub)key".to_owned(),
+        ),
+        (
+            &expired,
+            f.export(&expired),
             "has no usable encryption (sub)key".to_owned(),
         ),
         (
