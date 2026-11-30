@@ -167,10 +167,11 @@ fn parse_worktrees(text: &str) -> Vec<Worktree> {
 /// there, or one that has the branch. One whose directory is gone (left by
 /// a workspace removed by hand) is dropped ([`drop_stale_worktree`]); one
 /// that exists refuses with its state and how to free the branch
-/// ([`held_branch`]), and a locked one refuses. When the branch that would
-/// keep a detached one's commits is invalid or taken, it refuses before
-/// dropping any. Other registrations whose directories are gone (a
-/// worktree moved, on media not mounted) are not touched.
+/// ([`held_branch`]), locked or not, and a locked one whose directory is
+/// gone refuses. When the branch that would keep a detached one's commits
+/// is invalid or taken, it refuses before dropping any. Other
+/// registrations whose directories are gone (a worktree moved, on media
+/// not mounted) are not touched.
 fn clear_stale_worktrees(
     source: &Path,
     dest: &Path,
@@ -212,24 +213,26 @@ fn clear_stale_worktrees(
 /// The refusal of `branch` of `source`, held by the worktree `w` whose
 /// directory exists: whether that worktree is clean ([`uncommitted`]),
 /// where the branch is against `<remote>/<branch>` ([`against_remote`]),
-/// and the command that frees it. swl does not detach it itself.
+/// and the command that frees it, which works in a locked worktree too.
+/// swl does not detach it itself.
 fn held_branch(source: &Path, w: &Worktree, branch: &str, remote: Option<&str>) -> String {
-    let (state, dirty) = match uncommitted(&w.path) {
-        Ok(changed) if changed.is_empty() => ("is clean".to_string(), false),
-        Ok(_) => ("has uncommitted or untracked files".to_string(), true),
-        Err(e) => (format!("could not be read ({e:#})"), true),
+    let (state, changes) = match uncommitted(&w.path) {
+        Ok(changed) if changed.is_empty() => ("is clean".to_string(), String::new()),
+        Ok(_) => (
+            "has uncommitted or untracked files".to_string(),
+            format!(
+                "; uncommitted changes stay in that worktree: commit them first to have them \
+                 on {branch}"
+            ),
+        ),
+        Err(e) => (
+            format!("could not be read ({e:#})"),
+            "; check that worktree first".to_string(),
+        ),
     };
     let against = remote.map_or(String::new(), |r| {
         format!(", and {}", against_remote(source, branch, r))
     });
-    let changes = if dirty {
-        format!(
-            "; uncommitted changes stay in that worktree: commit them first to have them on \
-             {branch}"
-        )
-    } else {
-        String::new()
-    };
     format!(
         "branch {branch} is already checked out at {}: that worktree {state}{against}\n\
          to free it: git -C {} switch --detach (the branch keeps its commits{changes})",
@@ -701,6 +704,76 @@ mod tests {
                 w("/ws/b", Some("2222"), None, true, false),
                 w("/ws/c", Some("3333"), Some("c"), true, false),
             ]
+        );
+    }
+
+    #[test]
+    fn held_branch_without_a_remote_or_a_readable_worktree() {
+        let tmp = TempDir::new("swl-ws-add-test").unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        g(&source, &["init", "-q", "-b", "feature"]);
+        g(&source, &["commit", "-q", "--allow-empty", "-m", "c1"]);
+        let holder = |path: &Path| Worktree {
+            path: path.to_path_buf(),
+            head: None,
+            branch: Some("feature".to_string()),
+            locked: false,
+            prunable: false,
+        };
+
+        // A base without a remote: no clause about one.
+        assert_eq!(
+            held_branch(&source, &holder(&source), "feature", None),
+            format!(
+                "branch feature is already checked out at {0}: that worktree is clean\n\
+                 to free it: git -C {0} switch --detach (the branch keeps its commits)",
+                source.display()
+            )
+        );
+
+        // A worktree whose state git cannot read is not called dirty.
+        let broken = tmp.path().join("broken");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let refusal = held_branch(&source, &holder(&broken), "feature", None);
+        let (first, second) = refusal.split_once('\n').unwrap();
+        assert!(
+            first.starts_with(&format!(
+                "branch feature is already checked out at {}: that worktree could not be read (",
+                broken.display()
+            )),
+            "{refusal}"
+        );
+        assert_eq!(
+            second,
+            format!(
+                "to free it: git -C {} switch --detach (the branch keeps its commits; check that \
+                 worktree first)",
+                broken.display()
+            )
+        );
+    }
+
+    #[test]
+    fn against_remote_without_a_local_branch_could_not_be_compared() {
+        let tmp = TempDir::new("swl-ws-add-test").unwrap();
+        let dir = tmp.path();
+        g(dir, &["init", "-q", "-b", "feature"]);
+        g(dir, &["commit", "-q", "--allow-empty", "-m", "c1"]);
+        g(dir, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+        assert_eq!(
+            against_remote(dir, "feature", "origin"),
+            "feature is at origin/feature"
+        );
+        assert_eq!(
+            against_remote(dir, "other", "upstream"),
+            "other is not on upstream"
+        );
+        g(dir, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+        assert_eq!(
+            against_remote(dir, "other", "origin"),
+            "other could not be compared with origin/other"
         );
     }
 

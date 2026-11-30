@@ -194,23 +194,28 @@ terminal.
     pruning nothing, when that branch exists already or is not a valid
     name. Only those: nothing is pruned when nothing stands in the way,
     other registrations whose directories are gone (a worktree moved, or
-    on media not mounted) are left alone, a locked one still refuses
-    (`branch B is already checked out at <path> (locked: git worktree
-    unlock it, or remove it)`; git's `is a missing but locked worktree` at
-    the checkout's directory), and a worktree whose directory exists
-    refuses as below. `start`, `start --from` and `land --from` add their
-    checkouts the same way.
+    on media not mounted) are left alone, a locked one whose directory is
+    gone still refuses (`branch B is already checked out at <path> (locked:
+    git worktree unlock it, or remove it)`; git's `is a missing but locked
+    worktree` at the checkout's directory), and a worktree whose directory
+    exists, locked or not, refuses as below. `start`, `start --from` and
+    `land --from` add their checkouts the same way.
   - An existing branch B checked out in a worktree whose directory exists
-    (another workspace's checkout, say) is refused; nothing is added. The
-    error says whether that worktree is clean (`git status --porcelain`
-    shows no changes and no untracked files, but swl's generated
-    `.envrc.local`; ignored files do not count), where B is against
-    `<remote>/B`, as the refs say after the fetch (`at`, `ahead of … by N`,
-    `behind … by N`, `has diverged from … (ahead by N, behind by M)`, or
-    `not on <remote>`; nothing when the base names no remote), and the
-    command that frees B, its path shell-quoted when needed. Detaching
-    loses nothing: B keeps its commits, and uncommitted changes stay in
-    that worktree. swl never detaches it or takes B over itself:
+    (another workspace's checkout, say), locked or not, is refused; nothing
+    is added. The error says whether that worktree is clean (`git status
+    --porcelain` shows no changes and no untracked files, but swl's
+    generated `.envrc.local`; ignored files do not count), or that it
+    `could not be read (…)` when `git status` fails there; where B is
+    against `<remote>/B`, as the refs say after the fetch, or with
+    `--no-fetch` as the refs already known say (`at`, `ahead of … by N`,
+    `behind … by N`, `has diverged from … (ahead by N, behind by M)`, `not
+    on <remote>`, or `could not be compared with <remote>/B`; nothing when
+    the base names no remote); and the command that frees B, its path
+    shell-quoted when needed, which works in a locked worktree too.
+    Detaching loses nothing: B keeps its commits, and uncommitted changes
+    stay in that worktree; when its state could not be read, the hint says
+    to check that worktree first. swl never detaches it or takes B over
+    itself:
 
     ```
     swl: branch sl-0052-x is already checked out at /ws/SL-0052-x/swan-lake-common@common: that worktree has uncommitted or untracked files, and sl-0052-x is ahead of origin/sl-0052-x by 1

@@ -243,6 +243,12 @@ fn ws_add_refuses_a_branch_held_by_a_live_worktree_with_its_state_and_how_to_fre
     .unwrap();
     refused("is clean, and feature is at origin/feature", "");
 
+    // Locked, the same: switch --detach works in a locked worktree.
+    let lib_s = lib.display().to_string();
+    f.git(&source, &["worktree", "lock", &lib_s]);
+    refused("is clean, and feature is at origin/feature", "");
+    f.git(&source, &["worktree", "unlock", &lib_s]);
+
     // Behind, as the refs say after the fetch.
     f.commit_on_forge("swan-lake-common", "feature", "c3");
     refused("is clean, and feature is behind origin/feature by 1", "");
