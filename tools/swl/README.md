@@ -211,9 +211,18 @@ terminal.
     removed and it fails, unless `--force`. Pushed means as for `ws add`'s
     reset: on a branch of the base remote that this run fetched, or the
     same patch as one on the checkout's remote branch (never for an empty
-    commit). `--no-fetch` skips the fetch, and then judges by the refs the
-    source already has, which can be stale: a branch deleted on the forge
-    still counts as pushed. Ignored files do not keep a checkout (as for
+    commit). Commits pushed nowhere do not keep a checkout without
+    uncommitted changes or untracked files, on a branch gone from the base
+    remote, whose base is known, when the branch merged rebased, by the rule
+    of `ws prune` below: its MR, on the forge, merged, and the base has the
+    same patch of each of its commits. Otherwise, when that is asked, why
+    not follows the commits (`MR <repo>#<n> merged but <k> local commits
+    not in <base>`, `… its MR <repo>#<n> is open`, `… <repo> has no MR of
+    <branch>`); a forge that cannot be asked keeps it, said so.
+    `--no-fetch` skips the fetch and does not ask the forge, and then
+    judges by the refs the source already has, which can be stale: a
+    branch deleted on the forge still counts as pushed, and one merged
+    rebased is kept. Ignored files do not keep a checkout (as for
     `ls`'s `removable`); those it deletes are listed (`deleting the ignored
     files of <checkout>: …`), but for swl's generated `.envrc.local`,
     direnv's `.direnv/`, `result*` links and `.swl`.
@@ -223,8 +232,12 @@ terminal.
     changed after it was checked is kept, and the run stops there (`stopped
     at <checkout>: …`; the checkouts removed before it are said so). Then
     its branch, `git branch -D` in the source, when the branch's commits are
-    all pushed. A branch with commits pushed nowhere (only with `--force`)
-    is kept, and said so, with the `git branch -D` that drops it. So are a
+    all pushed. A branch merged rebased (above) goes too, also with
+    `--force`, from the HEAD that was checked only (`git update-ref -d`,
+    said so: `deleted the branch <branch> of <repo> (was <sha>): <repo>#<n>
+    merged it rebased`); one that moved meanwhile is kept, said so. Any
+    other branch with commits pushed nowhere (only with `--force`) is
+    kept, and said so, with the `git branch -D` that drops it. So are a
     detached checkout's commits pushed nowhere, with `--force`: on the new
     branch `swl-kept/<workspace>-<checkout>` of its source, said so with
     the full sha (`kept the commits of <checkout>, detached at <sha>, on the

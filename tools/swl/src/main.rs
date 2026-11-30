@@ -323,7 +323,7 @@ enum WsCommands {
         #[arg(long)]
         no_env: bool,
     },
-    /// Remove a workspace: each checkout's worktree, its branch when the branch is pushed, then the directory
+    /// Remove a workspace: each checkout's worktree, its branch when the branch is pushed or merged rebased, then the directory
     Remove {
         /// Workspace name, ticket ID or path (alternative to --workspace)
         #[arg(value_name = "WORKSPACE", conflicts_with = "workspace")]
@@ -331,10 +331,10 @@ enum WsCommands {
         /// Workspace name, ticket ID or path [default: enclosing workspace]
         #[arg(long, value_name = "WORKSPACE")]
         workspace: Option<PathBuf>,
-        /// Remove checkouts with uncommitted or untracked files, or commits on no remote branch, too
+        /// Remove checkouts with uncommitted or untracked files, or commits on no remote branch, too; a branch whose commits are on no remote branch is kept, unless its MR merged it rebased
         #[arg(long)]
         force: bool,
-        /// Do not fetch the sources first; use the refs they already have
+        /// Do not fetch the sources or ask the forge; use the refs they already have
         #[arg(long)]
         no_fetch: bool,
     },
@@ -408,12 +408,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let config = Config::load(config_flag)?;
             let cwd = std::env::current_dir().context("current directory")?;
             let workspace = workspace.or(workspace_name);
+            let forge = (!no_fetch).then(forge::ForgeReader::from_env);
+            let reader: &dyn forge::PrReader = match &forge {
+                Some(r) => r,
+                None => &ls::Offline,
+            };
             ws_remove::run(
                 &config,
                 &workspace_location::resolve(&config, &cwd, workspace.as_deref())?,
                 &cwd,
                 force,
                 &ws_add::Fetcher::new(!no_fetch),
+                reader,
             )?;
         }
         Commands::Ws {
