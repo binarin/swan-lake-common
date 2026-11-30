@@ -1444,7 +1444,10 @@ fetched into the repo's source with its base branch:
    "MergeCommitID": <head>}`;
 4. it deletes the MR's branch, `git push
    --force-with-lease=refs/heads/<branch>:<head> origin :refs/heads/<branch>`
-   (a branch of the repo itself only; a failure is a warning).
+   (a branch of the repo itself only; a failure is a warning). Unlike the
+   forge's merge, a deleting push closes every open MR that has the branch
+   as its head or base: such a branch is kept, and said so (as is any when
+   the open MRs cannot be listed, with a warning).
 
 It does not wait for CI: pending, missing or unreadable checks are a
 warning. Failing checks stop it for anyone, as for `land`, unless
@@ -1455,16 +1458,23 @@ business alone, swl checks no identity. A refused push waits for the
 owner, with the exact command, as a refused promotion does (the MR's
 scheduled merge is cancelled by then; `land` schedules it again); a base that
 moved since the fetch waits for nobody, rerun; a head that does not contain
-the base's tip is rebased first, as above. A refused marking (the repo
-setting "Allow manual merge" is off; the API does not tell it beforehand)
-waits for the owner, naming the setting. A rerun that finds the head in the
-base and the MR open (after such a stop, or a run that stopped after the
-push) only marks it (3, then 4); an MR that the forge shows merged (Forgejo
-may detect the push as a manual merge itself) is passed over. `--dry-run
---direct` prints each cancel, push, mark and delete it would do. `land`
-never switches to `--direct` by itself: when it stops for the owner at a
-merge the forge refused (permissions, the merge whitelist, approvals), it
-adds `or, as the owner, swl land --direct pushes it to its base instead`.
+the base's tip is rebased first, as above. A refused marking waits for the
+owner: naming the repo setting "Allow manual merge" when the forge says the
+merge style is not allowed (the setting is off; the API does not tell it
+beforehand), else with the forge's reason (the merge whitelist). A rerun
+that finds the head in the base and the MR open (after such a stop, or a
+run that stopped after the push), `swl land --direct` or `swl land --from
+<consumer>#<MR> --direct`, only marks it (3, then 4); an MR that the forge
+shows merged (Forgejo may detect the push as a manual merge itself) is
+passed over. Its consumer MR is the open MR of the consumer's branch, as
+the forge lists them. The stops of a `--direct` run say to rerun `swl land
+--direct`. `--dry-run --direct` prints each cancel, push, mark and delete it
+would do. `land` never switches to `--direct` by itself: when it stops for
+the owner at a merge the forge refused (permissions, the merge whitelist,
+approvals), it adds `or, as the owner, swl land --direct pushes it to its
+base instead`; and a consumer MR in its base but open (pushed without the
+forge's merge) waits for the owner, `swl land --direct` marking it, where
+`land` (also `--from`) would otherwise find nothing to land.
 
 `--dry-run` reads as a run does and prints the first writes it would do and
 what follows, writing nothing (no forge request other than reads, no push,

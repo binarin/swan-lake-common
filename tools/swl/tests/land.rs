@@ -2080,6 +2080,15 @@ fn refresh_warns_when_swl_env_fails_after_a_rebase_moved_a_lock() {
 }
 
 impl Change {
+    /// Sets the base branch of the fake forge's MR `repo#n`.
+    fn set_base(&self, repo: &str, n: u64, base: &str) {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
+        let mut responses = self.f.api.responses.lock().unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&responses[&path]).unwrap();
+        v["base"]["ref"] = base.into();
+        responses.insert(path, v.to_string());
+    }
+
     /// The MR `repo#n` as the fake forge has it.
     fn pr(&self, repo: &str, n: u64) -> serde_json::Value {
         let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
@@ -2292,10 +2301,33 @@ fn land_direct_marks_an_mr_merged_after_its_push_on_a_rerun() {
         ["DELETE", "POST manually-merged"]
     );
 
-    // Allowed: the rerun marks it merged, without another push, and lands.
+    // An older closed MR of the same branch, which the forge's lookup by
+    // branch finds before #2: the open one is #2 still.
+    let old_head = t.f.git(&t.consumer, &["rev-parse", "HEAD~1"]);
+    t.f.api
+        .set_pr("swan-lake", 5, "closed", "sl-0020-land", &old_head, None);
+
+    // Allowed, but `land` without --direct does not mark it: for the owner,
+    // from the workspace and from the MR alike; nothing written.
     t.f.api.refuse_manual_merge("swan-lake", false);
     let from = t.f.api.writes().len();
-    let log = stdout(&t.land(&["--direct"]));
+    let pushed = "waits for the owner: swan-lake#2 is in origin/master, but open (its head was \
+                  pushed there without the forge's merge, as swl land --direct does); as the \
+                  owner, swl land --direct marks it merged";
+    failed(&t.land(&[]), 3, pushed);
+    failed(&t.land_from(&[]), 3, pushed);
+    assert_eq!(t.f.api.writes().len(), from, "{:?}", t.f.api.writes());
+    assert!(t.ws.exists());
+
+    // `land --from --direct`: the rerun marks it merged, without another
+    // push, and lands. (Without #5, which status's lookup of the merged MR
+    // of the deleted branch would find instead of #2.)
+    t.f.api
+        .responses
+        .lock()
+        .unwrap()
+        .remove("/api/v1/repos/binarin/swan-lake/pulls/5");
+    let log = stdout(&t.land_from(&["--direct"]));
     assert!(log.contains("swan-lake#2 is merged"), "{log}");
     assert!(log.contains("every MR of the change is merged"), "{log}");
     assert!(!log.contains("would"), "{log}");
@@ -2322,7 +2354,7 @@ fn land_direct_stops_for_the_owner_when_the_push_is_refused() {
     assert!(t.f.api.is_scheduled("swan-lake-common", 1));
 
     // Master is protected: for the owner, with the command; the schedule
-    // is cancelled, nothing is marked.
+    // is cancelled, nothing is marked. The mirror lags.
     t.f.hook("swan-lake-common", "pre-receive", PROTECT_MASTER);
     let from = t.f.api.writes().len();
     let out = t.land(&["--direct"]);
@@ -2341,6 +2373,64 @@ fn land_direct_stops_for_the_owner_when_the_push_is_refused() {
     assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), master);
     assert_eq!(t.pr("swan-lake-common", 1)["state"], "open");
     assert_eq!(t.forge_head("swan-lake-common", "sl-0020-land"), c2);
+
+    // Unprotected: pushed, marked, promoted; the wait for the mirror says
+    // to rerun with --direct.
+    t.f.hook_opt("swan-lake-common", "pre-receive", None);
+    let out = t.land(&["--direct"]);
+    failed(&out, 5, "waits for nobody: swan-lake-common#1: waiting for");
+    failed(
+        &out,
+        5,
+        &format!(
+            "mirror/binarin/swan-lake-common current to have {} (not yet); rerun swl land --direct",
+            &c2[..12]
+        ),
+    );
+    assert_eq!(t.pr("swan-lake-common", 1)["merged"], true);
+}
+
+#[test]
+fn land_direct_keeps_a_branch_that_another_open_mr_uses() {
+    let t = Change::new("land-direct-kept-branch");
+    t.mirror_at_once();
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    let c2 = t.common_head();
+    // common#3 is stacked on common#1: its base is common#1's branch, which
+    // a deleting push would close it with.
+    let c3 = t.commit(&t.common, "c3");
+    t.f.git(
+        &t.common,
+        &["push", "-q", "origin", "HEAD:refs/heads/sl-0021-next"],
+    );
+    t.f.git(&t.common, &["reset", "-q", "--hard", &c2]);
+    t.f.api
+        .set_pr("swan-lake-common", 3, "open", "sl-0021-next", &c3, None);
+    t.set_base("swan-lake-common", 3, "sl-0020-land");
+
+    let log = stdout(&t.land(&["--direct"]));
+    assert!(
+        log.contains(&format!(
+            "swan-lake-common#1 is merged (master has its head {})\n│  its branch sl-0020-land \
+             is kept: deleting it would close swan-lake-common#3, open with it as head or base\n",
+            &c2[..12]
+        )),
+        "{log}"
+    );
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert_eq!(t.pr("swan-lake-common", 1)["merged"], true);
+    assert_eq!(t.forge_head("swan-lake-common", "sl-0020-land"), c2);
+    assert_eq!(t.pr("swan-lake-common", 3)["state"], "open");
+    // The consumer's branch, which no other MR has, is deleted.
+    assert!(
+        t.f.git(
+            &t.f.forge_repo("swan-lake"),
+            &["branch", "--list", "sl-0020-land"]
+        )
+        .is_empty(),
+        "{log}"
+    );
+    assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), c2);
 }
 
 #[test]

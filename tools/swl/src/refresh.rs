@@ -283,7 +283,7 @@ fn refinalize(
 /// when its head does not contain that tip: [`Step::Done`] when it does,
 /// [`Step::Progress`] once pushed and the forge shows the new head.
 pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
-    let cmd = l.cmd;
+    let cmd = l.rerun();
     let which = &part.which;
     let branch = part.info.head_ref.as_str();
     let rc = l.config.repo(part.repo)?;

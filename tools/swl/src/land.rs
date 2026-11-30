@@ -138,6 +138,35 @@ fn schedule_what(which: &str, info: &PrInfo) -> String {
     )
 }
 
+/// The stop of `--direct` at a marking that the forge refused for `why`:
+/// naming the repo setting "Allow manual merge" only when the forge says
+/// that the merge style is not allowed, as Forgejo does with it off; else
+/// the forge's reason alone (the merge whitelist, a closed MR).
+fn refused_marking(which: &str, repo: &str, branch: &str, why: &str, rerun: &str) -> String {
+    let lower = why.to_ascii_lowercase();
+    match lower.contains("merge style") || lower.contains("manually-merged") {
+        true => format!(
+            "{which} is in {branch}, but the forge refused to mark it merged ({why}): enable \
+             \"Allow manual merge\" in the settings of {repo}, then rerun {rerun}, which marks it"
+        ),
+        false => format!(
+            "{which} is in {branch}, but the forge refused to mark it merged ({why}); once it \
+             allows that, rerun {rerun}, which marks it"
+        ),
+    }
+}
+
+/// Whether the MR `pr` of `repo` has `branch` of `repo` as its head or its
+/// base: Forgejo closes it when that branch is deleted by a push. A head of
+/// an unnamed repo counts as `repo`'s.
+fn uses_branch(pr: &PrInfo, repo: &str, branch: &str) -> bool {
+    let own_head = pr
+        .head_repo
+        .as_deref()
+        .is_none_or(|r| r.eq_ignore_ascii_case(&slug(repo)));
+    pr.base_ref.as_deref() == Some(branch) || (own_head && pr.head_ref == branch)
+}
+
 /// Why the forge refused a push.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Rejection {
@@ -198,6 +227,11 @@ impl FetchedBase {
     /// Whether `rev` has the base's tip: a push of it is a fast-forward.
     fn contained_in(&self, rev: &str) -> bool {
         git_ok(&self.src, &["merge-base", "--is-ancestor", &self.tip, rev]).is_some()
+    }
+
+    /// Whether the forge shows `info` merging into this branch.
+    fn is_base_of(&self, info: &PrInfo) -> bool {
+        info.base_ref.as_deref() == Some(self.branch.as_str())
     }
 }
 
@@ -266,6 +300,15 @@ impl Lander<'_> {
         self.opts.dry_run
     }
 
+    /// What the messages say to rerun: `cmd`, with `--direct` when this run
+    /// has it, so that a rerun goes on as it began.
+    pub(crate) fn rerun(&self) -> String {
+        match self.opts.direct {
+            true => format!("{} --direct", self.cmd),
+            false => self.cmd.to_string(),
+        }
+    }
+
     /// Says what is (or with `--dry-run` would be) done. `Ok(false)` in a dry
     /// run; a [`Repeated`] error when this run did the same already.
     pub(crate) fn act(&self, key: &str, what: &str) -> Result<bool> {
@@ -275,7 +318,7 @@ impl Lander<'_> {
     /// [`Lander::act`] for a step that is the command `command`, which
     /// follows as a detail.
     fn act_running(&self, key: &str, what: &str, command: Option<&str>) -> Result<bool> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let full = match command {
             Some(c) => format!("{what}: {c}"),
             None => what.to_string(),
@@ -305,7 +348,7 @@ impl Lander<'_> {
     /// Marks a draft MR ready by dropping its `WIP:` title prefix. A draft
     /// without one is for someone to mark ready on the forge.
     fn mark_ready(&self, which: &str, repo: &str, info: &PrInfo) -> Result<Option<Step>> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         if !info.draft {
             return Ok(None);
         }
@@ -336,7 +379,7 @@ impl Lander<'_> {
         ws: Option<&Workspace>,
         (_, path, e): &SharedMr,
     ) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let which = format!("{}#{}", e.repo, e.mr);
         let _span = tracing::debug_span!("shared", %which, %path).entered();
         self.report.section(&which);
@@ -382,10 +425,22 @@ impl Lander<'_> {
                     },
                     _ => Place::Scratch,
                 };
-                if self.opts.direct
-                    && let Some(step) = self.direct_in_base(&which, &e.repo, info)?
+                let rebase = self.rebase_step(&e.repo, info);
+                // `--direct`: the base fetched once for the pass. A head
+                // that the base has already (an earlier run's push) is only
+                // marked merged, and an MR into another branch stops: either
+                // before the refresh, which would rebase it.
+                let direct = match self.opts.direct {
+                    true => Some(
+                        self.fetch_base(&e.repo, info)
+                            .with_context(|| format!("{which}: reading its base"))?,
+                    ),
+                    false => None,
+                };
+                if let Some(base) = &direct
+                    && (!base.is_base_of(info) || base.has(&info.head_sha))
                 {
-                    return Ok(step);
+                    return self.merge_direct_onto(&which, &e.repo, info, &rebase, base);
                 }
                 let part = Part {
                     which: which.clone(),
@@ -398,7 +453,10 @@ impl Lander<'_> {
                     Step::Done => {}
                     step => return Ok(step),
                 }
-                self.merge(&which, &e.repo, info, &self.rebase_step(&e.repo, info))
+                match &direct {
+                    Some(base) => self.merge_direct_onto(&which, &e.repo, info, &rebase, base),
+                    None => self.merge(&which, &e.repo, info, &rebase),
+                }
             }
             MrRead::Merged {
                 merge_commit,
@@ -553,7 +611,7 @@ impl Lander<'_> {
         if self.opts.direct {
             return self.merge_direct(which, repo, info, rebase);
         }
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let ci = self.ci_now(repo, &info.head_sha);
         tracing::debug!(%which, ?ci, "the head's combined commit status before merging");
         if let Some(CiState::Failing(s)) = &ci {
@@ -607,7 +665,7 @@ impl Lander<'_> {
         rebase: &str,
         scheduled: bool,
     ) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let what = format!(
             "merge {which} at {} now, its checks being green (fast-forward only, deleting its \
              branch)",
@@ -658,7 +716,7 @@ impl Lander<'_> {
     /// The stop for a refused direct merge; `note` says what became of the
     /// schedule.
     fn refusal(&self, which: &str, outcome: MergeOutcome, note: &str) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         match outcome {
             MergeOutcome::ChecksPending(why) => stop(
                 Waits::Nobody,
@@ -714,7 +772,7 @@ impl Lander<'_> {
         outcome: MergeOutcome,
         rebase: &str,
     ) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         match outcome {
             MergeOutcome::Merged => {
                 self.report
@@ -769,31 +827,44 @@ impl Lander<'_> {
         let base_branch = base.split_once('/').map_or(base, |(_, b)| b);
         format!(
             "rebase {} onto {base_branch}: rerun {}, or swl refresh",
-            info.head_ref, self.cmd
+            info.head_ref,
+            self.rerun()
         )
     }
 
     /// `--direct`: lands an open MR without the forge's merge, as the owner
-    /// may, in place of [`Lander::merge`]: cancels its scheduled merge,
-    /// pushes its head to the base branch (a fast-forward, never forced, so
-    /// that branch protection asks nothing but the owner's push rights),
-    /// marks it merged at its head ([`Lander::mark_merged`]) and deletes its
-    /// branch. A head that the base has already (a rerun after the push) is
-    /// only marked merged. It does not wait for CI; a failing CI stops it,
-    /// unless `--force`.
+    /// may, in place of [`Lander::merge`]: [`Lander::merge_direct_onto`] its
+    /// base, fetched.
     fn merge_direct(&self, which: &str, repo: &str, info: &PrInfo, rebase: &str) -> Result<Step> {
-        let cmd = self.cmd;
         let base = self
             .fetch_base(repo, info)
             .with_context(|| format!("{which}: reading its base"))?;
+        self.merge_direct_onto(which, repo, info, rebase, &base)
+    }
+
+    /// `--direct` onto `base`, just fetched: cancels the MR's scheduled
+    /// merge, pushes its head to the base branch (a fast-forward, never
+    /// forced, so that branch protection asks nothing but the owner's push
+    /// rights), marks it merged at its head ([`Lander::mark_merged`]) and
+    /// deletes its branch. A head that the base has already (a rerun after
+    /// the push) is only marked merged. It does not wait for CI; a failing
+    /// CI stops it, unless `--force`.
+    fn merge_direct_onto(
+        &self,
+        which: &str,
+        repo: &str,
+        info: &PrInfo,
+        rebase: &str,
+        base: &FetchedBase,
+    ) -> Result<Step> {
+        let cmd = self.rerun();
         let (src, remote, branch) = (&base.src, &base.remote, &base.branch);
         let head = &info.head_sha;
-        if info.base_ref.as_deref() != Some(branch.as_str()) {
+        if !base.is_base_of(info) {
             return stop(
                 Waits::Anyone,
                 format!(
-                    "{which} merges into {}, not {branch}: {cmd} --direct pushes only to the \
-                     repo's base",
+                    "{which} merges into {}, not {branch}: {cmd} pushes only to the repo's base",
                     info.base_ref
                         .as_deref()
                         .unwrap_or("a branch the forge does not name")
@@ -801,7 +872,7 @@ impl Lander<'_> {
             );
         }
         if base.has(head) {
-            return self.mark_merged(which, repo, info, &base);
+            return self.mark_merged(which, repo, info, base);
         }
         if !base.contained_in(head) {
             return stop(
@@ -822,8 +893,8 @@ impl Lander<'_> {
                 return stop(
                     Waits::Anyone,
                     format!(
-                        "{which}: CI failing ({s}); fix it, then rerun {cmd} --direct (or add \
-                         --force to merge it anyway)"
+                        "{which}: CI failing ({s}); fix it, then rerun {cmd} (or add --force \
+                         to merge it anyway)"
                     ),
                 );
             }
@@ -862,7 +933,7 @@ impl Lander<'_> {
                         Waits::Owner,
                         format!(
                             "{which}: cancelling its scheduled merge was refused ({why}); cancel \
-                             it on the forge, then rerun {cmd} --direct"
+                             it on the forge, then rerun {cmd}"
                         ),
                     );
                 }
@@ -878,7 +949,7 @@ impl Lander<'_> {
             short(head)
         );
         if !self.act_running(&format!("push {which}"), &what, Some(&push))? {
-            return self.mark_merged(which, repo, info, &base);
+            return self.mark_merged(which, repo, info, base);
         }
         let refspec = format!("{head}:refs/heads/{branch}");
         if let Err(e) = git(src, &["push", remote, &refspec]) {
@@ -886,10 +957,7 @@ impl Lander<'_> {
                 None => Err(e.context(format!("pushing {which} to {branch}"))),
                 Some(Rejection::Moved) => stop(
                     Waits::Nobody,
-                    format!(
-                        "{which}: {remote}'s {branch} moved since it was fetched; rerun {cmd} \
-                         --direct"
-                    ),
+                    format!("{which}: {remote}'s {branch} moved since it was fetched; rerun {cmd}"),
                 ),
                 Some(Rejection::Refused(reason)) => stop(
                     Waits::Owner,
@@ -900,25 +968,12 @@ impl Lander<'_> {
                 ),
             };
         }
-        self.mark_merged(which, repo, info, &base)
-    }
-
-    /// `--direct`: an open MR whose head its base has already (pushed by an
-    /// earlier run that did not mark it merged) is marked merged; `None` for
-    /// one that its base does not have.
-    fn direct_in_base(&self, which: &str, repo: &str, info: &PrInfo) -> Result<Option<Step>> {
-        let base = self
-            .fetch_base(repo, info)
-            .with_context(|| format!("{which}: reading its base"))?;
-        if info.base_ref.as_deref() != Some(base.branch.as_str()) || !base.has(&info.head_sha) {
-            return Ok(None);
-        }
-        self.mark_merged(which, repo, info, &base).map(Some)
+        self.mark_merged(which, repo, info, base)
     }
 
     /// `--direct`: marks the MR merged at its head, which the base has, as
-    /// merged by hand; then deletes its branch. A forge that does not allow
-    /// that is for the owner to set; a rerun marks it.
+    /// merged by hand; then deletes its branch. A forge that refuses it is
+    /// for the owner ([`refused_marking`]); a rerun marks it.
     fn mark_merged(
         &self,
         which: &str,
@@ -926,7 +981,7 @@ impl Lander<'_> {
         info: &PrInfo,
         base: &FetchedBase,
     ) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let (head, branch) = (&info.head_sha, &base.branch);
         let what = format!(
             "mark {which} merged at {} (merged by hand: {}/{branch} has it)",
@@ -944,11 +999,7 @@ impl Lander<'_> {
             MarkOutcome::Refused(why) => {
                 return stop(
                     Waits::Owner,
-                    format!(
-                        "{which} is in {branch}, but the forge refused to mark it merged \
-                         ({why}): enable \"Allow manual merge\" in the settings of {repo}, then \
-                         rerun {cmd} --direct, which marks it"
-                    ),
+                    refused_marking(which, repo, branch, &why, &cmd),
                 );
             }
             MarkOutcome::Conflict(why) => {
@@ -956,7 +1007,7 @@ impl Lander<'_> {
                     Waits::Nobody,
                     format!(
                         "{which}: the forge does not find {} in {branch} yet ({why}); rerun \
-                         {cmd} --direct",
+                         {cmd}",
                         short(head)
                     ),
                 );
@@ -972,7 +1023,10 @@ impl Lander<'_> {
 
     /// `--direct`: deletes the merged MR's branch, as the forge's merge
     /// does: only a branch of the repo itself, not the base, and only at the
-    /// merged head (a lease). A deletion that fails is a warning.
+    /// merged head (a lease). Unlike the forge's merge, deleting a branch by
+    /// a push closes every open MR that has it as head or base: a branch
+    /// that another open MR has, or one when the open MRs cannot be listed,
+    /// is kept. A deletion that fails is a warning.
     fn delete_branch(
         &self,
         which: &str,
@@ -986,6 +1040,34 @@ impl Lander<'_> {
             .as_deref()
             .is_some_and(|r| r.eq_ignore_ascii_case(&slug(repo)));
         if !own || *branch == base.branch || branch.starts_with("refs/") || !valid_branch(branch) {
+            return Ok(());
+        }
+        let listed = match self.reader.open_prs(repo) {
+            Ok(Some(prs)) => Ok(prs),
+            Ok(None) => Err(self.reader.not_found().to_string()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let others = match listed {
+            Ok(prs) => prs,
+            Err(why) => {
+                self.report.warn(format!(
+                    "{which}: its branch {branch} is kept: the open MRs of {repo}, which deleting \
+                     it would close if they had it, cannot be listed: {why}"
+                ));
+                return Ok(());
+            }
+        };
+        let users: Vec<String> = others
+            .iter()
+            .filter(|p| p.number != info.number && uses_branch(p, repo, branch))
+            .map(|p| format!("{repo}#{}", p.number))
+            .collect();
+        if !users.is_empty() {
+            self.report.detail(format!(
+                "{which}: its branch {branch} is kept: deleting it would close {}, open with it \
+                 as head or base",
+                users.join(", ")
+            ));
             return Ok(());
         }
         let what = format!("delete {which}'s branch {branch} on {remote}");
@@ -1064,7 +1146,7 @@ impl Lander<'_> {
                     format!(
                         "promote {which}: {remote}'s {branch} moved since it was fetched; rerun \
                          {}",
-                        self.cmd
+                        self.rerun()
                     ),
                 ),
                 Some(Rejection::Refused(reason)) => stop(
@@ -1081,7 +1163,12 @@ impl Lander<'_> {
     fn promote_consumer(&self, which: &str, p: &ConsumerPromotion) -> Result<Step> {
         let promotion = match &p.promotion {
             Ok(promotion) => promotion,
-            Err(e) => return stop(Waits::Nobody, format!("{which}: {e}; rerun {}", self.cmd)),
+            Err(e) => {
+                return stop(
+                    Waits::Nobody,
+                    format!("{which}: {e}; rerun {}", self.rerun()),
+                );
+            }
         };
         let (commit, branch) = (&p.commit, &promotion.branch);
         match &promotion.on_forge {
@@ -1124,7 +1211,7 @@ impl Lander<'_> {
         branch: &str,
         merge_commit: &str,
     ) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let deadline = Instant::now() + self.opts.timeout;
         let refname = format!("refs/heads/{branch}");
         loop {
@@ -1157,7 +1244,7 @@ impl Lander<'_> {
 
     /// Step 3 for one consumer checkout of the workspace at `ws_root`.
     fn consumer(&self, rows: &[Row], ws_root: &Path, c: &Checkout) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let _span = tracing::debug_span!("consumer", name = %c.name).entered();
         self.report.section(&c.name);
         let Some(row) = rows
@@ -1200,8 +1287,7 @@ impl Lander<'_> {
                 ),
             );
         }
-        if self.opts.direct
-            && row.verdict.stage == Stage::Landed
+        if row.verdict.stage == Stage::Landed
             && let RowFacts::Consumer(f) = &row.facts
             && let Some(step) = self.pushed_unmarked(c, f)?
         {
@@ -1383,10 +1469,11 @@ impl Lander<'_> {
         self.merge(&which, &c.name, info, &self.rebase_step(&c.name, info))
     }
 
-    /// `--direct`: a consumer landed by git alone, its pushed branch in its
-    /// base, whose MR is open still: an earlier run pushed its head to the
-    /// base but did not mark it merged. [`Lander::merge_direct`] marks it.
-    /// `None` for any other.
+    /// A consumer landed by git alone, its pushed branch in its base, whose
+    /// MR (the open MR of that branch) is open still: an earlier `--direct`
+    /// run pushed its head to the base but did not mark it merged. With
+    /// `--direct`, [`Lander::merge_direct`] marks it; without, it waits for
+    /// the owner to. `None` for any other.
     fn pushed_unmarked(&self, c: &Checkout, f: &ConsumerFacts) -> Result<Option<Step>> {
         let (Some(branch), MrFacts::None, true) = (&f.topic, &f.mr, f.remote_in_base) else {
             return Ok(None);
@@ -1406,15 +1493,16 @@ impl Lander<'_> {
             return Ok(None);
         };
         let base_branch = f.base.split_once('/').map_or(f.base.as_str(), |(_, b)| b);
-        let info = match self.reader.pr_of_branch(&c.name, base_branch, branch) {
-            Ok(Some(info)) if info.state == PrState::Open => info,
-            Ok(_) => return Ok(None),
+        let info = match self.reader.open_pr_from(&c.name, base_branch, branch) {
+            Ok(Some(info)) => info,
+            Ok(None) => return Ok(None),
             Err(e) => {
                 return stop(
                     Waits::Nobody,
                     format!(
-                        "{}: cannot look up the MR of {branch}: {e:#}; rerun {} --direct",
-                        c.name, self.cmd
+                        "{}: cannot look up the open MR of {branch}: {e:#}; rerun {}",
+                        c.name,
+                        self.rerun()
                     ),
                 )
                 .map(Some);
@@ -1431,6 +1519,17 @@ impl Lander<'_> {
                     short(&remote_head),
                     info.head_ref,
                     short(&info.head_sha)
+                ),
+            )
+            .map(Some);
+        }
+        if !self.opts.direct {
+            return stop(
+                Waits::Owner,
+                format!(
+                    "{which} is in {}, but open (its head was pushed there without the forge's \
+                     merge, as {} --direct does); as the owner, {} --direct marks it merged",
+                    f.base, self.cmd, self.cmd
                 ),
             )
             .map(Some);
@@ -1462,7 +1561,7 @@ impl Lander<'_> {
         n: u64,
         head: &str,
     ) -> Result<Step> {
-        let cmd = self.cmd;
+        let cmd = self.rerun();
         let pull = format!("refs/pull/{n}/head");
         let deadline = Instant::now() + self.opts.timeout;
         loop {
@@ -1764,7 +1863,7 @@ pub fn run(
     Ok(exit(
         report,
         Waits::Nobody,
-        "too many steps in one run; rerun swl land",
+        &format!("too many steps in one run; rerun {}", lander.rerun()),
         opts.dry_run,
     ))
 }
@@ -1791,7 +1890,22 @@ pub fn run_from(
     let row = rows
         .iter()
         .find(|r| r.name == consumer && r.follows.is_none());
-    let landed = row.is_some_and(|r| r.verdict.stage == Stage::Landed);
+    // An MR in its base but open was pushed there without the forge's merge
+    // (by an earlier `--direct` run that did not mark it merged): not landed;
+    // the workspace's run marks it with `--direct`, or says to.
+    let mr_open = row.is_some_and(|r| {
+        matches!(
+            &r.facts,
+            RowFacts::Consumer(ConsumerFacts {
+                mr: MrFacts::Read {
+                    read: MrRead::Open { .. },
+                    ..
+                },
+                ..
+            })
+        )
+    });
+    let landed = row.is_some_and(|r| r.verdict.stage == Stage::Landed) && !mr_open;
     let promoting =
         row.is_some_and(|r| matches!(&r.facts, RowFacts::Consumer(f) if f.promotion.is_some()));
     let resolved = || {
@@ -1902,7 +2016,7 @@ fn promote_from(
     Ok(exit(
         report,
         Waits::Nobody,
-        "too many steps in one run; rerun swl land",
+        &format!("too many steps in one run; rerun {}", lander.rerun()),
         opts.dry_run,
     ))
 }
@@ -1937,6 +2051,50 @@ mod tests {
             push_rejection("fatal: unable to access 'https://x/': Could not resolve host"),
             None
         );
+    }
+
+    #[test]
+    fn refused_marking_names_the_setting_only_for_a_merge_style() {
+        let msg = |why: &str| refused_marking("c#1", "c", "master", why, "swl land --direct");
+        assert_eq!(
+            msg(
+                "HTTP 405: manually-merged is not allowed an allowed merge style for this repository"
+            ),
+            "c#1 is in master, but the forge refused to mark it merged (HTTP 405: manually-merged \
+             is not allowed an allowed merge style for this repository): enable \"Allow manual \
+             merge\" in the settings of c, then rerun swl land --direct, which marks it"
+        );
+        assert!(msg("HTTP 405: Invalid merge style").contains("Allow manual merge"));
+        assert_eq!(
+            msg("HTTP 405: User not allowed to merge PR"),
+            "c#1 is in master, but the forge refused to mark it merged (HTTP 405: User not \
+             allowed to merge PR); once it allows that, rerun swl land --direct, which marks it"
+        );
+        assert!(!msg("HTTP 404: not found").contains("Allow manual merge"));
+    }
+
+    #[test]
+    fn branch_users_are_open_mrs_with_it_as_head_or_base() {
+        let pr = |head_ref: &str, head_repo: Option<&str>, base_ref: &str| PrInfo {
+            number: 3,
+            state: PrState::Open,
+            head_sha: "abc".into(),
+            head_ref: head_ref.into(),
+            title: "t".into(),
+            draft: false,
+            base_ref: Some(base_ref.into()),
+            head_repo: head_repo.map(str::to_string),
+        };
+        assert!(uses_branch(&pr("x", Some("binarin/c"), "master"), "c", "x"));
+        assert!(uses_branch(&pr("x", None, "master"), "c", "x"));
+        assert!(uses_branch(&pr("y", Some("binarin/c"), "x"), "c", "x"));
+        assert!(uses_branch(&pr("y", Some("other/c"), "x"), "c", "x"));
+        assert!(!uses_branch(&pr("x", Some("other/c"), "master"), "c", "x"));
+        assert!(!uses_branch(
+            &pr("y", Some("binarin/c"), "master"),
+            "c",
+            "x"
+        ));
     }
 
     #[test]
