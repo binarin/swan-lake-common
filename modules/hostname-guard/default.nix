@@ -49,8 +49,9 @@
         # (`systemd-detect-virt --chroot` itself would also obey
         # SYSTEMD_IGNORE_CHROOT).
         # nixos-enter shares the installer's PID 1 and bind-mounts its /proc
-        # into the chroot, and no variable of its own reaches the command. If
-        # /proc/1/root cannot be read, this is no chroot: the guard stays on.
+        # into the chroot. Its own NIXOS_ENTER_REEXEC would not tell an install
+        # from a manual nixos-enter, so it is not used. If /proc/1/root cannot
+        # be read, this is no chroot: the guard stays on.
         in_chroot=
         if init_root=$(${coreutils}/bin/stat -L -c %d:%i /proc/1/root 2>/dev/null) \
           && [ "$init_root" != "$(${coreutils}/bin/stat -c %d:%i /)" ]; then
