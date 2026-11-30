@@ -35,7 +35,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Encrypt plaintext files and re-key sops files whose recipients differ from the policy
-    #[command(after_help = EXIT_STATUS_HELP)]
+    #[command(after_help = ENCRYPT_HELP)]
     Encrypt {
         #[arg(long, help = "Print the planned action per file; never run sops")]
         dry_run: bool,
@@ -72,6 +72,21 @@ enum MachineCommands {
 
 const EXIT_STATUS_HELP: &str = "Exit status: 0 = nothing pending (or all actions applied), \
                                 1 = --dry-run found pending actions, 2 = error.";
+const ENCRYPT_HELP: &str = "\
+PGP recipients: sops encrypts for them with the public keys in the GPG keyring
+of `gpg` from PATH (or SOPS_GPG_EXEC) and GNUPGHOME. Before running sops,
+secretctl looks up each PGP recipient of the pending actions there. A missing
+key is offered for import from the committed key <FINGERPRINT>.asc in
+$SECRETCTL_PGP_KEYS (the Nix package sets it to swan-lake-common's keys/pgp),
+after checking its fingerprint, that it has a usable encryption key and no
+secret key material; the import needs a yes on the terminal (stdin).
+Declined, without a terminal or without a committed key, secretctl stops
+before running sops. --dry-run never runs gpg; it fails when
+a PGP recipient of the discovered files has no committed key (only a warning
+while SECRETCTL_PGP_KEYS is unset).
+
+Exit status: 0 = nothing pending (or all actions applied), \
+1 = --dry-run found pending actions, 2 = error.";
 const MACHINE_ADD_HELP: &str = "\
 Creates exactly these files below the secrets root:
   keys/machines/<name>.age-key                         public age recipient
@@ -87,6 +102,10 @@ atomically. Recipients come only from the marker policy, as for
 recorded with `git add --intent-to-add`; no content is staged or committed.
 If a step fails or the run is interrupted (SIGINT, SIGTERM, SIGHUP), the files,
 directories and index entries this run created are removed again.
+
+PGP recipients need their public key in the GPG keyring, as for `encrypt`
+(see `secretctl encrypt --help`); a missing one is offered for import before
+any key is generated.
 
 Exit status: 0 = machine added, 2 = error.";
 /// Exit status of `encrypt --dry-run` when at least one file needs an action.
@@ -637,6 +656,240 @@ fn sops_command(candidate: &Candidate) -> Option<Command> {
     Some(command)
 }
 
+/// Directory of committed armored PGP public keys, one `<FINGERPRINT>.asc`
+/// per key; the Nix package sets it to swan-lake-common's `keys/pgp`.
+const PGP_KEYS_ENV: &str = "SECRETCTL_PGP_KEYS";
+fn pgp_keys_dir() -> Option<PathBuf> {
+    env::var_os(PGP_KEYS_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+/// Fingerprints (upper-case hex) of the PGP recipients among `recipients`.
+fn pgp_fingerprints<'a>(recipients: impl IntoIterator<Item = &'a String>) -> BTreeSet<&'a str> {
+    of_kind(recipients, "pgp:").collect()
+}
+/// The `--dry-run` part of the PGP key check; never runs gpg. Every PGP
+/// recipient needs a committed public key, so that encrypting for it works
+/// on any host. Without `SECRETCTL_PGP_KEYS` this is only a warning.
+fn check_committed_pgp_keys(fingerprints: &BTreeSet<&str>) -> Result<()> {
+    if fingerprints.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = pgp_keys_dir() else {
+        eprintln!(
+            "secretctl: warning: {PGP_KEYS_ENV} is not set; not checking that PGP recipients \
+             have a committed public key"
+        );
+        return Ok(());
+    };
+    let missing: Vec<String> = fingerprints
+        .iter()
+        .filter(|fingerprint| !dir.join(format!("{fingerprint}.asc")).is_file())
+        .map(|fingerprint| format!("pgp:{fingerprint}"))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "PGP recipient(s) without a committed public key <FINGERPRINT>.asc in {}:\n  {}",
+            dir.display(),
+            missing.join("\n  ")
+        );
+    }
+    Ok(())
+}
+
+/// A key from `gpg --with-colons` output.
+#[derive(Default)]
+struct PgpKey {
+    /// Primary key fingerprint, upper-case hex.
+    fingerprint: String,
+    /// User IDs as gpg prints them (C-style escapes).
+    uids: Vec<String>,
+    /// gpg's usable capabilities of the whole key include encryption, and the
+    /// primary key is not expired, revoked or invalid.
+    can_encrypt: bool,
+    /// The listing has secret (sub)key records.
+    secret: bool,
+}
+fn parse_gpg_colons(stdout: &[u8]) -> Vec<PgpKey> {
+    let mut keys: Vec<PgpKey> = Vec::new();
+    // The next `fpr` record belongs to the primary key just started.
+    let mut primary_fpr_pending = false;
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        let field = |n: usize| fields.get(n).copied().unwrap_or("");
+        match field(0) {
+            kind @ ("pub" | "sec") => {
+                keys.push(PgpKey {
+                    can_encrypt: field(11).contains('E') && !matches!(field(1), "e" | "r" | "i"),
+                    secret: kind == "sec",
+                    ..PgpKey::default()
+                });
+                primary_fpr_pending = true;
+            }
+            "fpr" if primary_fpr_pending => {
+                if let Some(key) = keys.last_mut() {
+                    key.fingerprint = field(9).to_ascii_uppercase();
+                }
+                primary_fpr_pending = false;
+            }
+            "sub" | "ssb" => {
+                primary_fpr_pending = false;
+                if let Some(key) = keys.last_mut() {
+                    key.secret |= field(0) == "ssb";
+                }
+            }
+            "uid" => {
+                if let Some(key) = keys.last_mut() {
+                    key.uids.push(field(9).to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    keys
+}
+/// The `gpg` that sops runs (`SOPS_GPG_EXEC`, else `gpg` from PATH), so that
+/// secretctl looks at the keyring sops will use. GNUPGHOME is inherited.
+fn gpg() -> Command {
+    let mut gpg = Command::new(env::var_os("SOPS_GPG_EXEC").unwrap_or_else(|| "gpg".into()));
+    gpg.args(["--batch", "--with-colons"]).stdin(Stdio::null());
+    gpg
+}
+fn gpg_output(command: &mut Command, what: &str) -> Result<Output> {
+    command
+        .output()
+        .map_err(|e| anyhow!("cannot run gpg ({what}): {e}"))
+}
+/// Whether the caller's keyring has a public key with primary fingerprint
+/// `fingerprint`. gpg's exit status does not tell a missing key from a
+/// missing keyring, so only the listing counts.
+fn gpg_has_public_key(fingerprint: &str) -> Result<bool> {
+    let output = gpg_output(
+        gpg().args(["--list-keys", "--", fingerprint]),
+        "--list-keys",
+    )?;
+    Ok(parse_gpg_colons(&output.stdout)
+        .iter()
+        .any(|key| !key.secret && key.fingerprint == fingerprint))
+}
+/// Reads the committed key `path` with `gpg --show-keys` (nothing is
+/// imported) and checks that it is exactly the public key of `fingerprint`
+/// and can encrypt.
+fn verify_committed_pgp_key(path: &Path, fingerprint: &str) -> Result<PgpKey> {
+    let output = gpg_output(gpg().arg("--show-keys").arg("--").arg(path), "--show-keys")?;
+    if !output.status.success() {
+        return Err(error(
+            path,
+            format!(
+                "gpg --show-keys failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let mut keys = parse_gpg_colons(&output.stdout);
+    if keys.len() != 1 {
+        return Err(error(
+            path,
+            format!("expected exactly one PGP key, found {}", keys.len()),
+        ));
+    }
+    let key = keys.pop().unwrap();
+    if key.secret {
+        return Err(error(path, "contains secret key material"));
+    }
+    if key.fingerprint != fingerprint {
+        return Err(error(
+            path,
+            format!(
+                "primary key fingerprint {} does not match recipient pgp:{fingerprint}",
+                key.fingerprint
+            ),
+        ));
+    }
+    if !key.can_encrypt {
+        return Err(error(path, "has no usable encryption (sub)key"));
+    }
+    Ok(key)
+}
+/// Asks on the terminal (stdin, prompt on stderr) whether to import `key`;
+/// anything but y/yes, including end of input, is a no.
+fn confirm_pgp_import(path: &Path, key: &PgpKey) -> Result<bool> {
+    use std::io::Write;
+    let keyring = match env::var_os("GNUPGHOME") {
+        Some(home) => format!("GNUPGHOME={}", Path::new(&home).display()),
+        None => "the default GnuPG home".to_owned(),
+    };
+    let mut prompt = format!(
+        "secretctl: the GPG keyring has no public key for PGP recipient {}\n  committed key: {}\n",
+        key.fingerprint,
+        path.display()
+    );
+    for uid in &key.uids {
+        prompt.push_str(&format!("  user ID: {uid}\n"));
+    }
+    prompt.push_str(&format!("Import it into the keyring of {keyring}? [y/N] "));
+    let mut stderr = std::io::stderr();
+    stderr.write_all(prompt.as_bytes())?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+/// Makes sure the caller's GPG keyring has the public key of every PGP
+/// recipient sops is about to encrypt for. Present keys are left alone; a
+/// missing one is imported from its committed key once the user agrees.
+fn ensure_pgp_public_keys(fingerprints: &BTreeSet<&str>) -> Result<()> {
+    for &fingerprint in fingerprints {
+        if gpg_has_public_key(fingerprint)? {
+            continue;
+        }
+        let Some(dir) = pgp_keys_dir() else {
+            bail!(
+                "pgp:{fingerprint}: public key is not in the GPG keyring, and {PGP_KEYS_ENV} \
+                 is not set to the committed keys; import the key with `gpg --import`"
+            );
+        };
+        let path = dir.join(format!("{fingerprint}.asc"));
+        if !path.is_file() {
+            bail!(
+                "pgp:{fingerprint}: public key is not in the GPG keyring, and there is no \
+                 committed key {}",
+                path.display()
+            );
+        }
+        let key = verify_committed_pgp_key(&path, fingerprint)?;
+        let refused = if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            Some("stdin is not a terminal to ask")
+        } else if !confirm_pgp_import(&path, &key)? {
+            Some("declined")
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            bail!(
+                "pgp:{fingerprint}: public key is not in the GPG keyring and was not imported \
+                 ({reason}); import it with `gpg --import {}` and run again",
+                path.display()
+            );
+        }
+        let output = gpg_output(gpg().arg("--import").arg("--").arg(&path), "--import")?;
+        if !output.status.success() || !gpg_has_public_key(fingerprint)? {
+            bail!(
+                "pgp:{fingerprint}: gpg --import {} failed ({}): {}",
+                path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        eprintln!("secretctl: imported pgp:{fingerprint} into the GPG keyring");
+    }
+    Ok(())
+}
+
 fn real_directory(root: &Path) -> Result<()> {
     let meta = metadata(root)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -751,6 +1004,18 @@ fn encrypt(
         .iter()
         .filter(|c| !matches!(c.action, Action::UpToDate))
         .count();
+    if dry_run {
+        check_committed_pgp_keys(&pgp_fingerprints(candidates.iter().flat_map(|c| &c.policy)))?;
+    } else {
+        // `sops rotate` re-encrypts the new data key for every remaining
+        // recipient, so each pending action needs all of its PGP keys.
+        ensure_pgp_public_keys(&pgp_fingerprints(
+            candidates
+                .iter()
+                .filter(|c| !matches!(c.action, Action::UpToDate))
+                .flat_map(|c| &c.policy),
+        ))?;
+    }
     let display_base = root.parent().unwrap_or(&root);
     let mut applied = 0;
     for candidate in &candidates {
@@ -1305,12 +1570,19 @@ fn machine_add(cwd: &Path, root: Option<PathBuf>, name: &str) -> Result<u8> {
             existing.join("\n  ")
         );
     }
-    if effective_policy(&root, files.identity.parent().unwrap())?.is_empty() {
+    let identity_policy = effective_policy(&root, files.identity.parent().unwrap())?;
+    if identity_policy.is_empty() {
         return Err(error(
             files.identity.parent().unwrap(),
             "empty effective recipient set",
         ));
     }
+    // Before the signal handlers: the import prompt must stay interruptible.
+    // The new machine marker only adds an age recipient.
+    let host_key_policy = effective_policy(&root, files.host_key.parent().unwrap())?;
+    ensure_pgp_public_keys(&pgp_fingerprints(
+        identity_policy.iter().chain(&host_key_policy),
+    ))?;
     catch_signals();
     disable_core_dumps()?;
     let staging = Staging::new()?;

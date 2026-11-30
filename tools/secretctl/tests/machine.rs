@@ -113,6 +113,7 @@ impl Fixture {
         }
         let foreign = Command::new("age-keygen").output().unwrap();
         c.current_dir(&self.0)
+            .env_remove("SECRETCTL_PGP_KEYS")
             .env("HOME", self.p("home"))
             .env("XDG_CONFIG_HOME", self.p("home/.config"))
             .env("GNUPGHOME", self.p("home/gnupg-absent"))

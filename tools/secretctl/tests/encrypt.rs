@@ -97,6 +97,7 @@ impl Fixture {
             .unwrap()
             .to_owned();
         c.current_dir(&self.0)
+            .env_remove("SECRETCTL_PGP_KEYS")
             .env("HOME", self.p("home"))
             .env("XDG_CONFIG_HOME", self.p("home/.config"))
             .env("GNUPGHOME", self.p("home/gnupg-absent"))
@@ -203,10 +204,7 @@ fn snapshot(path: &Path) -> (Vec<u8>, SystemTime) {
 /// exits with `$SPY_EXIT`.
 fn spy_path(f: &Fixture) -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap();
-    let shell = std::env::split_paths(&path)
-        .map(|p| p.join("sh"))
-        .find(|p| p.is_file())
-        .unwrap();
+    let shell = shell();
     let log = f.p("sops.log");
     let env = f.p("sops.env");
     f.put(
@@ -221,6 +219,12 @@ fn spy_path(f: &Fixture) -> std::ffi::OsString {
     );
     fs::set_permissions(f.p("bin/sops"), fs::Permissions::from_mode(0o755)).unwrap();
     std::env::join_paths(std::iter::once(f.p("bin")).chain(std::env::split_paths(&path))).unwrap()
+}
+fn shell() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("sh"))
+        .find(|p| p.is_file())
+        .unwrap()
 }
 
 #[test]
@@ -545,6 +549,16 @@ fn sops_arguments_environment_and_first_failure() {
         "{listing}"
     );
     let path = spy_path(&f);
+    // The keyring check before sops finds the PGP recipient's public key.
+    f.put(
+        "bin/gpg",
+        format!(
+            "#!{}\nprintf 'pub:-:255:22:X:1:::-:::scESC:\\nfpr:::::::::{PGP}:\\n'\n",
+            shell().display()
+        )
+        .as_bytes(),
+    );
+    fs::set_permissions(f.p("bin/gpg"), fs::Permissions::from_mode(0o755)).unwrap();
     let run = |exit: &str| {
         f.command("a")
             .env("PATH", &path)

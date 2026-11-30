@@ -43,7 +43,8 @@ impl Fixture {
     }
     fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_secretctl"));
-        c.current_dir(&self.0);
+        // Without committed keys --dry-run only warns about PGP recipients.
+        c.current_dir(&self.0).env_remove("SECRETCTL_PGP_KEYS");
         c
     }
     fn preview(&self) -> Output {
@@ -187,7 +188,7 @@ fn regular_marker_named_files_under_values_warn_but_do_not_fail() {
         let out = f.run(&["encrypt", "--dry-run", target]);
         good(out.clone());
         assert!(
-            !String::from_utf8_lossy(&out.stderr).contains("warning"),
+            !String::from_utf8_lossy(&out.stderr).contains(warning),
             "{}",
             text(&out)
         );
