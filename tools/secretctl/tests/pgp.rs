@@ -456,6 +456,53 @@ fn unusable_or_missing_committed_key_is_refused_without_asking() {
 }
 
 #[test]
+fn committed_key_with_more_than_the_key_is_refused_and_the_keyring_is_unchanged() {
+    let f = Fixture::new();
+    let fingerprint = f.generate("Admin <admin@test.invalid>", true);
+    let other = f.generate("Other <other@test.invalid>", true);
+    // The caller's keyring has `other`; `gpg --import` of a file with its
+    // revocation certificate would revoke it there.
+    f.put("other.asc", &f.export(&other));
+    run(f.gpg("gnupg").arg("--import").arg(f.p("other.asc")));
+    let keyring = || run(f.gpg("gnupg").args(["--with-colons", "--list-sigs"])).stdout;
+    let before = keyring();
+    f.pgp_recipient(&fingerprint);
+    f.put("secrets/values/secret", PLAINTEXT);
+    let key = f.export(&fingerprint);
+    let revocation = f.revocation_certificate(&other);
+    for (armored, reason) in [
+        (
+            [revocation.clone(), key.clone()].concat(),
+            "starts with a signature packet, not the public key packet",
+        ),
+        (
+            [key.clone(), revocation.clone()].concat(),
+            "contains a key revocation signature (class 0x20)",
+        ),
+        (
+            [key.clone(), f.revocation_certificate(&fingerprint)].concat(),
+            "contains a key revocation signature (class 0x20)",
+        ),
+        (
+            [key.clone(), f.export(&other)].concat(),
+            "expected exactly one PGP key, found 2",
+        ),
+    ] {
+        let committed = f.commit_key(&fingerprint, &armored);
+        let out = with_terminal(&mut f.encrypt(), b"y\n");
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        let stderr = stderr_text(&out);
+        assert!(
+            stderr.contains(&format!("{}: {reason}", committed.display())),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(PROMPT), "{stderr}");
+        assert_eq!(keyring(), before);
+    }
+    assert_eq!(fs::read(f.p("secrets/values/secret")).unwrap(), PLAINTEXT);
+}
+
+#[test]
 fn key_already_in_keyring_is_used_without_asking() {
     let f = Fixture::new();
     let fingerprint = f.generate("Admin <admin@test.invalid>", true);

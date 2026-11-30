@@ -78,8 +78,9 @@ of `gpg` from PATH (or SOPS_GPG_EXEC) and GNUPGHOME. Before running sops,
 secretctl looks up each PGP recipient of the pending actions there. A missing
 key is offered for import from the committed key <FINGERPRINT>.asc in
 $SECRETCTL_PGP_KEYS (the Nix package sets it to swan-lake-common's keys/pgp),
-after checking its fingerprint, that it has a usable encryption key and no
-secret key material; the import needs a yes on the terminal (stdin).
+after checking its fingerprint, that it has a usable encryption key, no
+secret key material and nothing besides the key (such as a revocation
+certificate); the import needs a yes on the terminal (stdin).
 Declined, without a terminal or without a committed key, secretctl stops
 before running sops. --dry-run never runs gpg; it fails when
 a PGP recipient of the discovered files has no committed key (only a warning
@@ -760,6 +761,31 @@ fn gpg_output(command: &mut Command, what: &str) -> Result<Output> {
         .output()
         .map_err(|e| anyhow!("cannot run gpg ({what}): {e}"))
 }
+/// Like `gpg_output`, with `input` as gpg's stdin.
+fn gpg_output_with_input(command: &mut Command, input: &[u8], what: &str) -> Result<Output> {
+    use std::io::Write;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow!("cannot run gpg ({what}): {e}"))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let (written, output) = thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        (writer.join().expect("stdin writer panicked"), output)
+    });
+    let output = output.map_err(|e| anyhow!("cannot run gpg ({what}): {e}"))?;
+    // A gpg that failed may have stopped reading; its status and stderr say
+    // why. One that succeeded must have read all of `input`.
+    if let Err(e) = written
+        && output.status.success()
+    {
+        bail!("cannot write to gpg ({what}): {e}");
+    }
+    Ok(output)
+}
 /// Whether the caller's keyring has a public key with primary fingerprint
 /// `fingerprint`. gpg's exit status does not tell a missing key from a
 /// missing keyring, so only the listing counts.
@@ -772,11 +798,12 @@ fn gpg_has_public_key(fingerprint: &str) -> Result<bool> {
         .iter()
         .any(|key| !key.secret && key.fingerprint == fingerprint))
 }
-/// Reads the committed key `path` with `gpg --show-keys` (nothing is
-/// imported) and checks that it is exactly the public key of `fingerprint`
-/// and can encrypt.
-fn verify_committed_pgp_key(path: &Path, fingerprint: &str) -> Result<PgpKey> {
-    let output = gpg_output(gpg().arg("--show-keys").arg("--").arg(path), "--show-keys")?;
+/// Reads `armored`, the content of the committed key `path`, with
+/// `gpg --show-keys` (nothing is imported) and checks that it is exactly the
+/// public key of `fingerprint` and can encrypt, then that its packets are
+/// that key alone.
+fn verify_committed_pgp_key(path: &Path, armored: &[u8], fingerprint: &str) -> Result<PgpKey> {
+    let output = gpg_output_with_input(gpg().arg("--show-keys"), armored, "--show-keys")?;
     if !output.status.success() {
         return Err(error(
             path,
@@ -810,7 +837,66 @@ fn verify_committed_pgp_key(path: &Path, fingerprint: &str) -> Result<PgpKey> {
     if !key.can_encrypt {
         return Err(error(path, "has no usable encryption (sub)key"));
     }
+    check_pgp_key_packets(path, armored)?;
     Ok(key)
+}
+/// Checks with `gpg --list-packets` (nothing is imported) that `armored`,
+/// the content of the committed key `path`, is one transferable public key:
+/// its public key packet first, then only its user IDs, user attributes,
+/// subkeys and signatures, none of them a key revocation (class 0x20).
+/// `gpg --import` applies a key revocation in the file to the key it names
+/// in the keyring, whichever that is and wherever in the file it is, while
+/// `--show-keys` still lists the one key as usable.
+fn check_pgp_key_packets(path: &Path, armored: &[u8]) -> Result<()> {
+    let output = gpg_output_with_input(gpg().arg("--list-packets"), armored, "--list-packets")?;
+    if !output.status.success() {
+        return Err(error(
+            path,
+            format!(
+                "gpg --list-packets failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    // Packet names (from the `:<name>:` header lines) and, for signatures,
+    // the class from the `version ..., sigclass 0x..` line below.
+    let mut packets: Vec<(String, Option<String>)> = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(header) = line.strip_prefix(':') {
+            let name = header.split(':').next().unwrap_or("");
+            packets.push((name.to_owned(), None));
+        } else if let Some(fields) = line.trim_start().strip_prefix("version ")
+            && let Some((name, class)) = packets.last_mut()
+            && name == "signature packet"
+            && class.is_none()
+        {
+            *class = fields
+                .split(", ")
+                .find_map(|field| field.strip_prefix("sigclass "))
+                .map(str::to_owned);
+        }
+    }
+    if packets.is_empty() {
+        return Err(error(path, "gpg --list-packets lists no packets"));
+    }
+    for (n, (name, class)) in packets.iter().enumerate() {
+        let problem = match (n, name.as_str(), class.as_deref()) {
+            (0, "public key packet", _) => continue,
+            (0, _, _) => format!("starts with a {name}, not the public key packet"),
+            (_, "user ID packet" | "attribute packet" | "public sub key packet", _) => continue,
+            (_, "signature packet", Some("0x20")) => {
+                "contains a key revocation signature (class 0x20)".to_owned()
+            }
+            (_, "signature packet", Some(_)) => continue,
+            (_, "signature packet", None) => {
+                "contains a signature packet without a class in gpg's listing".to_owned()
+            }
+            (_, _, _) => format!("contains a {name} besides the key"),
+        };
+        return Err(error(path, problem));
+    }
+    Ok(())
 }
 /// Asks on the terminal (stdin, prompt on stderr) whether to import `key`;
 /// anything but y/yes, including end of input, is a no.
@@ -854,14 +940,17 @@ fn ensure_pgp_public_keys(fingerprints: &BTreeSet<&str>) -> Result<()> {
             );
         };
         let path = dir.join(format!("{fingerprint}.asc"));
-        if !path.is_file() {
-            bail!(
+        // Read once: gpg checks and imports these same bytes.
+        let armored = match fs::read(&path) {
+            Ok(armored) => armored,
+            Err(e) if e.kind() == ErrorKind::NotFound => bail!(
                 "pgp:{fingerprint}: public key is not in the GPG keyring, and there is no \
                  committed key {}",
                 path.display()
-            );
-        }
-        let key = verify_committed_pgp_key(&path, fingerprint)?;
+            ),
+            Err(e) => return Err(error(&path, format!("cannot read the committed key: {e}"))),
+        };
+        let key = verify_committed_pgp_key(&path, &armored, fingerprint)?;
         let refused = if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             Some("stdin is not a terminal to ask")
         } else if !confirm_pgp_import(&path, &key)? {
@@ -876,7 +965,7 @@ fn ensure_pgp_public_keys(fingerprints: &BTreeSet<&str>) -> Result<()> {
                 path.display()
             );
         }
-        let output = gpg_output(gpg().arg("--import").arg("--").arg(&path), "--import")?;
+        let output = gpg_output_with_input(gpg().arg("--import"), &armored, "--import")?;
         if !output.status.success() || !gpg_has_public_key(fingerprint)? {
             bail!(
                 "pgp:{fingerprint}: gpg --import {} failed ({}): {}",
