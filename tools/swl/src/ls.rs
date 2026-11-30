@@ -27,7 +27,8 @@ use crate::{
 /// What `--no-fetch` answers instead of the forge.
 const OFFLINE: &str = "--no-fetch: the forge is not read";
 
-/// The reader of `--no-fetch` (also `swl ws prune`'s): no forge request.
+/// The reader of `--no-fetch` (also `swl ws prune`'s and `swl ws
+/// remove`'s): no forge request.
 pub(crate) struct Offline;
 
 impl PrReader for Offline {

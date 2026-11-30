@@ -331,7 +331,7 @@ enum WsCommands {
         /// Workspace name, ticket ID or path [default: enclosing workspace]
         #[arg(long, value_name = "WORKSPACE")]
         workspace: Option<PathBuf>,
-        /// Remove checkouts with uncommitted or untracked files, or commits on no remote branch, too; a branch whose commits are on no remote branch is kept, unless its MR merged it rebased
+        /// Remove checkouts with uncommitted or untracked files, or commits on no remote branch, too; a branch with commits on no remote branch is kept, unless its checkout is clean and its MR merged it rebased (the forge asked)
         #[arg(long)]
         force: bool,
         /// Do not fetch the sources or ask the forge; use the refs they already have

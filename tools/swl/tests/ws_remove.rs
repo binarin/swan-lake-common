@@ -545,3 +545,67 @@ fn ws_remove_force_deletes_a_branch_merged_rebased() {
     assert!(t.branches("swan-lake-common").is_empty(), "{out}");
     assert!(!t.ws.exists(), "{out}");
 }
+
+#[test]
+fn ws_remove_force_keeps_a_branch_merged_rebased_that_moved_after_it_was_checked() {
+    let t = workspace("remove-rebased-moved");
+    t.land_rebased();
+    // Deleting swan-lake's branch, after its checkout is removed and before
+    // common's is, commits on common's branch.
+    let hook = t.f.source("swan-lake").join("hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n\
+             grep -q ' refs/heads/sl-0005-rm$' || exit 0\n\
+             unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n\
+             git -C {} -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m race\n",
+            t.common.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = stdout(&t.f.swl(&t.f.root, &["ws", "remove", "sl-5", "--force"]));
+    assert!(
+        out.contains(&format!(
+            "├─ removed {}\n├─ kept the branch sl-0005-rm of swan-lake-common, which moved after \
+             it was checked:",
+            t.common.display()
+        )),
+        "{out}"
+    );
+    assert!(
+        !out.contains("deleted the branch sl-0005-rm of swan-lake-common"),
+        "{out}"
+    );
+    let source = t.f.source("swan-lake-common");
+    assert_eq!(
+        t.f.git(&source, &["log", "-1", "--format=%s", "sl-0005-rm"]),
+        "race"
+    );
+    assert!(!t.ws.exists(), "{out}");
+}
+
+#[test]
+fn ws_remove_keeps_a_branch_whose_base_is_not_known_here() {
+    let t = workspace("remove-rebased-no-base");
+    t.land_rebased();
+    // The source knows that the branch is gone, but not the base.
+    let source = t.f.source("swan-lake-common");
+    t.f.git(&source, &["fetch", "-q", "--prune", "origin"]);
+    t.f.git(&source, &["update-ref", "-d", "refs/remotes/origin/master"]);
+    let c2 = t.f.git(&t.common, &["rev-parse", "--short", "HEAD"]);
+    let out = t.f.swl(&t.f.root, &["ws", "remove", "sl-5", "--no-fetch"]);
+    failed(
+        &out,
+        2,
+        &format!(
+            "├─ keeping swan-lake-common@lib: commits on no remote branch:\n│  {c2} c2\n│  its \
+             base origin/master is not known here\n"
+        ),
+    );
+    assert!(t.consumer.exists() && t.common.exists());
+    assert!(!t.branches("swan-lake-common").is_empty());
+}

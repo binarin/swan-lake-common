@@ -1,9 +1,11 @@
 //! `swl ws prune`: removes every workspace whose checkouts hold nothing
 //! that is not in their bases. `swl ls` marks the same workspaces
 //! `removable`, and `swl land` removes a landed checkout by the same rule
-//! ([`judge_checkout`], [`remove_checkout`]). Read from git, with the refs
-//! the caller fetched; the forge is asked only about a branch whose commits
-//! are not in the base, for its MR.
+//! ([`judge_checkout`], [`remove_checkout`]); `swl ws remove` lets go of a
+//! branch merged rebased by it too ([`merged_rebased`],
+//! [`delete_rebased_branch`]). Read from git, with the refs the caller
+//! fetched; the forge is asked only about a branch whose commits are not in
+//! the base, for its MR.
 
 use std::{
     fs,

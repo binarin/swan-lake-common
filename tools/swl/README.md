@@ -40,7 +40,7 @@ swl start SL-0060-foo swan-lake swan-lake-common@common   # a workspace for one 
 swl start --from swan-lake#12             # join a published consumer MR
 swl ws add swan-lake                      # fetch, worktree detached at the base, then env
 swl ws add swan-lake-common@common --branch sl-0036-x
-swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed branches, the directory
+swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed or rebased-landed branches, the directory
 swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with nothing local in it
 swl env                                   # .envrc.local per consumer, and the wrappers
 swl status [--from swan-lake#12]          # where the change stands, and the next step
@@ -215,10 +215,13 @@ terminal.
     uncommitted changes or untracked files, on a branch gone from the base
     remote, whose base is known, when the branch merged rebased, by the rule
     of `ws prune` below: its MR, on the forge, merged, and the base has the
-    same patch of each of its commits. Otherwise, when that is asked, why
+    same patch of each of its commits. Otherwise, for such a checkout, why
     not follows the commits (`MR <repo>#<n> merged but <k> local commits
-    not in <base>`, `… its MR <repo>#<n> is open`, `… <repo> has no MR of
-    <branch>`); a forge that cannot be asked keeps it, said so.
+    not in <base>`, `MR <repo>#<n> merged but HEAD has merge commits not in
+    <base>`, `… its MR <repo>#<n> is open` or `… is closed without
+    merging`, `… <repo> has no MR of <branch>`, or, the forge not asked,
+    `its base <base> is not known here`); a forge that cannot be asked
+    keeps it, said so.
     `--no-fetch` skips the fetch and does not ask the forge, and then
     judges by the refs the source already has, which can be stale: a
     branch deleted on the forge still counts as pushed, and one merged

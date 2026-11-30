@@ -127,7 +127,8 @@ pub(crate) fn not_removable(c: &Checkout, source: &Path) -> Result<Option<NotRem
 /// its commits with `--force` must be free. Commits on no remote branch do
 /// not hold a clean checkout on a branch gone from the remote, whose base
 /// is known, when `reader` tells that its MR merged them rebased
-/// ([`merged_rebased`]); else why not is said after them.
+/// ([`merged_rebased`]); else why not (the base not known included) is
+/// said after them.
 fn plan<'a>(
     config: &Config,
     workspace: &str,
@@ -167,8 +168,10 @@ fn plan<'a>(
     if !commits.is_empty() {
         let mut why = format!("commits on no remote branch:\n{}", commit_lines(&commits));
         let base = rc.base();
-        let base_known = || {
-            git_ok(
+        if let (Some(b), Some(_), None) = (&branch, &remote, &tracking)
+            && changed.is_empty()
+        {
+            let base_known = git_ok(
                 &c.dir,
                 &[
                     "rev-parse",
@@ -177,16 +180,15 @@ fn plan<'a>(
                     &format!("{base}^{{commit}}"),
                 ],
             )
-            .is_some()
-        };
-        if let (Some(b), Some(_), None) = (&branch, &remote, &tracking)
-            && changed.is_empty()
-            && base_known()
-        {
-            let not_in = format!("HEAD {} is not in {base}", short(&head));
-            match merged_rebased(&c.dir, &repo, base, b, &not_in, reader)? {
-                Ok(n) => rebased = Some(n),
-                Err(reason) => why = format!("{why}\n{reason}"),
+            .is_some();
+            if base_known {
+                let not_in = format!("HEAD {} is not in {base}", short(&head));
+                match merged_rebased(&c.dir, &repo, base, b, &not_in, reader)? {
+                    Ok(n) => rebased = Some(n),
+                    Err(reason) => why = format!("{why}\n{reason}"),
+                }
+            } else {
+                why = format!("{why}\nits base {base} is not known here");
             }
         }
         if rebased.is_none() {
