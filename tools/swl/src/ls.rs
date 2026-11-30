@@ -1,16 +1,18 @@
 //! `swl ls`: all work in progress. One line per workspace below the repos
 //! config's `workspaces` directory, with where its change stands (from
 //! `swl status`'s rows) and whether `swl ws prune` would remove it; then the
-//! forge's open MRs that no workspace holds, grouped by change, each group
-//! with the `swl start --from` that joins it; common's MR of a running
-//! experiment is marked so.
+//! consumers whose base locks an experiment of common (`common-next…`)
+//! behind their locked common; then the forge's open MRs that no workspace
+//! holds, grouped by change, each group with the `swl start --from` that
+//! joins it; common's MR of a running experiment is marked so.
 
 use std::{io::Write, path::Path};
 
 use anyhow::{Result, bail};
 
 use crate::{
-    bump::{consumer_names, running_experiments},
+    bump::{BaseLock, base_locks_by_repo, consumer_names, running_experiments},
+    common_next::{self, CommonLocks},
     config::Config,
     forge::{CiState, ForgeReader, PrInfo, PrReader},
     git::git_ok,
@@ -256,6 +258,50 @@ fn local_lines(lines: &[WorkspaceLine]) -> Vec<String> {
     out
 }
 
+/// For each consumer whose base locks an experiment input of common
+/// (`common-next…`) behind its locked common, `<consumer> <base>: <next>
+/// locked <rev> is behind <common> locked <rev> by N`
+/// ([`common_next::behind_lines`]), compared in common's source; for a
+/// repo that cannot be read, `<repo>: unknown (<why>)`. `bases`: each repo
+/// but common, as [`base_locks_by_repo`] reads it.
+fn next_behind_lines(
+    config: &Config,
+    fetcher: &Fetcher,
+    bases: &[(String, Result<Option<BaseLock>>)],
+) -> Vec<String> {
+    let mut source = None;
+    let mut out = Vec::new();
+    for (name, read) in bases {
+        let b = match read {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => {
+                // Without the repo's name that a reason may start with.
+                let why = format!("{e:#}");
+                let why = why.strip_prefix(&format!("{name}: ")).unwrap_or(&why);
+                out.push(format!("  {}: unknown ({why})", paint(BOLD, name)));
+                continue;
+            }
+        };
+        let locks = CommonLocks::of(config, &b.lock);
+        if !locks.has_both() {
+            continue;
+        }
+        let dir = source.get_or_insert_with(|| {
+            common_next::common_source(config, fetcher).map_err(|e| format!("{e:#}"))
+        });
+        let dir = dir.as_deref().map_err(String::as_str);
+        for l in common_next::behind_lines(dir, &locks, false) {
+            out.push(format!(
+                "  {} {}: {l}",
+                paint(BOLD, &b.repo),
+                config.base_for(&b.repo)
+            ));
+        }
+    }
+    out
+}
+
 /// `swl ls [--no-fetch]`. Each workspace's rows come from `swl status`'s
 /// computation, one workspace after another, with one fetcher, so that
 /// each source is fetched once. `--no-fetch` neither fetches nor asks the
@@ -273,12 +319,23 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
         .iter()
         .map(|dir| workspace_line(dir, config, reader, &fetcher, &mut held))
         .collect();
+    let bases = base_locks_by_repo(config, &fetcher);
     let mut stdout = anstream::stdout();
     if lines.is_empty() {
         let _ = writeln!(stdout, "no workspaces in {}", root.display());
     } else {
         let _ = writeln!(stdout, "workspaces in {}:", root.display());
         for l in local_lines(&lines) {
+            let _ = writeln!(stdout, "{l}");
+        }
+    }
+    let behind = next_behind_lines(config, &fetcher, &bases);
+    if !behind.is_empty() {
+        let _ = writeln!(
+            stdout,
+            "\nexperiments behind common, at the consumers' bases:"
+        );
+        for l in behind {
             let _ = writeln!(stdout, "{l}");
         }
     }

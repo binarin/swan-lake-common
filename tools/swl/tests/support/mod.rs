@@ -48,6 +48,17 @@ pub const CONSUMER_FLAKE: &str = r#"{
 }
 "#;
 
+/// The consumer with an experiment input of common, `common-next`, at
+/// common's branch `next`, besides `lib`.
+pub const NEXT_FLAKE: &str = r#"{
+  inputs.lib.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  inputs.common-next.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=next";
+  outputs = { self, lib, ... }: {
+    value = builtins.readFile ./value.txt + "+" + lib.value;
+  };
+}
+"#;
+
 /// The token the fake API wants for private repos.
 pub const TOKEN: &str = "test-token-0123";
 
@@ -1431,6 +1442,43 @@ impl Forge {
     /// returns its sha.
     pub fn commit_on_forge(&self, repo: &str, branch: &str, value: &str) -> String {
         self.commit_file_on_forge(repo, branch, "value.txt", value)
+    }
+
+    /// Swan-lake's master gets an experiment input of common, `common-next`,
+    /// besides `lib`: common's forge branch `next`, one commit `e1` on
+    /// common's master. Returns e1.
+    pub fn lock_common_next(&self) -> String {
+        let e1 = self.commit_on_forge("swan-lake-common", "next", "e1");
+        let seed = self.clone_elsewhere("swan-lake", "next-seed");
+        fs::write(
+            seed.join("flake.nix"),
+            NEXT_FLAKE.replace("@FORGE@", &self.forge.display().to_string()),
+        )
+        .unwrap();
+        stdout(&self.nix(&seed, &["flake", "lock"]));
+        self.git(&seed, &["add", "flake.nix", "flake.lock"]);
+        self.git(&seed, &["commit", "-qm", "common-next"]);
+        self.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
+        fs::remove_dir_all(&seed).unwrap();
+        e1
+    }
+
+    /// Common's master and `current` move on by a commit per value, and
+    /// swan-lake's master relocks `lib` to it, as a bump does. Returns the
+    /// new head.
+    pub fn bump_common(&self, values: &[&str]) -> String {
+        let mut head = String::new();
+        for v in values {
+            head = self.commit_on_forge("swan-lake-common", "master", v);
+        }
+        let forge_common = self.forge_repo("swan-lake-common");
+        self.git(&forge_common, &["update-ref", "refs/heads/current", &head]);
+        let seed = self.clone_elsewhere("swan-lake", "bump-seed");
+        stdout(&self.nix(&seed, &["flake", "update", "lib"]));
+        self.git(&seed, &["commit", "-qam", "bump lib"]);
+        self.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
+        fs::remove_dir_all(&seed).unwrap();
+        head
     }
 
     /// A commit of `file` with `value` on the forge's `branch` of `repo`;

@@ -592,8 +592,30 @@ below it are the local facts:
 - Under a shared checkout, one line per flake in the workspace that it
   overrides: the input path, the rev that flake's own `flake.lock` locks
   there, and HEAD ahead/behind of that rev.
+- Under a checkout of an experiment input of common (`common-next` or
+  `common-next-<label>`), also HEAD against the consumer's other inputs of
+  common (`common`), as its lock locks them, and the commits of that rev
+  that HEAD lacks (the newest three, `<rev> <subject>`, then `and N more`):
+  `swan-lake: common locked 444cf8e, ahead 1, behind 0`, or `swan-lake:
+  common locked 483b7ab, ahead 1, behind 6 (lacks: 483b7ab ssh-ca: …;
+  7754b88 ssh-ca: …; 2725ee3 emacs: …; and 3 more)`. Right after an
+  experiment is reset its `common-next` lock is stale; this line says how
+  the branch stands against what the machines run.
 - Under a consumer, its `swl.toml` entries, and the overridden inputs that
   are changed without an entry.
+- Under a consumer whose `flake.lock` locks an experiment input of common
+  and common itself (as the root inputs whose sources both name
+  swan-lake-common), whatever its branch: when the locked common has
+  commits that the locked experiment lacks (`git rev-list --count
+  <experiment>..<common>`), `common-next locked f1e12d5 is behind common
+  locked 8327d67 by 3 (lacks: …)`, with the commits as above. Nothing when
+  it is not behind: an experiment that merged common is ahead of it, as it
+  should be. The revs are compared in common's configured source, fetched
+  as a checkout's is; a rev that is not there says so (`common-next locked
+  f1e12d5 against common locked 8327d67: unknown (f1e12d5 is not in the
+  local repo)`), as the line of a shared checkout does (`locked <rev>, not
+  in the local repo`). `--from` reads the lock at the MR head. This is a
+  notice: it changes no stage or step.
 - For a checkout on a branch (shared or consumer, published or not), with
   HEAD not in its base: `behind <base> by N` when HEAD lacks N commits of
   the base; with `; <base> moved flake.lock since the merge base (a bump or
@@ -780,14 +802,18 @@ line.
 
 ## Ls
 
-`swl ls [--no-fetch]` shows all work in progress: the workspaces, and what
-the forge has open that no workspace holds.
+`swl ls [--no-fetch]` shows all work in progress: the workspaces, the
+consumers whose experiment of common is behind common, and what the forge
+has open that no workspace holds.
 
 ```
 workspaces in /home/binarin/personal-workspace/swan-lake-umbrella/workspaces:
   SL-0060-foo                     CI green  waits: owner   next: wait for swan-lake-common#24 (merge swan-lake-common#24)
   SL-0088-swl-version  removable  landed    waits: nobody  next: -
   SL-0094-swl-ls                  local     waits: anyone  next: swl publish swan-lake
+
+experiments behind common, at the consumers' bases:
+  swan-lake origin/master: common-next locked f1e12d5 is behind common locked 8327d67 by 3
 
 open on the forge, in no workspace:
   SL-0042
@@ -832,6 +858,19 @@ without checkouts is not removable. This reads
 the refs as the fetch left them; the forge only for such a rebased branch's
 MR (with `--no-fetch`, not at all: such a workspace is not removable).
 
+Then, for each consumer repo of the config (a repo whose base branch locks
+common, as for `swl bump`), the `flake.lock` of its base (`origin/master`)
+as fetched: when it locks an experiment input of common (`common-next` or
+`common-next-<label>`) whose locked rev lacks commits of the locked common,
+a line `<consumer> <base>: <experiment> locked <rev> is behind <common>
+locked <rev> by N`, compared in common's source as `status` compares (see
+[Status](#status); with a rev not there, `<experiment> locked <rev>
+against <common> locked <rev>: unknown (<rev> is not in the local
+repo)`). So an experiment that fell behind through bumps of common shows
+without any workspace. The section is left out when none is behind;
+consumers that cannot be read are a line `unknown which repos are
+consumers (<reason>)`. It is a notice: it changes no workspace's line.
+
 Then the open MRs (drafts too, by anyone) of every repo of the config,
 from `GET /repos/{owner}/{repo}/pulls?state=open` (read as `status` reads
 the forge, see [Forge access](#forge-access)), but those that a workspace
@@ -857,7 +896,8 @@ as the consumer); with neither, it says that there are only shared-repo MRs
 and no consumer MR to start from. A repo whose MRs cannot be read is a
 line `<repo>: not read (<reason>)` (a private repo without fj's login, say).
 
-`--no-fetch` gives a quick offline view of the workspaces only: no fetch
+`--no-fetch` gives a quick offline view of the workspaces (and of the
+experiments behind common, from the refs already known) only: no fetch
 and no forge request at all, and the open MRs are not listed. A line
 claims nothing that needs the forge: a pushed consumer is `pushed`, next
 `rerun without --no-fetch (it does not look up the MR)` (anyone), its MR,

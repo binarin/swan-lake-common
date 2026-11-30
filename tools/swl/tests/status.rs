@@ -1423,3 +1423,118 @@ fn a_checkout_on_a_running_experiments_branch_is_an_experiment_and_published_wit
         &format!("waits for the owner: {common}: {running}; next: swl experiment promote\n"),
     );
 }
+
+#[test]
+fn status_compares_common_next_with_the_locked_common() {
+    let f = Forge::new("status-next");
+    f.api.make_private("swan-lake");
+    let keys = f.login().display().to_string();
+    let e1 = f.lock_common_next();
+    let c2 = f.commit_on_forge("swan-lake-common", "master", "c2");
+    let c3 = f.bump_common(&["c3"]);
+    let short = |r: &str| r[..7].to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &[
+            "start",
+            "SL-0020-next",
+            "swan-lake",
+            "swan-lake-common@common-next",
+        ],
+    ));
+    let ws = work.join("SL-0020-next");
+    let t = Change {
+        consumer: ws.join("swan-lake"),
+        common: ws.join("swan-lake-common@common-next"),
+        ws,
+        f,
+        keys,
+    };
+    let lacks = format!(
+        "(lacks: {} swan-lake-common: c3; {} swan-lake-common: c2)",
+        short(&c3),
+        short(&c2)
+    );
+    // The experiment's checkout at the locked common-next: compared with
+    // both locks; the consumer says that common-next is behind lib.
+    t.f.git(&t.common, &["reset", "-q", "--hard", &e1]);
+    let out = t.status(true);
+    assert_eq!(
+        detail(&out, "swan-lake: common-next locked"),
+        format!(
+            "swan-lake: common-next locked {}, ahead 0, behind 0",
+            short(&e1)
+        )
+    );
+    assert_eq!(
+        detail(&out, "swan-lake: lib locked"),
+        format!(
+            "swan-lake: lib locked {}, ahead 1, behind 2 {lacks}",
+            short(&c3)
+        )
+    );
+    let behind = format!(
+        "common-next locked {} is behind lib locked {} by 2 {lacks}",
+        short(&e1),
+        short(&c3)
+    );
+    assert_eq!(detail(&out, "common-next locked "), behind);
+    // A notice only: the consumer row is as without it.
+    assert_row(
+        &out,
+        "swan-lake",
+        "no change (HEAD is in origin/master)",
+        "-",
+        "nobody",
+    );
+    // The same from a published consumer MR at that lock.
+    let head = t.commit(&t.consumer, "consumer-2");
+    t.f.git(&t.consumer, &["push", "-q", "origin", "sl-0020-next"]);
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    t.f.git(&forge_consumer, &["update-ref", "refs/pull/3/head", &head]);
+    t.f.api
+        .set_pr("swan-lake", 3, "open", "sl-0020-next", &head, None);
+    let out = t.status_from("swan-lake#3");
+    assert_eq!(detail(&out, "common-next locked "), behind);
+
+    // The experiment merges common and is relocked: not behind, no line.
+    t.f.git(&t.common, &["merge", "-q", "--no-edit", "-X", "ours", &c3]);
+    let merged = t.f.git(&t.common, &["rev-parse", "HEAD"]);
+    t.f.git(&t.common, &["push", "-q", "origin", "HEAD:next"]);
+    stdout(&t.f.nix(&t.consumer, &["flake", "update", "common-next"]));
+    let out = t.status(true);
+    assert!(!out.contains("is behind lib"), "{out}");
+    assert_eq!(
+        detail(&out, "swan-lake: common-next locked"),
+        format!(
+            "swan-lake: common-next locked {}, ahead 0, behind 0",
+            short(&merged)
+        )
+    );
+    assert_eq!(
+        detail(&out, "swan-lake: lib locked"),
+        format!("swan-lake: lib locked {}, ahead 2, behind 0", short(&c3))
+    );
+
+    // A locked rev that is not in the local repo is said so.
+    let missing = "1234567890123456789012345678901234567890";
+    let lock = t.consumer.join("flake.lock");
+    let text = fs::read_to_string(&lock).unwrap();
+    assert!(text.contains(&merged));
+    fs::write(&lock, text.replace(&merged, missing)).unwrap();
+    let out = t.status(true);
+    assert_eq!(
+        detail(&out, "swan-lake: common-next locked"),
+        "swan-lake: common-next locked 1234567, not in the local repo"
+    );
+    assert_eq!(
+        detail(&out, "common-next locked "),
+        format!(
+            "common-next locked 1234567 against lib locked {}: unknown (1234567 is not in the \
+             local repo)",
+            short(&c3)
+        )
+    );
+}

@@ -25,6 +25,8 @@ use serde_json::Value;
 use crate::{
     ancestry,
     bump::{COMMON_REPO, promotion_target, running_experiments},
+    check::lock_at,
+    common_next::{self, CommonLocks},
     config::Config,
     experiment::{ExperimentInput, RunningExperiments},
     forge::{CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState},
@@ -32,6 +34,7 @@ use crate::{
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
     nix::Nix,
+    pin_policy::is_next_name,
     start::{parse_from, parse_ls_remote, source_remote},
     style::{self, Tone},
     tempdir::TempDir,
@@ -1178,6 +1181,19 @@ impl Ctx<'_> {
         }
     }
 
+    /// The detail lines of a consumer whose `lock` locks an experiment
+    /// input of common (`common-next…`) behind its locked common
+    /// ([`common_next::behind_lines`]), compared in common's source.
+    fn next_behind(&self, lock: &Value) -> Vec<String> {
+        let locks = CommonLocks::of(self.config, lock);
+        if !locks.has_both() {
+            return Vec::new();
+        }
+        let source =
+            common_next::common_source(self.config, self.fetcher).map_err(|e| format!("{e:#}"));
+        common_next::behind_lines(source.as_deref().map_err(String::as_str), &locks, true)
+    }
+
     /// Fetches the remote of `dir`'s base; `Ok(remote)`, `None` without one.
     fn fetch(&self, dir: &Path, base: &str) -> Result<Option<String>> {
         let remote = base_remote(dir, base)?;
@@ -1336,6 +1352,31 @@ fn compare(dir: &Path, locked: &str) -> String {
     }
 }
 
+/// For a checkout in `dir` of an experiment input of common (`common-next…`)
+/// of `consumer`: HEAD against each other input of common that the
+/// consumer's lock locks, `<consumer>: <input> locked <rev>, ahead A,
+/// behind B`, with the commits HEAD lacks.
+fn against_common(config: &Config, ws: &Workspace, consumer: &str, dir: &Path) -> Vec<String> {
+    let Some(target) = ws.checkouts.iter().find(|c| c.name == consumer) else {
+        return Vec::new();
+    };
+    let Ok(Some(lock)) = common_next::read_lock(&target.dir) else {
+        return Vec::new();
+    };
+    CommonLocks::of(config, &lock)
+        .common
+        .iter()
+        .map(|l| {
+            format!(
+                "{consumer}: {} {}{}",
+                l.name,
+                compare(dir, &l.rev),
+                common_next::lag(dir, "HEAD", &l.rev).lacks_suffix()
+            )
+        })
+        .collect()
+}
+
 /// One override of a workspace flake: which flake, the input path, the
 /// checkout, and the rev the flake's lock has there.
 struct Hop {
@@ -1417,6 +1458,9 @@ fn shared_row(
                 None => "not locked".into(),
             };
             details.push(format!("{}: {} {state}", h.target, h.input_path));
+            if h.target_is_consumer && is_next_name(&h.input_path) {
+                details.extend(against_common(ctx.config, ws, &h.target, &c.dir));
+            }
         }
         let base = ctx.config.base_for(repo).to_string();
         let remote = ctx.fetch(&c.dir, &base)?;
@@ -1723,6 +1767,9 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 "changed without a {MANIFEST_FILE} entry: {}",
                 unpublished_inputs.join(", ")
             ));
+        }
+        if let Ok(Some(lock)) = common_next::read_lock(&c.dir) {
+            details.extend(ctx.next_behind(&lock));
         }
         let (remote_in_base, landing_pushed) = match &remote_head {
             Some(rh) => (
@@ -2294,6 +2341,9 @@ pub fn collect_from(
         .flatten();
     if let Some(b) = &behind_base {
         details.push(b.describe(&base));
+    }
+    if let Ok(Some(lock)) = lock_at(&source, &head) {
+        details.extend(ctx.next_behind(&lock));
     }
     let obsolete = matches!(read, MrRead::Open { .. })
         && !head_in_base

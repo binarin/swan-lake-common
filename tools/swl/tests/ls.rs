@@ -462,3 +462,46 @@ fn ls_shows_a_running_experiments_common_mr_as_an_experiment() {
         "{out}"
     );
 }
+
+#[test]
+fn ls_says_when_a_consumer_base_locks_common_next_behind_common() {
+    let f = Forge::new("ls-next");
+    const HEADING: &str = "experiments behind common, at the consumers' bases:";
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    assert!(!out.contains(HEADING), "{out}");
+    let e1 = f.lock_common_next();
+    let c3 = f.bump_common(&["c2", "c3"]);
+    let short = |r: &str| r[..7].to_string();
+    let line = format!(
+        "  swan-lake origin/master: common-next locked {} is behind lib locked {} by 2",
+        short(&e1),
+        short(&c3)
+    );
+    let section = format!("\n\n{HEADING}\n{line}\n\n");
+    // Not fetched yet: --no-fetch reads the refs already known.
+    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
+    assert!(!out.contains(HEADING), "{out}");
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    assert!(out.contains(&section), "{out}");
+    assert!(
+        out.ends_with("no open MR on the forge that no workspace holds"),
+        "{out}"
+    );
+    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
+    assert!(out.contains(&section), "{out}");
+
+    // Common-next merges common and is relocked: silent.
+    let next = f.clone_elsewhere("swan-lake-common", "next-merge");
+    f.git(&next, &["checkout", "-q", "next"]);
+    f.git(
+        &next,
+        &["merge", "-q", "--no-edit", "-X", "ours", "origin/master"],
+    );
+    f.git(&next, &["push", "-q", "origin", "next"]);
+    let seed = f.clone_elsewhere("swan-lake", "relock-next");
+    stdout(&f.nix(&seed, &["flake", "update", "common-next"]));
+    f.git(&seed, &["commit", "-qam", "relock common-next"]);
+    f.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    assert!(!out.contains(HEADING), "{out}");
+}

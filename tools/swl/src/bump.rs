@@ -609,19 +609,33 @@ fn consumers_and_unread(
         if name == COMMON_REPO {
             continue;
         }
-        let base = rc.base();
-        let Some(remote) = base_remote(&rc.source, base)? else {
-            tracing::debug!(%name, %base, "not a consumer: its base names no remote");
-            unread.push(format!(
-                "{name}: its base {base} names no remote of {}",
-                rc.source.display()
-            ));
-            continue;
-        };
-        fetcher.fetch(&rc.source, &remote)?;
-        out.extend(consumer_of(config, name, rc, remote)?);
+        match consumer_at_base(config, fetcher, name, rc)? {
+            Ok(consumer) => out.extend(consumer),
+            Err(why) => unread.push(why),
+        }
     }
     Ok((out, unread))
+}
+
+/// The repo `name` as a consumer at its base, fetched: `None` when it is
+/// not one; `Err` with why when its base names no remote, so that it is
+/// not read.
+fn consumer_at_base(
+    config: &Config,
+    fetcher: &Fetcher,
+    name: &str,
+    rc: &RepoConfig,
+) -> Result<Result<Option<Consumer>, String>> {
+    let base = rc.base();
+    let Some(remote) = base_remote(&rc.source, base)? else {
+        tracing::debug!(%name, %base, "not a consumer: its base names no remote");
+        return Ok(Err(format!(
+            "{name}: its base {base} names no remote of {}",
+            rc.source.display()
+        )));
+    };
+    fetcher.fetch(&rc.source, &remote)?;
+    consumer_of(config, name, rc, remote).map(Ok)
 }
 
 /// The repo `name` as a consumer at its base's remote-tracking branch of
@@ -695,8 +709,8 @@ pub(crate) fn consumer_names(config: &Config, fetcher: &Fetcher) -> Result<Vec<S
         .collect())
 }
 
-/// One consumer's base branch as `swl fork` reads it: its name, the base
-/// branch and its head, and its `flake.lock` there.
+/// One consumer's base branch as `swl fork` and `swl ls` read it: its
+/// name, the base branch and its head, and its `flake.lock` there.
 pub(crate) struct BaseLock {
     pub(crate) repo: String,
     pub(crate) branch: String,
@@ -737,6 +751,34 @@ pub(crate) fn consumer_base_locks(
         promoted: target.branch,
         unread,
     })
+}
+
+/// For each repo of the config other than common, in the order of
+/// [`consumers`], its base fetched: its base lock when it locks common,
+/// `None` when it is not a consumer, or why it cannot be read (as
+/// [`consumers_and_unread`] says, or its own error); for `swl ls`, which
+/// reads the others.
+pub(crate) fn base_locks_by_repo(
+    config: &Config,
+    fetcher: &Fetcher,
+) -> Vec<(String, Result<Option<BaseLock>>)> {
+    config
+        .repos()
+        .filter(|(name, _)| *name != COMMON_REPO)
+        .map(|(name, rc)| {
+            let read = consumer_at_base(config, fetcher, name, rc)
+                .and_then(|r| r.map_err(anyhow::Error::msg))
+                .map(|c| {
+                    c.map(|c| BaseLock {
+                        repo: c.name,
+                        branch: c.branch,
+                        head: c.head,
+                        lock: c.lock,
+                    })
+                });
+            (name.to_string(), read)
+        })
+        .collect()
 }
 
 /// The running experiments that the [`consumers`]' base locks run (each
