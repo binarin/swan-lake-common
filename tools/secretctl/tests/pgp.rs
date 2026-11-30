@@ -329,7 +329,7 @@ fn missing_key_is_imported_after_yes_and_encrypt_succeeds() {
     let stderr = stderr_text(&out);
     assert!(
         stderr.contains(&format!(
-            "the GPG keyring has no public key for PGP recipient {fingerprint}"
+            "the GPG keyring has no usable public key for PGP recipient {fingerprint}"
         )) && stderr.contains("user ID: Admin <admin@test.invalid>")
             && stderr.contains(PROMPT),
         "{stderr}"
@@ -376,7 +376,7 @@ fn declined_or_without_terminal_is_refused_with_the_import_command() {
         let stderr = stderr_text(&out);
         assert!(
             stderr.contains(&format!(
-                "pgp:{fingerprint}: public key is not in the GPG keyring and was not imported {reason}"
+                "pgp:{fingerprint}: no usable public key in the GPG keyring, and the committed key was not imported {reason}"
             )) && stderr.contains(&hint),
             "{stderr}"
         );
@@ -446,7 +446,7 @@ fn unusable_or_missing_committed_key_is_refused_without_asking() {
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     assert!(
         stderr_text(&out).contains(&format!(
-            "pgp:{fingerprint}: public key is not in the GPG keyring, and there is no committed key {}",
+            "pgp:{fingerprint}: no usable public key in the GPG keyring, and there is no committed key {}",
             f.p(&format!("pgp-keys/{fingerprint}.asc")).display()
         )),
         "{}",
@@ -519,6 +519,74 @@ fn key_already_in_keyring_is_used_without_asking() {
         pgp_fingerprints(&f.p("secrets/values/secret")),
         [fingerprint]
     );
+}
+
+#[test]
+fn keyring_copy_with_expired_encryption_subkey_is_updated_from_the_committed_key() {
+    let f = Fixture::new();
+    let fingerprint = f.generate_expired("Admin <admin@test.invalid>");
+    // The caller's keyring has the key with only the expired subkey; the
+    // committed copy also has a new encryption subkey.
+    f.put("old.asc", &f.export(&fingerprint));
+    run(f.gpg("gnupg").arg("--import").arg(f.p("old.asc")));
+    assert!(f.in_keyring(&fingerprint));
+    run(f
+        .gpg("keygen")
+        .args(["--quick-add-key", &fingerprint, "cv25519", "encr", "never"]));
+    let committed = f.commit_key(&fingerprint, &f.export(&fingerprint));
+    f.pgp_recipient(&fingerprint);
+    f.put("secrets/values/secret", PLAINTEXT);
+    let out = without_terminal(&mut f.encrypt());
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        stderr_text(&out).contains(&format!(
+            "pgp:{fingerprint}: no usable public key in the GPG keyring, and the committed key \
+             was not imported (stdin is not a terminal to ask); import it with `gpg --import {}`",
+            committed.display()
+        )),
+        "{}",
+        text(&out)
+    );
+    let out = with_terminal(&mut f.encrypt(), b"y\n");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains(&format!(
+            "the GPG keyring has no usable public key for PGP recipient {fingerprint}"
+        )) && stderr.contains(PROMPT),
+        "{stderr}"
+    );
+    let file = f.p("secrets/values/secret");
+    assert_eq!(pgp_fingerprints(&file), [fingerprint]);
+    decrypts_to(&f, &file, PLAINTEXT);
+}
+
+#[test]
+fn revoked_keyring_copy_still_unusable_after_import_is_reported() {
+    let f = Fixture::new();
+    let fingerprint = f.generate("Admin <admin@test.invalid>", true);
+    let committed = f.commit_key(&fingerprint, &f.export(&fingerprint));
+    // The caller's keyring has the key revoked; importing the committed
+    // copy cannot undo that.
+    f.revoke(&fingerprint);
+    f.put("revoked.asc", &f.export(&fingerprint));
+    run(f.gpg("gnupg").arg("--import").arg(f.p("revoked.asc")));
+    f.pgp_recipient(&fingerprint);
+    f.put("secrets/values/secret", PLAINTEXT);
+    let out = with_terminal(&mut f.encrypt(), b"y\n");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let stderr = stderr_text(&out);
+    assert!(stderr.contains(PROMPT), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "pgp:{fingerprint}: imported {}, but the GPG keyring still has no usable public key \
+             for it (expired, revoked or no encryption subkey); see `gpg --list-keys {fingerprint}`",
+            committed.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("failed"), "{stderr}");
+    assert_eq!(fs::read(f.p("secrets/values/secret")).unwrap(), PLAINTEXT);
 }
 
 #[test]

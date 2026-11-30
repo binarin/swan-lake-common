@@ -75,8 +75,9 @@ const EXIT_STATUS_HELP: &str = "Exit status: 0 = nothing pending (or all actions
 const ENCRYPT_HELP: &str = "\
 PGP recipients: sops encrypts for them with the public keys in the GPG keyring
 of `gpg` from PATH (or SOPS_GPG_EXEC) and GNUPGHOME. Before running sops,
-secretctl looks up each PGP recipient of the pending actions there. A missing
-key is offered for import from the committed key <FINGERPRINT>.asc in
+secretctl looks up each PGP recipient of the pending actions there. A key that
+is missing there or cannot encrypt (expired, revoked, no encryption subkey) is
+offered for import from the committed key <FINGERPRINT>.asc in
 $SECRETCTL_PGP_KEYS (the Nix package sets it to swan-lake-common's keys/pgp),
 after checking its fingerprint, that it has a usable encryption key, no
 secret key material and nothing besides the key (such as a revocation
@@ -105,8 +106,8 @@ If a step fails or the run is interrupted (SIGINT, SIGTERM, SIGHUP), the files,
 directories and index entries this run created are removed again.
 
 PGP recipients need their public key in the GPG keyring, as for `encrypt`
-(see `secretctl encrypt --help`); a missing one is offered for import before
-any key is generated.
+(see `secretctl encrypt --help`); a missing or unusable one is offered for
+import before any key is generated.
 
 Exit status: 0 = machine added, 2 = error.";
 /// Exit status of `encrypt --dry-run` when at least one file needs an action.
@@ -787,16 +788,18 @@ fn gpg_output_with_input(command: &mut Command, input: &[u8], what: &str) -> Res
     Ok(output)
 }
 /// Whether the caller's keyring has a public key with primary fingerprint
-/// `fingerprint`. gpg's exit status does not tell a missing key from a
-/// missing keyring, so only the listing counts.
-fn gpg_has_public_key(fingerprint: &str) -> Result<bool> {
+/// `fingerprint` that can encrypt. A copy that cannot (expired, revoked, no
+/// encryption subkey) counts as missing, so that the committed key, which
+/// may be newer, is offered. gpg's exit status does not tell a missing key
+/// from a missing keyring, so only the listing counts.
+fn gpg_has_usable_public_key(fingerprint: &str) -> Result<bool> {
     let output = gpg_output(
         gpg().args(["--list-keys", "--", fingerprint]),
         "--list-keys",
     )?;
     Ok(parse_gpg_colons(&output.stdout)
         .iter()
-        .any(|key| !key.secret && key.fingerprint == fingerprint))
+        .any(|key| !key.secret && key.fingerprint == fingerprint && key.can_encrypt))
 }
 /// Reads `armored`, the content of the committed key `path`, with
 /// `gpg --show-keys` (nothing is imported) and checks that it is exactly the
@@ -907,7 +910,7 @@ fn confirm_pgp_import(path: &Path, key: &PgpKey) -> Result<bool> {
         None => "the default GnuPG home".to_owned(),
     };
     let mut prompt = format!(
-        "secretctl: the GPG keyring has no public key for PGP recipient {}\n  committed key: {}\n",
+        "secretctl: the GPG keyring has no usable public key for PGP recipient {}\n  committed key: {}\n",
         key.fingerprint,
         path.display()
     );
@@ -926,16 +929,17 @@ fn confirm_pgp_import(path: &Path, key: &PgpKey) -> Result<bool> {
     ))
 }
 /// Makes sure the caller's GPG keyring has the public key of every PGP
-/// recipient sops is about to encrypt for. Present keys are left alone; a
-/// missing one is imported from its committed key once the user agrees.
+/// recipient sops is about to encrypt for. Usable keys are left alone; a
+/// missing or unusable one is imported from its committed key once the user
+/// agrees.
 fn ensure_pgp_public_keys(fingerprints: &BTreeSet<&str>) -> Result<()> {
     for &fingerprint in fingerprints {
-        if gpg_has_public_key(fingerprint)? {
+        if gpg_has_usable_public_key(fingerprint)? {
             continue;
         }
         let Some(dir) = pgp_keys_dir() else {
             bail!(
-                "pgp:{fingerprint}: public key is not in the GPG keyring, and {PGP_KEYS_ENV} \
+                "pgp:{fingerprint}: no usable public key in the GPG keyring, and {PGP_KEYS_ENV} \
                  is not set to the committed keys; import the key with `gpg --import`"
             );
         };
@@ -944,7 +948,7 @@ fn ensure_pgp_public_keys(fingerprints: &BTreeSet<&str>) -> Result<()> {
         let armored = match fs::read(&path) {
             Ok(armored) => armored,
             Err(e) if e.kind() == ErrorKind::NotFound => bail!(
-                "pgp:{fingerprint}: public key is not in the GPG keyring, and there is no \
+                "pgp:{fingerprint}: no usable public key in the GPG keyring, and there is no \
                  committed key {}",
                 path.display()
             ),
@@ -960,18 +964,26 @@ fn ensure_pgp_public_keys(fingerprints: &BTreeSet<&str>) -> Result<()> {
         };
         if let Some(reason) = refused {
             bail!(
-                "pgp:{fingerprint}: public key is not in the GPG keyring and was not imported \
-                 ({reason}); import it with `gpg --import {}` and run again",
+                "pgp:{fingerprint}: no usable public key in the GPG keyring, and the committed \
+                 key was not imported ({reason}); import it with `gpg --import {}` and run again",
                 path.display()
             );
         }
         let output = gpg_output_with_input(gpg().arg("--import"), &armored, "--import")?;
-        if !output.status.success() || !gpg_has_public_key(fingerprint)? {
+        if !output.status.success() {
             bail!(
                 "pgp:{fingerprint}: gpg --import {} failed ({}): {}",
                 path.display(),
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        if !gpg_has_usable_public_key(fingerprint)? {
+            bail!(
+                "pgp:{fingerprint}: imported {}, but the GPG keyring still has no usable \
+                 public key for it (expired, revoked or no encryption subkey); see \
+                 `gpg --list-keys {fingerprint}`",
+                path.display()
             );
         }
         eprintln!("secretctl: imported pgp:{fingerprint} into the GPG keyring");
