@@ -17,7 +17,7 @@
     disko.url = "github:binarin/disko/swan-lake-current";
     disko.inputs.nixpkgs.follows = "nixpkgs";
 
-    home-manager.url = "github:binarin/home-manager/swan-lake-next/master";
+    home-manager.url = "github:binarin/home-manager/swan-lake-next/release-26.11";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
     sops-nix.url = "github:binarin/sops-nix/swan-lake-current";
