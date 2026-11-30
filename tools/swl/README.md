@@ -194,11 +194,30 @@ terminal.
     pruning nothing, when that branch exists already or is not a valid
     name. Only those: nothing is pruned when nothing stands in the way,
     other registrations whose directories are gone (a worktree moved, or
-    on media not mounted) are left alone, and a worktree whose directory
-    exists, or a locked one, still refuses (`branch B is already checked
-    out at <path>`; git's `is a missing but locked worktree` at the
-    checkout's directory). `start`, `start --from` and `land --from` add
-    their checkouts the same way.
+    on media not mounted) are left alone, a locked one still refuses
+    (`branch B is already checked out at <path> (locked: git worktree
+    unlock it, or remove it)`; git's `is a missing but locked worktree` at
+    the checkout's directory), and a worktree whose directory exists
+    refuses as below. `start`, `start --from` and `land --from` add their
+    checkouts the same way.
+  - An existing branch B checked out in a worktree whose directory exists
+    (another workspace's checkout, say) is refused; nothing is added. The
+    error says whether that worktree is clean (`git status --porcelain`
+    shows no changes and no untracked files, but swl's generated
+    `.envrc.local`; ignored files do not count), where B is against
+    `<remote>/B`, as the refs say after the fetch (`at`, `ahead of … by N`,
+    `behind … by N`, `has diverged from … (ahead by N, behind by M)`, or
+    `not on <remote>`; nothing when the base names no remote), and the
+    command that frees B, its path shell-quoted when needed. Detaching
+    loses nothing: B keeps its commits, and uncommitted changes stay in
+    that worktree. swl never detaches it or takes B over itself:
+
+    ```
+    swl: branch sl-0052-x is already checked out at /ws/SL-0052-x/swan-lake-common@common: that worktree has uncommitted or untracked files, and sl-0052-x is ahead of origin/sl-0052-x by 1
+    to free it: git -C /ws/SL-0052-x/swan-lake-common@common switch --detach (the branch keeps its commits; uncommitted changes stay in that worktree: commit them first to have them on sl-0052-x)
+    ```
+
+    `start`, `start --from` and `land --from` refuse likewise.
   - Then it runs `env` for the workspace, unless `--no-env`, or while the
     workspace has no consumer checkout yet. When `env` refuses (a
     hand-written `.envrc.local`), the checkout is still added; fix it and

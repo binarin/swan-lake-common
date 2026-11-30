@@ -12,11 +12,12 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
     config::Config,
-    env,
+    env::{self, shell_quote},
     git::{behind, git, git_ok, short, unpushed, valid_branch},
     report::Report,
     style::Tone,
     workspace::{Workspace, parse_shared_name},
+    ws_prune::uncommitted,
 };
 
 /// Fetches each repository at most once per command; disabled by
@@ -165,8 +166,9 @@ fn parse_worktrees(text: &str) -> Vec<Worktree> {
 /// `branch`, when an existing branch is checked out): a worktree registered
 /// there, or one that has the branch. One whose directory is gone (left by
 /// a workspace removed by hand) is dropped ([`drop_stale_worktree`]); one
-/// that exists, or a locked one, refuses. When the branch that would keep
-/// a detached one's commits is invalid or taken, it refuses before
+/// that exists refuses with its state and how to free the branch
+/// ([`held_branch`]), and a locked one refuses. When the branch that would
+/// keep a detached one's commits is invalid or taken, it refuses before
 /// dropping any. Other registrations whose directories are gone (a
 /// worktree moved, on media not mounted) are not touched.
 fn clear_stale_worktrees(
@@ -183,9 +185,12 @@ fn clear_stale_worktrees(
         .filter(|w| w.path == dest || has_branch(w))
         .collect();
     if let Some(w) = blocking.iter().find(|w| !w.prunable && has_branch(w)) {
+        let branch = branch.expect("matched");
+        if w.path.exists() {
+            bail!("{}", held_branch(source, w, branch, remote));
+        }
         bail!(
-            "branch {} is already checked out at {}{}",
-            branch.expect("matched"),
+            "branch {branch} is already checked out at {}{}",
             w.path.display(),
             if w.locked {
                 " (locked: git worktree unlock it, or remove it)"
@@ -202,6 +207,68 @@ fn clear_stale_worktrees(
         drop_stale_worktree(source, w, kept, "swl ws add", report)?;
     }
     Ok(())
+}
+
+/// The refusal of `branch` of `source`, held by the worktree `w` whose
+/// directory exists: whether that worktree is clean ([`uncommitted`]),
+/// where the branch is against `<remote>/<branch>` ([`against_remote`]),
+/// and the command that frees it. swl does not detach it itself.
+fn held_branch(source: &Path, w: &Worktree, branch: &str, remote: Option<&str>) -> String {
+    let (state, dirty) = match uncommitted(&w.path) {
+        Ok(changed) if changed.is_empty() => ("is clean".to_string(), false),
+        Ok(_) => ("has uncommitted or untracked files".to_string(), true),
+        Err(e) => (format!("could not be read ({e:#})"), true),
+    };
+    let against = remote.map_or(String::new(), |r| {
+        format!(", and {}", against_remote(source, branch, r))
+    });
+    let changes = if dirty {
+        format!(
+            "; uncommitted changes stay in that worktree: commit them first to have them on \
+             {branch}"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "branch {branch} is already checked out at {}: that worktree {state}{against}\n\
+         to free it: git -C {} switch --detach (the branch keeps its commits{changes})",
+        w.path.display(),
+        shell_quote(w.path.as_os_str())
+    )
+}
+
+/// Where the local `branch` of `source` is against the remote's,
+/// `<remote>/<branch>`, as the refs say: `B is at <remote>/B`, `is ahead of
+/// <remote>/B by N`, `is behind <remote>/B by N`, `has diverged from
+/// <remote>/B (ahead by N, behind by M)`, or `is not on <remote>`.
+fn against_remote(source: &Path, branch: &str, remote: &str) -> String {
+    let tracking = format!("{remote}/{branch}");
+    if rev(source, &format!("refs/remotes/{tracking}")).is_none() {
+        return format!("{branch} is not on {remote}");
+    }
+    let counts = git_ok(
+        source,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("refs/heads/{branch}...refs/remotes/{tracking}"),
+        ],
+    );
+    let parsed = counts.as_deref().and_then(|c| {
+        let (a, b) = c.split_once('\t')?;
+        Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+    });
+    match parsed {
+        Some((0, 0)) => format!("{branch} is at {tracking}"),
+        Some((ahead, 0)) => format!("{branch} is ahead of {tracking} by {ahead}"),
+        Some((0, behind)) => format!("{branch} is behind {tracking} by {behind}"),
+        Some((ahead, behind)) => {
+            format!("{branch} has diverged from {tracking} (ahead by {ahead}, behind by {behind})")
+        }
+        None => format!("{branch} could not be compared with {tracking}"),
+    }
 }
 
 /// What dropping the registration of the worktree `w` of `source`, whose

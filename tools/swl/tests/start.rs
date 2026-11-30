@@ -352,7 +352,8 @@ fn start_from_rejoins_a_workspace_removed_by_hand() {
     );
     assert_eq!(f.git(&consumer, &["rev-parse", "HEAD"]), rebased);
 
-    // A branch checked out in a worktree that exists is still refused.
+    // A branch checked out in a worktree that exists is still refused, with
+    // its state and how to free it.
     let elsewhere = work.join("elsewhere");
     let out = f.swl(
         &work,
@@ -368,7 +369,10 @@ fn start_from_rejoins_a_workspace_removed_by_hand() {
         &out,
         2,
         &format!(
-            "branch sl-0004-rejoin is already checked out at {}",
+            "branch sl-0004-rejoin is already checked out at {}: that worktree is clean, and \
+             sl-0004-rejoin is at origin/sl-0004-rejoin\nto free it: git -C {} switch --detach \
+             (the branch keeps its commits)\n",
+            consumer.display(),
             consumer.display()
         ),
     );
