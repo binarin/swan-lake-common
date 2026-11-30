@@ -1,5 +1,6 @@
 //! `secretctl encrypt` against real `sops`, `age` and `age-keygen` with
-//! throwaway age identities. PGP is covered at the policy/argument level only.
+//! throwaway age identities. PGP is covered here at the policy/argument level
+//! only; the keyring check and import with real gpg are in tests/pgp.rs.
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
     collections::BTreeSet,

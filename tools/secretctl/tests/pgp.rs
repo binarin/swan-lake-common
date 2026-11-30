@@ -78,7 +78,7 @@ impl Fixture {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         symlink(to, p).unwrap();
     }
-    /// The recipient record: fingerprint line, then a label, like swan-lake's.
+    /// The recipient record: fingerprint line, then a label.
     fn pgp_recipient(&self, fingerprint: &str) {
         self.put(
             "secrets/keys/admin.pgp-key",
