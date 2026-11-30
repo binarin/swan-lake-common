@@ -13,6 +13,10 @@
   # `initrdSsh.hostKey` on the new root (`--extra-files`). The bootloader
   # install appends that key to the initrd on the ESP, so it never enters the
   # Nix store, and it is read again from the root on every rebuild.
+  # `initrdSsh.hostKeySource` reads it from another file on the machine
+  # instead (such as a decrypted secret), still placed at `initrdSsh.hostKey`
+  # inside the initrd. That source must be the key file itself, not a
+  # symlink: append-initrd-secrets copies with `cp -a`.
   #
   # The initrd brings every physical Ethernet port up with DHCP and runs sshd
   # for root on `initrdSsh.port`, which keeps its host key apart from the
@@ -80,9 +84,22 @@
             type = types.str;
             default = "/etc/secrets/initrd/ssh_host_ed25519_key";
             description = ''
-              Path on the machine's root of the initrd sshd's ed25519 host
-              key, a key of its own: the initrd on the unencrypted ESP holds
-              it in plain text.
+              Path inside the initrd of the initrd sshd's ed25519 host key, a
+              key of its own: the initrd on the unencrypted ESP holds it in
+              plain text. By default it is also the file on the machine's
+              root that the key is copied from (see `hostKeySource`).
+            '';
+          };
+          hostKeySource = mkOption {
+            type = types.str;
+            default = cfg.initrdSsh.hostKey;
+            defaultText = lib.literalExpression "config.swanLake.encryptedRoot.initrdSsh.hostKey";
+            description = ''
+              Path on the machine of the file that the bootloader install
+              copies into the initrd as `hostKey`. append-initrd-secrets
+              copies it with `cp -a`, which keeps a symlink a symlink, dangling
+              in the initrd: this must be the key file itself, not a symlink
+              to it.
             '';
           };
           authorizedKeys = mkOption {
@@ -99,6 +116,12 @@
               assertion =
                 lib.hasPrefix "/" cfg.initrdSsh.hostKey && !lib.hasPrefix builtins.storeDir cfg.initrdSsh.hostKey;
               message = "swanLake.encryptedRoot.initrdSsh.hostKey must be an absolute path outside the Nix store";
+            }
+            {
+              assertion =
+                lib.hasPrefix "/" cfg.initrdSsh.hostKeySource
+                && !lib.hasPrefix builtins.storeDir cfg.initrdSsh.hostKeySource;
+              message = "swanLake.encryptedRoot.initrdSsh.hostKeySource must be an absolute path outside the Nix store";
             }
           ];
 
@@ -180,6 +203,9 @@
             inherit (cfg.initrdSsh) port authorizedKeys;
             hostKeys = [ cfg.initrdSsh.hostKey ];
           };
+          # initrd-ssh copies each of its host keys from the same path at
+          # normal priority; the source given here takes precedence over that.
+          boot.initrd.secrets.${cfg.initrdSsh.hostKey} = lib.mkOverride 99 cfg.initrdSsh.hostKeySource;
 
           # Once the TPM unlocks, an edited kernel command line such as
           # init=/bin/sh would be a root shell for anyone at the console.
@@ -380,6 +406,16 @@
             clevis.devices.cryptroot = "/etc/secrets/initrd/cryptroot.jwe";
           };
         };
+        # The key read from elsewhere on the machine, at its usual place inside
+        # the initrd.
+        with-host-key-source = {
+          actual = summarize (evalWith [
+            { swanLake.encryptedRoot.initrdSsh.hostKeySource = "/run/secrets/initrd-ssh-host-ed25519"; }
+          ]);
+          expected = lib.recursiveUpdate (expectedWith false) {
+            initrdSecrets."/etc/secrets/initrd/ssh_host_ed25519_key" = "/run/secrets/initrd-ssh-host-ed25519";
+          };
+        };
       };
 
       failures = lib.filterAttrs (_: c: c.actual != c.expected) cases;
@@ -392,6 +428,11 @@
           { swanLake.encryptedRoot.initrdSsh.hostKey = "${pkgs.writeText "key" ""}"; }
         ])
       );
+      hostKeySourceRejected =
+        source:
+        lib.any (lib.hasInfix "initrdSsh.hostKeySource must be") (
+          failedAssertions (evalWith [ { swanLake.encryptedRoot.initrdSsh.hostKeySource = source; } ])
+        );
     in
     {
       checks.disko-template-single-btrfs-luks =
@@ -404,6 +445,10 @@
         ) "disko-template-single-btrfs-luks: failing assertions: ${builtins.toJSON baseFailedAssertions}";
         assert lib.assertMsg storeHostKeyRejected
           "disko-template-single-btrfs-luks: a host key in the store is not rejected";
+        assert lib.assertMsg (hostKeySourceRejected "${pkgs.writeText "key" ""}")
+          "disko-template-single-btrfs-luks: a host key source in the store is not rejected";
+        assert lib.assertMsg (hostKeySourceRejected "secrets/ssh_host_ed25519_key")
+          "disko-template-single-btrfs-luks: a relative host key source is not rejected";
         assert lib.assertMsg (builtins.hasContext
           clevisConfig.boot.initrd.secrets."/etc/clevis/cryptroot.jwe"
         ) "disko-template-single-btrfs-luks: the JWE must retain its store dependency";
