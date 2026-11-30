@@ -332,6 +332,15 @@ enum WsCommands {
         #[arg(long)]
         no_fetch: bool,
     },
+    /// Remove every workspace whose checkouts hold nothing that is not in their bases (what swl ls marks removable)
+    Prune {
+        /// Print what would be removed; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not fetch or ask the forge: judge by the refs already known
+        #[arg(long)]
+        no_fetch: bool,
+    },
 }
 
 /// The swl that the workspace's wrappers and CI's nix wrapper exec, and
@@ -399,6 +408,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &cwd,
                 force,
                 &ws_add::Fetcher::new(!no_fetch),
+            )?;
+        }
+        Commands::Ws {
+            command: WsCommands::Prune { dry_run, no_fetch },
+        } => {
+            let config = Config::load(config_flag)?;
+            let cwd = std::env::current_dir().context("current directory")?;
+            let forge = (!no_fetch).then(forge::ForgeReader::from_env);
+            let reader: &dyn forge::PrReader = match &forge {
+                Some(r) => r,
+                None => &ls::Offline,
+            };
+            ws_prune::run(
+                &config,
+                &cwd,
+                dry_run,
+                &ws_add::Fetcher::new(!no_fetch),
+                reader,
             )?;
         }
         Commands::Start {

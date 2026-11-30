@@ -1,5 +1,7 @@
 //! Turn `--target`, `--cartesian` and `--principal` arguments into the
-//! principal set of one certificate.
+//! principal set of one certificate: the targets' principals, resolved through
+//! a manifest or as default principals, united with the `--principal` values,
+//! which are taken as given.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +9,7 @@ use anyhow::{Result, bail};
 
 use crate::policy::{Manifest, validate_principal};
 
-/// Upper bound on expanded machine/account pairs and raw principals.
+/// Upper bound on expanded machine/account pairs and on certificate principals.
 pub const MAX_TARGETS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,45 +107,53 @@ pub struct Grant {
     pub legacy: bool,
 }
 
+/// How the requested targets are satisfied.
 #[derive(Debug, Clone)]
-pub enum Resolution {
-    /// Explicit `--principal` values; no target inference.
-    Raw { principals: Vec<String> },
-    Targets {
-        grants: Vec<Grant>,
-        /// Whether a manifest backed the resolution.
-        from_manifest: bool,
-    },
+pub struct TargetResolution {
+    pub grants: Vec<Grant>,
+    /// Whether a manifest backed the resolution.
+    pub from_manifest: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    /// `--principal` values, deduplicated and sorted; nothing is inferred from them.
+    pub explicit: Vec<String>,
+    /// `None` when no target was requested.
+    pub targets: Option<TargetResolution>,
 }
 
 impl Resolution {
-    /// Deduplicated, sorted certificate principals.
-    pub fn principals(&self) -> Vec<String> {
-        let set: BTreeSet<String> = match self {
-            Resolution::Raw { principals } => principals.iter().cloned().collect(),
-            Resolution::Targets { grants, .. } => {
-                grants.iter().map(|g| g.principal.clone()).collect()
-            }
+    /// Validates the explicit principals and bounds the certificate's principal set.
+    pub fn new(explicit: &[String], targets: Option<TargetResolution>) -> Result<Resolution> {
+        let mut set = BTreeSet::new();
+        for p in explicit {
+            validate_principal(p)?;
+            set.insert(p.clone());
+        }
+        let resolution = Resolution {
+            explicit: set.into_iter().collect(),
+            targets,
         };
+        if resolution.principals().len() > MAX_TARGETS {
+            bail!("more than {MAX_TARGETS} principals requested");
+        }
+        Ok(resolution)
+    }
+
+    /// Deduplicated, sorted certificate principals: the explicit ones and the
+    /// targets' grants.
+    pub fn principals(&self) -> Vec<String> {
+        let granted = self
+            .targets
+            .iter()
+            .flat_map(|t| t.grants.iter().map(|g| g.principal.clone()));
+        let set: BTreeSet<String> = self.explicit.iter().cloned().chain(granted).collect();
         set.into_iter().collect()
     }
 }
 
-pub fn resolve_raw(principals: &[String]) -> Result<Resolution> {
-    let mut set = BTreeSet::new();
-    for p in principals {
-        validate_principal(p)?;
-        set.insert(p.clone());
-    }
-    if set.len() > MAX_TARGETS {
-        bail!("more than {MAX_TARGETS} principals requested");
-    }
-    Ok(Resolution::Raw {
-        principals: set.into_iter().collect(),
-    })
-}
-
-pub fn resolve_default_principals(targets: &BTreeSet<Target>) -> Result<Resolution> {
+pub fn resolve_default_principals(targets: &BTreeSet<Target>) -> Result<TargetResolution> {
     let grants = targets
         .iter()
         .map(|t| {
@@ -157,7 +167,7 @@ pub fn resolve_default_principals(targets: &BTreeSet<Target>) -> Result<Resoluti
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Resolution::Targets {
+    Ok(TargetResolution {
         grants,
         from_manifest: false,
     })
@@ -166,7 +176,10 @@ pub fn resolve_default_principals(targets: &BTreeSet<Target>) -> Result<Resoluti
 /// Each target must be in the manifest. Its scoped default principal is
 /// preferred; otherwise its first accepted principal is used, which is
 /// typically shared with other machines.
-pub fn resolve_manifest(manifest: &Manifest, targets: &BTreeSet<Target>) -> Result<Resolution> {
+pub fn resolve_manifest(
+    manifest: &Manifest,
+    targets: &BTreeSet<Target>,
+) -> Result<TargetResolution> {
     let mut unknown = Vec::new();
     let mut grants = Vec::new();
     for t in targets {
@@ -200,7 +213,7 @@ pub fn resolve_manifest(manifest: &Manifest, targets: &BTreeSet<Target>) -> Resu
     if !unknown.is_empty() {
         bail!("targets not in the manifest: {}", unknown.join(", "));
     }
-    Ok(Resolution::Targets {
+    Ok(TargetResolution {
         grants,
         from_manifest: true,
     })
@@ -286,10 +299,39 @@ mod tests {
     }
 
     #[test]
-    fn raw_principals_validated_and_deduplicated() {
-        let r = resolve_raw(&s(&["b", "a", "b"])).unwrap();
+    fn explicit_principals_validated_and_deduplicated() {
+        let r = Resolution::new(&s(&["b", "a", "b"]), None).unwrap();
+        assert_eq!(r.explicit, s(&["a", "b"]));
         assert_eq!(r.principals(), s(&["a", "b"]));
-        assert!(resolve_raw(&s(&["a b"])).is_err());
-        assert!(resolve_raw(&s(&["a,b"])).is_err());
+        assert!(Resolution::new(&s(&["a b"]), None).is_err());
+        assert!(Resolution::new(&s(&["a,b"]), None).is_err());
+    }
+
+    #[test]
+    fn explicit_principals_unite_with_target_grants() {
+        let targets = expand(&s(&["a/root", "b/root"]), &[]).unwrap();
+        let grants = resolve_default_principals(&targets).unwrap();
+        let r = Resolution::new(&s(&["root", "a--root"]), Some(grants)).unwrap();
+        assert_eq!(r.explicit, s(&["a--root", "root"]));
+        assert_eq!(r.principals(), s(&["a--root", "b--root", "root"]));
+    }
+
+    #[test]
+    fn principal_union_is_bounded() {
+        let machines: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+        let targets = expand(&[], &[vec![machines.join(","), "root".to_string()]]).unwrap();
+        let grants = resolve_default_principals(&targets).unwrap();
+        let explicit: Vec<String> = (0..100).map(|i| format!("p{i}")).collect();
+        let err = Resolution::new(&explicit, Some(grants.clone())).unwrap_err();
+        assert!(err.to_string().contains("more than"), "{err}");
+        // Explicit principals that the grants already carry do not count twice.
+        let overlapping: Vec<String> = (0..100).map(|i| format!("m{i}--root")).collect();
+        assert_eq!(
+            Resolution::new(&overlapping, Some(grants))
+                .unwrap()
+                .principals()
+                .len(),
+            200
+        );
     }
 }

@@ -13,15 +13,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     config::Config,
-    env::GENERATED_MARKER,
-    git::{STATUS_PORCELAIN, git, git_ok, unpushed, valid_branch},
-    land::disposable,
+    git::{git, git_ok, unpushed, valid_branch},
     report::Report,
     start::common_dir,
     style::Tone,
     workspace::{Checkout, Workspace},
     ws_add::{Fetcher, base_remote, checkout_repo, worktrees},
-    ws_prune::uncommitted,
+    ws_prune::{ignored_files, remove_generated_envrc, uncommitted},
 };
 
 /// A checkout to remove, and what of it would be lost.
@@ -42,7 +40,8 @@ struct Removal<'a> {
     /// Why it holds work: uncommitted or untracked files, commits pushed
     /// nowhere.
     held: Vec<String>,
-    /// Its ignored files that removing it deletes (but [`disposable`] ones).
+    /// Its ignored files that removing it deletes, as
+    /// [`ignored_files`] names them.
     ignored: Vec<String>,
 }
 
@@ -55,22 +54,69 @@ fn commit_lines(commits: &[String]) -> String {
     lines.join("\n")
 }
 
-/// The ignored files of the checkout at `dir`, as `git status --porcelain
-/// --ignored` shows them (a directory as `<dir>/`), but [`disposable`] ones.
-fn ignored_files(dir: &Path) -> Result<Vec<String>> {
-    Ok(git(dir, &[&STATUS_PORCELAIN[..], &["--ignored"]].concat())?
-        .lines()
-        .filter_map(|l| l.strip_prefix("!! "))
-        .filter(|path| !disposable(dir, path, true))
-        .map(str::to_string)
-        .collect())
+/// Why a checkout is not one that `git worktree remove` from its source
+/// may remove, and what to do instead: `remedy` is ` (…)`, or empty.
+pub(crate) struct NotRemovable {
+    pub why: String,
+    pub remedy: String,
+}
+
+/// Why the checkout `c` is not one to remove from `source`, if it is not:
+/// it must be a linked worktree of `source`, there and not through a
+/// symbolic link, not the source's main working tree, and not locked.
+pub(crate) fn not_removable(c: &Checkout, source: &Path) -> Result<Option<NotRemovable>> {
+    let dir = c.dir.display();
+    let not = |why: String, remedy: String| Ok(Some(NotRemovable { why, remedy }));
+    if fs::symlink_metadata(&c.dir)
+        .with_context(|| format!("reading {dir}"))?
+        .file_type()
+        .is_symlink()
+    {
+        return not(
+            format!("{dir} is a symbolic link"),
+            " (remove the link by hand)".into(),
+        );
+    }
+    let elsewhere = || {
+        not(
+            format!("{dir} is not a worktree of {}", source.display()),
+            " (move it away, or remove it by hand)".into(),
+        )
+    };
+    let top = git_ok(&c.dir, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .and_then(|t| t.canonicalize().ok());
+    if top.as_deref() != Some(c.dir.as_path())
+        || common_dir(&c.dir).is_none()
+        || common_dir(&c.dir) != common_dir(source)
+    {
+        return elsewhere();
+    }
+    let all = worktrees(source)?;
+    match all
+        .iter()
+        .position(|w| w.path.canonicalize().is_ok_and(|p| p == c.dir))
+    {
+        Some(0) => not(
+            format!(
+                "{dir} is the main working tree of {}, not a worktree of a workspace",
+                source.display()
+            ),
+            String::new(),
+        ),
+        Some(i) if all[i].locked => not(
+            format!("{dir} is locked"),
+            format!(" (git -C {} worktree unlock {dir})", source.display()),
+        ),
+        Some(_) => Ok(None),
+        None => elsewhere(),
+    }
 }
 
 /// The checkout as one to remove, after the source's base remote is
-/// fetched (unless `--no-fetch`). It must be a linked worktree of its
-/// repo's configured source, there and not through a symbolic link, not
-/// the source's main working tree, and not locked; the branch that would
-/// keep its commits with `--force` must be free.
+/// fetched (unless `--no-fetch`). It must be a worktree to remove from its
+/// repo's configured source ([`not_removable`]); the branch that would keep
+/// its commits with `--force` must be free.
 fn plan<'a>(
     config: &Config,
     workspace: &str,
@@ -85,46 +131,10 @@ fn plan<'a>(
     if let Some(remote) = &remote {
         fetcher.fetch(&source, remote)?;
     }
+    if let Some(n) = not_removable(c, &source)? {
+        bail!("{}; nothing was removed{}", n.why, n.remedy);
+    }
     let dir = c.dir.display();
-    if fs::symlink_metadata(&c.dir)
-        .with_context(|| format!("reading {dir}"))?
-        .file_type()
-        .is_symlink()
-    {
-        bail!("{dir} is a symbolic link; nothing was removed (remove the link by hand)");
-    }
-    let top = git_ok(&c.dir, &["rev-parse", "--show-toplevel"])
-        .map(PathBuf::from)
-        .and_then(|t| t.canonicalize().ok());
-    if top.as_deref() != Some(c.dir.as_path())
-        || common_dir(&c.dir).is_none()
-        || common_dir(&c.dir) != common_dir(&source)
-    {
-        bail!(
-            "{dir} is not a worktree of {}; nothing was removed (move it away, or remove it by hand)",
-            source.display()
-        );
-    }
-    let all = worktrees(&source)?;
-    match all
-        .iter()
-        .position(|w| w.path.canonicalize().is_ok_and(|p| p == c.dir))
-    {
-        Some(0) => bail!(
-            "{dir} is the main working tree of {}, not a worktree of a workspace; nothing was \
-             removed",
-            source.display()
-        ),
-        Some(i) if all[i].locked => bail!(
-            "{dir} is locked; nothing was removed (git -C {} worktree unlock {dir})",
-            source.display()
-        ),
-        Some(_) => {}
-        None => bail!(
-            "{dir} is not a worktree of {}; nothing was removed (move it away, or remove it by hand)",
-            source.display()
-        ),
-    }
     let head = git(&c.dir, &["rev-parse", "HEAD"])?;
     let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
     let tracking = match (&remote, &branch) {
@@ -241,10 +251,7 @@ fn remove(report: &Report, r: &Removal, force: bool) -> Result<()> {
             r.ignored.join(", ")
         ));
     }
-    let envrc = dir.join(".envrc.local");
-    if fs::read_to_string(&envrc).is_ok_and(|t| t.starts_with(GENERATED_MARKER)) {
-        fs::remove_file(&envrc).with_context(|| format!("removing {}", envrc.display()))?;
-    }
+    remove_generated_envrc(dir)?;
     let dir_s = dir.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
     if force {

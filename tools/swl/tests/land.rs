@@ -423,37 +423,50 @@ fn land_keeps_checkouts_with_work_it_would_delete() {
     t.f.api
         .on_merge("swan-lake-common", 1, &[MergeReply::MergeNow]);
     t.f.api.on_merge("swan-lake", 2, &[MergeReply::MergeNow]);
-    // Local work on the shared checkout, not pushed; an ignored file in the
-    // consumer, besides ignored files that may go.
-    fs::write(t.common.join("notes.txt"), "wip").unwrap();
-    t.ignore("swan-lake", "progress.md\n.direnv/\nresult\n");
-    fs::write(t.consumer.join("progress.md"), "notes").unwrap();
-    fs::create_dir_all(t.consumer.join(".direnv")).unwrap();
-    fs::write(t.consumer.join(".direnv/cache"), "x").unwrap();
-    std::os::unix::fs::symlink("/nonexistent", t.consumer.join("result")).unwrap();
+    // Local work on the consumer, not committed; ignored files in the
+    // shared checkout, which do not keep it (as with swl ws prune).
+    fs::write(t.consumer.join("notes.txt"), "wip").unwrap();
+    t.ignore("swan-lake-common", "progress.md\n.direnv/\nresult\n");
+    fs::write(t.common.join("progress.md"), "notes").unwrap();
+    fs::create_dir_all(t.common.join(".direnv")).unwrap();
+    fs::write(t.common.join(".direnv/cache"), "x").unwrap();
+    std::os::unix::fs::symlink("/nonexistent", t.common.join("result")).unwrap();
     let log = stdout(&t.land(&[]));
     assert!(log.contains("swan-lake#2 is merged"), "{log}");
     assert!(
         log.contains(&format!(
             "keeping {}: uncommitted or untracked files: ?? notes.txt",
-            t.common.display()
-        )),
-        "{log}"
-    );
-    assert!(
-        log.contains(&format!(
-            "keeping {}: ignored files that removing it would delete: progress.md\n",
             t.consumer.display()
         )),
         "{log}"
     );
-    assert!(t.common.exists() && t.consumer.exists(), "{log}");
-    assert!(log.contains("and the workspace"), "{log}");
-    // Without the ignored file, the consumer goes, .direnv and result too.
-    fs::remove_file(t.consumer.join("progress.md")).unwrap();
+    // The ignored files go with the shared checkout, named but routine
+    // ones.
+    assert!(
+        log.contains(&format!(
+            "├─ deleting the ignored files of swan-lake-common@lib: progress.md\n├─ removed {}\n",
+            t.common.display()
+        )),
+        "{log}"
+    );
+    assert!(!t.common.exists(), "{log}");
+    assert!(t.consumer.exists(), "{log}");
+    assert!(
+        log.contains(&format!(
+            "kept swan-lake and the workspace {}",
+            t.ws.display()
+        )),
+        "{log}"
+    );
+    // Without the untracked file, the consumer goes, and the workspace
+    // with it.
+    fs::remove_file(t.consumer.join("notes.txt")).unwrap();
     let log = stdout(&t.land(&[]));
-    assert!(!t.consumer.exists(), "{log}");
-    assert!(t.common.exists(), "{log}");
+    assert!(
+        log.contains("deleted the merged branch sl-0020-land of swan-lake"),
+        "{log}"
+    );
+    assert!(!t.ws.exists(), "{log}");
 }
 
 #[test]

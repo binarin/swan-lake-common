@@ -27,8 +27,8 @@ use crate::{
 /// What `--no-fetch` answers instead of the forge.
 const OFFLINE: &str = "--no-fetch: the forge is not read";
 
-/// The reader of `--no-fetch`: no forge request.
-struct Offline;
+/// The reader of `--no-fetch` (also `swl ws prune`'s): no forge request.
+pub(crate) struct Offline;
 
 impl PrReader for Offline {
     fn pr(&self, _: &str, _: u64) -> Result<Option<PrInfo>> {
@@ -36,6 +36,10 @@ impl PrReader for Offline {
     }
 
     fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
+        bail!(OFFLINE)
+    }
+
+    fn pr_of_branch(&self, _: &str, _: &str, _: &str) -> Result<Option<PrInfo>> {
         bail!(OFFLINE)
     }
 }
@@ -183,7 +187,7 @@ fn workspace_line(
         Ok(rows) => summary(&ws, &rows),
         Err(e) => unknown(&e),
     };
-    let removable = match ws_prune::keep_reason(&ws, config) {
+    let removable = match ws_prune::keep_reason(dir, &ws, config, reader) {
         Ok(None) => true,
         Ok(Some(why)) => {
             tracing::debug!(target: "swl::ls", %why, "kept");

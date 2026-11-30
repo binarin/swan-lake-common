@@ -156,14 +156,11 @@ fn parse_worktrees(text: &str) -> Vec<Worktree> {
 /// Clears what stands in the way of `git worktree add` at `dest` (of
 /// `branch`, when an existing branch is checked out): a worktree registered
 /// there, or one that has the branch. One whose directory is gone (left by
-/// a workspace removed by hand) is dropped, `git worktree remove` of just
-/// that registration in the source, and said so with its full HEAD; one
-/// that exists, or a locked one, refuses. A detached one's commits that are
-/// pushed nowhere ([`unpushed`], against the base `remote`) are kept first
-/// on the new branch `swl-kept/<workspace>-<checkout>` of the source; when
-/// that branch name is invalid or taken, it refuses before dropping any.
-/// Other registrations whose directories are gone (a worktree moved, on
-/// media not mounted) are not touched.
+/// a workspace removed by hand) is dropped ([`drop_stale_worktree`]); one
+/// that exists, or a locked one, refuses. When the branch that would keep
+/// a detached one's commits is invalid or taken, it refuses before
+/// dropping any. Other registrations whose directories are gone (a
+/// worktree moved, on media not mounted) are not touched.
 fn clear_stale_worktrees(
     source: &Path,
     dest: &Path,
@@ -191,64 +188,118 @@ fn clear_stale_worktrees(
     }
     let mut prunes = Vec::new();
     for w in blocking.iter().filter(|w| w.prunable) {
-        let kept = match (&w.branch, &w.head) {
-            (None, Some(head)) => {
-                let commits = unpushed(source, head, remote, None)?;
-                if commits.is_empty() {
-                    None
-                } else {
-                    let kept_branch = kept_branch_name(&w.path);
-                    check_kept_branch(source, &kept_branch, &w.path)?;
-                    Some((kept_branch, commits))
-                }
-            }
-            _ => None,
-        };
-        prunes.push((w, kept));
+        prunes.push((w, stale_kept(source, w, remote)?));
     }
     for (w, kept) in prunes {
-        let path = w.path.to_string_lossy();
-        let head = w
-            .head
-            .as_deref()
-            .map_or(String::new(), |h| format!(" at {h}"));
-        let what = match &w.branch {
-            Some(b) => format!(" (branch {b}{head})"),
-            None if w.head.is_some() => format!(" (detached{head})"),
-            None => String::new(),
-        };
-        if let (Some((kept_branch, _)), Some(head)) = (&kept, &w.head) {
-            let kept_ref = format!("refs/heads/{kept_branch}");
-            git(
-                source,
-                &[
-                    "update-ref",
-                    "-m",
-                    "swl ws add: keep the commits of a detached worktree whose directory is gone",
-                    &kept_ref,
-                    head,
-                    "",
-                ],
-            )
-            .with_context(|| format!("keeping the commits of {path} on {kept_ref}"))?;
+        drop_stale_worktree(source, w, kept, "swl ws add", report)?;
+    }
+    Ok(())
+}
+
+/// What dropping the registration of the worktree `w` of `source`, whose
+/// directory is gone, keeps: for a detached one, its commits pushed
+/// nowhere ([`unpushed`], against the base `remote`), on the new branch
+/// `swl-kept/<workspace>-<checkout>`, with those commits. An error when
+/// that branch name is invalid or taken.
+fn stale_kept(
+    source: &Path,
+    w: &Worktree,
+    remote: Option<&str>,
+) -> Result<Option<(String, Vec<String>)>> {
+    let (None, Some(head)) = (&w.branch, &w.head) else {
+        return Ok(None);
+    };
+    let commits = unpushed(source, head, remote, None)?;
+    if commits.is_empty() {
+        return Ok(None);
+    }
+    let kept_branch = kept_branch_name(&w.path);
+    check_kept_branch(source, &kept_branch, &w.path)?;
+    Ok(Some((kept_branch, commits)))
+}
+
+/// Drops the registration of the worktree `w` of `source`, whose directory
+/// is gone, with `git worktree remove` of just that registration, and says
+/// so with its full HEAD; first the commits that `kept` names are kept on
+/// its branch ([`stale_kept`]), said so too. `cmd` names the command in the
+/// branch's reflog.
+fn drop_stale_worktree(
+    source: &Path,
+    w: &Worktree,
+    kept: Option<(String, Vec<String>)>,
+    cmd: &str,
+    report: &Report,
+) -> Result<()> {
+    let path = w.path.to_string_lossy();
+    let head = w
+        .head
+        .as_deref()
+        .map_or(String::new(), |h| format!(" at {h}"));
+    let what = match &w.branch {
+        Some(b) => format!(" (branch {b}{head})"),
+        None if w.head.is_some() => format!(" (detached{head})"),
+        None => String::new(),
+    };
+    if let (Some((kept_branch, _)), Some(head)) = (&kept, &w.head) {
+        let kept_ref = format!("refs/heads/{kept_branch}");
+        git(
+            source,
+            &[
+                "update-ref",
+                "-m",
+                &format!("{cmd}: keep the commits of a detached worktree whose directory is gone"),
+                &kept_ref,
+                head,
+                "",
+            ],
+        )
+        .with_context(|| format!("keeping the commits of {path} on {kept_ref}"))?;
+    }
+    git(source, &["worktree", "remove", &path])?;
+    let kept_note = kept.map_or(String::new(), |(kept_branch, commits)| {
+        format!(
+            "; its commits on no remote branch are kept on the branch {kept_branch}:\n  {}\n\
+             git -C {} branch -D {kept_branch} drops them",
+            commits.join("\n  "),
+            source.display()
+        )
+    });
+    report.say(
+        Tone::Warn,
+        format!(
+            "pruned the worktree {path}{what} of {}, whose directory is gone (git worktree \
+             remove){kept_note}",
+            source.display()
+        ),
+    );
+    Ok(())
+}
+
+/// Drops every registration of `source` whose directory is gone, each as
+/// [`clear_stale_worktrees`] drops one (a detached one's commits pushed
+/// nowhere kept first): `git worktree prune`, but nothing lost. One that
+/// cannot be dropped so (its keeping branch invalid or taken, a git that
+/// fails) is skipped, with a warning.
+pub(crate) fn prune_stale_worktrees(
+    source: &Path,
+    remote: Option<&str>,
+    cmd: &str,
+    report: &Report,
+) -> Result<()> {
+    for w in worktrees(source)?.iter().filter(|w| w.prunable) {
+        if let Err(e) = stale_kept(source, w, remote)
+            .and_then(|kept| drop_stale_worktree(source, w, kept, cmd, report))
+        {
+            report.say(
+                Tone::Warn,
+                format!(
+                    "warning: kept the worktree registration {} of {}, whose directory is gone: \
+                     {e:#}",
+                    w.path.display(),
+                    source.display()
+                ),
+            );
         }
-        git(source, &["worktree", "remove", &path])?;
-        let kept_note = kept.map_or(String::new(), |(kept_branch, commits)| {
-            format!(
-                "; its commits on no remote branch are kept on the branch {kept_branch}:\n  {}\n\
-                 git -C {} branch -D {kept_branch} drops them",
-                commits.join("\n  "),
-                source.display()
-            )
-        });
-        report.say(
-            Tone::Warn,
-            format!(
-                "pruned the worktree {path}{what} of {}, whose directory is gone (git worktree \
-                 remove){kept_note}",
-                source.display()
-            ),
-        );
     }
     Ok(())
 }

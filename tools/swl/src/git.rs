@@ -90,7 +90,7 @@ pub fn unpushed(
 
 /// Whether the (non-merge) commit `sha` changes any file:
 /// `git diff-tree --quiet` exits 1 when it does.
-fn changes_something(dir: &Path, sha: &str) -> Result<bool> {
+pub(crate) fn changes_something(dir: &Path, sha: &str) -> Result<bool> {
     let out = crate::logging::output(Command::new(GIT).arg("-C").arg(dir).args([
         "diff-tree",
         "--quiet",
