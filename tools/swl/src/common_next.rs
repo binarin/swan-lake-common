@@ -25,11 +25,15 @@ use crate::{
 /// How many of the commits that an experiment lacks are named.
 const LACKS_SHOWN: usize = 3;
 
-/// A root input of common and the rev its lock node locks.
+/// The root inputs of common that resolve to one lock node, and the rev it
+/// locks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locked {
+    /// The inputs' names, `, `-separated (`common-next, common-next-x` for
+    /// one that follows the other).
     pub name: String,
     pub rev: String,
+    key: String,
 }
 
 impl Locked {
@@ -41,7 +45,7 @@ impl Locked {
 
 /// A consumer lock's root inputs of common (both its `original` and its
 /// `locked` source name the repo), with a full locked rev: the experiment
-/// inputs and the others.
+/// inputs and the others, one entry per lock node.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CommonLocks {
     pub common: Vec<Locked>,
@@ -69,14 +73,21 @@ impl CommonLocks {
             else {
                 continue;
             };
-            let locked = Locked {
-                rev: rev.to_string(),
-                name,
-            };
-            if is_next_name(&locked.name) {
-                out.next.push(locked);
+            let list = if is_next_name(&name) {
+                &mut out.next
             } else {
-                out.common.push(locked);
+                &mut out.common
+            };
+            match list.iter_mut().find(|l| l.key == key) {
+                Some(l) => {
+                    l.name.push_str(", ");
+                    l.name.push_str(&name);
+                }
+                None => list.push(Locked {
+                    name,
+                    rev: rev.to_string(),
+                    key,
+                }),
             }
         }
         out
@@ -163,7 +174,10 @@ pub fn lag(dir: &Path, rev: &str, of: &str) -> Lag {
     }
     let range = format!("{rev}..{of}");
     let count = match git(dir, &["rev-list", "--count", &range]) {
-        Ok(c) => c.parse().unwrap_or(0),
+        Ok(c) => match c.parse() {
+            Ok(n) => n,
+            Err(_) => return Lag::Unknown(format!("git rev-list --count said {c:?}")),
+        },
         Err(e) => return Lag::Unknown(format!("{e:#}")),
     };
     if count == 0 {
@@ -252,23 +266,36 @@ mod tests {
                     "common-nextish": "nextish",
                     "elsewhere": "elsewhere",
                     "common-next-unlocked": "unlocked",
+                    "common-next-x": "next-x",
                 }},
                 "common": node(Some(C1), "binarin"),
                 "next": node(Some(N1), "binarin"),
+                "next-x": node(Some(N1), "binarin"),
                 "nextish": node(Some(C1), "binarin"),
                 "elsewhere": node(Some(C1), "someone"),
                 "unlocked": node(None, "binarin"),
             },
         });
         let locks = CommonLocks::of(&Config::default(), &lock);
-        let l = |name: &str, rev: &str| Locked {
+        let l = |name: &str, rev: &str, key: &str| Locked {
             name: name.into(),
             rev: rev.into(),
+            key: key.into(),
         };
-        assert_eq!(locks.common, [l("common", C1), l("common-nextish", C1)]);
+        assert_eq!(
+            locks.common,
+            [
+                l("common", C1, "common"),
+                l("common-nextish", C1, "nextish")
+            ]
+        );
+        // One entry per node: an input that follows another is named with it.
         assert_eq!(
             locks.next,
-            [l("common-next", N1), l("common-next-disko", N1)]
+            [
+                l("common-next, common-next-disko", N1, "next"),
+                l("common-next-x", N1, "next-x"),
+            ]
         );
         assert!(locks.has_both());
         assert!(!CommonLocks::of(&Config::default(), &json!({})).has_both());
@@ -294,10 +321,12 @@ mod tests {
             common: vec![Locked {
                 name: "common".into(),
                 rev: C1.into(),
+                key: "common".into(),
             }],
             next: vec![Locked {
                 name: "common-next".into(),
                 rev: N1.into(),
+                key: "next".into(),
             }],
         };
         assert_eq!(

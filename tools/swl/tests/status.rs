@@ -1518,6 +1518,28 @@ fn status_compares_common_next_with_the_locked_common() {
         format!("swan-lake: lib locked {}, ahead 2, behind 0", short(&c3))
     );
 
+    // Common moves on by a bump that the checkout's repository has not
+    // fetched yet: its line compares after the fetch, as the consumer's.
+    let c4 = t.f.bump_common(&["c4"]);
+    stdout(&t.f.nix(&t.consumer, &["flake", "update", "lib"]));
+    let lacks = format!("(lacks: {} swan-lake-common: c4)", short(&c4));
+    let out = t.status(true);
+    assert_eq!(
+        detail(&out, "swan-lake: lib locked"),
+        format!(
+            "swan-lake: lib locked {}, ahead 2, behind 1 {lacks}",
+            short(&c4)
+        )
+    );
+    assert_eq!(
+        detail(&out, "common-next locked "),
+        format!(
+            "common-next locked {} is behind lib locked {} by 1 {lacks}",
+            short(&merged),
+            short(&c4)
+        )
+    );
+
     // A locked rev that is not in the local repo is said so.
     let missing = "1234567890123456789012345678901234567890";
     let lock = t.consumer.join("flake.lock");
@@ -1534,7 +1556,7 @@ fn status_compares_common_next_with_the_locked_common() {
         format!(
             "common-next locked 1234567 against lib locked {}: unknown (1234567 is not in the \
              local repo)",
-            short(&c3)
+            short(&c4)
         )
     );
 }

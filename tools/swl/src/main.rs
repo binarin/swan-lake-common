@@ -130,9 +130,9 @@ enum Commands {
         #[arg(long)]
         no_fetch: bool,
     },
-    /// All work in progress: each workspace's stage, waits and next step, and the forge's open MRs that no workspace holds
+    /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, and the forge's open MRs that no workspace holds
     Ls {
-        /// Do not fetch or ask the forge: the workspaces only, from the refs already known
+        /// Do not fetch or ask the forge: the workspaces and the experiments behind common only, from the refs already known
         #[arg(long)]
         no_fetch: bool,
     },

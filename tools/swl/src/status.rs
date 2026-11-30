@@ -13,7 +13,7 @@
 
 use std::{
     cell::OnceCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -1451,19 +1451,27 @@ fn shared_row(
     let input = c.shared.as_ref().map_or("", |(_, i)| i.as_str());
     let result = (|| -> Result<(Verdict, Option<String>, SharedFacts)> {
         details.push(format!("input {input}  {}", head_line(&c.dir)?));
+        let base = ctx.config.base_for(repo).to_string();
+        // Fetched before the locked revs are compared, which a bump may
+        // have moved to commits that only the fetch brings; a failed fetch
+        // fails the row after the comparisons, with their lines.
+        let fetched = ctx.fetch(&c.dir, &base);
         let mine: Vec<&Hop> = hops.iter().filter(|h| h.checkout == c.name).collect();
+        let mut compared_with_common = BTreeSet::new();
         for h in &mine {
             let state = match &h.locked {
                 Some(rev) => compare(&c.dir, rev),
                 None => "not locked".into(),
             };
             details.push(format!("{}: {} {state}", h.target, h.input_path));
-            if h.target_is_consumer && is_next_name(&h.input_path) {
+            if h.target_is_consumer
+                && is_next_name(&h.input_path)
+                && compared_with_common.insert(&h.target)
+            {
                 details.extend(against_common(ctx.config, ws, &h.target, &c.dir));
             }
         }
-        let base = ctx.config.base_for(repo).to_string();
-        let remote = ctx.fetch(&c.dir, &base)?;
+        let remote = fetched?;
         let head = git(&c.dir, &["rev-parse", "HEAD"])?;
         let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
         let remote_head = match (&remote, &branch) {

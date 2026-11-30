@@ -385,8 +385,10 @@ terminal.
   checkouts, or after a checkout's `flake.lock` changes.
 - `status [--no-fetch]` shows where the workspace's change stands; see
   [Status](#status).
-- `ls [--no-fetch]` shows all work in progress: a line per workspace, and
-  the forge's open MRs that no workspace holds; see [Ls](#ls).
+- `ls [--no-fetch]` shows all work in progress: a line per workspace, the
+  consumers whose locked experiment of common (`common-next…`) is behind
+  their locked common, and the forge's open MRs that no workspace holds;
+  see [Ls](#ls).
 - `views [--no-fetch]` keeps the views current: the read-only checkouts on
   `master` that the config's `view` keys name (see [Config](#config)), such
   as the umbrella's `nixos-config` or `swan-lake`. Repos without `view` are
@@ -591,7 +593,8 @@ below it are the local facts:
   counts tracked changes only, as `git+file:` sees them.
 - Under a shared checkout, one line per flake in the workspace that it
   overrides: the input path, the rev that flake's own `flake.lock` locks
-  there, and HEAD ahead/behind of that rev.
+  there, and HEAD ahead/behind of that rev. The checkout's base remote is
+  fetched first, so that a rev that a bump locked is known.
 - Under a checkout of an experiment input of common (`common-next` or
   `common-next-<label>`), also HEAD against the consumer's other inputs of
   common (`common`), as its lock locks them, and the commits of that rev
@@ -600,7 +603,9 @@ below it are the local facts:
   common locked 483b7ab, ahead 1, behind 6 (lacks: 483b7ab ssh-ca: …;
   7754b88 ssh-ca: …; 2725ee3 emacs: …; and 3 more)`. Right after an
   experiment is reset its `common-next` lock is stale; this line says how
-  the branch stands against what the machines run.
+  the branch stands against what the machines run. It is there once per
+  consumer, also when the checkout overrides several of its experiment
+  inputs.
 - Under a consumer, its `swl.toml` entries, and the overridden inputs that
   are changed without an entry.
 - Under a consumer whose `flake.lock` locks an experiment input of common
@@ -608,14 +613,16 @@ below it are the local facts:
   swan-lake-common), whatever its branch: when the locked common has
   commits that the locked experiment lacks (`git rev-list --count
   <experiment>..<common>`), `common-next locked f1e12d5 is behind common
-  locked 8327d67 by 3 (lacks: …)`, with the commits as above. Nothing when
-  it is not behind: an experiment that merged common is ahead of it, as it
-  should be. The revs are compared in common's configured source, fetched
-  as a checkout's is; a rev that is not there says so (`common-next locked
-  f1e12d5 against common locked 8327d67: unknown (f1e12d5 is not in the
-  local repo)`), as the line of a shared checkout does (`locked <rev>, not
-  in the local repo`). `--from` reads the lock at the MR head. This is a
-  notice: it changes no stage or step.
+  locked 8327d67 by 3 (lacks: …)`, with the commits as above. Inputs that
+  share a lock node (`common-next-x` that follows `common-next`) are one
+  line, named together: `common-next, common-next-x locked f1e12d5 …`.
+  Nothing when it is not behind: an experiment that merged common is ahead
+  of it, as it should be. The revs are compared in common's configured
+  source, fetched as a checkout's is; a rev that is not there says so
+  (`common-next locked f1e12d5 against common locked 8327d67: unknown
+  (f1e12d5 is not in the local repo)`), as the line of a shared checkout
+  does (`locked <rev>, not in the local repo`). `--from` reads the lock at
+  the MR head. This is a notice: it changes no stage or step.
 - For a checkout on a branch (shared or consumer, published or not), with
   HEAD not in its base: `behind <base> by N` when HEAD lacks N commits of
   the base; with `; <base> moved flake.lock since the merge base (a bump or
@@ -866,10 +873,16 @@ a line `<consumer> <base>: <experiment> locked <rev> is behind <common>
 locked <rev> by N`, compared in common's source as `status` compares (see
 [Status](#status); with a rev not there, `<experiment> locked <rev>
 against <common> locked <rev>: unknown (<rev> is not in the local
-repo)`). So an experiment that fell behind through bumps of common shows
-without any workspace. The section is left out when none is behind;
-consumers that cannot be read are a line `unknown which repos are
-consumers (<reason>)`. It is a notice: it changes no workspace's line.
+repo)`). So an experiment that common moved ahead of shows without any
+workspace: a running experiment that `swl bump` could not keep level (it
+stopped, see [Bump](#bump)), or an input that bump does not move (declared
+at a rev). For this, `ls` fetches the base remote of every repo of the
+config (unless `--no-fetch`), also without workspaces or open MRs. A repo
+that cannot be read (its base names no remote, its fetch fails, its base is
+not known) is a line `<repo>: unknown (<reason>)`, and the others are read;
+a repo that does not lock common is left out. The section is left out when
+it has no line. It is a notice: it changes no workspace's line, and no
+open MR's `experiment` label.
 
 Then the open MRs (drafts too, by anyone) of every repo of the config,
 from `GET /repos/{owner}/{repo}/pulls?state=open` (read as `status` reads
@@ -2743,12 +2756,13 @@ not deployed: moving them back is the owner's.
   the whole commit history of a large fork such as nixpkgs.
 - `ls` reads the workspaces one after another, each as `status` does, so
   it takes as long as their `status` runs together (less the repeated
-  fetches); `--no-fetch` is the quick view. It lists up to 20 pages of 50
-  open MRs per repo. Which MRs a workspace holds it tells by its checkouts'
-  branches, the workspace's branch in its consumer repos and its
-  `swl.toml` entries only: an MR of the workspace's ticket on a repo it
-  has no consumer checkout of, on another branch than its checkout's, and
-  that no entry names, is listed.
+  fetches), and it fetches the base remote of every repo of the config for
+  the experiments behind common; `--no-fetch` is the quick view. It lists
+  up to 20 pages of 50 open MRs per repo. Which MRs a workspace holds it
+  tells by its checkouts' branches, the workspace's branch in its consumer
+  repos and its `swl.toml` entries only: an MR of the workspace's ticket on
+  a repo it has no consumer checkout of, on another branch than its
+  checkout's, and that no entry names, is listed.
 - `land` follows one change in one workspace, step by step: an MR that waits
   for CI stops the run, also when later MRs could proceed. It knows a
   merge's outcome from Forgejo's answer (200 merged, 201 scheduled, 409

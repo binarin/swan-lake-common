@@ -1448,11 +1448,17 @@ impl Forge {
     /// besides `lib`: common's forge branch `next`, one commit `e1` on
     /// common's master. Returns e1.
     pub fn lock_common_next(&self) -> String {
+        self.lock_common_next_with(NEXT_FLAKE)
+    }
+
+    /// [`Forge::lock_common_next`] with swan-lake's `flake.nix` `flake`
+    /// (`@FORGE@` for the forge), which declares common's `next`.
+    pub fn lock_common_next_with(&self, flake: &str) -> String {
         let e1 = self.commit_on_forge("swan-lake-common", "next", "e1");
         let seed = self.clone_elsewhere("swan-lake", "next-seed");
         fs::write(
             seed.join("flake.nix"),
-            NEXT_FLAKE.replace("@FORGE@", &self.forge.display().to_string()),
+            flake.replace("@FORGE@", &self.forge.display().to_string()),
         )
         .unwrap();
         stdout(&self.nix(&seed, &["flake", "lock"]));

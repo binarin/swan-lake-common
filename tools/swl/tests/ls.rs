@@ -490,6 +490,31 @@ fn ls_says_when_a_consumer_base_locks_common_next_behind_common() {
     let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
     assert!(out.contains(&section), "{out}");
 
+    // A repo that cannot be read is a line of its own; the others are read.
+    let zw = f.source("zwanenzang");
+    f.git(&zw, &["update-ref", "-d", "refs/remotes/origin/master"]);
+    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
+    let unknown = format!(
+        "  zwanenzang: unknown (origin/master is not known in {})",
+        zw.display()
+    );
+    assert!(
+        out.contains(&format!("\n\n{HEADING}\n{line}\n{unknown}\n\n")),
+        "{out}"
+    );
+    // So is one whose base names no remote of its source.
+    f.git(&zw, &["remote", "rename", "origin", "elsewhere"]);
+    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
+    let unknown = format!(
+        "  zwanenzang: unknown (its base origin/master names no remote of {})",
+        zw.display()
+    );
+    assert!(
+        out.contains(&format!("\n\n{HEADING}\n{line}\n{unknown}\n\n")),
+        "{out}"
+    );
+    f.git(&zw, &["remote", "rename", "elsewhere", "origin"]);
+
     // Common-next merges common and is relocked: silent.
     let next = f.clone_elsewhere("swan-lake-common", "next-merge");
     f.git(&next, &["checkout", "-q", "next"]);
@@ -504,4 +529,61 @@ fn ls_says_when_a_consumer_base_locks_common_next_behind_common() {
     f.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
     let out = stdout(&f.swl(&f.root, &["ls"]));
     assert!(!out.contains(HEADING), "{out}");
+}
+
+#[test]
+fn ls_says_when_a_locked_rev_is_not_in_common_s_source() {
+    let f = Forge::new("ls-next-missing");
+    let e1 = f.lock_common_next();
+    // The forge forgets the experiment before the source fetched it.
+    let forge_common = f.forge_repo("swan-lake-common");
+    f.git(&forge_common, &["update-ref", "-d", "refs/heads/next"]);
+    let lib = f.git(&forge_common, &["rev-parse", "current"]);
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    let short = |r: &str| r[..7].to_string();
+    let line = format!(
+        "  swan-lake origin/master: common-next locked {} against lib locked {}: unknown ({} is \
+         not in the local repo)",
+        short(&e1),
+        short(&lib),
+        short(&e1)
+    );
+    assert!(
+        out.contains(&format!(
+            "\n\nexperiments behind common, at the consumers' bases:\n{line}\n\n"
+        )),
+        "{out}"
+    );
+}
+
+/// The consumer with an experiment input of common by a label,
+/// `common-next-disko`, and `common-next-x` that follows it, besides `lib`.
+const LABEL_FLAKE: &str = r#"{
+  inputs.lib.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  inputs.common-next-disko.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=next";
+  inputs.common-next-x.follows = "common-next-disko";
+  outputs = { self, lib, ... }: {
+    value = builtins.readFile ./value.txt + "+" + lib.value;
+  };
+}
+"#;
+
+#[test]
+fn ls_names_the_labelled_experiment_inputs_of_one_lock_node_together() {
+    let f = Forge::new("ls-next-label");
+    let e1 = f.lock_common_next_with(LABEL_FLAKE);
+    let c2 = f.bump_common(&["c2"]);
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    let line = format!(
+        "  swan-lake origin/master: common-next-disko, common-next-x locked {} is behind lib \
+         locked {} by 1",
+        &e1[..7],
+        &c2[..7]
+    );
+    assert!(
+        out.contains(&format!(
+            "\n\nexperiments behind common, at the consumers' bases:\n{line}\n\n"
+        )),
+        "{out}"
+    );
 }
