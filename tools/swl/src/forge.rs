@@ -861,6 +861,66 @@ pub fn merge_outcome(code: u16, body: &str) -> Result<MergeOutcome> {
     })
 }
 
+/// What the forge said to cancelling a scheduled merge (`DELETE
+/// .../pulls/{n}/merge`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// 204: the scheduled merge is cancelled.
+    Cancelled,
+    /// 404: none was scheduled.
+    NoneScheduled,
+    /// 403: the user may not cancel another user's schedule.
+    Refused(String),
+}
+
+/// The outcome of a cancel request from Forgejo's answer.
+pub fn cancel_outcome(code: u16, body: &str) -> Result<CancelOutcome> {
+    Ok(match code {
+        200 | 204 => CancelOutcome::Cancelled,
+        404 => CancelOutcome::NoneScheduled,
+        401 => bail!(LOGIN_REJECTED),
+        403 => CancelOutcome::Refused(api_why(code, body)),
+        _ => bail!("cancelling a scheduled merge: {}", api_why(code, body)),
+    })
+}
+
+/// What the forge said to marking an MR merged by hand (`POST
+/// .../pulls/{n}/merge` with `manually-merged`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkOutcome {
+    /// 200: the MR is merged, at the commit given.
+    Marked,
+    /// 403, 404 (a closed MR) or 405: manual merges are not allowed in the
+    /// repo's settings, the user may not merge, or the MR is merged already.
+    Refused(String),
+    /// 409: the forge does not find the commit in the base branch.
+    Conflict(String),
+}
+
+/// The outcome of marking an MR merged from Forgejo's answer.
+pub fn mark_outcome(code: u16, body: &str) -> Result<MarkOutcome> {
+    Ok(match code {
+        200 | 204 => MarkOutcome::Marked,
+        401 => bail!(LOGIN_REJECTED),
+        403..=405 => MarkOutcome::Refused(api_why(code, body)),
+        409 => MarkOutcome::Conflict(api_why(code, body)),
+        _ => bail!("marking merged: {}", api_why(code, body)),
+    })
+}
+
+/// `HTTP <code>: <the message of the API's answer>`; JSON without a message
+/// (Forgejo's 409 to a wrong merge commit is `{}`) is none.
+fn api_why(code: u16, body: &str) -> String {
+    let message = match serde_json::from_str::<Value>(body) {
+        Ok(v) => v["message"].as_str().unwrap_or("").trim().to_string(),
+        Err(_) => body.trim().to_string(),
+    };
+    match message.is_empty() {
+        true => format!("HTTP {code}"),
+        false => format!("HTTP {code}: {message}"),
+    }
+}
+
 /// When a requested merge happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeWhen {
@@ -882,7 +942,8 @@ pub enum CloseOutcome {
 }
 
 /// The forge writes of `swl land`, `swl bump` and `swl publish`: marking an
-/// MR ready, opening one, requesting its merge, and closing one.
+/// MR ready, opening one, requesting its merge, and closing one; for `swl
+/// land --direct`, cancelling a scheduled merge and marking an MR merged.
 pub trait ForgeWriter {
     /// Sets the MR's title (a draft is marked ready by dropping `WIP:`).
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()>;
@@ -909,6 +970,10 @@ pub trait ForgeWriter {
     ) -> Result<PrInfo>;
     /// Closes the MR without merging it.
     fn close_pr(&self, repo: &str, number: u64) -> Result<CloseOutcome>;
+    /// Cancels the MR's scheduled merge, if any.
+    fn cancel_scheduled_merge(&self, repo: &str, number: u64) -> Result<CancelOutcome>;
+    /// Marks the MR merged by hand at `commit`, which its base branch has.
+    fn mark_merged(&self, repo: &str, number: u64, commit: &str) -> Result<MarkOutcome>;
 }
 
 /// The MR's page on the forge, where it can be closed by hand.
@@ -989,6 +1054,13 @@ pub fn merge_request_body(head: &str, when: MergeWhen) -> Value {
     body
 }
 
+/// The body of marking an MR merged by hand at `commit` (Forgejo's
+/// `MergePullRequestOption`, whose `MergeCommitID` has no JSON name of its
+/// own).
+pub fn mark_merged_body(commit: &str) -> Value {
+    serde_json::json!({ "Do": "manually-merged", "MergeCommitID": commit })
+}
+
 impl ForgeWriter for FjWriter {
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()> {
         self.edit_pr(repo, number, serde_json::json!({ "title": title }))
@@ -1051,6 +1123,18 @@ impl ForgeWriter for FjWriter {
             ))),
             (code, text) => bail!("PATCH {path}: HTTP {code}: {}", text.trim()),
         }
+    }
+
+    fn cancel_scheduled_merge(&self, repo: &str, number: u64) -> Result<CancelOutcome> {
+        let path = format!("repos/{}/pulls/{number}/merge", slug(repo));
+        let (code, text) = self.send("DELETE", &path, None)?;
+        cancel_outcome(code, &text).with_context(|| format!("DELETE {path}"))
+    }
+
+    fn mark_merged(&self, repo: &str, number: u64, commit: &str) -> Result<MarkOutcome> {
+        let path = format!("repos/{}/pulls/{number}/merge", slug(repo));
+        let (code, text) = self.send("POST", &path, Some(&mark_merged_body(commit)))?;
+        mark_outcome(code, &text).with_context(|| format!("POST {path}"))
     }
 }
 
@@ -1351,6 +1435,48 @@ mod tests {
             merge_request_body("abc", MergeWhen::ChecksSucceed),
             serde_json::json!({"Do": "fast-forward-only", "delete_branch_after_merge": true,
                                "head_commit_id": "abc", "merge_when_checks_succeed": true})
+        );
+    }
+
+    #[test]
+    fn cancel_and_mark_outcomes() {
+        assert_eq!(cancel_outcome(204, "").unwrap(), CancelOutcome::Cancelled);
+        assert_eq!(
+            cancel_outcome(404, r#"{"message":"not found"}"#).unwrap(),
+            CancelOutcome::NoneScheduled
+        );
+        assert_eq!(
+            cancel_outcome(403, r#"{"message":"no permission"}"#).unwrap(),
+            CancelOutcome::Refused("HTTP 403: no permission".into())
+        );
+        assert!(cancel_outcome(401, "").is_err());
+        assert!(cancel_outcome(500, "").is_err());
+        assert_eq!(mark_outcome(200, "").unwrap(), MarkOutcome::Marked);
+        assert_eq!(
+            mark_outcome(
+                405,
+                r#"{"message":"manually-merged is not allowed an allowed merge style for this repository"}"#
+            )
+            .unwrap(),
+            MarkOutcome::Refused(
+                "HTTP 405: manually-merged is not allowed an allowed merge style for this \
+                 repository"
+                    .into()
+            )
+        );
+        assert_eq!(
+            mark_outcome(409, r#"{"message":"Wrong commit ID"}"#).unwrap(),
+            MarkOutcome::Conflict("HTTP 409: Wrong commit ID".into())
+        );
+        assert_eq!(
+            mark_outcome(409, "{}").unwrap(),
+            MarkOutcome::Conflict("HTTP 409".into())
+        );
+        assert!(mark_outcome(401, "").is_err());
+        assert!(mark_outcome(500, "").is_err());
+        assert_eq!(
+            mark_merged_body("abc"),
+            serde_json::json!({"Do": "manually-merged", "MergeCommitID": "abc"})
         );
     }
 

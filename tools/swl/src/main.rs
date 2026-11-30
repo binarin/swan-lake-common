@@ -143,6 +143,12 @@ enum Commands {
         /// Keep the workspace when everything has landed
         #[arg(long)]
         keep: bool,
+        /// As the owner: merge each MR by pushing its head to its base, then mark it merged on the forge; does not wait for CI
+        #[arg(long)]
+        direct: bool,
+        /// With --direct: merge also an MR whose CI is failing
+        #[arg(long, requires = "direct")]
+        force: bool,
         /// Workspace name, ticket ID or path (alternative to --workspace)
         #[arg(value_name = "WORKSPACE", conflicts_with = "workspace")]
         workspace_name: Option<PathBuf>,
@@ -510,6 +516,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             workspace_name,
             dry_run,
             keep,
+            direct,
+            force,
             workspace,
             from,
             timeout,
@@ -529,6 +537,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let opts = land::Options {
                 dry_run,
                 keep,
+                direct,
+                force,
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
@@ -575,6 +585,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let opts = land::Options {
                 dry_run,
                 keep: false,
+                direct: false,
+                force: false,
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
@@ -600,6 +612,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 land: land::Options {
                     dry_run,
                     keep: false,
+                    direct: false,
+                    force: false,
                     timeout: Duration::from_secs(timeout),
                     interval: Duration::from_secs(interval),
                 },
@@ -638,6 +652,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let opts = land::Options {
                 dry_run,
                 keep: false,
+                direct: false,
+                force: false,
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };

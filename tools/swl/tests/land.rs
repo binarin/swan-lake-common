@@ -14,6 +14,17 @@ use std::{
 
 use support::{Forge, MergeReply, failed, stdout, text};
 
+/// A pre-receive hook that refuses pushes to `master`, as a protected branch
+/// does for anyone but the owner.
+const PROTECT_MASTER: &str = r#"#!/bin/sh
+while read old new ref; do
+  if [ "$ref" = refs/heads/master ]; then
+    echo "master is protected" >&2
+    exit 1
+  fi
+done
+"#;
+
 /// A pre-receive hook that refuses pushes to `current`, as a protected
 /// branch does for an agent.
 const PROTECT_CURRENT: &str = r#"#!/bin/sh
@@ -1001,7 +1012,7 @@ fn land_keeps_or_makes_the_schedule_when_a_green_mr_may_not_be_merged() {
     failed(
         &t.land(&[]),
         3,
-        "waits for the owner: merge swan-lake-common#1 (the forge refused: HTTP 405: User not allowed to merge PR); its merge is scheduled for when its checks succeed",
+        "waits for the owner: merge swan-lake-common#1 (the forge refused: HTTP 405: User not allowed to merge PR); its merge is scheduled for when its checks succeed; or, as the owner, swl land --direct pushes it to its base instead",
     );
     assert!(t.f.api.is_scheduled("swan-lake-common", 1));
     assert_eq!(
@@ -1021,7 +1032,7 @@ fn land_keeps_or_makes_the_schedule_when_a_green_mr_may_not_be_merged() {
     failed(
         &t.land(&[]),
         3,
-        "waits for the owner: approve swan-lake-common#1 on the forge (HTTP 405: not allowed to merge [reason: Does not have enough approvals]); its merge is scheduled for when its checks succeed; then rerun swl land",
+        "waits for the owner: approve swan-lake-common#1 on the forge (HTTP 405: not allowed to merge [reason: Does not have enough approvals]); its merge is scheduled for when its checks succeed; then rerun swl land; or, as the owner, swl land --direct pushes it to its base instead",
     );
     assert!(t.f.api.is_scheduled("swan-lake-common", 1));
 
@@ -2066,4 +2077,306 @@ fn refresh_warns_when_swl_env_fails_after_a_rebase_moved_a_lock() {
         fs::read_to_string(t.consumer.join(".envrc.local")).unwrap(),
         "# mine\n"
     );
+}
+
+impl Change {
+    /// The MR `repo#n` as the fake forge has it.
+    fn pr(&self, repo: &str, n: u64) -> serde_json::Value {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
+        serde_json::from_str(&self.f.api.responses.lock().unwrap()[&path]).unwrap()
+    }
+
+    /// The forge writes since `from` to the merge endpoints of `repo#n`:
+    /// `DELETE` (a cancel), `POST <Do>` (a merge request, or a marking).
+    fn merge_writes(&self, from: usize, repo: &str, n: u64) -> Vec<String> {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}/merge");
+        self.f.api.requests.lock().unwrap()[..]
+            .iter()
+            .filter(|r| r.method != "GET")
+            .skip(from)
+            .filter(|r| r.path == path)
+            .map(|r| match r.method.as_str() {
+                "POST" => {
+                    let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                    format!("POST {}", body["Do"].as_str().unwrap())
+                }
+                m => m.to_string(),
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn land_direct_pushes_each_mr_to_its_base_and_marks_it_merged() {
+    let t = Change::new("land-direct");
+    t.mirror_at_once();
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    let c2 = t.common_head();
+
+    // A dry run says what it would cancel, push, mark and delete, and
+    // writes nothing.
+    let refs = t.forge_refs();
+    let log = stdout(&t.land(&["--direct", "--dry-run"]));
+    for want in [
+        "swl land: swan-lake-common#1\n├─ not waiting for CI (no CI status yet): --direct merges \
+         it now\n",
+        "would mark swan-lake-common#1 ready: \"t\"",
+        "would cancel the scheduled merge of swan-lake-common#1, if any",
+        &format!(
+            "would merge swan-lake-common#1 directly: push its head {} to origin/master \
+             (fast-forward; the approvals and checks that the forge's merge asks for do not \
+             apply to the push)",
+            &c2[..12]
+        ),
+        &format!(
+            "git -C {} push origin {c2}:refs/heads/master",
+            t.f.source("swan-lake-common").display()
+        ),
+        &format!(
+            "would mark swan-lake-common#1 merged at {} (merged by hand: origin/master has it)",
+            &c2[..12]
+        ),
+        "would delete swan-lake-common#1's branch sl-0020-land on origin",
+        "then: swan-lake-common#1 is merged",
+    ] {
+        assert!(log.contains(want), "{want:?} in\n{log}");
+    }
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert_eq!(t.forge_refs(), refs);
+
+    // `land` scheduled common#1's merge, CI not having run.
+    failed(
+        &t.land(&[]),
+        5,
+        "swan-lake-common#1 waits for CI, then it merges",
+    );
+    assert!(t.f.api.is_scheduled("swan-lake-common", 1));
+    let from = t.f.api.writes().len();
+
+    // From the published MR, in its workspace: to the end in one run.
+    let out = t.land_from(&["--direct"]);
+    let log = stdout(&out);
+    let (common_log, consumer_log) = log.split_once("swl land: swan-lake#2\n").unwrap();
+    assert!(
+        common_log.contains("│  its scheduled merge is cancelled\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "swan-lake-common#1 is merged (master has its head {})",
+            &c2[..12]
+        )),
+        "{log}"
+    );
+    assert!(
+        consumer_log.contains("├─ not waiting for CI (no CI status yet): --direct merges it now"),
+        "{log}"
+    );
+    assert!(
+        consumer_log.contains("│  no merge was scheduled\n"),
+        "{log}"
+    );
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert!(!t.ws.exists(), "{log}");
+    assert!(!t.f.api.is_scheduled("swan-lake-common", 1));
+    assert_eq!(
+        t.merge_writes(from, "swan-lake-common", 1),
+        ["DELETE", "POST manually-merged"]
+    );
+    assert_eq!(
+        t.merge_writes(from, "swan-lake", 2),
+        ["DELETE", "POST manually-merged"]
+    );
+
+    // Common: on master, marked merged there, its branch gone, promoted.
+    assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), c2);
+    assert_eq!(t.f.git(&forge_common, &["rev-parse", "current"]), c2);
+    let common_pr = t.pr("swan-lake-common", 1);
+    assert_eq!(common_pr["merged"], true);
+    assert_eq!(common_pr["merge_commit_sha"], c2.as_str());
+    let marking = t.f.api.requests.lock().unwrap()[..]
+        .iter()
+        .find(|r| r.path == COMMON_MERGE && r.body.contains("manually-merged"))
+        .map(|r| serde_json::from_str::<serde_json::Value>(&r.body).unwrap())
+        .unwrap();
+    assert_eq!(
+        marking,
+        serde_json::json!({"Do": "manually-merged", "MergeCommitID": c2})
+    );
+    // The consumer: its landing on master, marked merged at it.
+    let landing = t.f.git(&forge_consumer, &["rev-parse", "master"]);
+    assert_eq!(
+        t.f.git(&forge_consumer, &["log", "-1", "--format=%s", "master"]),
+        "swl: land swan-lake-common#1 (lib)"
+    );
+    let consumer_pr = t.pr("swan-lake", 2);
+    assert_eq!(consumer_pr["merged"], true);
+    assert_eq!(consumer_pr["merge_commit_sha"], landing.as_str());
+    for repo in [&forge_common, &forge_consumer] {
+        assert!(
+            t.f.git(repo, &["branch", "--list", "sl-0020-land"])
+                .is_empty(),
+            "{log}"
+        );
+    }
+    // The forge's pull refs stay.
+    assert_eq!(
+        t.f.git(&forge_common, &["rev-parse", "refs/pull/1/head"]),
+        c2
+    );
+}
+
+#[test]
+fn land_direct_marks_an_mr_merged_after_its_push_on_a_rerun() {
+    let t = Change::new("land-direct-rerun");
+    t.mirror_at_once();
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    let c2 = t.common_head();
+
+    // A run stopped after the push: master has common#1's head, the MR is
+    // open. The repo does not allow marking an MR merged by hand: for the
+    // owner, nothing else written.
+    t.f.git(
+        &t.common,
+        &["push", "-q", "origin", &format!("{c2}:refs/heads/master")],
+    );
+    t.f.api.refuse_manual_merge("swan-lake-common", true);
+    let out = t.land(&["--direct"]);
+    failed(
+        &out,
+        3,
+        "waits for the owner: swan-lake-common#1 is in master, but the forge refused to mark it \
+         merged (HTTP 405: manually-merged is not allowed an allowed merge style for this \
+         repository): enable \"Allow manual merge\" in the settings of swan-lake-common, then \
+         rerun swl land --direct, which marks it",
+    );
+    assert_eq!(
+        t.merge_writes(0, "swan-lake-common", 1),
+        ["POST manually-merged"]
+    );
+    assert_eq!(t.f.api.writes().len(), 1, "{:?}", t.f.api.writes());
+    assert_eq!(t.pr("swan-lake-common", 1)["state"], "open");
+    assert_eq!(t.forge_head("swan-lake-common", "sl-0020-land"), c2);
+
+    // Allowed in common, not in the consumer: common#1 is marked merged,
+    // promoted; the consumer's landing pushed to master, but not marked.
+    t.f.api.refuse_manual_merge("swan-lake-common", false);
+    t.f.api.refuse_manual_merge("swan-lake", true);
+    let from = t.f.api.writes().len();
+    let out = t.land(&["--direct"]);
+    failed(
+        &out,
+        3,
+        "waits for the owner: swan-lake#2 is in master, but the forge refused to mark it merged",
+    );
+    assert!(
+        out_text(&out).contains("swan-lake-common#1 is merged"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(
+        t.merge_writes(from, "swan-lake-common", 1),
+        ["POST manually-merged"]
+    );
+    assert_eq!(t.pr("swan-lake-common", 1)["merged"], true);
+    assert!(
+        t.f.git(&forge_common, &["branch", "--list", "sl-0020-land"])
+            .is_empty()
+    );
+    assert_eq!(t.f.git(&forge_common, &["rev-parse", "current"]), c2);
+    let landing = t.forge_head("swan-lake", "sl-0020-land");
+    assert_eq!(t.forge_head("swan-lake", "master"), landing);
+    assert_eq!(
+        t.merge_writes(from, "swan-lake", 2),
+        ["DELETE", "POST manually-merged"]
+    );
+
+    // Allowed: the rerun marks it merged, without another push, and lands.
+    t.f.api.refuse_manual_merge("swan-lake", false);
+    let from = t.f.api.writes().len();
+    let log = stdout(&t.land(&["--direct"]));
+    assert!(log.contains("swan-lake#2 is merged"), "{log}");
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert!(!log.contains("would"), "{log}");
+    assert_eq!(
+        t.merge_writes(from, "swan-lake", 2),
+        ["POST manually-merged"]
+    );
+    assert_eq!(t.f.api.writes().len(), from + 1);
+    assert_eq!(t.pr("swan-lake", 2)["merge_commit_sha"], landing.as_str());
+    assert!(!t.ws.exists(), "{log}");
+}
+
+#[test]
+fn land_direct_stops_for_the_owner_when_the_push_is_refused() {
+    let t = Change::new("land-direct-refused");
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    let master = t.f.git(&forge_common, &["rev-parse", "master"]);
+    let c2 = t.common_head();
+    failed(
+        &t.land(&[]),
+        5,
+        "swan-lake-common#1 waits for CI, then it merges",
+    );
+    assert!(t.f.api.is_scheduled("swan-lake-common", 1));
+
+    // Master is protected: for the owner, with the command; the schedule
+    // is cancelled, nothing is marked.
+    t.f.hook("swan-lake-common", "pre-receive", PROTECT_MASTER);
+    let from = t.f.api.writes().len();
+    let out = t.land(&["--direct"]);
+    failed(
+        &out,
+        3,
+        &format!(
+            "waits for the owner: merge swan-lake-common#1 directly: git -C {} push origin \
+             {c2}:refs/heads/master (the push was refused: remote: master is protected",
+            t.f.source("swan-lake-common").display()
+        ),
+    );
+    failed(&out, 3, "only the owner may push to master");
+    assert_eq!(t.merge_writes(from, "swan-lake-common", 1), ["DELETE"]);
+    assert!(!t.f.api.is_scheduled("swan-lake-common", 1));
+    assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), master);
+    assert_eq!(t.pr("swan-lake-common", 1)["state"], "open");
+    assert_eq!(t.forge_head("swan-lake-common", "sl-0020-land"), c2);
+}
+
+#[test]
+fn land_direct_refuses_a_failing_check_unless_forced() {
+    let t = Change::new("land-direct-failing");
+    t.mirror_at_once();
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    let master = t.f.git(&forge_common, &["rev-parse", "master"]);
+    let c2 = t.common_head();
+    t.f.api.set_status("swan-lake-common", &c2, "failure");
+
+    // Failing: for anyone; nothing written.
+    let out = t.land(&["--direct"]);
+    failed(
+        &out,
+        4,
+        "waits for anyone: swan-lake-common#1: CI failing (failure); fix it, then rerun swl land \
+         --direct (or add --force to merge it anyway)",
+    );
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), master);
+
+    // --force is for --direct only.
+    let out = t.land(&["--force"]);
+    failed(&out, 2, "--direct");
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+
+    // Forced: merged anyway, and said so.
+    let log = stdout(&t.land(&["--direct", "--force"]));
+    assert!(
+        log.contains(
+            "swl land: swan-lake-common#1\n├─ CI failing (failure); merging it anyway (--force)\n"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), c2);
+    assert_eq!(t.pr("swan-lake-common", 1)["merge_commit_sha"], c2.as_str());
 }

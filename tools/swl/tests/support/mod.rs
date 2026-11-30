@@ -95,8 +95,10 @@ pub enum MergeReply {
 /// answer only with `Authorization: token TOKEN`, as Forgejo does; any other
 /// token is a 401. Writes (`PATCH .../pulls/N` for the title, the body and
 /// the state, `POST
-/// .../pulls` to open an MR, `POST .../pulls/N/merge`) need the token, and
-/// merges answer as programmed with [`FakeApi::on_merge`].
+/// .../pulls` to open an MR, `POST .../pulls/N/merge`, `DELETE
+/// .../pulls/N/merge` to cancel a scheduled merge) need the token, and
+/// merges answer as programmed with [`FakeApi::on_merge`]; marking an MR
+/// merged by hand (`manually-merged`) answers as Forgejo does.
 #[derive(Clone, Default)]
 pub struct FakeApi {
     pub port: u16,
@@ -119,6 +121,9 @@ pub struct FakeApi {
     /// The MRs (API paths) that the user may not close, with
     /// [`FakeApi::refuse_close`].
     pub unclosable: Arc<Mutex<BTreeSet<String>>>,
+    /// The repos whose settings do not allow marking an MR merged by hand,
+    /// with [`FakeApi::refuse_manual_merge`].
+    pub no_manual_merge: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// A URL path segment percent-decoded, as Forgejo routes it.
@@ -445,8 +450,17 @@ impl FakeApi {
                 serde_json::json!({ "message": msg }).to_string(),
             )
         };
+        if method == "DELETE" {
+            return match self.scheduled.lock().unwrap().remove(pr_path) {
+                true => ("204 No Content".into(), String::new()),
+                false => not_found(),
+            };
+        }
         if method != "POST" {
             return not_found();
+        }
+        if req["Do"] == "manually-merged" {
+            return self.mark_merged(pr_path, repo, req["MergeCommitID"].as_str().unwrap_or(""));
         }
         let reply = self
             .merge_replies
@@ -631,6 +645,67 @@ impl FakeApi {
             .insert(pr_path.to_string(), v.to_string());
         self.scheduled.lock().unwrap().remove(pr_path);
         ("200 OK".into(), String::new())
+    }
+
+    /// Marks the MR at the API path `pr_path` merged by hand at `commit`, as
+    /// Forgejo's `manually-merged` does: 405 for a merged MR, or in a repo
+    /// whose settings do not allow it; 404 for a closed one; 409 (with `{}`)
+    /// when master does not have the commit. The schedule goes, the branch
+    /// stays.
+    fn mark_merged(&self, pr_path: &str, repo: &str, commit: &str) -> (String, String) {
+        let message = |code: &str, msg: &str| {
+            (
+                code.to_string(),
+                serde_json::json!({ "message": msg }).to_string(),
+            )
+        };
+        let Some(pr) = self.responses.lock().unwrap().get(pr_path).cloned() else {
+            return message("404 Not Found", "not found");
+        };
+        let mut v: serde_json::Value = serde_json::from_str(&self.live(pr_path, repo, pr)).unwrap();
+        if v["merged"] == true {
+            return message("405 Method Not Allowed", "PR already merged");
+        }
+        if v["state"] != "open" {
+            return message("404 Not Found", "not found");
+        }
+        if self.no_manual_merge.lock().unwrap().contains(repo) {
+            return message(
+                "405 Method Not Allowed",
+                "manually-merged is not allowed an allowed merge style for this repository",
+            );
+        }
+        let forge = self
+            .forge
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the forge is set");
+        let dir = forge.join("binarin").join(repo);
+        if commit.len() != 40
+            || git_in(&dir, &["merge-base", "--is-ancestor", commit, "master"]).is_none()
+        {
+            return ("409 Conflict".into(), "{}".into());
+        }
+        v["state"] = "closed".into();
+        v["merged"] = true.into();
+        v["merge_commit_sha"] = commit.into();
+        self.responses
+            .lock()
+            .unwrap()
+            .insert(pr_path.to_string(), v.to_string());
+        self.scheduled.lock().unwrap().remove(pr_path);
+        ("200 OK".into(), String::new())
+    }
+
+    /// Marking an MR of `repo` merged by hand is refused (405), as with
+    /// "Allow manual merge" off in its settings.
+    pub fn refuse_manual_merge(&self, repo: &str, refused: bool) {
+        let mut repos = self.no_manual_merge.lock().unwrap();
+        match refused {
+            true => repos.insert(repo.to_string()),
+            false => repos.remove(repo),
+        };
     }
 
     pub fn base(&self) -> String {
@@ -821,9 +896,11 @@ pub struct Forge {
     pub direnv_log: PathBuf,
 }
 
-/// A post-receive hook: a pushed branch moves the pull refs at its old head.
+/// A post-receive hook: a pushed branch moves the pull refs at its old head;
+/// a deleted one leaves them, as on Forgejo.
 const FOLLOW_PULL_REFS: &str = r#"#!/bin/sh
 while read old new ref; do
+  [ "$new" = 0000000000000000000000000000000000000000 ] && continue
   git for-each-ref --format='%(objectname) %(refname)' 'refs/pull/*/head' |
   while read sha r; do
     if [ "$sha" = "$old" ]; then git update-ref "$r" "$new"; fi
