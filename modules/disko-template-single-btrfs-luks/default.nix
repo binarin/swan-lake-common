@@ -406,6 +406,21 @@
             clevis.devices.cryptroot = "/etc/secrets/initrd/cryptroot.jwe";
           };
         };
+        # The source follows a moved key unless set itself.
+        with-host-key =
+          let
+            expected = expectedWith false;
+            hostKey = "/etc/secrets/initrd/custom_host_key";
+          in
+          {
+            actual = summarize (evalWith [ { swanLake.encryptedRoot.initrdSsh.hostKey = hostKey; } ]);
+            expected = expected // {
+              initrdSsh = expected.initrdSsh // {
+                hostKeys = [ hostKey ];
+              };
+              initrdSecrets.${hostKey} = hostKey;
+            };
+          };
         # The key read from elsewhere on the machine, at its usual place inside
         # the initrd.
         with-host-key-source = {
