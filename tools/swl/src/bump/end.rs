@@ -7,15 +7,22 @@
 //! `common-sets.toml` that named them back to `common`. Built as `bump`
 //! builds its MR: in a scratch worktree of the consumer's base, relocked as
 //! `swl check` relocks, held to the pin policy; updated with a lease while
-//! it has nothing but its own commit; merged as `land` merges.
+//! it has nothing but its own commit; merged as `land` merges
+//! ([`Bumper::owned_mr`]). `swl experiment abandon` opens the same MR from
+//! `swl-experiment-abandon-<input>` with `common` left where it is
+//! ([`Ending::Abandoned`]).
 
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::{Bumper, Consumer, Scratch, is_ancestor, locked_rev, relock, rev_parse};
+use super::{Bumper, Consumer, Scratch, locked_branch, locked_rev, owned::OwnedMr, relock};
 use crate::{
+    check,
+    experiment::START_BRANCH_PREFIX,
+    flake_text,
+    forge::{CloseOutcome, pr_url},
     git::{git, git_ok, short},
     land::{Rejection, Step, push_rejection, stop},
     pin_policy,
@@ -28,10 +35,14 @@ use crate::{
 pub(crate) const END_BRANCH_PREFIX: &str = "swl-experiment-end-";
 /// The subject (and MR title) of an end commit starts so.
 const END_SUBJECT: &str = "swl: end experiment ";
+/// The branch of a consumer's MR abandoning an experiment, then the input.
+pub(crate) const ABANDON_BRANCH_PREFIX: &str = "swl-experiment-abandon-";
+/// The subject (and MR title) of an abandon commit starts so.
+const ABANDON_SUBJECT: &str = "swl: abandon experiment ";
 /// The machines' common sets, in a consumer that has them (swan-lake).
 pub(crate) const SETS_FILE: &str = "common-sets.toml";
 /// The set of a machine on `common`.
-const COMMON_SET: &str = "common";
+pub(super) const COMMON_SET: &str = "common";
 
 /// The machines of a `common-sets.toml` (`<machine> = "<set>"`) whose set
 /// is `set`.
@@ -67,11 +78,41 @@ pub(crate) fn reset_sets(text: &str, sets: &[String]) -> Result<(String, Vec<Str
 
 /// The URL of a root input's declaration in `decls`, when it declares one
 /// as a string (beside, maybe, `inputs.<x>.follows` and the like).
-fn declared_url<'a>(
+pub(super) fn declared_url<'a>(
     decls: &'a std::collections::BTreeMap<String, Value>,
     name: &str,
 ) -> Option<&'a str> {
     decls.get(name)?.get("url")?.as_str()
+}
+
+/// How an experiment ends in a consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ending<'a> {
+    /// Promoted as this rev of common: the consumer's common inputs move
+    /// forward to it, and the idle slot with them.
+    Promoted(&'a str),
+    /// Abandoned (`swl experiment abandon`): its common inputs stay, the
+    /// idle slot is at `common`'s rev.
+    Abandoned,
+}
+
+impl Ending<'_> {
+    /// The branch of the consumer's MR is this, then the (first) input that
+    /// ran the experiment.
+    fn branch_prefix(self) -> &'static str {
+        match self {
+            Ending::Promoted(_) => END_BRANCH_PREFIX,
+            Ending::Abandoned => ABANDON_BRANCH_PREFIX,
+        }
+    }
+
+    /// The subject (and MR title) of its commit starts so.
+    fn subject(self) -> &'static str {
+        match self {
+            Ending::Promoted(_) => END_SUBJECT,
+            Ending::Abandoned => ABANDON_SUBJECT,
+        }
+    }
 }
 
 /// What an end MR moves: `(input, its locked source, the new rev)` as
@@ -95,28 +136,148 @@ impl Bumper<'_> {
         target: &str,
         common_src: &Path,
     ) -> Result<Step> {
-        self.restarting(first, &|c| self.end_pass(c, branch, target, common_src))
+        let ending = Ending::Promoted(target);
+        self.restarting(first, &|c| self.end_pass(c, branch, ending, common_src))
     }
 
-    /// What `c`'s end MR moves: its common inputs forward to `target`, and
-    /// each of `inputs` to the idle slot at the rev `common` gets, as
-    /// `common`'s locked source.
+    /// `swl experiment abandon` for a consumer whose base locks the
+    /// experiment `branch`: its MR putting the inputs that run it back to
+    /// the idle slot at `common`'s rev, as [`Bumper::end_experiment`] does.
+    pub(crate) fn abandon_experiment(
+        &self,
+        first: &Consumer,
+        branch: &str,
+        common_src: &Path,
+    ) -> Result<Step> {
+        self.restarting(first, &|c| {
+            self.end_pass(c, branch, Ending::Abandoned, common_src)
+        })
+    }
+
+    /// `swl experiment abandon` for `c`'s start branch of `input` at `tip`,
+    /// which starts the abandoned experiment `branch`: its open MR closed,
+    /// then the branch deleted with a lease on `tip`, so that it is not
+    /// merged later, and common's MR is no starting experiment.
+    pub(crate) fn drop_start(
+        &self,
+        c: &Consumer,
+        input: &str,
+        branch: &str,
+        tip: &str,
+    ) -> Result<Step> {
+        let name = &c.name;
+        let cmd = self.lander.rerun();
+        let start_branch = format!("{START_BRANCH_PREFIX}{input}");
+        if let Some(info) = self.reader.open_pr_from(name, &c.branch, &start_branch)? {
+            let which = format!("{name}#{}", info.number);
+            let what = format!("close {which}, the start MR of {branch} in {input}");
+            if !self.lander.act(&format!("close {which}"), &what)? {
+                return Ok(Step::Planned(format!("delete {name}'s {start_branch}")));
+            }
+            match self.writer.close_pr(name, info.number)? {
+                CloseOutcome::Closed => {
+                    self.report().outcome(Tone::Good, format!("closed {which}"))
+                }
+                CloseOutcome::Refused(why) => {
+                    return stop(
+                        Waits::Owner,
+                        format!(
+                            "close {which} on the forge, {} (the forge refused: {why}); then \
+                             rerun {cmd}, which deletes {start_branch}",
+                            pr_url(name, info.number)
+                        ),
+                    );
+                }
+            }
+        }
+        let what = format!(
+            "delete {start_branch} on {} (with a lease on {})",
+            c.remote,
+            short(tip)
+        );
+        if !self
+            .lander
+            .act(&format!("delete {name}'s {start_branch}"), &what)?
+        {
+            return Ok(Step::Planned(format!("{name} is done")));
+        }
+        let lease = format!("--force-with-lease=refs/heads/{start_branch}:{tip}");
+        let refname = format!("refs/heads/{start_branch}");
+        let push = ["push", "--quiet", &lease, "--delete", &c.remote, &refname];
+        if let Err(e) = git(&c.source, &push) {
+            return match push_rejection(&format!("{e:#}")) {
+                None => Err(e.context(format!("deleting {name}'s {start_branch}"))),
+                Some(Rejection::Moved) => stop(
+                    Waits::Nobody,
+                    format!("{name}: {start_branch} moved since it was read; rerun {cmd}"),
+                ),
+                Some(Rejection::Refused(reason)) => stop(
+                    Waits::Owner,
+                    format!(
+                        "{name}: delete {start_branch}: git -C {} push --delete {} \
+                         {start_branch} (the push was refused: {reason})",
+                        c.source.display(),
+                        c.remote
+                    ),
+                ),
+            };
+        }
+        self.report()
+            .outcome(Tone::Good, format!("{name}: deleted {start_branch}"));
+        Ok(Step::Done)
+    }
+
+    /// The start branches of `c` (not in its base) that start the
+    /// experiment `branch`: `(input, tip)`.
+    pub(crate) fn starts_of(&self, c: &Consumer, branch: &str) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for (input, tip) in c.start_branches(true)? {
+            let lock = check::lock_at(&c.source, &tip)?;
+            if lock
+                .and_then(|l| locked_branch(self.config, &l, &input))
+                .as_deref()
+                == Some(branch)
+            {
+                out.push((input, tip));
+            }
+        }
+        Ok(out)
+    }
+
+    /// What `c`'s end MR moves: its common inputs forward to the promoted
+    /// rev (none when abandoned), and each of `inputs` to the idle slot at
+    /// the rev `common` gets, as `common`'s locked source.
     fn plan_end(
         &self,
         c: &Consumer,
         inputs: &[String],
-        target: &str,
+        ending: Ending,
         common_src: &Path,
     ) -> Result<EndPlan> {
         let mut moves = Vec::new();
         let mut common = Vec::new();
         let mut idle = None;
         for i in &c.inputs {
-            let moves_on = i.rev != target
-                && self.moves_forward(c, &i.name, &i.rev, target, "the promoted", common_src);
-            let rev = if moves_on { target } else { &i.rev };
+            let moves_on = match ending {
+                Ending::Promoted(target) => {
+                    i.rev != target
+                        && self.moves_forward(
+                            c,
+                            &i.name,
+                            &i.rev,
+                            target,
+                            "the promoted",
+                            common_src,
+                        )
+                }
+                Ending::Abandoned => false,
+            };
+            let rev = match ending {
+                Ending::Promoted(target) if moves_on => target,
+                _ => &i.rev,
+            };
             if moves_on {
-                moves.push((i.name.clone(), i.locked.clone(), target.to_string()));
+                moves.push((i.name.clone(), i.locked.clone(), rev.to_string()));
                 common.push(i.name.clone());
             }
             if idle.is_none() || i.name == COMMON_SET {
@@ -135,16 +296,16 @@ impl Bumper<'_> {
         })
     }
 
-    /// One pass of [`Bumper::end_experiment`] on the base as read in `c`.
+    /// One pass of [`Bumper::end_experiment`] (or abandon) on the base as
+    /// read in `c`.
     fn end_pass(
         &self,
         c: &Consumer,
         branch: &str,
-        target: &str,
+        ending: Ending,
         common_src: &Path,
     ) -> Result<Step> {
         let _span = tracing::debug_span!("end", name = %c.name).entered();
-        let cmd = self.lander.rerun();
         let name = &c.name;
         let inputs = c.inputs_at(branch);
         let Some(first_input) = inputs.first() else {
@@ -154,195 +315,74 @@ impl Bumper<'_> {
             );
             return Ok(Step::Done);
         };
-        let end_branch = format!("{END_BRANCH_PREFIX}{first_input}");
-        let plan = self.plan_end(c, &inputs, target, common_src)?;
+        let plan = self.plan_end(c, &inputs, ending, common_src)?;
         let mut names = plan.common.clone();
         names.extend(inputs.iter().cloned());
         let title = format!(
-            "{END_SUBJECT}{branch}: {} at {}",
+            "{}{branch}: {} at {}",
+            ending.subject(),
             names.join(", "),
             short(&plan.idle_rev)
         );
-        let remote_tip = git(
-            &c.source,
-            &["ls-remote", &c.remote, &format!("refs/heads/{end_branch}")],
-        )?;
-        let tip = remote_tip.split_whitespace().next().map(str::to_string);
-        let mut up_to_date = false;
-        if let Some(tip) = &tip {
-            if rev_parse(&c.source, tip).is_none() {
-                let refspec = format!("refs/heads/{end_branch}");
-                git(&c.source, &["fetch", "--quiet", &c.remote, &refspec])?;
-            }
-            if !is_ancestor(&c.source, tip, &c.head) {
-                let commits = git(&c.source, &["rev-list", &format!("{}..{tip}", c.head)])?;
-                let subject = git(&c.source, &["log", "-1", "--format=%s", tip])?;
-                let parent = format!("{tip}^");
-                if commits.lines().count() != 1
-                    || !subject.starts_with(END_SUBJECT)
-                    || !is_ancestor(&c.source, &parent, &c.head)
-                {
-                    return stop(
-                        Waits::Anyone,
-                        format!(
-                            "{name}: {end_branch} at {} has commits other than swl's end of the \
-                             experiment; swl experiment promote updates that branch only while it \
-                             has nothing but its own commit: delete it on the forge, then rerun \
-                             {cmd}",
-                            short(tip)
-                        ),
-                    );
-                }
-                let lock = crate::check::lock_at(&c.source, tip)?;
-                up_to_date = subject == title
-                    && git_ok(&c.source, &["rev-parse", &parent]).as_deref()
-                        == Some(c.head.as_str())
-                    && lock.is_some_and(|l| {
-                        plan.moves
-                            .iter()
-                            .all(|(n, _, rev)| locked_rev(&l, n).as_deref() == Some(rev.as_str()))
-                    });
-            }
-        }
-        let mut mr = self.reader.open_pr_from(name, &c.branch, &end_branch)?;
-        tracing::debug!(?tip, up_to_date, mr = ?mr.as_ref().map(|m| m.number), "the end branch");
-        let mut head = tip.clone().unwrap_or_default();
-        // Kept until the forge has the pushed head, for await_pull_head.
-        let mut _scratch = None;
-        if !up_to_date {
-            let sets = format!("{}:{SETS_FILE}", c.head);
-            let sets = match git_ok(&c.source, &["cat-file", "-e", &sets]) {
-                Some(_) => format!("; its {SETS_FILE} machines on them back to common"),
-                None => String::new(),
-            };
-            let what = format!(
-                "push {name}'s end of {branch} ({} at {}, {} declared as common is{sets}) as \
-                 {}'s {end_branch}{}",
-                names.join(", "),
-                short(&plan.idle_rev),
-                inputs.join(", "),
-                c.remote,
-                match &tip {
-                    Some(t) => format!(" (replacing {})", short(t)),
-                    None => String::new(),
-                }
-            );
-            if !self
-                .lander
-                .act(&format!("push {name} end on {}", c.head), &what)?
-            {
-                return Ok(Step::Planned(format!(
-                    "{} the end MR of {name} and merge it",
-                    if mr.is_some() { "update" } else { "open" }
-                )));
-            }
-            let scratch = Scratch::new(&c.source, name, &c.head)?;
-            head = match self.build_end(c, &scratch, branch, &inputs, &plan, &title)? {
-                Ok(head) => head,
-                Err(step) => return Ok(step),
-            };
-            self.base_unmoved(c, "pushing its end MR")?;
-            let lease = format!(
-                "--force-with-lease=refs/heads/{end_branch}:{}",
-                tip.as_deref().unwrap_or("")
-            );
-            let refspec = format!("HEAD:refs/heads/{end_branch}");
-            if let Err(e) = git(
-                &scratch.dir,
-                &["push", "--quiet", &lease, &c.remote, &refspec],
-            ) {
-                return match push_rejection(&format!("{e:#}")) {
-                    None => Err(e.context(format!("pushing {name}'s {end_branch}"))),
-                    Some(Rejection::Moved) => stop(
-                        Waits::Nobody,
-                        format!("{name}: {end_branch} moved since it was read; rerun {cmd}"),
-                    ),
-                    Some(Rejection::Refused(reason)) => stop(
-                        Waits::Owner,
-                        format!("{name}: the push to {end_branch} was refused: {reason}"),
-                    ),
-                };
-            }
-            self.report().outcome(
-                Tone::Good,
-                format!("{name}: pushed {} to {end_branch}: {title}", short(&head)),
-            );
-            if let Some(info) = &mr {
-                let which = format!("{name}#{}", info.number);
-                match self
-                    .lander
-                    .await_pull_head(&scratch.dir, &c.remote, &which, info.number)?
-                {
-                    Step::Progress => {}
-                    step => return Ok(step),
-                }
-            }
-            _scratch = Some(scratch);
-        }
+        let sets = format!("{}:{SETS_FILE}", c.head);
+        let sets = match git_ok(&c.source, &["cat-file", "-e", &sets]) {
+            Some(_) => format!("; its {SETS_FILE} machines on them back to common"),
+            None => String::new(),
+        };
+        let (verb, kind, own) = match ending {
+            Ending::Promoted(_) => ("end", "end MR", "swl's end of the experiment"),
+            Ending::Abandoned => (
+                "abandonment",
+                "abandon MR",
+                "swl's abandonment of the experiment",
+            ),
+        };
+        let push = format!(
+            "push {name}'s {verb} of {branch} ({} at {}, {} declared as common is{sets})",
+            names.join(", "),
+            short(&plan.idle_rev),
+            inputs.join(", "),
+        );
+        let said = match ending {
+            Ending::Promoted(target) => format!(
+                "Ends the experiment `{branch}`, promoted in swan-lake-common as {}",
+                short(target)
+            ),
+            Ending::Abandoned => format!("Abandons the experiment `{branch}`"),
+        };
+        let end_branch = format!("{}{first_input}", ending.branch_prefix());
         let body = format!(
-            "Ends the experiment `{branch}`, promoted in swan-lake-common as {}: {}. Opened by \
-             `{}`, which updates `{end_branch}` (with a lease on the head it read) while it has \
-             nothing but its own commit.",
-            short(target),
+            "{said}: {}. Opened by `{}`, which updates `{end_branch}` (with a lease on the head \
+             it read) while it has nothing but its own commit.",
             end_description(&plan, &inputs),
             self.lander.cmd
         );
-        let info = match mr.take() {
-            Some(info) => match self.reader.pr(name, info.number)? {
-                Some(fresh) => fresh,
-                None => bail!(
-                    "{name}#{}: the forge does not show it any more",
-                    info.number
-                ),
-            },
-            None => {
-                self.base_unmoved(c, "opening its end MR")?;
-                let what = format!("open the end MR {title:?} of {name}");
-                if !self
-                    .lander
-                    .act(&format!("open {name} end on {}", c.head), &what)?
-                {
-                    return Ok(Step::Planned(format!("merge the end MR of {name}")));
-                }
-                self.writer
-                    .create_pr(name, &c.branch, &end_branch, &title, &body)?
-            }
+        let current = |tip: &str| -> Result<bool> {
+            let lock = crate::check::lock_at(&c.source, tip)?;
+            Ok(lock.is_some_and(|l| {
+                plan.moves
+                    .iter()
+                    .all(|(n, _, rev)| locked_rev(&l, n).as_deref() == Some(rev.as_str()))
+            }))
         };
-        let which = format!("{name}#{}", info.number);
-        if info.head_sha != head {
-            return stop(
-                Waits::Nobody,
-                format!(
-                    "{which}: the forge has its head at {}, not {} yet; rerun {cmd}",
-                    short(&info.head_sha),
-                    short(&head)
-                ),
-            );
-        }
-        if info.title != title
-            && self.lander.act(
-                &format!("title {which}"),
-                &format!("retitle {which} {title:?} and update its description"),
-            )?
-        {
-            self.writer.set_title(name, info.number, &title)?;
-            self.writer.set_body(name, info.number, &body)?;
-        }
-        let rebase = format!("rerun {cmd}, which rebuilds {end_branch} on {}", c.branch);
-        match self.lander.merge(&which, name, &info, &rebase)? {
-            Step::Progress => {
-                self.report().end(
-                    Tone::Good,
-                    format!(
-                        "{name}: {} idle at {}",
-                        inputs.join(", "),
-                        short(&plan.idle_rev)
-                    ),
-                );
-                Ok(Step::Done)
-            }
-            step => Ok(step),
-        }
+        let build = |scratch: &Scratch| self.build_end(c, scratch, branch, &inputs, &plan, &title);
+        let mr = OwnedMr {
+            branch: end_branch.clone(),
+            prefix: ending.subject(),
+            own,
+            kind,
+            title: title.clone(),
+            body,
+            push,
+            merged: format!(
+                "{name}: {} idle at {}",
+                inputs.join(", "),
+                short(&plan.idle_rev)
+            ),
+            current: &current,
+            build: &build,
+        };
+        self.owned_mr(c, &mr)
     }
 
     /// The end commit in the scratch worktree of `c`'s base: `flake.nix`
@@ -399,10 +439,9 @@ impl Bumper<'_> {
                     "flake.nix does not declare {input}'s url as a string"
                 ));
             };
-            let quoted = format!("\"{url}\"");
-            match text.matches(&quoted).count() {
-                1 => text = text.replacen(&quoted, &format!("\"{idle_url}\""), 1),
-                n => return by_hand(format!("flake.nix has {quoted} {n} times, not once")),
+            match flake_text::replace_url(&text, input, url, &idle_url) {
+                Some(edited) => text = edited,
+                None => return by_hand(flake_text::not_found(input, url)),
             }
         }
         fs::write(&path, &text).context("writing flake.nix")?;

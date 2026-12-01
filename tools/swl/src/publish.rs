@@ -30,15 +30,15 @@ use crate::{
 };
 
 /// A branch to bring to origin, checked before anything is pushed.
-struct Branch {
-    name: String,
-    head: String,
+pub(crate) struct Branch {
+    pub(crate) name: String,
+    pub(crate) head: String,
     /// The base branch on the forge, e.g. `master`.
-    base_branch: String,
+    pub(crate) base_branch: String,
     /// The local ref of the base, e.g. `origin/master`.
-    base_ref: String,
+    pub(crate) base_ref: String,
     /// The branch on origin is already at `head`.
-    pushed: bool,
+    pub(crate) pushed: bool,
     /// The branch is on origin.
     on_origin: bool,
 }
@@ -50,7 +50,7 @@ fn base_branch(base: &str) -> &str {
 
 /// Brings the remote-tracking ref of an `origin/<branch>` base up to date, so
 /// that the "already in the base" checks see merged work.
-fn fetch_base(c: &Checkout, base: &str) -> Result<()> {
+pub(crate) fn fetch_base(c: &Checkout, base: &str) -> Result<()> {
     if let Some(branch) = base.strip_prefix("origin/") {
         let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
         git(
@@ -64,7 +64,7 @@ fn fetch_base(c: &Checkout, base: &str) -> Result<()> {
 /// The checkout's branch, refused when its state cannot be published as is:
 /// a detached HEAD, the base branch itself, tracked changes, or a branch on
 /// origin that HEAD does not contain (publish never force-pushes).
-fn publishable(c: &Checkout, base: &str) -> Result<Branch> {
+pub(crate) fn publishable(c: &Checkout, base: &str) -> Result<Branch> {
     let dir = &c.dir;
     let Some(name) = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
         bail!(
@@ -115,7 +115,12 @@ fn publishable(c: &Checkout, base: &str) -> Result<Branch> {
 /// whose MR merged without them (as they were before a rebase): publishing
 /// it would open a new MR for landed work. A forge that cannot be asked is a
 /// warning.
-fn refuse_merged(c: &Checkout, repo: &str, b: &Branch, reader: &dyn PrReader) -> Result<()> {
+pub(crate) fn refuse_merged(
+    c: &Checkout,
+    repo: &str,
+    b: &Branch,
+    reader: &dyn PrReader,
+) -> Result<()> {
     if b.on_origin
         || git_ok(
             &c.dir,
@@ -236,8 +241,14 @@ fn push(report: &Report, c: &Checkout, b: &Branch) -> Result<()> {
     Ok(())
 }
 
-/// The MR title and body from the branch's commits since its base.
-fn title_and_body(c: &Checkout, b: &Branch, extra: &str) -> Result<(String, String)> {
+/// The MR title and body from the branch's commits since its base, the
+/// body ending with `extra` and the command that opened it, `opener`.
+pub(crate) fn title_and_body(
+    c: &Checkout,
+    b: &Branch,
+    extra: &str,
+    opener: &str,
+) -> Result<(String, String)> {
     let range = format!("{}..HEAD", b.base_ref);
     let subjects = git(&c.dir, &["log", "--reverse", "--format=%s", &range])?;
     let subjects: Vec<&str> = subjects.lines().collect();
@@ -252,7 +263,7 @@ fn title_and_body(c: &Checkout, b: &Branch, extra: &str) -> Result<(String, Stri
         body.push_str(&format!("- {s}\n"));
     }
     body.push_str(extra);
-    body.push_str("\nOpened by `swl publish`.\n");
+    body.push_str(&format!("\nOpened by `{opener}`.\n"));
     Ok((title, body))
 }
 
@@ -288,7 +299,7 @@ fn find_or_open(
     if let Some(info) = lookup()? {
         return Ok(found(info));
     }
-    let (title, body) = title_and_body(c, b, extra)?;
+    let (title, body) = title_and_body(c, b, extra, "swl publish")?;
     let title = if draft {
         format!("WIP: {title}")
     } else {

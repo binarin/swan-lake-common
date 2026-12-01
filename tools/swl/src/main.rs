@@ -6,6 +6,7 @@ mod config;
 mod env;
 mod experiment;
 mod finalize;
+mod flake_text;
 mod forge;
 mod fork;
 mod git;
@@ -239,7 +240,7 @@ enum Commands {
         #[command(subcommand)]
         command: ForkCommands,
     },
-    /// A running common-next experiment: promote it
+    /// A common-next experiment: start it, opt machines in or out, promote it or abandon it
     Experiment {
         #[command(subcommand)]
         command: ExperimentCommands,
@@ -347,8 +348,101 @@ enum ForkCommands {
     },
 }
 
+const EXPERIMENT_EXIT: &str = "Exit status: 0 when done, and for a dry run; 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors.";
+
 #[derive(Subcommand)]
 enum ExperimentCommands {
+    // In `about`, not a doc comment, so that rustdoc does not read the
+    // placeholders as HTML tags.
+    #[command(
+        about = "Start the experiment of the workspace's common branch: push it, its draft MR, then <consumer>'s MR retargeting its idle slot to it, with <machine>... on it",
+        after_help = EXPERIMENT_EXIT
+    )]
+    Start {
+        /// The consumer, e.g. swan-lake
+        consumer: String,
+        /// Machines of its common-sets.toml to opt in
+        machines: Vec<String>,
+        /// The consumer's slot: common-next, or common-next-<label> that its flake.nix declares
+        #[arg(long, default_value = "common-next")]
+        input: String,
+        /// Workspace name, ticket ID or path [default: enclosing workspace]
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<PathBuf>,
+        /// Print the first write; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for the mirror and the forge
+        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        timeout: u64,
+        /// Seconds between checks while waiting
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        interval: u64,
+    },
+    #[command(
+        about = "Opt machines of <consumer>'s common-sets.toml in to its running experiment, by an MR",
+        after_help = EXPERIMENT_EXIT
+    )]
+    OptIn {
+        /// The consumer, e.g. swan-lake
+        consumer: String,
+        /// Machines of its common-sets.toml
+        #[arg(required = true)]
+        machines: Vec<String>,
+        /// The experiment input: common-next or common-next-<label>
+        #[arg(long, default_value = "common-next")]
+        input: String,
+        /// Print the first write; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for the forge
+        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        timeout: u64,
+        /// Seconds between checks while waiting
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        interval: u64,
+    },
+    #[command(
+        about = "Opt machines of <consumer>'s common-sets.toml out of its running experiment, back on common, by an MR",
+        after_help = EXPERIMENT_EXIT
+    )]
+    OptOut {
+        /// The consumer, e.g. swan-lake
+        consumer: String,
+        /// Machines of its common-sets.toml
+        #[arg(required = true)]
+        machines: Vec<String>,
+        /// The experiment input: common-next or common-next-<label>
+        #[arg(long, default_value = "common-next")]
+        input: String,
+        /// Print the first write; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for the forge
+        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        timeout: u64,
+        /// Seconds between checks while waiting
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        interval: u64,
+    },
+    #[command(
+        about = "Abandon an experiment: close its common MR, put the consumers' inputs back to the idle slot and their machines on common by MRs, clean up its branches",
+        after_help = "Exit status: 0 when abandoned (branches still referenced are left for a later run), and for a dry run; 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, the forge: rerun later), 2 on errors."
+    )]
+    Abandon {
+        /// swan-lake-common#<MR> or the experiment's branch [default: the one running experiment]
+        #[arg(value_name = "EXPERIMENT")]
+        experiment: Option<String>,
+        /// Print the plan and the first writes; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for the forge
+        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        timeout: u64,
+        /// Seconds between checks while waiting
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        interval: u64,
+    },
     // In `about`, not a doc comment, so that rustdoc does not read the
     // placeholders as HTML tags.
     #[command(
@@ -457,6 +551,75 @@ fn workspace_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
         Some(dir) => Ok(dir),
         None => std::env::current_dir().context("current directory"),
     }
+}
+
+/// The options of an experiment command other than promote: the
+/// consumers' MRs merge when green.
+fn experiment_options(dry_run: bool, timeout: u64, interval: u64) -> bump::Options {
+    bump::Options {
+        land: land::Options {
+            dry_run,
+            keep: false,
+            direct: false,
+            force: false,
+            timeout: Duration::from_secs(timeout),
+            interval: Duration::from_secs(interval),
+        },
+        check: false,
+    }
+}
+
+/// The forge writer of an experiment command: none for a dry run, which
+/// then needs no fj login.
+fn experiment_writer(dry_run: bool) -> Result<Box<dyn forge::ForgeWriter>> {
+    Ok(match dry_run {
+        true => Box::new(land::DryRunWriter),
+        false => Box::new(forge::FjWriter::from_env()?),
+    })
+}
+
+/// `cmd <consumer> [--input <input>] <machine>...`, to rerun.
+fn experiment_rerun(cmd: &str, consumer: &str, input: &str, machines: &[String]) -> String {
+    let mut rerun = format!("{cmd} {consumer}");
+    if input != "common-next" {
+        rerun.push_str(&format!(" --input {input}"));
+    }
+    for m in machines {
+        rerun.push_str(&format!(" {m}"));
+    }
+    rerun
+}
+
+/// `swl experiment opt-in` or `opt-out`.
+fn run_opt(
+    config_flag: Option<&std::path::Path>,
+    opt: bump::Opt,
+    consumer: &str,
+    machines: &[String],
+    input: &str,
+    opts: &bump::Options,
+) -> Result<ExitCode> {
+    let config = Config::load(config_flag)?;
+    let cmd = match opt {
+        bump::Opt::In => "swl experiment opt-in",
+        bump::Opt::Out => "swl experiment opt-out",
+    };
+    let writer = experiment_writer(opts.land.dry_run)?;
+    let args = experiment::opt::OptArgs {
+        consumer,
+        input,
+        machines,
+        opt,
+        rerun: experiment_rerun(cmd, consumer, input, machines),
+    };
+    experiment::opt::run_opt(
+        &config,
+        &args,
+        &forge::ForgeReader::from_env(),
+        writer.as_ref(),
+        &ancestry::RemoteHistory::from_env(),
+        opts,
+    )
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -814,6 +977,113 @@ fn run(cli: Cli) -> Result<ExitCode> {
             )?;
             if code == ExitCode::SUCCESS && !dry_run {
                 views::quietly("swl experiment promote", &config);
+            }
+            return Ok(code);
+        }
+        Commands::Experiment {
+            command:
+                ExperimentCommands::Start {
+                    consumer,
+                    machines,
+                    input,
+                    workspace,
+                    dry_run,
+                    timeout,
+                    interval,
+                },
+        } => {
+            let config = Config::load(config_flag)?;
+            let dir = workspace_location::resolve(
+                &config,
+                &std::env::current_dir()?,
+                workspace.as_deref(),
+            )?;
+            let mut rerun = experiment_rerun("swl experiment start", &consumer, &input, &machines);
+            if let Some(w) = &workspace {
+                rerun.push_str(&format!(" --workspace {}", w.display()));
+            }
+            let opts = experiment_options(dry_run, timeout, interval);
+            let writer = experiment_writer(dry_run)?;
+            let args = experiment::start::StartArgs {
+                workspace: &dir,
+                consumer: &consumer,
+                input: &input,
+                machines: &machines,
+                rerun,
+            };
+            return experiment::start::run_start(
+                &config,
+                &args,
+                &forge::ForgeReader::from_env(),
+                writer.as_ref(),
+                &ancestry::RemoteHistory::from_env(),
+                &opts,
+            );
+        }
+        Commands::Experiment {
+            command:
+                ExperimentCommands::OptIn {
+                    consumer,
+                    machines,
+                    input,
+                    dry_run,
+                    timeout,
+                    interval,
+                },
+        } => {
+            let opts = experiment_options(dry_run, timeout, interval);
+            return run_opt(
+                config_flag,
+                bump::Opt::In,
+                &consumer,
+                &machines,
+                &input,
+                &opts,
+            );
+        }
+        Commands::Experiment {
+            command:
+                ExperimentCommands::OptOut {
+                    consumer,
+                    machines,
+                    input,
+                    dry_run,
+                    timeout,
+                    interval,
+                },
+        } => {
+            let opts = experiment_options(dry_run, timeout, interval);
+            return run_opt(
+                config_flag,
+                bump::Opt::Out,
+                &consumer,
+                &machines,
+                &input,
+                &opts,
+            );
+        }
+        Commands::Experiment {
+            command:
+                ExperimentCommands::Abandon {
+                    experiment,
+                    dry_run,
+                    timeout,
+                    interval,
+                },
+        } => {
+            let config = Config::load(config_flag)?;
+            let opts = experiment_options(dry_run, timeout, interval);
+            let writer = experiment_writer(dry_run)?;
+            let code = experiment::abandon::run(
+                &config,
+                experiment.as_deref(),
+                &forge::ForgeReader::from_env(),
+                writer.as_ref(),
+                &ancestry::RemoteHistory::from_env(),
+                &opts,
+            )?;
+            if code == ExitCode::SUCCESS && !dry_run {
+                views::quietly("swl experiment abandon", &config);
             }
             return Ok(code);
         }

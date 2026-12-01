@@ -2458,6 +2458,7 @@ mod tests {
                 consumer: "swan-lake".into(),
                 input: "common-next".into(),
                 rev: None,
+                starting: false,
             }])
         };
         assert_eq!(

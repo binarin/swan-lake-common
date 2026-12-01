@@ -45,7 +45,7 @@ use crate::{
     ancestry::{self, History, Source},
     check,
     config::{Config, RepoConfig},
-    experiment::{ExperimentInput, RunningExperiments},
+    experiment::{ExperimentInput, RunningExperiments, START_BRANCH_PREFIX},
     forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, pr_url, slug},
     git::{base_lock_moved, git, git_ok, is_rev, short, valid_branch},
     land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
@@ -65,8 +65,11 @@ use crate::{
 
 mod end;
 mod level;
+mod opt;
+mod owned;
 
 pub(crate) use end::{SETS_FILE, machines_on};
+pub(crate) use opt::{Opt, set_machines};
 
 use level::Level;
 
@@ -337,6 +340,70 @@ impl Consumer {
         &self.lock
     }
 
+    /// The branch of common that its base declares the experiment input
+    /// `input` at; `None` without one.
+    pub(crate) fn next_branch(&self, input: &str) -> Option<&str> {
+        self.next
+            .iter()
+            .find(|i| i.name == input)
+            .and_then(|i| i.branch.as_deref())
+    }
+
+    /// Its start branches ([`START_BRANCH_PREFIX`]) that its base does not
+    /// have: `(the input, the branch's tip)`, each tip fetched when not
+    /// known here. Asked of its remote (`ls-remote`) when `ask`, else read
+    /// from the refs already known.
+    pub(crate) fn start_branches(&self, ask: bool) -> Result<Vec<(String, String)>> {
+        let pattern = format!("refs/heads/{START_BRANCH_PREFIX}*");
+        let listed: Vec<(String, String)> = match ask {
+            true => {
+                let out = git(&self.source, &["ls-remote", &self.remote, &pattern])?;
+                start::parse_ls_remote(&out)
+                    .into_iter()
+                    .filter_map(|(sha, r)| {
+                        let b = r.strip_prefix("refs/heads/")?;
+                        Some((b.to_string(), sha.to_string()))
+                    })
+                    .collect()
+            }
+            false => {
+                let prefix = format!("refs/remotes/{}/", self.remote);
+                let out = git(
+                    &self.source,
+                    &[
+                        "for-each-ref",
+                        "--format=%(objectname)%09%(refname)",
+                        &format!("{prefix}{START_BRANCH_PREFIX}*"),
+                    ],
+                )?;
+                start::parse_ls_remote(&out)
+                    .into_iter()
+                    .filter_map(|(sha, r)| {
+                        let b = r.strip_prefix(&prefix)?;
+                        Some((b.to_string(), sha.to_string()))
+                    })
+                    .collect()
+            }
+        };
+        let mut out = Vec::new();
+        for (branch, tip) in listed {
+            let Some(input) = branch.strip_prefix(START_BRANCH_PREFIX) else {
+                continue;
+            };
+            if !pin_policy::is_next_name(input) {
+                continue;
+            }
+            if rev_parse(&self.source, &tip).is_none() {
+                let refspec = format!("refs/heads/{branch}");
+                git(&self.source, &["fetch", "--quiet", &self.remote, &refspec])?;
+            }
+            if !is_ancestor(&self.source, &tip, &self.head) {
+                out.push((input.to_string(), tip));
+            }
+        }
+        Ok(out)
+    }
+
     /// Its experiment inputs (`common-next…`) that `flake.nix` declares at
     /// common's `branch`, as its base locks them.
     pub(crate) fn inputs_at(&self, branch: &str) -> Vec<String> {
@@ -379,6 +446,15 @@ fn common_inputs(config: &Config, lock: &Value) -> Result<Vec<CommonInput>> {
         });
     }
     Ok(out)
+}
+
+/// The branch of common that `lock` declares its root input `input` at
+/// (by its node's `original` ref).
+pub(crate) fn locked_branch(config: &Config, lock: &Value, input: &str) -> Option<String> {
+    crate::experiment::common_roots(config, lock)
+        .into_iter()
+        .find(|(n, _)| n == input)
+        .and_then(|(_, node)| node.pointer("/original/ref")?.as_str().map(str::to_string))
 }
 
 /// The root inputs of `lock` that are experiment inputs (`common-next…`)
@@ -590,7 +666,7 @@ struct BaseMoved {
     /// The branch's head on the forge now; empty when it is gone.
     now: String,
     /// The write it was found before.
-    before: &'static str,
+    before: String,
 }
 
 impl std::fmt::Display for BaseMoved {
@@ -664,9 +740,10 @@ pub(crate) fn consumer_base_locks(
 }
 
 /// The running experiments that the [`consumers`]' base locks run (each
-/// fetched); none without a consumer. An error when the consumers' bases,
-/// or the branch they declare for common, cannot be read; `cmd` names who
-/// reads them.
+/// fetched), and those their start branches start
+/// ([`RunningExperiments::add_starting`]); none without a consumer. An
+/// error when the consumers' bases, or the branch they declare for common,
+/// cannot be read; `cmd` names who reads them.
 pub(crate) fn running_experiments(
     config: &Config,
     fetcher: &Fetcher,
@@ -678,7 +755,28 @@ pub(crate) fn running_experiments(
     }
     let target = target_of(config, &consumers, cmd)?;
     let bases = consumers.iter().map(|c| (c.name.as_str(), &c.lock));
-    Ok(RunningExperiments::of(config, bases, &target.branch))
+    let mut running = RunningExperiments::of(config, bases, &target.branch);
+    add_starting(config, &consumers, fetcher, &target.branch, &mut running)?;
+    Ok(running)
+}
+
+/// Adds to `running` the experiments that `consumers`' start branches
+/// start ([`Consumer::start_branches`]).
+pub(crate) fn add_starting(
+    config: &Config,
+    consumers: &[Consumer],
+    fetcher: &Fetcher,
+    promoted: &str,
+    running: &mut RunningExperiments,
+) -> Result<()> {
+    for c in consumers {
+        for (input, tip) in c.start_branches(fetcher.enabled())? {
+            if let Some(lock) = check::lock_at(&c.source, &tip)? {
+                running.add_starting(config, &c.name, &input, &lock, promoted);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where common is promoted: the one branch its consumers declare for it
@@ -1233,7 +1331,7 @@ impl Bumper<'_> {
     /// A [`BaseMoved`] error when the consumer's base branch on the forge,
     /// asked by `ls-remote`, is not at the head read; `before` names the
     /// write that then is not done.
-    fn base_unmoved(&self, c: &Consumer, before: &'static str) -> Result<()> {
+    fn base_unmoved(&self, c: &Consumer, before: impl Into<String>) -> Result<()> {
         let refname = format!("refs/heads/{}", c.branch);
         let at = git(&c.source, &["ls-remote", &c.remote, &refname])?;
         let now = at.split_whitespace().next().unwrap_or("");
@@ -1243,7 +1341,7 @@ impl Bumper<'_> {
         }
         Err(BaseMoved {
             now: now.to_string(),
-            before,
+            before: before.into(),
         }
         .into())
     }
@@ -1870,8 +1968,21 @@ impl Bumper<'_> {
         }
         // A running experiment's common MR is not rebased: the consumers'
         // locks pin its revs, and `swl experiment promote` lands it.
+        // So is one that a start branch starts.
         let bases = consumers.iter().map(|c| (c.name.as_str(), &c.lock));
-        let experiments = RunningExperiments::of(self.config, bases, promoted);
+        let mut experiments = RunningExperiments::of(self.config, bases, promoted);
+        if let Err(e) = add_starting(
+            self.config,
+            consumers,
+            &self.fetcher,
+            promoted,
+            &mut experiments,
+        ) {
+            unchecked.push(format!(
+                "the consumers' start branches are not read ({e:#}): an MR of common they start \
+                 may be listed"
+            ));
+        }
         let changes: Vec<OpenMr> = changes
             .into_iter()
             .filter(|m| experiments.of_mr(&m.repo, &m.info.head_ref).is_empty())

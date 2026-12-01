@@ -39,13 +39,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::{ExperimentInput, RunningExperiments};
+use super::{ExperimentInput, RunningExperiments, cleanup::without_kept_forks};
 use crate::{
     ancestry::{self, History, Source},
     bump::{self, Bumper, COMMON_REPO, SETS_FILE, Scratch, base_branch, is_ancestor, rev_parse},
     check,
     config::Config,
-    forge::{CiState, ForgeWriter, PrReader, PrState},
+    flake_text,
+    forge::{CiState, ForgeWriter, PrInfo, PrReader, PrState},
     fork::{self, Candidate, CommonState, Forks, ForksOutcome, Repo, declared_fork_branches},
     git::{git, git_ok, short, valid_branch},
     github::GitHub,
@@ -157,7 +158,7 @@ fn flipped_lock(
 }
 
 /// `owner/repo branch`, lower-cased, to compare fork branches.
-fn fork_key((repo, branch): &(Repo, String)) -> String {
+pub(super) fn fork_key((repo, branch): &(Repo, String)) -> String {
     format!("{repo} {branch}").to_ascii_lowercase()
 }
 
@@ -187,7 +188,7 @@ fn replaced_branches(before: &Value, after: &Value) -> Result<Vec<(Repo, String)
 
 /// The `swan-lake-next/<X>` fork branches that `flake.lock` declares at
 /// any commit of `base..tip` in the repo at `src`, once each.
-fn next_branches_in(src: &Path, base: &str, tip: &str) -> Result<Vec<(Repo, String)>> {
+pub(super) fn next_branches_in(src: &Path, base: &str, tip: &str) -> Result<Vec<(Repo, String)>> {
     let revs = git(src, &["rev-list", &format!("{base}..{tip}")])?;
     let mut blobs = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -247,44 +248,81 @@ enum Pass {
     Landed(Landed),
 }
 
-struct Promoter<'a> {
+pub(super) struct Promoter<'a> {
+    /// The command, which the messages name.
+    pub(super) cmd: &'static str,
     config: &'a Config,
-    reader: &'a dyn PrReader,
+    pub(super) reader: &'a dyn PrReader,
     history: &'a dyn History,
     dry_run: bool,
     /// `--direct`: common's MR is landed by the owner's push.
     direct: bool,
-    bumper: Bumper<'a>,
-    src: PathBuf,
-    remote: String,
-    master: String,
+    pub(super) bumper: Bumper<'a>,
+    pub(super) src: PathBuf,
+    pub(super) remote: String,
+    pub(super) master: String,
 }
 
 impl<'a> Promoter<'a> {
-    fn lander(&self) -> &Lander<'a> {
+    /// The steps of one run of `cmd` (`swl experiment promote` or
+    /// `abandon`) on common's source; `direct` lands common's MR by the
+    /// owner's push.
+    pub(super) fn new(
+        cmd: &'static str,
+        config: &'a Config,
+        reader: &'a dyn PrReader,
+        writer: &'a dyn ForgeWriter,
+        history: &'a dyn History,
+        opts: &'a bump::Options,
+        direct: bool,
+    ) -> Result<Self> {
+        let rc = config.repo(COMMON_REPO)?;
+        let base = rc.base();
+        let Some(remote) = base_remote(&rc.source, base)? else {
+            bail!(
+                "{COMMON_REPO}: its base {base} names no remote of {}",
+                rc.source.display()
+            );
+        };
+        Ok(Self {
+            cmd,
+            config,
+            reader,
+            history,
+            dry_run: opts.land.dry_run,
+            direct,
+            bumper: Bumper::new(cmd, config, reader, writer, history, opts),
+            src: rc.source.clone(),
+            remote,
+            master: base_branch(base).to_string(),
+        })
+    }
+
+    pub(super) fn config(&self) -> &'a Config {
+        self.config
+    }
+
+    pub(super) fn lander(&self) -> &Lander<'a> {
         self.bumper.lander()
     }
 
-    fn fetch(&self) -> Result<()> {
+    pub(super) fn fetch(&self) -> Result<()> {
         Fetcher::new(true).fetch(&self.src, &self.remote)
     }
 
-    fn tracking(&self, branch: &str) -> Option<String> {
+    pub(super) fn tracking(&self, branch: &str) -> Option<String> {
         rev_parse(&self.src, &format!("refs/remotes/{}/{branch}", self.remote))
     }
 
-    /// Step 0: the experiment that `arg` names (`swan-lake-common#N`, or a
-    /// branch of common), else the one running experiment; its MR. An open
-    /// MR whose branch no consumer's base locks is no running experiment:
-    /// refused (`land` lands it). So is a merged one whose branch no
-    /// consumer's base ever locked so ([`Promoter::was_experiment`]).
-    fn experiment(
+    /// The experiment that `arg` names (`swan-lake-common#N`, or a branch
+    /// of common), else the one running experiment: its branch and its MR
+    /// into master, which it must have.
+    pub(super) fn resolve(
         &self,
         arg: Option<&str>,
         running: &RunningExperiments,
-        consumers: &[bump::Consumer],
-        promoted: &str,
-    ) -> Result<Experiment> {
+    ) -> Result<(String, PrInfo)> {
+        let cmd = self.cmd;
         let (branch, info) = match arg {
             None => {
                 let all: Vec<&String> = running.iter().map(|(b, _)| b).collect();
@@ -292,11 +330,11 @@ impl<'a> Promoter<'a> {
                     [one] => (*one).clone(),
                     [] => bail!(
                         "no experiment is running (no consumer's base locks a branch of \
-                         {COMMON_REPO} as common-next…): name it, {CMD} <{COMMON_REPO}#MR or \
+                         {COMMON_REPO} as common-next…): name it, {cmd} <{COMMON_REPO}#MR or \
                          branch>"
                     ),
                     many => bail!(
-                        "{} experiments are running ({}): name one, {CMD} <branch>",
+                        "{} experiments are running ({}): name one, {cmd} <branch>",
                         many.len(),
                         many.iter()
                             .map(|b| b.as_str())
@@ -325,7 +363,7 @@ impl<'a> Promoter<'a> {
                     if info.head_ref.starts_with("refs/") {
                         bail!(
                             "{arg}: its branch is gone, and the forge does not say its name: \
-                             name the branch, {CMD} <branch>"
+                             name the branch, {cmd} <branch>"
                         );
                     }
                     (info.head_ref.clone(), Some(info))
@@ -342,7 +380,7 @@ impl<'a> Promoter<'a> {
         let Some(info) = info else {
             bail!(
                 "{branch} has no MR into {}: open one (swl experiment start does), then rerun \
-                 {CMD}",
+                 {cmd}",
                 self.master
             );
         };
@@ -356,7 +394,35 @@ impl<'a> Promoter<'a> {
                 self.master
             );
         }
+        Ok((branch, info))
+    }
+
+    /// Step 0: the experiment that `arg` names ([`Promoter::resolve`]),
+    /// and its MR. An open MR whose branch no consumer's base locks is no
+    /// running experiment: refused (`land` lands it). So is a merged one
+    /// whose branch no consumer's base ever locked so
+    /// ([`Promoter::was_experiment`]).
+    fn experiment(
+        &self,
+        arg: Option<&str>,
+        running: &RunningExperiments,
+        starting: &RunningExperiments,
+        consumers: &[bump::Consumer],
+        promoted: &str,
+    ) -> Result<Experiment> {
+        let (branch, info) = self.resolve(arg, running)?;
         let inputs = running.of_mr(COMMON_REPO, &branch).to_vec();
+        let starts = starting.of_mr(COMMON_REPO, &branch);
+        if info.state == PrState::Open && inputs.is_empty() && !starts.is_empty() {
+            let starts: Vec<String> = starts.iter().map(ToString::to_string).collect();
+            bail!(
+                "{COMMON_REPO}#{} ({branch}) is a starting experiment ({}): no consumer's base \
+                 locks it yet; its start MR lands first (swl experiment start), or abandon it \
+                 (swl experiment abandon {branch})",
+                info.number,
+                starts.join(", ")
+            );
+        }
         if info.state == PrState::Open && inputs.is_empty() {
             bail!(
                 "{COMMON_REPO}#{} ({branch}) is not a running experiment: no consumer's base \
@@ -384,7 +450,7 @@ impl<'a> Promoter<'a> {
     /// input: a commit of its history (by `git log -S`, from its base
     /// head) that adds or removes `"ref": "<branch>"` in `flake.lock`, at
     /// which (or at whose parent) the lock runs it as an experiment.
-    fn was_experiment(
+    pub(super) fn was_experiment(
         &self,
         branch: &str,
         consumers: &[bump::Consumer],
@@ -664,7 +730,7 @@ impl<'a> Promoter<'a> {
                 format!("{why}; declare it at swan-lake-current by hand, then rerun {cmd}"),
             )
         };
-        let mut urls: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut new_urls: BTreeMap<String, String> = BTreeMap::new();
         for f in flips {
             let Some(url) = decls
                 .get(&f.name)
@@ -682,27 +748,16 @@ impl<'a> Promoter<'a> {
                     f.name, f.next
                 ));
             }
-            let entry = urls
-                .entry(url.to_string())
-                .or_insert_with(|| (url.replacen(&f.next, &f.current, 1), 0));
-            entry.1 += 1;
-        }
-        for (old, (new, count)) in &urls {
-            let quoted = format!("\"{old}\"");
-            let found = text.matches(&quoted).count();
-            if found != *count {
-                return by_hand(format!(
-                    "flake.nix has {quoted} {found} times, for {count} input(s)"
-                ));
+            let new = url.replacen(&f.next, &f.current, 1);
+            match flake_text::replace_url(&text, &f.name, url, &new) {
+                Some(edited) => text = edited,
+                None => return by_hand(flake_text::not_found(&f.name, url)),
             }
-            text = text.replace(&quoted, &format!("\"{new}\""));
+            new_urls.insert(f.name.clone(), new);
         }
         fs::write(&path, &text).context("writing flake.nix")?;
         let after = nix.declarations(dir)?;
-        let new_url = |name: &str| {
-            let old = decls[name]["url"].as_str().unwrap_or_default();
-            urls[old].0.clone()
-        };
+        let new_url = |name: &str| new_urls[name].clone();
         let mut originals = BTreeMap::new();
         for (name, decl) in &after {
             let flipped = flips.iter().any(|f| f.name == *name);
@@ -880,7 +935,7 @@ impl<'a> Promoter<'a> {
     /// After cleanup: a deleted experiment branch that a declared source
     /// (the GitHub mirror) still has is reported; its push mirror deletes it
     /// on its next sync.
-    fn mirror_check(&self, branch: &str, mirrors: &BTreeSet<String>) {
+    pub(super) fn mirror_check(&self, branch: &str, mirrors: &BTreeSet<String>) {
         let refname = format!("refs/heads/{branch}");
         match ancestry::remote_refs(&self.remote_url(), &[&refname]) {
             Ok(refs) if refs.is_empty() => {}
@@ -977,11 +1032,11 @@ impl<'a> Promoter<'a> {
             none(&ends),
             none(&bumps)
         ));
-        let mut cleanup = vec![branch.to_string()];
+        let mut candidates = vec![Candidate::Common(branch.to_string())];
         if let (Some(h), Some(l), Some(m)) = (&head, &lock, &master_tip) {
             let base = git(&self.src, &["merge-base", h, m])?;
             for (r, b) in next_branches_in(&self.src, &base, h)? {
-                cleanup.push(format!("{r} {b}"));
+                candidates.push(Candidate::Fork(r, b));
             }
             if let Some(before) = check::lock_at(&self.src, m)? {
                 let mut flipped = l.clone();
@@ -989,10 +1044,18 @@ impl<'a> Promoter<'a> {
                     flipped["nodes"][&f.key]["original"]["ref"] = f.current.as_str().into();
                 }
                 for (r, b) in replaced_branches(&before, &flipped)? {
-                    cleanup.push(format!("{r} {b}"));
+                    candidates.push(Candidate::Fork(r, b));
                 }
             }
         }
+        let cleanup: Vec<String> =
+            without_kept_forks(self, consumers, exp.number, branch, candidates)?
+                .iter()
+                .map(|c| match c {
+                    Candidate::Common(b) => b.clone(),
+                    Candidate::Fork(r, b) => format!("{r} {b}"),
+                })
+                .collect();
         report.end(
             Tone::Plain,
             format!(
@@ -1013,14 +1076,6 @@ pub fn run(
     history: &dyn History,
     opts: &bump::Options,
 ) -> Result<ExitCode> {
-    let rc = config.repo(COMMON_REPO)?;
-    let base = rc.base();
-    let Some(remote) = base_remote(&rc.source, base)? else {
-        bail!(
-            "{COMMON_REPO}: its base {base} names no remote of {}",
-            rc.source.display()
-        );
-    };
     let (dry_run, direct) = (opts.land.dry_run, opts.land.direct);
     // `--direct` lands common's MR only: the consumers' MRs merge when
     // green, as bump merges them.
@@ -1035,23 +1090,22 @@ pub fn run(
         },
         check: false,
     };
-    let p = Promoter {
-        config,
-        reader,
-        history,
-        dry_run,
-        direct,
-        bumper: Bumper::new(CMD, config, reader, writer, history, &inner),
-        src: rc.source.clone(),
-        remote,
-        master: base_branch(base).to_string(),
-    };
+    let p = Promoter::new(CMD, config, reader, writer, history, &inner, direct)?;
     p.fetch()?;
     let consumers = p.bumper.consumers()?;
     let target = p.bumper.promotion_target(&consumers)?;
     let bases = consumers.iter().map(|c| (c.name.as_str(), c.lock()));
     let running = RunningExperiments::of(config, bases, &target.branch);
-    let exp = p.experiment(experiment, &running, &consumers, &target.branch)?;
+    let bases = consumers.iter().map(|c| (c.name.as_str(), c.lock()));
+    let mut starting = RunningExperiments::of(config, bases, &target.branch);
+    bump::add_starting(
+        config,
+        &consumers,
+        &Fetcher::new(true),
+        &target.branch,
+        &mut starting,
+    )?;
+    let exp = p.experiment(experiment, &running, &starting, &consumers, &target.branch)?;
     let rerun = match direct {
         true => format!("{CMD} --direct {}", exp.branch),
         false => format!("{CMD} {}", exp.branch),
@@ -1138,6 +1192,7 @@ pub fn run(
     // 6. Cleanup, also while consumers wait: what they reference is left.
     report.section("cleanup");
     let candidates = p.candidates(branch, &landed)?;
+    let candidates = without_kept_forks(&p, &consumers, exp.number, branch, candidates)?;
     report.close();
     let common = CommonState::read(config, CMD)?;
     let forks = Forks::new(CMD, config, GitHub::from_env(), dry_run);

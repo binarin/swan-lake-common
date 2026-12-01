@@ -60,7 +60,10 @@ swl fork set <fork> <branch> <upstream-ref>[@rev] [--dry-run]   # a fork branch 
 swl fork set --auto [<fork>...] [--apply] [--dry-run]   # the fork branches common declares fast-forwarded to what they follow upstream
 swl fork promote <common-rev> [--dry-run] # an experiment's swan-lake-next/<X> fork branches as swan-lake-current/<X>
 swl fork cleanup [--dry-run] <fork>:<branch>... [--common-branch B]   # branches that no base lock references deleted
+swl experiment start swan-lake [<machine>...] [--input common-next-<label>] [--dry-run]   # the workspace's common branch pushed, its draft MR, the consumer's MR retargeting its idle slot to it
+swl experiment opt-in|opt-out swan-lake <machine>... [--input I] [--dry-run]   # machines on a running experiment, or back on common, by an MR
 swl experiment promote [<experiment>] [--dry-run] [--direct]   # a running experiment landed, promoted, ended in the consumers, cleaned up
+swl experiment abandon [<experiment>] [--dry-run]   # its MR closed, the consumers' slots idle again by MRs, its branches cleaned up
 swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases
 swl hook zsh|bash                         # the shell function swl, which cds after start: eval "$(swl hook zsh)"
 ```
@@ -648,8 +651,8 @@ older rev), is not obsolete. A rebase onto the tip would tell the same but
 needs a worktree; a diff against the merge base, or `git cherry`, misses a
 change that landed as other commits.
 Common's MR of a running experiment (its head branch locked as
-`common-next…` by a configured consumer's base, see
-[Landing](#landing)), open or merged, is `experiment (<input> of
+`common-next…` by a configured consumer's base, or by its start branch,
+see [Landing](#landing)), open or merged, is `experiment (<input> of
 <consumer>, …)`, e.g. `experiment (common-next of swan-lake)`, next `swl
 experiment promote` (owner), whatever its CI or base: not `publish`,
 `refresh`, `merge` or `land`, none of which takes it further (`land` and
@@ -1663,8 +1666,11 @@ common whose head branch a configured consumer's base `flake.lock` locks as
 a `common-next…` root input (its `original` ref), other than the branch the
 consumers declare for common (`swan-lake-current`) and common's master.
 There is no marker: an MR is one while a consumer's base locks its branch
-so. Merging it would promote it and move every consumer; `swl experiment
-promote` lands it, as a step of the promotion. `land` stops at it, open or
+so, or while a consumer's start branch does (`swl-experiment-start-<input>`
+on its remote, not in its base, whose `flake.lock` locks `<input>` there:
+the experiment is starting, see [Experiment](#experiment)). Merging it
+would promote it and move every consumer; `swl experiment promote` lands
+it, as a step of the promotion. `land` stops at it, open or
 merged, in step 1 (an entry of a consumer's `swl.toml`) or in step 3
 (common's own MR as the consumer), before it is rebased, marked ready,
 merged or promoted, and before its leftover CI runs are cancelled, for the
@@ -1675,9 +1681,8 @@ it `; remove its swl.toml entry (<consumer> <input path>, …): swl publish
 writes none for it`. No consumer's `swl.toml` should name it: the
 experiment's inputs lock its branch itself, not an entry, so `swl
 publish` writes none (see `swl publish` under [Manifest and
-landing](#manifest-and-landing)), and `swl experiment start` must not use
-one either (before its consumer MR lands, no base locks the branch, so
-`land` would merge and promote it). So do `--direct` and `land --from` (of
+landing](#manifest-and-landing)), and `swl experiment start` uses none
+either. So do `--direct` and `land --from` (of
 a consumer MR that names it, or of common's MR itself), the latter before
 it makes or reuses a workspace; `--dry-run` shows the stop. No option of
 `land` overrides it. `swl refresh` stops at it likewise (see
@@ -2392,8 +2397,89 @@ An experiment is a branch of common that a consumer's base locks as a
 branch and master (see [Landing](#landing)), with its common MR into master;
 its own inputs may point at forks' `swan-lake-next/<X>` branches (see
 [Fork](#fork)). `swl bump` keeps it level with common (see [Bump](#bump)).
-`swl experiment promote` ends it with its promotion; `start`, `opt-in` and
-`abandon` come later (SL-147).
+`swl experiment start` starts it, `opt-in` and `opt-out` move machines
+onto it and off it, `promote` ends it with its promotion, `abandon` without
+one. Each is stateless and rerunnable as `land` is: each run reads the
+state afresh, does what it can and stops at the first step it cannot do,
+with `land`'s exit status (0 when done, and for a dry run; 3 when the next
+step waits for the owner, 4 for anyone, 5 for nobody: CI, a mirror, the
+forge; 2 on errors); `--dry-run` reads as a run does, prints the first
+write and writes nothing. Like `bump` they work in scratch worktrees of the
+configured sources (start also pushes from the workspace). Each change of a
+consumer is an MR from a branch that swl owns, one commit on its base:
+rebuilt on a moved base and pushed with a lease while it has nothing but
+that commit (anything else on it waits for anyone), opened, and merged as
+`bump` merges its MR, when its checks succeed. The machines' opt-ins are
+the lines `<machine> = "<set>"` of the consumer's `common-sets.toml`,
+edited with `toml_edit`, the comments kept; a machine without a line there
+is refused.
+
+### `swl experiment start <consumer> [<machine>...] [--input common-next[-<label>]] [--workspace W] [--dry-run] [--timeout S] [--interval S]`
+
+Starts the experiment of the workspace's checkout of common (the one there
+is, `swan-lake-common` or `swan-lake-common@<input>`), on its branch, in
+`<consumer>`'s slot `--input` (default `common-next`), with `<machine>...`
+opted in. Steps:
+
+1. Checks, before anything is written: the checkout on a branch (not
+   master or the promotion branch), clean, with commits master lacks, its
+   origin branch in HEAD (as `swl publish` checks); the consumer's input
+   declared at the promotion branch (the idle slot, as
+   `common-next.url = "github:binarin/swan-lake-common/swan-lake-current"`
+   is) or at this branch (a rerun). One that runs another experiment is
+   refused, naming `--input common-next-<label>`; an input `flake.nix` does
+   not declare is refused too: start adds no input, declare
+   `common-next-<label>` as the idle slot in an MR first. So is a start
+   branch of the input (not in the consumer's base) that starts another
+   experiment: abandon that one, or use a label. Each machine must have a
+   line in `common-sets.toml`.
+2. The branch pushed to origin fast-forward.
+3. The declared sources of common (the consumers' `common` URLs: the
+   GitHub mirror) waited for, to have the branch's head.
+4. The consumer's start MR, from `swl-experiment-start-<input>`, one commit
+   `swl: start experiment <branch>: <input> at <rev>, for <machine>, …`:
+   the input's URL string in `flake.nix` replaced where it stands (the one
+   on a line that names the input, when `common`'s has the same URL) by the
+   same source at the branch (`github:<owner>/<repo>/<branch>`, or the
+   `ref` query parameter; checked against what nix parses), the
+   declarations evaluated again (only that `url` may change);
+   `flake.lock` relocked with the input at the branch's head as `bump`
+   relocks, held to the pin policy; the machines' lines set to the input.
+   `swl check` accepts it: a retarget of `common-next` (rule (iii)). A
+   `flake.nix` this edit cannot change (the URL not found on the input's
+   own line, another declaration changed by the edit) waits for anyone, to
+   declare it by hand. A start branch of the input that starts another
+   experiment by now waits for anyone too.
+5. Common's MR into master found, or opened as a draft titled as `swl
+   publish` titles it (`WIP: ` and the first subject), whatever step 4
+   ended with, but only once a consumer's start branch or base locks the
+   branch: before, an MR of it would be an ordinary one, which `land`
+   would merge and promote. No `swl.toml` entry is written anywhere: the
+   consumers lock the branch itself.
+
+Until the start MR lands, no consumer's base locks the branch: its start
+branch makes common's MR a starting experiment instead (`experiment
+(common-next of swan-lake, starting in swl-experiment-start-common-next)`
+in `status`), which `land` and `refresh` refuse as a running one (see
+[Landing](#landing)), and `bump` does not suggest refreshing. A start MR
+closed by hand leaves that branch, which still guards common's MR: do not
+delete it by hand (common's draft MR would then be an ordinary one, which
+`land` merges and promotes), but `swl experiment abandon` the experiment,
+which closes common's MR first. Once it lands, a rerun is
+done (with machines not yet on it, it opts them in, as `opt-in`). HEAD must
+then keep the rev the consumer locks. A pushed head that moved on is
+pushed again, and the start MR, while open, rebuilt at it.
+
+### `swl experiment opt-in <consumer> <machine>... [--input I]`, `swl experiment opt-out <consumer> <machine>... [--input I]`
+
+Moves machines of `<consumer>`'s `common-sets.toml` onto the input
+(default `common-next`), which its base must run as an experiment (declared
+at a branch of common other than the promotion branch and master; else
+refused), or, with `opt-out`, those of them on it back to `common`. One MR
+of that file alone, from `swl-experiment-opt-in-<input>` (or `-opt-out-`),
+one commit `swl: opt in to <input> (<branch>): <machine>, …` (`opt out
+of`); nothing when every machine is so already. A machine without a line
+is refused. Deploying the machines is the owner's.
 
 ### `swl experiment promote [<experiment>] [--dry-run] [--direct] [--timeout S] [--interval S]`
 
@@ -2410,8 +2496,11 @@ rerun it to continue. Steps:
 
 0. Checks: the branch, its MR into master (one closed without merging
    waits for anyone; none is an error), and the consumers' inputs that lock
-   the branch. An open MR whose branch no consumer's base locks is no
-   running experiment: refused (an error; `swl land` lands it). A merged
+   the branch. An open MR whose branch only a consumer's start branch
+   locks is a starting experiment: refused (an error), its start MR lands
+   first (`swl experiment start`), or abandon it. An open MR whose branch
+   no consumer's base or start branch locks is no running experiment:
+   refused (an error; `swl land` lands it). A merged
    one, on a rerun, needs no consumer to lock it any more, but one must
    have once: a commit of a consumer's base history that adds or removes
    `"ref": "<branch>"` in `flake.lock` (`git log -S`), at which (or at its
@@ -2435,7 +2524,8 @@ rerun it to continue. Steps:
    swan-lake-next inputs at swan-lake-current`, the inputs listed in its
    body. Each such input's `url` in `flake.nix` (a string, beside which its
    declaration may have more, such as home-manager's
-   `inputs.nixpkgs.follows`; the string found once where it stands) gets
+   `inputs.nixpkgs.follows`; the string found where it stands: its one
+   occurrence, else the one on a line that names the input) gets
    `swan-lake-current…` for `swan-lake-next…`, and the declarations are
    evaluated again: each must be the old one with only that `url` changed,
    and nothing else may change. One that is not so waits for anyone, to
@@ -2467,8 +2557,8 @@ rerun it to continue. Steps:
      `swl-experiment-end-<input>`: its common inputs moved forward to the
      promoted rev, each input that locks the experiment declared as
      `common` is (`github:binarin/swan-lake-common/swan-lake-current`, the
-     idle slot; its URL string replaced in `flake.nix` and the
-     declarations evaluated again) and locked at `common`'s new rev, and
+     idle slot; its URL string replaced in `flake.nix` where it stands, as
+     the flip finds it, and the declarations evaluated again) and locked at `common`'s new rev, and
      its `common-sets.toml` lines naming that input set to `"common"`
      (edited with `toml_edit`, comments kept); relocked as `bump` relocks,
      held to the pin policy, one commit `swl: end experiment <branch>:
@@ -2502,7 +2592,13 @@ rerun it to continue. Steps:
    hand is cleaned up too. A branch that a base lock still references (the experiment's while
    swan-lake's end MR is open; 26.05 while nixos-config's bump MR is) is
    reported and left, which is no wait: a later run deletes it, and says
-   so. Common's branch is deleted on its forge; when a declared source
+   so. A fork branch that another experiment needs before any base lock
+   references it is kept, and said so, as `abandon` keeps it (see below):
+   one that the head of another open MR of common declares (also a
+   `swan-lake-current/<X>` an MR not yet rebased onto the promotion still
+   declares), or common's lock at a rev a consumer's start branch locks;
+   when those cannot all be read, no fork branch is a candidate. A later
+   run deletes it once nothing declares it. Common's branch is deleted on its forge; when a declared source
    (the GitHub mirror) still has it afterwards, that is reported: its push
    mirror deletes it on its next sync, else delete it there by hand.
 
@@ -2516,6 +2612,43 @@ branches left for a later run) and for a dry run, 3 when the next step
 waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge:
 rerun later), 2 on errors. A run that exits 0 updates the views quietly,
 as `land` does.
+
+### `swl experiment abandon [<experiment>] [--dry-run] [--timeout S] [--interval S]`
+
+Gives up a running (or starting) experiment, named as for `promote`
+(without it, the one that runs; once no consumer runs it, name it). A
+merged MR is refused (it landed); an open one that no base or start branch
+locks is no experiment (close it on the forge); a closed one, on a rerun,
+must have been one, as `promote` tells it. Steps:
+
+1. Common's MR closed (its branch stays until the cleanup). The forge
+   refusing it waits for the owner, with the MR's page, and the run stops
+   there: with the consumers' MRs merged and it open, nothing would keep
+   `land` from merging it.
+2. Each consumer: a start branch that starts it has its open MR closed and
+   is deleted with a lease, so that it never merges; where its base locks
+   the experiment, an abandon MR from `swl-experiment-abandon-<input>`,
+   built as promote's end MR (step 5 there) but with `common` left where
+   it is: the inputs that run it declared as `common` is and locked at
+   `common`'s rev, their machines in `common-sets.toml` back on `common`;
+   one commit `swl: abandon experiment <branch>: common-next at <rev>`.
+   `swl check` accepts it (a retarget of `common-next`).
+3. Once common's MR is closed and no start branch starts it any more (its
+   locks are no references: one merged later would lock deleted
+   branches), the cleanup, as promote's step 6, of the experiment's
+   branch and the `swan-lake-next/<X>` fork branches `flake.lock` declares
+   at any commit of the MR's head not in master; no `swan-lake-current/<X>`
+   branch is a candidate. A fork branch that another experiment needs
+   before any base lock references it is kept, and said so: one that the
+   head of another open MR of common declares, or common's lock at a rev a
+   consumer's start branch locks (another than the experiment's own); when those cannot all be read, no fork
+   branch is a candidate (`swl fork cleanup` takes them by name). A branch
+   a base lock still references (the experiment's while the abandon MR is
+   open) is left for a later run, which is no wait.
+
+`--dry-run` also prints the plan (the MR to close, the consumers' MRs, the
+cleanup candidates). The fork branches are not moved, and the machines
+not deployed: moving them back is the owner's.
 
 ## Limits
 
