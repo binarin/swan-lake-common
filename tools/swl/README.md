@@ -2334,7 +2334,7 @@ only and never creates a branch: a declared branch missing on the fork
 waits for the owner (`swl fork set <fork> <branch> <upstream-ref>`
 creates it); one whose upstream head does not descend from it (patches on
 top) is left and reported with both revs, and waits for the owner; the
-others still move. Rebasing a fork's patches is not done (SL-87). The
+others still move. Rebasing a fork's patches is not done. The
 routine is `swl fork set --auto --apply`, then `swl bump`.
 
 ### `swl fork promote <common-rev>`
@@ -2644,7 +2644,10 @@ must have been one, as `promote` tells it. Steps:
    consumer's start branch locks (another than the experiment's own); when those cannot all be read, no fork
    branch is a candidate (`swl fork cleanup` takes them by name). A branch
    a base lock still references (the experiment's while the abandon MR is
-   open) is left for a later run, which is no wait.
+   open) is left for a later run, which is no wait. Common's branch is
+   deleted on its forge only, as promote deletes it: a declared source (the
+   GitHub mirror) that still has it afterwards is reported, and its push
+   mirror deletes it on its next sync (else delete it there by hand).
 
 `--dry-run` also prints the plan (the MR to close, the consumers' MRs, the
 cleanup candidates). The fork branches are not moved, and the machines
@@ -2724,9 +2727,11 @@ not deployed: moving them back is the owner's.
 - `status` tells a landing from a plain lock bump by the branch's history:
   commits since the merge base must touch `swl.toml`. A bump on a branch
   that once had entries for other reasons looks like a landing.
-- `status` knows a shared MR only through a consumer's `swl.toml` entry: an
-  MR opened by hand without one shows as `needs publish`. It tells an
-  obsolete MR (its change in its base already) for consumer MRs only; an
+- `status` knows a shared MR only through a consumer's `swl.toml` entry, or,
+  for a running (or starting) experiment's MR of common, by the consumers'
+  locks (their bases', their start branches'): an MR opened by hand
+  without either shows as `needs publish`. It tells an obsolete MR (its
+  change in its base already) for consumer MRs only; an
   obsolete shared MR shows as open, and `land` (or `refresh`) stops at it
   when its rebase leaves nothing: close it. A consumer's MR is
   the pull ref at its branch head, so a push that Forgejo has not recorded

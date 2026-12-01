@@ -577,10 +577,6 @@ impl Bumper<'_> {
                 ),
             )?));
         }
-        if merge.is_none() && !fast_forward && advance.is_empty() {
-            self.report()
-                .step(format!("{branch}: has {master} ({t}) at {h}"));
-        }
         Ok(Ok(Plan {
             merge,
             fast_forward,

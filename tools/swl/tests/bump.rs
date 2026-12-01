@@ -2043,8 +2043,8 @@ fn bump_levels_a_running_experiment_and_moves_its_input() {
     failed(&out, 5, "swan-lake#1 waits for CI");
     assert!(
         out_text(&out).contains(&format!(
-            "swl bump: experiment {branch}\n├─ up to date: zwanenzang\n├─ has master ({}) at \
-             {}\n└─ level with master",
+            "swl bump: experiment {branch}\n├─ up to date: zwanenzang\n└─ level with master at \
+             {}, at {}\n",
             short(&bumped),
             short(&e2)
         )),
