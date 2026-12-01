@@ -7,6 +7,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use ssh_encoding::base64::{Base64, Encoding};
+use ssh_encoding::{Decode, Encode};
+use ssh_key::Certificate;
 
 struct Agent {
     child: Child,
@@ -136,15 +139,18 @@ impl Fixture {
         fs::write(self.path(name), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_ssh-ca"))
-            .args(args)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ssh-ca"));
+        cmd.args(args)
             .env("SSH_CA_REGISTRY", self.path("registry.json"))
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env_remove("SSH_AUTH_SOCK")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn sign(&self, extra: &[&str]) -> Output {
@@ -954,4 +960,255 @@ fn session_replaces_older_certificates_from_the_same_ca() {
                 .to_string()
         )
     );
+}
+
+/// A copy of the rewritten certificate, kept by `rewriting_ssh_keygen` after
+/// ssh-ca removes its staging directory.
+const REWRITTEN_COPY: &str = "rewritten-cert.pub";
+
+/// An `ssh-keygen` that signs with the real one, then rewrites the CA
+/// signature of the new certificate through `rewrite_ca_signature_helper`.
+fn rewriting_ssh_keygen(f: &Fixture, rewrite: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = f.path(&format!("ssh-keygen-{rewrite}"));
+    let helper = std::env::current_exe().unwrap();
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             ssh-keygen \"$@\" || exit 1\n\
+             for subject; do :; done\n\
+             SSH_CA_TEST_REWRITE='{rewrite}' \\\n\
+             SSH_CA_TEST_REWRITE_CERT=\"${{subject%.pub}}-cert.pub\" \\\n\
+             SSH_CA_TEST_REWRITE_COPY='{}' \\\n\
+             exec '{}' --exact rewrite_ca_signature_helper --quiet >/dev/null\n",
+            f.path(REWRITTEN_COPY).display(),
+            helper.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn cert_blob(text: &str) -> Vec<u8> {
+    Base64::decode_vec(text.split_whitespace().nth(1).unwrap()).unwrap()
+}
+
+/// The ECDSA integers r and s of a signature's data.
+fn ecdsa_integers(mut data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let r = Vec::<u8>::decode(&mut data).unwrap();
+    let s = Vec::<u8>::decode(&mut data).unwrap();
+    assert!(data.is_empty());
+    (r, s)
+}
+
+/// Run by the fake ssh-keygen from `rewriting_ssh_keygen`; does nothing in a
+/// normal test run. Rewrites the CA signature of a freshly signed certificate
+/// as `SSH_CA_TEST_REWRITE` names:
+/// - `pad`: a redundant leading zero byte on both ECDSA integers, as
+///   trezor-agent does;
+/// - `pad-corrupt`: as `pad`, with a flipped bit in s;
+/// - `negative`: r negative (high bit set, no zero byte), s padded;
+/// - `truncate`: the signature data one byte short.
+#[test]
+fn rewrite_ca_signature_helper() {
+    let (Ok(rewrite), Some(path), Some(copy)) = (
+        std::env::var("SSH_CA_TEST_REWRITE"),
+        std::env::var_os("SSH_CA_TEST_REWRITE_CERT"),
+        std::env::var_os("SSH_CA_TEST_REWRITE_COPY"),
+    ) else {
+        return;
+    };
+    let text = fs::read_to_string(&path).unwrap();
+    let cert = Certificate::from_openssh(text.trim()).unwrap();
+    let blob = cert_blob(&text);
+    let signature = cert.signature();
+    let signed = &blob[..blob.len() - signature.encoded_len_prefixed().unwrap()];
+
+    let data = if rewrite == "truncate" {
+        let data = signature.as_bytes();
+        data[..data.len() - 1].to_vec()
+    } else {
+        let (mut r, mut s) = ecdsa_integers(signature.as_bytes());
+        s.insert(0, 0);
+        match rewrite.as_str() {
+            "pad" => r.insert(0, 0),
+            "pad-corrupt" => {
+                r.insert(0, 0);
+                *s.last_mut().unwrap() ^= 1;
+            }
+            "negative" => {
+                if r[0] == 0 {
+                    r.remove(0);
+                }
+                r[0] |= 0x80;
+            }
+            other => panic!("unknown rewrite {other}"),
+        }
+        let mut data = Vec::new();
+        r.encode(&mut data).unwrap();
+        s.encode(&mut data).unwrap();
+        data
+    };
+    let mut sig = Vec::new();
+    signature.algorithm().as_str().encode(&mut sig).unwrap();
+    data.encode(&mut sig).unwrap();
+    let mut rewritten = signed.to_vec();
+    sig.encode(&mut rewritten).unwrap();
+    let out = format!(
+        "{} {} {}\n",
+        cert.algorithm().to_certificate_type(),
+        Base64::encode_string(&rewritten),
+        cert.comment()
+    );
+    fs::write(&path, &out).unwrap();
+    fs::write(&copy, &out).unwrap();
+}
+
+/// `canonical` is `padded` with the redundant zero bytes of its ECDSA CA
+/// signature removed, and nothing else changed.
+fn assert_canonical_form_of(canonical: &str, padded: &str) {
+    assert!(Certificate::from_openssh(padded.trim()).is_err());
+    let cert = Certificate::from_openssh(canonical.trim()).unwrap();
+    let canonical_blob = cert_blob(canonical);
+    let signed_len = canonical_blob.len() - cert.signature().encoded_len_prefixed().unwrap();
+    let padded_blob = cert_blob(padded);
+    assert_eq!(padded_blob[..signed_len], canonical_blob[..signed_len]);
+
+    let mut rest = &padded_blob[signed_len..];
+    let sig = Vec::<u8>::decode(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    let mut sig = sig.as_slice();
+    assert_eq!(String::decode(&mut sig).unwrap(), "ecdsa-sha2-nistp256");
+    let (r, s) = ecdsa_integers(&Vec::<u8>::decode(&mut sig).unwrap());
+    assert!(sig.is_empty());
+    let (canonical_r, canonical_s) = ecdsa_integers(cert.signature().as_bytes());
+    assert_eq!((r[0], s[0]), (0, 0));
+    assert_eq!(r[1..], canonical_r);
+    assert_eq!(s[1..], canonical_s);
+}
+
+#[test]
+fn sign_reencodes_zero_padded_ecdsa_ca_signature() {
+    let f = Fixture::new();
+    let subject = f.path("subject.pub");
+    let ca2 = f.path("ca2");
+    let keygen = rewriting_ssh_keygen(&f, "pad");
+    let o = f
+        .command(&[
+            "sign",
+            subject.to_str().unwrap(),
+            "--ca",
+            "test-ca2",
+            "--ca-key",
+            ca2.to_str().unwrap(),
+            "--principal",
+            "x",
+            "--yes",
+        ])
+        .env("SSH_CA_SSH_KEYGEN", &keygen)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("Re-encoded the CA's ECDSA signature"),
+        "{}",
+        stderr(&o)
+    );
+    let written = fs::read_to_string(f.cert()).unwrap();
+    assert_canonical_form_of(
+        &written,
+        &fs::read_to_string(f.path(REWRITTEN_COPY)).unwrap(),
+    );
+    let (principals, text) = inspect(&f.cert());
+    assert_eq!(principals, vec!["x"]);
+    assert!(text.contains("Signing CA: ECDSA"));
+    assert!(f.runtime_is_empty(), "staging directory left behind");
+}
+
+#[test]
+fn session_reencodes_zero_padded_ecdsa_ca_signature() {
+    let f = Fixture::new();
+    let ca_agent = Agent::start(f.dir.path(), "ca.sock");
+    ca_agent.add(&f.path("ca2"));
+    let dest = Agent::start(f.dir.path(), "dest.sock");
+    let keygen = rewriting_ssh_keygen(&f, "pad");
+    let o = f
+        .command(&[
+            "session",
+            "--ca",
+            "test-ca2",
+            "--ca-agent",
+            ca_agent.socket.to_str().unwrap(),
+            "--agent",
+            dest.socket.to_str().unwrap(),
+            "--principal",
+            "x",
+            "--yes",
+        ])
+        .env("SSH_CA_SSH_KEYGEN", &keygen)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("Re-encoded the CA's ECDSA signature"),
+        "{}",
+        stderr(&o)
+    );
+    let listed = dest.list();
+    let cert_line = listed
+        .lines()
+        .find(|l| l.starts_with("ssh-ed25519-cert-v01@openssh.com "))
+        .unwrap_or_else(|| panic!("no certificate in destination agent: {listed}"));
+    assert_canonical_form_of(
+        cert_line,
+        &fs::read_to_string(f.path(REWRITTEN_COPY)).unwrap(),
+    );
+    let cert = f.path("listed-cert.pub");
+    fs::write(&cert, format!("{cert_line}\n")).unwrap();
+    assert_eq!(inspect(&cert).0, vec!["x"]);
+    assert!(f.runtime_is_empty(), "staging directory left behind");
+}
+
+#[test]
+fn malformed_ca_signatures_are_refused() {
+    let f = Fixture::new();
+    let subject = f.path("subject.pub");
+    let cases = [
+        (
+            "test-ca2",
+            "ca2",
+            "pad-corrupt",
+            "signature does not verify against the CA",
+        ),
+        ("test-ca2", "ca2", "negative", "negative ECDSA integer"),
+        ("test-ca", "ca", "truncate", "unparsable certificate"),
+    ];
+    for (ca, key, rewrite, want) in cases {
+        let keygen = rewriting_ssh_keygen(&f, rewrite);
+        let key = f.path(key);
+        let o = f
+            .command(&[
+                "sign",
+                subject.to_str().unwrap(),
+                "--ca",
+                ca,
+                "--ca-key",
+                key.to_str().unwrap(),
+                "--principal",
+                "x",
+                "--yes",
+            ])
+            .env("SSH_CA_SSH_KEYGEN", &keygen)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{rewrite}");
+        assert!(stderr(&o).contains(want), "{rewrite}: {}", stderr(&o));
+        assert!(!stderr(&o).contains("Re-encoded"), "{rewrite}");
+        assert!(f.path(REWRITTEN_COPY).exists(), "{rewrite}: not rewritten");
+        fs::remove_file(f.path(REWRITTEN_COPY)).unwrap();
+        assert!(!f.cert().exists(), "{rewrite}");
+        assert!(f.runtime_is_empty(), "{rewrite}");
+    }
 }

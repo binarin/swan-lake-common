@@ -40,7 +40,7 @@ swl start SL-0060-foo swan-lake swan-lake-common@common   # a workspace for one 
 swl start --from swan-lake#12             # join a published consumer MR
 swl ws add swan-lake                      # fetch, worktree detached at the base, then env
 swl ws add swan-lake-common@common --branch sl-0036-x
-swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed branches, the directory
+swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed or rebased-landed branches, the directory
 swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with nothing local in it
 swl env                                   # .envrc.local per consumer, and the wrappers
 swl status [--from swan-lake#12]          # where the change stands, and the next step
@@ -211,9 +211,21 @@ terminal.
     removed and it fails, unless `--force`. Pushed means as for `ws add`'s
     reset: on a branch of the base remote that this run fetched, or the
     same patch as one on the checkout's remote branch (never for an empty
-    commit). `--no-fetch` skips the fetch, and then judges by the refs the
-    source already has, which can be stale: a branch deleted on the forge
-    still counts as pushed. Ignored files do not keep a checkout (as for
+    commit). Commits pushed nowhere do not keep a checkout without
+    uncommitted changes or untracked files, on a branch gone from the base
+    remote, whose base is known, when the branch merged rebased, by the rule
+    of `ws prune` below: its MR, on the forge, merged, and the base has the
+    same patch of each of its commits. Otherwise, for such a checkout, why
+    not follows the commits (`MR <repo>#<n> merged but <k> local commits
+    not in <base>`, `MR <repo>#<n> merged but HEAD has merge commits not in
+    <base>`, `… its MR <repo>#<n> is open` or `… is closed without
+    merging`, `… <repo> has no MR of <branch>`, or, the forge not asked,
+    `its base <base> is not known here`); a forge that cannot be asked
+    keeps it, said so.
+    `--no-fetch` skips the fetch and does not ask the forge, and then
+    judges by the refs the source already has, which can be stale: a
+    branch deleted on the forge still counts as pushed, and one merged
+    rebased is kept. Ignored files do not keep a checkout (as for
     `ls`'s `removable`); those it deletes are listed (`deleting the ignored
     files of <checkout>: …`), but for swl's generated `.envrc.local`,
     direnv's `.direnv/`, `result*` links and `.swl`.
@@ -223,8 +235,12 @@ terminal.
     changed after it was checked is kept, and the run stops there (`stopped
     at <checkout>: …`; the checkouts removed before it are said so). Then
     its branch, `git branch -D` in the source, when the branch's commits are
-    all pushed. A branch with commits pushed nowhere (only with `--force`)
-    is kept, and said so, with the `git branch -D` that drops it. So are a
+    all pushed. A branch merged rebased (above) goes too, also with
+    `--force`, from the HEAD that was checked only (`git update-ref -d`,
+    said so: `deleted the branch <branch> of <repo> (was <sha>): <repo>#<n>
+    merged it rebased`); one that moved meanwhile is kept, said so. Any
+    other branch with commits pushed nowhere (only with `--force`) is
+    kept, and said so, with the `git branch -D` that drops it. So are a
     detached checkout's commits pushed nowhere, with `--force`: on the new
     branch `swl-kept/<workspace>-<checkout>` of its source, said so with
     the full sha (`kept the commits of <checkout>, detached at <sha>, on the
@@ -780,6 +796,21 @@ that need the forge are `unknown (--no-fetch: the forge is not read)`; the
 line waits for them through the consumer's verdict only. The exit status is
 0, also with unknown lines.
 
+## Testing
+
+From a checkout of swan-lake-common:
+
+- `nix build -L .#checks.x86_64-linux.swl`: `cargo fmt --check`, `cargo
+  clippy --all-targets -- -D warnings` and every test, as CI runs them.
+- `python3 scripts/check-swl-version-bump.py origin/master`: whether the
+  branch bumps swl's version as it must (see [Version](#version));
+  `nix build .#checks.x86_64-linux.swl-version-bump` tests that script.
+- `nix flake check` runs all of common's checks.
+
+The default dev shell has no Rust toolchain (no `cargo`), and its `swl`
+is a built package, so `nix develop` builds swl and runs its tests first:
+build and test swl with the checks above.
+
 ## Diagnostics
 
 `SWL_LOG` sets what swl logs on stderr, as a `tracing` filter: `debug`,
@@ -833,6 +864,27 @@ push: two MRs that made the same bump each pass against the old master, and
 the second to merge fails `master`, to be fixed with a further bump. The push
 that creates `master` is not checked.
 
+So an open MR's bump conflicts with every other bump that lands first.
+`swl refresh` aborts at the conflict and `swl publish` never force-pushes:
+rebase it by hand, in its checkout, then push with a lease on the head that
+was published and let `swl publish` confirm the MR:
+
+```sh
+git fetch origin
+git rebase origin/master   # on the conflict: the base's version, bumped once more
+                           # (in Cargo.toml and swl's entry of Cargo.lock);
+                           # the bump commit's subject says the new version
+nix build -L .#checks.x86_64-linux.swl
+python3 scripts/check-swl-version-bump.py origin/master
+git push --force-with-lease=refs/heads/<branch>:<published head> origin HEAD:refs/heads/<branch>
+swl publish swan-lake-common
+```
+
+A checkout of the branch elsewhere (one that `swl land --from` made on
+another machine) is left at the old head: it diverged, and swl does not
+move it; there, `git reset --hard origin/<branch>` once its own
+commits are only the old ones.
+
 ## Config
 
 The repos config is `--config FILE`, else `$SWL_CONFIG`, else
@@ -862,6 +914,37 @@ base = "origin/master"        # optional; the default
 source = "/home/binarin/personal-workspace/swan-lake-umbrella/zwanenzang"
 urls = ["git+https://example.org/mirror/zwanenzang"]   # optional extra forms
 view = "/home/binarin/personal-workspace/swan-lake-umbrella/zwanenzang"   # optional
+
+[repos.nixos-config]
+source = "/home/binarin/personal-workspace/bare-repos/nixos-config.git"
+cancel_after_merge = ["fork-pr.yaml"]   # optional
+```
+
+`cancel_after_merge` is optional: the file names of workflows (as in
+`.forgejo/workflows/`) whose runs of an MR that has landed, not finished,
+`swl land` and `swl bump` cancel (see [Landing](#landing)). For workflows
+that no check requires and that the base's own run makes redundant, such as
+nixos-config's `fork-pr.yaml`. Without it, or empty, nothing is cancelled
+and the forge is not asked about the repo's runs. swl before 0.16.0 refuses
+a config with the key (an unknown field), and workspace wrappers run the
+swl they were made with: rerun `swl env` in existing workspaces with swl
+0.16.0 or later before adding it.
+
+`source` is the repo that swl makes worktrees from, usually a bare clone.
+A plain `git clone --bare` copies every remote branch as a local branch,
+and those copies go stale: once the remote branch is force-pushed (as the
+bots do with theirs), `start --from` and `land --from` of its MR refuse to
+reset the local branch, whose commit is on no remote branch any more. So
+make a bare source that fetches into remote-tracking branches and keeps
+only `master` as a local branch:
+
+```sh
+git clone --bare <url> nixos-config.git
+cd nixos-config.git
+git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git fetch origin
+git for-each-ref --format='delete %(refname)' refs/heads \
+  | grep -v ' refs/heads/master$' | git update-ref --stdin
 ```
 
 `view` is optional: a read-only checkout of the repo on `master`, which
@@ -1417,6 +1500,32 @@ whom. Rerun it to continue. The steps:
    nothing for those up to date. Its problems are warnings there; they
    never change the exit status.
 
+An MR of the change that has landed has its leftover CI cancelled: the
+forge goes on running the MR's own runs of workflows that no check
+requires (nixos-config's `fork-pr.yaml`) after the merge, while the base's
+run builds the same commit (every merge is a fast-forward), and both hold
+runners. Landed means that the forge shows the MR merged, or that its
+head is in its base (pushed there by `--direct`, see below). That is an MR
+merged by this run, or one found merged that was merged earlier (by its
+schedule, seen on a rerun); `land` does not wait for a scheduled merge in
+order to cancel, the rerun does it. `land --from` of an MR that has
+landed, without a workspace, does it too. Of each workflow that the repo's
+`cancel_after_merge` lists (see [Config](#config)), the MR's runs at its
+head that are not finished (`waiting`, `running`, `blocked`, …): `GET
+/repos/{owner}/{repo}/actions/runs` with `head_sha` and `workflow_id`,
+the runs matched again by those, by their event `pull_request` and, when a
+run has one, by its `prettyref` `#N` (not with `event=pull_request`: Forgejo
+17's filter leaves out the runs of a push to the MR's branch); each is cancelled, `POST
+/repos/{owner}/{repo}/actions/runs/{id}/cancel`, a step of the MR's
+section: `cancel CI run <id> (<workflow>) of <repo>#<n>` (`would cancel …`
+in a dry run, which cancels nothing). A repo without the list gets no such
+request. A cancel that fails (refused, a forge that cannot be reached, runs
+that cannot be listed) is a warning step: it never stops the run or changes
+its exit status. Forgejo (17.0.1) reports each job of a cancelled run as
+a `failure` status of the MR's head, which is the base's tip now, so the
+combined status of that commit is `failure` while the base's own runs are
+green; swl reads the CI of open MRs' heads only, so it does not see it.
+
 A consumer at its base (`no change`, `not a change`) is skipped, unless the
 workspace's branch has an open MR in its repo (see [Status](#status)): then
 `land` stops there, for anyone, with `git -C <checkout> switch <branch>,
@@ -1438,7 +1547,9 @@ fetched into the repo's source with its base branch:
 1. it cancels the MR's scheduled merge, if any (`DELETE
    /repos/{owner}/{repo}/pulls/{n}/merge`; a 404 is none);
 2. it pushes the head to the base branch from the source, `git push origin
-   <head>:refs/heads/<base>`, never forced;
+   <head>:refs/heads/<base>`, never forced; the MR has landed then, and its
+   leftover CI runs are cancelled as above, also when the marking that
+   follows is refused;
 3. it marks the MR merged at the head, `POST
    /repos/{owner}/{repo}/pulls/{n}/merge` with `{"Do": "manually-merged",
    "MergeCommitID": <head>}`;
@@ -1464,17 +1575,19 @@ merge style is not allowed (the setting is off; the API does not tell it
 beforehand), else with the forge's reason (the merge whitelist). A rerun
 that finds the head in the base and the MR open (after such a stop, or a
 run that stopped after the push), `swl land --direct` or `swl land --from
-<consumer>#<MR> --direct`, only marks it (3, then 4); an MR that the forge
-shows merged (Forgejo may detect the push as a manual merge itself) is
-passed over. Its consumer MR is the open MR of the consumer's branch, as
-the forge lists them. The stops of a `--direct` run say to rerun `swl land
---direct`. `--dry-run --direct` prints each cancel, push, mark and delete it
-would do. `land` never switches to `--direct` by itself: when it stops for
-the owner at a merge the forge refused (permissions, the merge whitelist,
-approvals), it adds `or, as the owner, swl land --direct pushes it to its
-base instead`; and a consumer MR in its base but open (pushed without the
-forge's merge) waits for the owner, `swl land --direct` marking it, where
-`land` (also `--from`) would otherwise find nothing to land.
+<consumer>#<MR> --direct`, only marks it (3, then 4), after cancelling its
+leftover CI runs as after the push; an MR that the forge shows merged
+(Forgejo may detect the push as a manual merge itself) is passed over. Its
+consumer MR is the open MR of the consumer's branch, as the forge lists
+them. The stops of a `--direct` run say to rerun `swl land --direct`.
+`--dry-run --direct` prints each cancel, push, cancel of a CI run, mark and
+delete it would do. `land` never switches to `--direct` by itself: when it
+stops for the owner at a merge the forge refused (permissions, the merge
+whitelist, approvals), it adds `or, as the owner, swl land --direct pushes
+it to its base instead`; and a consumer MR in its base but open (pushed
+without the forge's merge) waits for the owner, `swl land --direct`
+marking it, where `land` (also `--from`) would otherwise find nothing to
+land; it has landed, so its leftover CI runs are cancelled first.
 
 `--dry-run` reads as a run does and prints the first writes it would do and
 what follows, writing nothing (no forge request other than reads, no push,
@@ -1494,13 +1607,13 @@ is not green). Each repo's master protection must therefore require the
 
 Writes are only those: the title and merge requests through fj's login (see
 [Forge access](#forge-access)), with `--direct` the cancels and markings
-instead of merge requests, the git pushes of the promotion, of the
-landing commit and of rebased MR branches, with `--direct` of the MR heads
-to their bases and the deletions of their branches (with a lease, the checkouts
-moved to them, and `swl env` rerun when a lock moved), the finalize commit,
-the workspace removal, and the views' fast-forwards; besides, the scratch
-worktrees of rebases, and fetches of the base branches and the MRs'
-branches into the sources. A write that one run did already and that the
+instead of merge requests, the cancels of landed MRs' CI runs, the git
+pushes of the promotion, of the landing commit and of rebased MR branches,
+with `--direct` of the MR heads to their bases and the deletions of their
+branches (with a lease, the checkouts moved to them, and `swl env` rerun
+when a lock moved), the finalize commit, the workspace removal, and the
+views' fast-forwards; besides, the scratch worktrees of rebases, and
+fetches of the base branches and the MRs' branches into the sources. A write that one run did already and that the
 forge does not show yet is not repeated: the run stops, rerun it.
 
 ### Refresh
@@ -1621,9 +1734,12 @@ warning naming it (`<repo>#<n>`); a read of one MR fails instead.
 title of a draft (`PATCH /repos/{owner}/{repo}/pulls/{n}`) and merge
 requests (`POST /repos/{owner}/{repo}/pulls/{n}/merge`; with `--direct`,
 `DELETE` there to cancel a scheduled merge, and the `manually-merged`
-marking), under the same token rules (stdin, no redirect, only the forge).
-A 403 or 405 to a merge request is a refusal (see [Landing](#landing)), not
-a rejected login; a 401 is. `bump` reads and writes as `land` does, and
+marking), and the cancels of a landed MR's CI runs (`POST
+/repos/{owner}/{repo}/actions/runs/{id}/cancel`), under the same token
+rules (stdin, no redirect, only the forge). It lists those runs (`GET
+/repos/{owner}/{repo}/actions/runs`) with fj's login too, anonymously only
+without one (a dry run needs none). A 403 or 405 to a merge request is a
+refusal (see [Landing](#landing)), not a rejected login; a 401 is. `bump` reads and writes as `land` does, and
 opens its MRs too (`POST /repos/{owner}/{repo}/pulls`, see [Bump](#bump)).
 
 `check`, `ci env` and `finalize` read MR state anonymously only, also with
@@ -1686,7 +1802,11 @@ same branch.
    opened with Forgejo's API (`POST /repos/{owner}/{repo}/pulls`, fj's
    login), titled like the commit, and merged as `land` merges: directly
    when its checks are green, scheduled when they are pending, a refusal
-   told by its reason. The consumer's other inputs are not touched. A
+   told by its reason. A bump MR that has landed, merged by this run or on
+   its schedule since an earlier one (a rerun finds the consumer's base at
+   bump's own commit, and the bump MR there merged, also when common has
+   moved on since), has its leftover CI runs cancelled as `land` cancels
+   them (see [Landing](#landing)); a failure is a warning. The consumer's other inputs are not touched. A
    consumer that stops, or fails (a relock, the pin policy, the forge),
    does not stop the others; a failure is reported at the end. A consumer whose common is
    not behind the promoted rev, but ahead or diverged, is reported and
@@ -1762,7 +1882,8 @@ mirror, and goes on from there.
   in one run; then it waits for nobody: rerun. The base can still move
   between that read and the push, or after the MR is opened: then the MR is
   rebuilt (or found obsolete and closed) by the next run.
-- Nothing new anywhere: `nothing to bump`, and nothing is written.
+- Nothing new anywhere: `nothing to bump`, and nothing is written but the
+  cancels of a landed bump MR's leftover CI runs.
 - Last, after the consumers (or after common, when the run stops there),
   also in a dry run: the open change MRs whose base `flake.lock` moved since
   their merge base, under `open MRs whose base flake.lock moved since their

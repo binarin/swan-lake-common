@@ -1,9 +1,11 @@
 //! `swl ws prune`: removes every workspace whose checkouts hold nothing
 //! that is not in their bases. `swl ls` marks the same workspaces
 //! `removable`, and `swl land` removes a landed checkout by the same rule
-//! ([`judge_checkout`], [`remove_checkout`]). Read from git, with the refs
-//! the caller fetched; the forge is asked only about a branch whose commits
-//! are not in the base, for its MR.
+//! ([`judge_checkout`], [`remove_checkout`]); `swl ws remove` lets go of a
+//! branch merged rebased by it too ([`merged_rebased`],
+//! [`delete_rebased_branch`]). Read from git, with the refs the caller
+//! fetched; the forge is asked only about a branch whose commits are not in
+//! the base, for its MR.
 
 use std::{
     fs,
@@ -325,8 +327,9 @@ pub(crate) fn judge_checkout(
 /// lacks (`git cherry` does not compare them), and every commit of HEAD
 /// that the base lacks has a patch-equivalent one there (`git cherry`
 /// shows `-`), but an empty one (all empty commits are the same patch). A
-/// forge that cannot be asked keeps it.
-fn merged_rebased(
+/// forge that cannot be asked keeps it. `swl ws remove` lets go of a
+/// branch with commits on no remote branch by the same rule.
+pub(crate) fn merged_rebased(
     dir: &Path,
     repo: &str,
     base: &str,
@@ -378,6 +381,40 @@ fn merged_rebased(
     Ok(Ok(info.number))
 }
 
+/// Why the branch of MR `n` of `repo` goes, which merged it rebased.
+fn rebased(repo: &str, n: u64) -> String {
+    format!("{repo}#{n} merged it rebased")
+}
+
+/// Deletes the branch `branch` of `repo` in `source`, which its MR `n`
+/// merged rebased ([`merged_rebased`]), from `head`, the HEAD that was
+/// judged, only (`git update-ref -d`), after its worktree is removed; said
+/// so with its sha. A branch that moved after it was checked is kept, and
+/// said so.
+pub(crate) fn delete_rebased_branch(
+    report: &Report,
+    source: &Path,
+    repo: &str,
+    branch: &str,
+    head: &str,
+    n: u64,
+) {
+    let branch_ref = format!("refs/heads/{branch}");
+    match git(source, &["update-ref", "-d", &branch_ref, head]) {
+        Ok(_) => report.outcome(
+            Tone::Good,
+            format!(
+                "deleted the branch {branch} of {repo} (was {}): {}",
+                short(head),
+                rebased(repo, n)
+            ),
+        ),
+        Err(e) => report.warn(format!(
+            "kept the branch {branch} of {repo}, which moved after it was checked: {e:#}"
+        )),
+    }
+}
+
 /// Whether the checkout at `dir` is at `head`, on `branch`, with no
 /// changes and no untracked files ([`uncommitted`]).
 fn still(dir: &Path, head: &str, branch: Option<&str>) -> Result<bool> {
@@ -393,12 +430,12 @@ fn still(dir: &Path, head: &str, branch: Option<&str>) -> Result<bool> {
 /// generated `.envrc.local` goes, and, the checkout checked once more, the
 /// worktree with `git worktree remove` from its source, its ignored files
 /// with it (named, but routine ones). Then a branch merged rebased is
-/// deleted in the source, from the HEAD that was judged only (`git
-/// update-ref -d`). A deleted branch is said so with its sha. Whether it was
-/// removed: a checkout that is not a worktree to remove ([`not_removable`]),
-/// whose branch git does not delete (it is switched back to it), or whose
-/// worktree git does not remove is kept, and said so. A dry run says what
-/// it would do.
+/// deleted in the source, from the HEAD that was judged only
+/// ([`delete_rebased_branch`]). A deleted branch is said so with its sha.
+/// Whether it was removed: a checkout that is not a worktree to remove
+/// ([`not_removable`]), whose branch git does not delete (it is switched
+/// back to it), or whose worktree git does not remove is kept, and said
+/// so. A dry run says what it would do.
 pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Result<bool> {
     let c = r.checkout;
     let dir = &c.dir;
@@ -415,14 +452,15 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
         return keep(changed.to_string());
     }
     let ignored = ignored_files(dir)?;
-    let was = format!("was {}", short(&j.head));
-    let rebased = |n: u64| format!("{}#{n} merged it rebased", r.repo);
     if dry_run {
         let branch = match (&j.branch, j.merged) {
             (None, _) => String::new(),
             (Some(b), Merged::InBase) => format!(" and its branch {b}"),
             (Some(b), Merged::Rebased(n)) => {
-                format!(" and its branch {b} (git branch -D: {})", rebased(n))
+                format!(
+                    " and its branch {b} (git branch -D: {})",
+                    rebased(&r.repo, n)
+                )
             }
         };
         report.step(format!("would remove {}{branch}", dir.display()));
@@ -445,7 +483,11 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
         }
         report.outcome(
             Tone::Good,
-            format!("deleted the merged branch {b} of {} ({was})", r.repo),
+            format!(
+                "deleted the merged branch {b} of {} (was {})",
+                r.repo,
+                short(&j.head)
+            ),
         );
         // Detached at the base, as it was just switched.
         head = git(dir, &["rev-parse", &format!("{}^{{commit}}", r.base)])?;
@@ -467,21 +509,7 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
     }
     report.outcome(Tone::Good, format!("removed {}", dir.display()));
     if let (Merged::Rebased(n), Some(b)) = (j.merged, &j.branch) {
-        let branch_ref = format!("refs/heads/{b}");
-        match git(&r.source, &["update-ref", "-d", &branch_ref, &j.head]) {
-            Ok(_) => report.outcome(
-                Tone::Good,
-                format!(
-                    "deleted the branch {b} of {} ({was}): {}",
-                    r.repo,
-                    rebased(n)
-                ),
-            ),
-            Err(e) => report.warn(format!(
-                "kept the branch {b} of {}, which moved after it was checked: {e:#}",
-                r.repo
-            )),
-        }
+        delete_rebased_branch(report, &r.source, &r.repo, b, &j.head, n);
     }
     Ok(true)
 }

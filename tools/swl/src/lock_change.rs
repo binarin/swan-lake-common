@@ -221,37 +221,42 @@ fn locked_field<'a>(lock: &'a Value, key: &str, field: &str) -> Option<&'a Value
 }
 
 /// Checks that `new` differs from `old` only below the root inputs in
-/// `updated`: every other node and root edge is unchanged, the other root
-/// inputs keep their resolved graphs (shared nodes included), and new nodes
-/// are reachable only from the updated inputs. An updated input whose
-/// revision stayed the same must keep its whole graph.
+/// `updated`: the other root inputs keep their `follows` paths or their
+/// resolved graphs (shared nodes included), no root input appears or goes
+/// but updated ones, and every node is reachable from the root. An updated
+/// input whose revision stayed the same must keep its whole graph.
+///
+/// Nodes are compared as graphs, never by key: nix names keys after their
+/// inputs in lock order, so an updated input that gains or drops a
+/// dependency renames unrelated nodes (`treefmt-nix_2` becomes
+/// `treefmt-nix`) without changing them.
 pub fn verify(old: &Value, new: &Value, updated: &[String]) -> Result<()> {
     if old.get("version") != new.get("version") {
         bail!("the lock file version changed");
     }
-    let (old_root, new_root) = (root_key(old)?, root_key(new)?);
     let (old_inputs, new_inputs) = (root_inputs(old)?, root_inputs(new)?);
     let is_updated = |n: &str| updated.iter().any(|u| u == n);
 
-    let mut old_reach = BTreeSet::new();
-    let mut new_reach = BTreeSet::new();
     for name in updated {
-        if let Some(edge) = old_inputs.get(name) {
-            closure(old, &resolve(old, edge)?, &mut old_reach)?;
-        }
-        let edge = new_inputs
-            .get(name)
-            .ok_or_else(|| anyhow!("relocking dropped the input {name}"))?;
-        closure(new, &resolve(new, edge)?, &mut new_reach)?;
-    }
-    for (key, node) in nodes(old)? {
-        if key != old_root && !old_reach.contains(key) && nodes(new)?.get(key) != Some(node) {
-            bail!("unexpected unrelated lock churn: {key}");
+        if !new_inputs.contains_key(name) {
+            bail!("relocking dropped the input {name}");
         }
     }
     for (name, edge) in &old_inputs {
-        if !is_updated(name) && new_inputs.get(name) != Some(edge) {
-            bail!("unexpected lock churn: root input {name} changed");
+        if is_updated(name) {
+            continue;
+        }
+        let new_edge = new_inputs
+            .get(name)
+            .ok_or_else(|| anyhow!("unexpected lock churn: root input {name} removed"))?;
+        match (edge, new_edge) {
+            (Value::String(a), Value::String(b)) => {
+                if graph(old, a, &mut Vec::new())? != graph(new, b, &mut Vec::new())? {
+                    bail!("unexpected lock churn: resolved graph of {name} changed");
+                }
+            }
+            (a, b) if a == b => {}
+            _ => bail!("unexpected lock churn: root input {name} changed"),
         }
     }
     for name in new_inputs.keys() {
@@ -259,19 +264,11 @@ pub fn verify(old: &Value, new: &Value, updated: &[String]) -> Result<()> {
             bail!("unexpected lock churn: new root input {name}");
         }
     }
-    for (key, _) in nodes(new)? {
-        if key != new_root && !nodes(old)?.contains_key(key) && !new_reach.contains(key) {
+    let mut new_reach = BTreeSet::new();
+    closure(new, root_key(new)?, &mut new_reach)?;
+    for key in nodes(new)?.keys() {
+        if !new_reach.contains(key) {
             bail!("unexpected new lock node {key}");
-        }
-    }
-    for (name, edge) in &old_inputs {
-        if is_updated(name) || !edge.is_string() {
-            continue;
-        }
-        let before = graph(old, &resolve(old, edge)?, &mut Vec::new())?;
-        let after = graph(new, &resolve(new, &new_inputs[name])?, &mut Vec::new())?;
-        if before != after {
-            bail!("unexpected lock churn: resolved graph of {name} changed");
         }
     }
     for name in updated {
@@ -353,7 +350,27 @@ mod tests {
         new["nodes"]["other"]["locked"]["rev"] = json!("changed");
         new["nodes"]["renamed"]["locked"]["rev"] = json!("b".repeat(40));
         let e = verify(&old, &new, &common()).unwrap_err().to_string();
-        assert!(e.contains("unrelated lock churn: other"), "{e}");
+        assert!(e.contains("resolved graph of other changed"), "{e}");
+    }
+
+    /// nixos-config: llm-agents dropped its treefmt-nix input, so nix
+    /// renamed the root's `treefmt-nix_2` node to `treefmt-nix`.
+    #[test]
+    fn renamed_keys_are_not_churn() {
+        let mut old = lock();
+        old["nodes"]["root"]["inputs"]["tf"] = json!("tf_2");
+        old["nodes"]["renamed"]["inputs"]["tf"] = json!("tf");
+        old["nodes"]["tf"] = json!({"locked": {"rev": "common's"}});
+        old["nodes"]["tf_2"] = json!({"locked": {"rev": "root's"}});
+        let mut new = lock();
+        new["nodes"]["renamed"]["locked"]["rev"] = json!("b".repeat(40));
+        new["nodes"]["root"]["inputs"]["tf"] = json!("tf");
+        new["nodes"]["tf"] = json!({"locked": {"rev": "root's"}});
+        verify(&old, &new, &common()).unwrap();
+        // Renamed and changed is still churn.
+        new["nodes"]["tf"]["locked"]["rev"] = json!("moved");
+        let e = verify(&old, &new, &common()).unwrap_err().to_string();
+        assert!(e.contains("resolved graph of tf changed"), "{e}");
     }
 
     #[test]

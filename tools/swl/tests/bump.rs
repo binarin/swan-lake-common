@@ -9,7 +9,8 @@
 //! needed any more, closed and deleted; an obsolete bump MR in `status` and
 //! `land`, rebuilt when common moves first; a consumer started over when its
 //! base moves before the push; the open MRs whose base lock moved, listed
-//! with how to refresh them.
+//! with how to refresh them; the leftover CI runs of landed bump MRs
+//! cancelled.
 //!
 //! Ported from scripts/test-relock-chain.py: its first run (each pin
 //! relocked, committed, pushed and promoted) is `bump_runs_to_the_end_over_reruns`,
@@ -22,7 +23,7 @@ mod support;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 
-use support::{Forge, MergeReply, failed, stdout, text};
+use support::{Forge, MergeReply, failed, mr_run, stdout, text};
 
 /// A pre-receive hook that refuses pushes to `@BRANCH@`, as a protected
 /// branch does for an agent.
@@ -1684,4 +1685,118 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
         "{log}"
     );
     assert!(log.contains("swl bump: nothing to bump"), "{log}");
+}
+
+#[test]
+fn bump_cancels_the_ci_runs_of_its_bump_mrs_once_they_have_landed() {
+    let t = Bump::new("bump-cancel-ci");
+    for c in CONSUMERS {
+        t.f.set_cancel_after_merge(c, &["fork-pr.yaml"]);
+    }
+    t.f.commit_on_forge("zwanenzang", "master", "z2");
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#1 waits for CI, then it merges");
+    failed(&out, 5, "nixos-config#1 waits for CI, then it merges");
+    assert!(t.f.api.run_requests().is_empty(), "nothing has landed");
+    let sl_tip = t.rev("swan-lake", BRANCH);
+    let nc_tip = t.rev("nixos-config", BRANCH);
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(51, "fork-pr.yaml", "running", 1, &sl_tip),
+    );
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(52, "fork-pr.yaml", "success", 1, &sl_tip),
+    );
+    t.f.api.add_run(
+        "nixos-config",
+        mr_run(61, "fork-pr.yaml", "waiting", 1, &nc_tip),
+    );
+
+    // swan-lake#1 merges on its schedule. A dry run says it would cancel
+    // its run, and cancels nothing.
+    t.f.api.set_status("swan-lake", &sl_tip, "success");
+    assert_eq!(t.rev("swan-lake", "master"), sl_tip);
+    let writes = t.f.api.writes().len();
+    let log = stdout(&t.bump(&["--dry-run"]));
+    assert!(
+        log.contains(
+            "swl bump: swan-lake\n├─ would cancel CI run 51 (fork-pr.yaml) of swan-lake#1\n└─ \
+             common is at"
+        ),
+        "{log}"
+    );
+    assert_eq!(t.f.api.writes().len(), writes, "{:?}", t.f.api.writes());
+    assert_eq!(t.f.api.run_status("swan-lake", 51), "running");
+
+    // The rerun cancels it; nixos-config#1 still waits for CI.
+    let out = t.bump(&[]);
+    failed(&out, 5, "nixos-config#1 waits for CI, then it merges");
+    assert!(
+        out_text(&out).contains(
+            "swl bump: swan-lake\n├─ cancel CI run 51 (fork-pr.yaml) of swan-lake#1\n└─ common \
+             is at"
+        ),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(t.f.api.run_status("swan-lake", 51), "cancelled");
+    assert_eq!(t.f.api.run_status("swan-lake", 52), "success");
+    assert_eq!(t.f.api.run_status("nixos-config", 61), "waiting");
+
+    // nixos-config#1 turns green without the event that would merge it on
+    // its schedule: bump merges it now, and cancels its run. swan-lake has
+    // nothing left to cancel.
+    t.f.api
+        .set_status_without_event("nixos-config", &nc_tip, "success");
+    let log = stdout(&t.bump(&[]));
+    assert!(
+        log.contains(
+            "├─ nixos-config#1 is merged\n├─ cancel CI run 61 (fork-pr.yaml) of nixos-config#1\n"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("cancel CI run 51"), "{log}");
+    assert_eq!(t.f.api.run_status("nixos-config", 61), "cancelled");
+    let cancels: Vec<String> =
+        t.f.api
+            .run_requests()
+            .into_iter()
+            .filter(|r| r.starts_with("POST "))
+            .collect();
+    assert_eq!(
+        cancels,
+        [
+            "POST /api/v1/repos/binarin/swan-lake/actions/runs/51/cancel",
+            "POST /api/v1/repos/binarin/nixos-config/actions/runs/61/cancel",
+        ]
+    );
+}
+
+#[test]
+fn bump_cancels_the_ci_runs_of_a_landed_bump_mr_when_common_has_moved_on_since() {
+    let t = Bump::new("bump-cancel-ci-moved");
+    t.f.set_cancel_after_merge("swan-lake", &["fork-pr.yaml"]);
+    t.f.commit_on_forge("zwanenzang", "master", "z2");
+    failed(&t.bump(&[]), 5, "swan-lake#1 waits for CI, then it merges");
+    let tip = t.rev("swan-lake", BRANCH);
+    t.f.api
+        .add_run("swan-lake", mr_run(81, "fork-pr.yaml", "running", 1, &tip));
+
+    // swan-lake#1 merges on its schedule, then common moves on before bump
+    // reruns: the rerun cancels its run, and bumps swan-lake again.
+    t.f.api.set_status("swan-lake", &tip, "success");
+    assert_eq!(t.rev("swan-lake", "master"), tip);
+    t.f.commit_on_forge("zwanenzang", "master", "z3");
+    let out = t.bump(&[]);
+    assert!(
+        out_text(&out)
+            .contains("swl bump: swan-lake\n├─ cancel CI run 81 (fork-pr.yaml) of swan-lake#1\n"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(t.f.api.run_status("swan-lake", 81), "cancelled");
+    let second = t.rev(COMMON, "master");
+    let tip = t.rev("swan-lake", BRANCH);
+    assert_eq!(t.locked("swan-lake", &tip, "lib"), second);
 }

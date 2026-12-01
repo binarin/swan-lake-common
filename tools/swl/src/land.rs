@@ -24,6 +24,10 @@
 //! `--direct` replaces the merges of steps 1 and 3 ([`Lander::merge_direct`]):
 //! the owner's push of the head to the base, then the MR marked merged.
 //!
+//! An MR of the change that has landed (merged, or with `--direct` pushed to
+//! its base) has its unfinished CI runs of the workflows that the config
+//! lists cancelled ([`Lander::cancel_landed_runs`]); a failure is a warning.
+//!
 //! Writes: only those, the forge's through [`ForgeWriter`]; git pushes are
 //! fast-forward only, but those of rebased MR branches, with a lease.
 //! `--dry-run` writes nothing.
@@ -267,6 +271,9 @@ pub(crate) struct Lander<'a> {
     /// Writes done in this run, so that none is repeated when the forge
     /// lags.
     done: RefCell<BTreeSet<String>>,
+    /// The landed MRs (`repo#n`) whose CI runs this run has dealt with
+    /// ([`Lander::cancel_landed_runs`]).
+    runs_checked: RefCell<BTreeSet<String>>,
 }
 
 impl<'a> Lander<'a> {
@@ -285,6 +292,7 @@ impl<'a> Lander<'a> {
             writer,
             opts,
             done: RefCell::new(BTreeSet::new()),
+            runs_checked: RefCell::new(BTreeSet::new()),
         }
     }
 }
@@ -345,6 +353,93 @@ impl Lander<'_> {
         Ok(Step::Planned(what.to_string()))
     }
 
+    /// Cancels the CI runs that the landed MR `which` (`repo#number`) left
+    /// unfinished: its `pull_request` runs at its head (`head`, else read
+    /// from the forge) of the workflows that the config lists for the repo
+    /// ([`Config::cancel_after_merge`]); the base's own run builds the same
+    /// commit. Nothing, and no forge request, for a repo without such
+    /// workflows; once per MR in a run. A failure is a warning: it never
+    /// stops the run or changes its exit status.
+    pub(crate) fn cancel_landed_runs(
+        &self,
+        which: &str,
+        repo: &str,
+        number: u64,
+        head: Option<&str>,
+    ) {
+        let workflows = self.config.cancel_after_merge(repo);
+        if workflows.is_empty()
+            || !self
+                .runs_checked
+                .borrow_mut()
+                .insert(format!("{repo}#{number}"))
+        {
+            return;
+        }
+        let head = match head {
+            Some(head) => head.to_string(),
+            None => match self.reader.pr(repo, number) {
+                Ok(Some(info)) => info.head_sha,
+                Ok(None) => {
+                    let why = self.reader.not_found();
+                    self.report
+                        .warn(format!("{which}: its CI runs are not cancelled: {why}"));
+                    return;
+                }
+                Err(e) => {
+                    self.report
+                        .warn(format!("{which}: its CI runs are not cancelled: {e:#}"));
+                    return;
+                }
+            },
+        };
+        for workflow in workflows {
+            let runs = match self.reader.mr_runs(repo, number, &head, workflow) {
+                Ok(runs) => runs,
+                Err(e) => {
+                    self.report.warn(format!(
+                        "{which}: its CI runs of {workflow} are not cancelled: they cannot be \
+                         listed: {e:#}"
+                    ));
+                    continue;
+                }
+            };
+            for run in runs.iter().filter(|r| !r.finished()) {
+                let what = format!("cancel CI run {} ({}) of {which}", run.id, run.workflow);
+                if self.opts.dry_run {
+                    self.report.step(format!("would {what}"));
+                    continue;
+                }
+                self.report.step(&what);
+                if let Err(e) = self.writer.cancel_run(repo, run.id) {
+                    self.report.warn(format!(
+                        "{which}: CI run {} ({}) is not cancelled: {e:#}",
+                        run.id, run.workflow
+                    ));
+                }
+            }
+        }
+    }
+
+    /// [`Lander::cancel_landed_runs`] for each MR of `rows` that the forge
+    /// shows merged, each in its section.
+    fn cancel_merged_rows(&self, rows: &[Row]) {
+        for row in rows {
+            let Some((number, MrRead::Merged { .. })) = row.mr_read() else {
+                continue;
+            };
+            let repo = match (&row.follows, &row.facts) {
+                (Some(which), _) => which.rsplit_once('#').map(|(r, _)| r.to_string()),
+                (None, RowFacts::Consumer(_)) => Some(row.name.clone()),
+                _ => None,
+            };
+            let Some(repo) = repo else { continue };
+            let which = format!("{repo}#{number}");
+            self.report.section(&which);
+            self.cancel_landed_runs(&which, &repo, number, None);
+        }
+    }
+
     /// Marks a draft MR ready by dropping its `WIP:` title prefix. A draft
     /// without one is for someone to mark ready on the forge.
     fn mark_ready(&self, which: &str, repo: &str, info: &PrInfo) -> Result<Option<Step>> {
@@ -389,6 +484,9 @@ impl Lander<'_> {
         else {
             return stop(Waits::Nobody, format!("{which}: no status; rerun {cmd}"));
         };
+        if let Some((n, MrRead::Merged { .. })) = row.mr_read() {
+            self.cancel_landed_runs(&which, &e.repo, n, None);
+        }
         if row.verdict.stage == Stage::Landed {
             return Ok(Step::Done);
         }
@@ -777,6 +875,7 @@ impl Lander<'_> {
             MergeOutcome::Merged => {
                 self.report
                     .outcome(Tone::Good, format!("{which} is merged"));
+                self.cancel_landed_runs(which, repo, info.number, Some(&info.head_sha));
                 Ok(Step::Progress)
             }
             MergeOutcome::Scheduled => stop(
@@ -785,7 +884,10 @@ impl Lander<'_> {
                     "{which} waits for CI, then it merges (merge when checks succeed); rerun {cmd}"
                 ),
             ),
-            _ if self.merged_now(repo, info.number) => Ok(Step::Progress),
+            _ if self.merged_now(repo, info.number) => {
+                self.cancel_landed_runs(which, repo, info.number, None);
+                Ok(Step::Progress)
+            }
             MergeOutcome::Refused(why) => stop(
                 Waits::Owner,
                 format!(
@@ -973,7 +1075,8 @@ impl Lander<'_> {
 
     /// `--direct`: marks the MR merged at its head, which the base has, as
     /// merged by hand; then deletes its branch. A forge that refuses it is
-    /// for the owner ([`refused_marking`]); a rerun marks it.
+    /// for the owner ([`refused_marking`]); a rerun marks it. The MR has
+    /// landed by the push already: its CI runs are cancelled first.
     fn mark_merged(
         &self,
         which: &str,
@@ -983,6 +1086,7 @@ impl Lander<'_> {
     ) -> Result<Step> {
         let cmd = self.rerun();
         let (head, branch) = (&info.head_sha, &base.branch);
+        self.cancel_landed_runs(which, repo, info.number, Some(head));
         let what = format!(
             "mark {which} merged at {} (merged by hand: {}/{branch} has it)",
             short(head),
@@ -1254,12 +1358,15 @@ impl Lander<'_> {
             return stop(Waits::Nobody, format!("{}: no status; rerun {cmd}", c.name));
         };
         if let RowFacts::Consumer(ConsumerFacts {
-            mr: MrFacts::Read { number, .. },
+            mr: MrFacts::Read { number, read },
             ..
         }) = &row.facts
         {
-            self.report
-                .section_also(format!("{}#{number}", c.name), &[&c.name]);
+            let which = format!("{}#{number}", c.name);
+            self.report.section_also(which.clone(), &[&c.name]);
+            if let MrRead::Merged { .. } = read {
+                self.cancel_landed_runs(&which, &c.name, *number, None);
+            }
         }
         if let (Stage::NoChange(_) | Stage::NotAChange(_), RowFacts::Consumer(f)) =
             (&row.verdict.stage, &row.facts)
@@ -1523,6 +1630,7 @@ impl Lander<'_> {
             )
             .map(Some);
         }
+        self.cancel_landed_runs(&which, &c.name, info.number, Some(&info.head_sha));
         if !self.opts.direct {
             return stop(
                 Waits::Owner,
@@ -1796,6 +1904,10 @@ impl ForgeWriter for DryRunWriter {
     fn mark_merged(&self, _: &str, _: u64, _: &str) -> Result<MarkOutcome> {
         bail!("a dry run writes nothing")
     }
+
+    fn cancel_run(&self, _: &str, _: u64) -> Result<()> {
+        bail!("a dry run writes nothing")
+    }
 }
 
 /// Lands the change of the workspace at `root`.
@@ -1924,7 +2036,11 @@ pub fn run_from(
         return match workspace.as_deref().filter(|w| w.exists()) {
             Some(ws) => run(ws, config, reader, writer, opts),
             None => {
-                Report::new(CMD).say(Tone::Good, format!("{from} has landed: nothing left to do"));
+                let lander = Lander::new(CMD, config, reader, writer, opts);
+                lander.cancel_merged_rows(&rows);
+                lander
+                    .report
+                    .say(Tone::Good, format!("{from} has landed: nothing left to do"));
                 Ok(ExitCode::SUCCESS)
             }
         };
@@ -1976,6 +2092,7 @@ fn promote_from(
 ) -> Result<ExitCode> {
     let lander = Lander::new(CMD, config, reader, writer, opts);
     let report = &lander.report;
+    lander.cancel_merged_rows(&rows);
     report.section(from);
     let (consumer, _) = start::parse_from(from)?;
     for pass in 0..MAX_STEPS {

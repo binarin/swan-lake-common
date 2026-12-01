@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Fork pi into a visible tab using the caller's local Herdr core."""
+"""Start pi in a visible tab using the caller's local Herdr core.
+
+The session is fresh by default; HANDOFF_FORK=1 forks PI_SESSION_FILE.
+"""
 
 import json
 import os
@@ -48,8 +51,13 @@ name = os.environ['HANDOFF_NAME']
 directory = os.environ['HANDOFF_DIR']
 task = os.environ['HANDOFF_TASK']
 model = os.environ['HANDOFF_MODEL']
-session = os.environ['PI_SESSION_FILE']
-assert os.path.isfile(session), 'Missing session context; do not launch fresh'
+fork = os.environ.get('HANDOFF_FORK', '')
+assert fork in ('', '1'), 'HANDOFF_FORK must be 1 or unset, not %r' % fork
+pi_command = ['pi']
+if fork:
+    session = os.environ['PI_SESSION_FILE']
+    assert os.path.isfile(session), 'Missing session context; do not launch fresh'
+    pi_command += ['--fork', session]
 
 sock = socket.socket(socket.AF_UNIX)
 sock.settimeout(15)
@@ -90,7 +98,7 @@ created = json.loads(subprocess.check_output([
     '--cwd', directory,
     '--label', 'herdr.space=' + space_id,
     '--label', 'herdr.tab=' + tab_id,
-    '--', 'pi', '--fork', session, '--model', model, '--name', name, task,
+    '--', *pi_command, '--model', model, '--name', name, task,
 ], text=True))
 terminal = created['address']
 print(json.dumps(dict(terminal=terminal, tab=tab_id, space=space_id)), flush=True)

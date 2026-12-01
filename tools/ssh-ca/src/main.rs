@@ -1,6 +1,7 @@
 mod agent;
 mod issue;
 mod policy;
+mod signature;
 mod targets;
 
 use std::collections::BTreeSet;
@@ -649,7 +650,11 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     let staging = issue::staging_dir()?;
-    let cert = issue::issue(staging.path(), &shown.signer, &shown.ca, &subject, &request)?;
+    let issued = issue::issue(staging.path(), &shown.signer, &shown.ca, &subject, &request)?;
+    if issued.reencoded_signature {
+        eprintln!("Re-encoded the CA's ECDSA signature without redundant leading zero bytes");
+    }
+    let cert = issued.certificate;
 
     match &shown.mode {
         Mode::Sign { output, force, .. } => {

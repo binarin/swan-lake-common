@@ -24,7 +24,8 @@
   #
   # `ui.enable` adds the swan-lake UI from ./_ui (mods, a `main-hosts` layout
   # and keys.json; see the option), from the store or, with `ui.checkout`, linked
-  # from a mutable swan-lake-common checkout so edits apply live.
+  # from a mutable swan-lake-common checkout so edits apply live. Its host-spaces
+  # mod titles the window "Herdr (<Title>)" from each home's window-title.txt.
   #
   # Instance homes, core state and the shared directory are persisted under
   # impermanence.
@@ -128,7 +129,6 @@
             makeWrapper ${lib.getExe cfg.package} "$out/bin/${bin}" \
               --set HERDR_APP_HOME ${lib.escapeShellArg "${config.home.homeDirectory}/${relHome name}"} \
               --set HERDR_APP_ID ${lib.escapeShellArg bin} \
-              --set HERDR_APP_TITLE ${lib.escapeShellArg "Herdr (${title})"} \
               --set HC_SESSION ${lib.escapeShellArg name} \
               --run ${lib.escapeShellArg mkShared}
             install -Dm444 ${desktop}/share/applications/${bin}.desktop \
@@ -148,19 +148,8 @@
       options.programs.herdr-app = {
         package = mkOption {
           type = types.package;
-          # 0.1.14's capability-based asset loader refuses our shared mods
-          # symlink and logs "a path led outside of the filesystem" on every
-          # repaint. Backport upstream #427 until the next release is pinned.
-          # Instance launchers also need a title override: upstream hard-codes Herdr.
-          default = pkgs.llm-agents.herdr-app.overrideAttrs (old: {
-            patches =
-              (old.patches or [ ])
-              ++ lib.optionals (old.version == "0.1.14") [
-                ./linked-assets.patch
-                ./instance-title.patch
-              ];
-          });
-          defaultText = lib.literalExpression "pkgs.llm-agents.herdr-app (with 0.1.14 linked-assets and instance-title patches)";
+          default = pkgs.llm-agents.herdr-app;
+          defaultText = lib.literalExpression "pkgs.llm-agents.herdr-app";
           description = "herdr-app package the instances wrap.";
         };
         instances = mkOption {
@@ -173,8 +162,9 @@
             Instance name to desktop title. Each `<name> = "<Title>"` gets a
             `herdr-<name>` binary with `HERDR_APP_HOME=~/.config/herdrs/<name>`,
             its own herdr-core session (`HC_SESSION=<name>`), and a desktop
-            entry and window titled `Herdr (<Title>)` (`HERDR_APP_TITLE`, supported
-            by the patched default package).
+            entry titled `Herdr (<Title>)`. With `ui.enable`, its window is
+            titled so too (set by the host-spaces mod from the instance's
+            window-title.txt).
           '';
         };
         sharedDirectory = mkOption {
@@ -331,6 +321,9 @@
               (lib.genAttrs' (lib.attrNames cfg.instances) (
                 name: lib.nameValuePair "${relHome name}/host-tags.json" { text = hostTagsJson; }
               ))
+              (lib.mapAttrs' (
+                name: title: lib.nameValuePair "${relHome name}/window-title.txt" { text = "Herdr (${title})"; }
+              ) cfg.instances)
               (lib.mkIf (cfg.ui.checkout == null) (
                 lib.mapAttrs (_: l: {
                   source = uiDir + "/${l.src}";

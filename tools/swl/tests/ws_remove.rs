@@ -1,6 +1,6 @@
 //! `swl ws remove` on a disposable forge: a pushed workspace goes with its
-//! branches; one with uncommitted, untracked or unpushed work is kept
-//! unless `--force`.
+//! branches, as does one whose branch merged rebased; one with uncommitted,
+//! untracked or unpushed work is kept unless `--force`.
 
 mod support;
 
@@ -48,6 +48,39 @@ impl Ws {
 
     fn worktrees(&self, repo: &str) -> String {
         self.f.git(&self.f.source(repo), &["worktree", "list"])
+    }
+
+    /// Common's branch lands rebased, as its MR 3: master moves on, gets
+    /// the branch rebased onto it, and the forge deletes the branch. The
+    /// local branch keeps c2, whose change master has; its full sha.
+    fn land_rebased(&self) -> String {
+        let repo = "swan-lake-common";
+        self.f
+            .commit_file_on_forge(repo, "master", "other.txt", "o");
+        let elsewhere = self.f.clone_elsewhere(repo, "rebaser");
+        self.f.git(&elsewhere, &["switch", "-q", "sl-0005-rm"]);
+        self.f.git(&elsewhere, &["rebase", "-q", "origin/master"]);
+        let merged = self.f.git(&elsewhere, &["rev-parse", "HEAD"]);
+        self.f
+            .git(&elsewhere, &["push", "-q", "origin", "HEAD:master"]);
+        self.f.git(
+            &elsewhere,
+            &["push", "-q", "origin", "--delete", "sl-0005-rm"],
+        );
+        self.f
+            .api
+            .set_pr(repo, 3, "merged", "sl-0005-rm", &merged, Some(&merged));
+        self.f.git(&self.common, &["rev-parse", "HEAD"])
+    }
+
+    /// What `ws remove` says of common's branch that merged rebased.
+    fn deleted_rebased(&self, head: &str) -> String {
+        format!(
+            "├─ removed {}\n├─ deleted the branch sl-0005-rm of swan-lake-common (was {}): \
+             swan-lake-common#3 merged it rebased\n",
+            self.common.display(),
+            &head[..12]
+        )
     }
 }
 
@@ -430,4 +463,149 @@ fn ws_remove_refuses_a_symlinked_checkout_and_a_main_working_tree() {
         ),
     );
     assert!(envrc.is_file() && linked.join("flake.nix").is_file());
+}
+
+#[test]
+fn ws_remove_removes_a_workspace_whose_branch_merged_rebased() {
+    let t = workspace("remove-merged-rebased");
+    let head = t.land_rebased();
+    let out = stdout(&t.f.swl(&t.f.root, &["ws", "remove", "sl-5"]));
+    assert!(out.contains(&t.deleted_rebased(&head)), "{out}");
+    assert!(!out.contains("keeping"), "{out}");
+    assert!(t.branches("swan-lake-common").is_empty(), "{out}");
+    assert!(t.branches("swan-lake").is_empty(), "{out}");
+    assert!(!t.ws.exists(), "{out}");
+}
+
+#[test]
+fn ws_remove_keeps_a_branch_merged_rebased_with_a_local_commit_more() {
+    let t = workspace("remove-rebased-extra");
+    t.land_rebased();
+    let c2 = t.f.git(&t.common, &["rev-parse", "--short", "HEAD"]);
+    fs::write(t.common.join("value.txt"), "c3").unwrap();
+    t.f.git(&t.common, &["commit", "-qam", "c3"]);
+    let c3 = t.f.git(&t.common, &["rev-parse", "--short", "HEAD"]);
+    let out = t.f.swl(&t.f.root, &["ws", "remove", "sl-5"]);
+    failed(
+        &out,
+        2,
+        &format!(
+            "├─ keeping swan-lake-common@lib: commits on no remote branch:\n│  {c3} c3\n│  {c2} \
+             c2\n│  MR swan-lake-common#3 merged but 1 local commit not in origin/master\n"
+        ),
+    );
+    assert!(t.consumer.exists() && t.common.exists());
+    assert!(!t.branches("swan-lake-common").is_empty());
+}
+
+#[test]
+fn ws_remove_keeps_a_branch_merged_rebased_without_the_forge() {
+    let t = workspace("remove-rebased-no-fetch");
+    let head = t.land_rebased();
+    // The source knows that the branch is gone; the forge is not asked.
+    t.f.git(
+        &t.f.source("swan-lake-common"),
+        &["fetch", "-q", "--prune", "origin"],
+    );
+    let out = t.f.swl(&t.f.root, &["ws", "remove", "sl-5", "--no-fetch"]);
+    failed(
+        &out,
+        2,
+        &format!(
+            "│  HEAD {} is not in origin/master, and the MR of sl-0005-rm cannot be looked up: \
+             --no-fetch: the forge is not read\n",
+            &head[..12]
+        ),
+    );
+    failed(
+        &out,
+        2,
+        "├─ keeping swan-lake-common@lib: commits on no remote branch:",
+    );
+    // A forge that cannot be read keeps it too.
+    t.f.api.fail_reads("swan-lake-common", 500);
+    let out = t.f.swl(&t.f.root, &["ws", "remove", "sl-5"]);
+    failed(&out, 2, "and the MR of sl-0005-rm cannot be looked up:");
+    assert!(t.consumer.exists() && t.common.exists());
+    assert!(!t.branches("swan-lake-common").is_empty());
+}
+
+#[test]
+fn ws_remove_force_deletes_a_branch_merged_rebased() {
+    let t = workspace("remove-rebased-force");
+    let head = t.land_rebased();
+    // The consumer holds work, which --force removes.
+    fs::write(t.consumer.join("notes.txt"), "wip").unwrap();
+    let out = stdout(&t.f.swl(&t.f.root, &["ws", "remove", "sl-5", "--force"]));
+    assert!(out.contains(&t.deleted_rebased(&head)), "{out}");
+    assert!(
+        !out.contains("removing swan-lake-common@lib anyway"),
+        "{out}"
+    );
+    assert!(t.branches("swan-lake-common").is_empty(), "{out}");
+    assert!(!t.ws.exists(), "{out}");
+}
+
+#[test]
+fn ws_remove_force_keeps_a_branch_merged_rebased_that_moved_after_it_was_checked() {
+    let t = workspace("remove-rebased-moved");
+    t.land_rebased();
+    // Deleting swan-lake's branch, after its checkout is removed and before
+    // common's is, commits on common's branch.
+    let hook = t.f.source("swan-lake").join("hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n\
+             grep -q ' refs/heads/sl-0005-rm$' || exit 0\n\
+             unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n\
+             git -C {} -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m race\n",
+            t.common.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = stdout(&t.f.swl(&t.f.root, &["ws", "remove", "sl-5", "--force"]));
+    assert!(
+        out.contains(&format!(
+            "├─ removed {}\n├─ kept the branch sl-0005-rm of swan-lake-common, which moved after \
+             it was checked:",
+            t.common.display()
+        )),
+        "{out}"
+    );
+    assert!(
+        !out.contains("deleted the branch sl-0005-rm of swan-lake-common"),
+        "{out}"
+    );
+    let source = t.f.source("swan-lake-common");
+    assert_eq!(
+        t.f.git(&source, &["log", "-1", "--format=%s", "sl-0005-rm"]),
+        "race"
+    );
+    assert!(!t.ws.exists(), "{out}");
+}
+
+#[test]
+fn ws_remove_keeps_a_branch_whose_base_is_not_known_here() {
+    let t = workspace("remove-rebased-no-base");
+    t.land_rebased();
+    // The source knows that the branch is gone, but not the base.
+    let source = t.f.source("swan-lake-common");
+    t.f.git(&source, &["fetch", "-q", "--prune", "origin"]);
+    t.f.git(&source, &["update-ref", "-d", "refs/remotes/origin/master"]);
+    let c2 = t.f.git(&t.common, &["rev-parse", "--short", "HEAD"]);
+    let out = t.f.swl(&t.f.root, &["ws", "remove", "sl-5", "--no-fetch"]);
+    failed(
+        &out,
+        2,
+        &format!(
+            "├─ keeping swan-lake-common@lib: commits on no remote branch:\n│  {c2} c2\n│  its \
+             base origin/master is not known here\n"
+        ),
+    );
+    assert!(t.consumer.exists() && t.common.exists());
+    assert!(!t.branches("swan-lake-common").is_empty());
 }

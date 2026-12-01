@@ -18,6 +18,7 @@ use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey};
 use tempfile::TempDir;
 
 use crate::policy::CaIdentity;
+use crate::signature::reencode_ecdsa_signature;
 
 /// Set while `ssh-keygen` runs, so an interrupt is left to the child and the
 /// staging directory is still cleaned up on the way out.
@@ -176,6 +177,14 @@ pub fn ssh_keygen() -> OsString {
     env::var_os("SSH_CA_SSH_KEYGEN").unwrap_or_else(|| OsString::from("ssh-keygen"))
 }
 
+/// A validated certificate from `ssh-keygen`.
+pub struct Issued {
+    pub certificate: Certificate,
+    /// The ECDSA CA signature had redundant leading zero bytes in its
+    /// integers, removed before validation.
+    pub reencoded_signature: bool,
+}
+
 /// Run `ssh-keygen -s` for `subject` and return the validated certificate.
 pub fn issue(
     staging: &Path,
@@ -183,7 +192,7 @@ pub fn issue(
     ca: &CaIdentity,
     subject: &PublicKey,
     request: &Request,
-) -> Result<Certificate> {
+) -> Result<Issued> {
     let subject_path = staging.join("subject.pub");
     let cert_path = staging.join("subject-cert.pub");
     fs::write(&subject_path, subject.to_openssh()? + "\n")?;
@@ -223,10 +232,31 @@ pub fn issue(
     }
 
     let text = fs::read_to_string(&cert_path).context("ssh-keygen produced no certificate")?;
-    let cert = Certificate::from_openssh(text.trim())
-        .context("ssh-keygen returned an unparsable certificate")?;
-    validate(&cert, ca, subject.key_data(), request)?;
-    Ok(cert)
+    let issued =
+        parse_certificate(text.trim()).context("ssh-keygen returned an unparsable certificate")?;
+    validate(&issued.certificate, ca, subject.key_data(), request)?;
+    Ok(issued)
+}
+
+fn parse_certificate(text: &str) -> Result<Issued> {
+    let error = match Certificate::from_openssh(text) {
+        Ok(certificate) => {
+            return Ok(Issued {
+                certificate,
+                reencoded_signature: false,
+            });
+        }
+        Err(e) => e,
+    };
+    let Some(canonical) = reencode_ecdsa_signature(text)? else {
+        return Err(error.into());
+    };
+    let certificate = Certificate::from_openssh(&canonical)
+        .context("the certificate does not parse after re-encoding its ECDSA signature")?;
+    Ok(Issued {
+        certificate,
+        reencoded_signature: true,
+    })
 }
 
 /// The returned certificate must be exactly what was planned.

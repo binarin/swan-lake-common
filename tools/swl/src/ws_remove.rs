@@ -1,8 +1,9 @@
 //! `swl ws remove`: drops a workspace that is abandoned, or to be joined
 //! afresh. Each checkout goes with `git worktree remove` from its source,
-//! its branch with it when the branch's commits are pushed, then the
-//! directory. Nothing is removed while a checkout holds work that is not
-//! committed or pushed, unless `--force`.
+//! its branch with it when the branch's commits are pushed, or when its MR
+//! merged them rebased (by `swl ws prune`'s rule, the forge asked), then
+//! the directory. Nothing is removed while a checkout holds work that is
+//! not committed or pushed, unless `--force`.
 
 use std::{
     fs,
@@ -13,13 +14,16 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     config::Config,
-    git::{git, git_ok, unpushed, valid_branch},
+    forge::PrReader,
+    git::{git, git_ok, short, unpushed, valid_branch},
     report::Report,
     start::common_dir,
     style::Tone,
     workspace::{Checkout, Workspace},
     ws_add::{Fetcher, base_remote, checkout_repo, worktrees},
-    ws_prune::{ignored_files, remove_generated_envrc, uncommitted},
+    ws_prune::{
+        delete_rebased_branch, ignored_files, merged_rebased, remove_generated_envrc, uncommitted,
+    },
 };
 
 /// A checkout to remove, and what of it would be lost.
@@ -38,8 +42,12 @@ struct Removal<'a> {
     /// checkout removed with `--force`: `swl-kept/<workspace>-<checkout>`.
     kept_branch: String,
     /// Why it holds work: uncommitted or untracked files, commits pushed
-    /// nowhere.
+    /// nowhere (and why they did not land rebased, when that was judged).
     held: Vec<String>,
+    /// The MR that merged its branch rebased ([`merged_rebased`]): the
+    /// branch's commits are on no remote branch, but their changes are in
+    /// the base.
+    rebased: Option<u64>,
     /// Its ignored files that removing it deletes, as
     /// [`ignored_files`] names them.
     ignored: Vec<String>,
@@ -116,13 +124,18 @@ pub(crate) fn not_removable(c: &Checkout, source: &Path) -> Result<Option<NotRem
 /// The checkout as one to remove, after the source's base remote is
 /// fetched (unless `--no-fetch`). It must be a worktree to remove from its
 /// repo's configured source ([`not_removable`]); the branch that would keep
-/// its commits with `--force` must be free.
+/// its commits with `--force` must be free. Commits on no remote branch do
+/// not hold a clean checkout on a branch gone from the remote, whose base
+/// is known, when `reader` tells that its MR merged them rebased
+/// ([`merged_rebased`]); else why not (the base not known included) is
+/// said after them.
 fn plan<'a>(
     config: &Config,
     workspace: &str,
     c: &'a Checkout,
     force: bool,
     fetcher: &Fetcher,
+    reader: &dyn PrReader,
 ) -> Result<Removal<'a>> {
     let repo = checkout_repo(&c.name)?;
     let rc = config.repo(&repo)?;
@@ -151,11 +164,36 @@ fn plan<'a>(
         ));
     }
     let commits = unpushed(&c.dir, "HEAD", remote.as_deref(), tracking.as_deref())?;
+    let mut rebased = None;
     if !commits.is_empty() {
-        held.push(format!(
-            "commits on no remote branch:\n{}",
-            commit_lines(&commits)
-        ));
+        let mut why = format!("commits on no remote branch:\n{}", commit_lines(&commits));
+        let base = rc.base();
+        if let (Some(b), Some(_), None) = (&branch, &remote, &tracking)
+            && changed.is_empty()
+        {
+            let base_known = git_ok(
+                &c.dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{base}^{{commit}}"),
+                ],
+            )
+            .is_some();
+            if base_known {
+                let not_in = format!("HEAD {} is not in {base}", short(&head));
+                match merged_rebased(&c.dir, &repo, base, b, &not_in, reader)? {
+                    Ok(n) => rebased = Some(n),
+                    Err(reason) => why = format!("{why}\n{reason}"),
+                }
+            } else {
+                why = format!("{why}\nits base {base} is not known here");
+            }
+        }
+        if rebased.is_none() {
+            held.push(why);
+        }
     }
     let kept_branch = format!("swl-kept/{workspace}-{}", c.name);
     if force && branch.is_none() && !commits.is_empty() {
@@ -194,15 +232,18 @@ fn plan<'a>(
         tracking,
         kept_branch,
         held,
+        rebased,
         ignored: ignored_files(&c.dir)?,
     })
 }
 
 /// Removes the checkout's worktree, then its branch when the branch's
-/// commits are pushed (else the branch is kept, and said so). Without
-/// `--force`, only when its HEAD, branch and files are as [`plan`] found
-/// them. With `--force`, the commits pushed nowhere of a detached checkout
-/// are kept on the branch `kept_branch`, and said so.
+/// commits are pushed (else the branch is kept, and said so), or when its
+/// MR merged it rebased, from the HEAD that [`plan`] found only
+/// ([`delete_rebased_branch`]). Without `--force`, only when its HEAD,
+/// branch and files are as [`plan`] found them. With `--force`, the
+/// commits pushed nowhere of a detached checkout are kept on the branch
+/// `kept_branch`, and said so.
 fn remove(report: &Report, r: &Removal, force: bool) -> Result<()> {
     let dir = &r.checkout.dir;
     let head = git(dir, &["rev-parse", "HEAD"])?;
@@ -263,6 +304,12 @@ fn remove(report: &Report, r: &Removal, force: bool) -> Result<()> {
     let Some(b) = &branch else {
         return Ok(());
     };
+    if let Some(n) = r.rebased
+        && r.branch.as_ref() == Some(b)
+    {
+        delete_rebased_branch(report, &r.source, &r.repo, b, &r.head, n);
+        return Ok(());
+    }
     let commits = unpushed(
         &r.source,
         &format!("refs/heads/{b}"),
@@ -296,8 +343,16 @@ fn remove(report: &Report, r: &Removal, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// `swl ws remove`: the workspace at `root`, from `cwd`.
-pub fn run(config: &Config, root: &Path, cwd: &Path, force: bool, fetcher: &Fetcher) -> Result<()> {
+/// `swl ws remove`: the workspace at `root`, from `cwd`; `reader` tells
+/// which branches merged rebased.
+pub fn run(
+    config: &Config,
+    root: &Path,
+    cwd: &Path,
+    force: bool,
+    fetcher: &Fetcher,
+    reader: &dyn PrReader,
+) -> Result<()> {
     let ws = Workspace::scan(root)?;
     let dot_swl = ws.root.join(".swl");
     if ws.checkouts.is_empty() && !dot_swl.is_dir() {
@@ -313,7 +368,7 @@ pub fn run(config: &Config, root: &Path, cwd: &Path, force: bool, fetcher: &Fetc
     let removals = ws
         .checkouts
         .iter()
-        .map(|c| plan(config, &name, c, force, fetcher))
+        .map(|c| plan(config, &name, c, force, fetcher, reader))
         .collect::<Result<Vec<_>>>()?;
     let report = Report::new("swl ws remove");
     report.section(format!("workspace {}", ws.root.display()));
