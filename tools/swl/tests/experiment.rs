@@ -1,0 +1,918 @@
+//! `swl experiment promote` on a disposable forge with a fake GitHub, over
+//! reruns: an experiment of common whose branch declares a GitHub fork's
+//! `swan-lake-next/nixos-26.11` (its lock written by hand: nothing is
+//! fetched from GitHub) and zwanenzang's `swan-lake-next/x` (locked by
+//! nix), run by swan-lake's `common-next`. The dry run's plan; master
+//! merged into the branch, its CI waited for (and a failing one stopped);
+//! the fork branch created at the locked rev, for the owner without a
+//! token; zwanenzang's current branch, which swl does not create, for the
+//! owner; the URL flip at the same revs; the MR merged keeping its branch,
+//! promoted; swan-lake's end MR (flake.nix, flake.lock, common-sets.toml
+//! with its comments, accepted by `swl check`) and nixos-config's bump MR;
+//! cleanup leaving what a base lock still references until a later run.
+//! Then `--direct`, from an MR merged and promoted by hand.
+
+mod support;
+
+use std::{fs, path::PathBuf, process::Output};
+
+use serde_json::{Value, json};
+use support::{Forge, TOKEN, failed, git_in, github::FakeGitHub, stdout, text};
+
+const COMMON: &str = "swan-lake-common";
+const NIXPKGS: &str = "binarin/nixpkgs";
+const CONSUMERS: [&str; 2] = ["nixos-config", "swan-lake"];
+const END: &str = "swl-experiment-end-common-next";
+const BUMP: &str = "swl-bump-common";
+
+fn short(rev: &str) -> &str {
+    &rev[..12]
+}
+
+/// Common at master: zwanenzang from the forge, declared with more than
+/// its url (as home-manager is, its nixpkgs following common's), nixpkgs
+/// from the owner's GitHub fork (`@NIXPKGS@`, its branch).
+const COMMON_FLAKE: &str = r#"{
+  inputs.zwanenzang = {
+    url = "git+file://@FORGE@/binarin/zwanenzang@ZW@";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+  inputs.nixpkgs.url = "github:binarin/nixpkgs/@NIXPKGS@";
+  outputs = { self, zwanenzang, ... }: {
+    value = builtins.readFile ./value.txt;
+    zw = zwanenzang.value;
+  };
+}
+"#;
+
+/// swan-lake as the real one: `common` at the promotion branch,
+/// `common-next` at the experiment's branch.
+const SWAN_LAKE: &str = r#"{
+  inputs.common.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  # The slot for the running experiment.
+  inputs.common-next.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=@NEXT@";
+  outputs = { self, common, ... }: {
+    value = builtins.readFile ./value.txt + "+" + common.value;
+  };
+}
+"#;
+
+const SETS: &str = "# The common set of every machine.\n\
+                    # swl edits this file, keeping comments.\n\
+                    alpha = \"common\"\n\
+                    beta = \"common-next\" # the first to try it\n\
+                    gamma = \"common-next\"\n";
+
+struct T {
+    f: Forge,
+    gh: FakeGitHub,
+    github: PathBuf,
+    keys: String,
+}
+
+impl T {
+    /// The forge (common, zwanenzang, swan-lake, nixos-config), and on
+    /// GitHub NixOS/nixpkgs with its fork binarin/nixpkgs, whose
+    /// swan-lake-current/nixos-26.05 common's master declares.
+    fn new(name: &str) -> Self {
+        let f = Forge::new(name);
+        let github = f.root.join("github");
+        let gh = FakeGitHub::start(github.clone());
+        let keys = f.login().display().to_string();
+        let t = Self {
+            f,
+            gh,
+            github,
+            keys,
+        };
+        t.repo("NixOS/nixpkgs", None);
+        t.repo(NIXPKGS, Some("NixOS/nixpkgs"));
+        t
+    }
+
+    fn path(&self, slug: &str) -> PathBuf {
+        self.github.join(format!("{slug}.git"))
+    }
+
+    fn repo(&self, slug: &str, parent: Option<&str>) {
+        let dir = self.path(slug);
+        let d = dir.display().to_string();
+        self.f
+            .git(&self.f.root, &["init", "-q", "--bare", "-b", "master", &d]);
+        if let Some(p) = parent {
+            fs::write(
+                dir.join("objects/info/alternates"),
+                format!("{}\n", self.path(p).join("objects").display()),
+            )
+            .unwrap();
+            self.gh
+                .parents
+                .lock()
+                .unwrap()
+                .insert(slug.into(), p.into());
+        }
+    }
+
+    /// A new commit on `branch` of `slug`.
+    fn commit(&self, slug: &str, branch: &str, msg: &str) -> String {
+        let dir = self.path(slug);
+        let tree = self.f.git(&dir, &["mktree"]);
+        let mut args = vec!["commit-tree", &tree, "-m", msg];
+        let parent = self.head(slug, branch);
+        if let Some(p) = &parent {
+            args.extend(["-p", p]);
+        }
+        let sha = self.f.git(&dir, &args);
+        self.f
+            .git(&dir, &["update-ref", &format!("refs/heads/{branch}"), &sha]);
+        sha
+    }
+
+    fn head(&self, slug: &str, branch: &str) -> Option<String> {
+        git_in(
+            &self.path(slug),
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+    }
+
+    fn rev(&self, repo: &str, refname: &str) -> String {
+        self.f
+            .git(&self.f.forge_repo(repo), &["rev-parse", refname])
+    }
+
+    fn has_branch(&self, repo: &str, branch: &str) -> bool {
+        git_in(
+            &self.f.forge_repo(repo),
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_some()
+    }
+
+    fn show(&self, repo: &str, rev: &str, file: &str) -> String {
+        self.f.git(
+            &self.f.forge_repo(repo),
+            &["show", &format!("{rev}:{file}")],
+        )
+    }
+
+    fn lock(&self, repo: &str, rev: &str) -> Value {
+        serde_json::from_str(&self.show(repo, rev, "flake.lock")).unwrap()
+    }
+
+    /// The node of the root input `input` in `repo`'s lock at `rev`.
+    fn node(&self, repo: &str, rev: &str, input: &str) -> Value {
+        let lock = self.lock(repo, rev);
+        let key = lock["nodes"]["root"]["inputs"][input].as_str().unwrap();
+        lock["nodes"][key].clone()
+    }
+
+    fn locked(&self, repo: &str, rev: &str, input: &str) -> String {
+        self.node(repo, rev, input)["locked"]["rev"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn fill(&self, text: &str) -> String {
+        text.replace("@FORGE@", &self.f.forge.display().to_string())
+    }
+
+    /// Commits common's flake in a clone at `branch` (a new one from
+    /// master, else its head): zwanenzang at `zw` (a ref, locked by nix), nixpkgs at the
+    /// fork branch `nixpkgs` locked at `rev` by hand; and `file` with
+    /// `value`. Pushed; its head.
+    fn common(
+        &self,
+        branch: &str,
+        zw: Option<&str>,
+        nixpkgs: &str,
+        rev: &str,
+        file: &str,
+        value: &str,
+    ) -> String {
+        let dir = self.f.clone_elsewhere(COMMON, &format!("common-{branch}"));
+        match self.has_branch(COMMON, branch) {
+            true => self.f.git(&dir, &["checkout", "-q", branch]),
+            false => self.f.git(&dir, &["checkout", "-qb", branch]),
+        };
+        let zw = zw.map_or(String::new(), |r| format!("?ref={r}"));
+        // nix locks zwanenzang; nixpkgs is declared after, its node written
+        // by hand, so that nothing is fetched from GitHub.
+        let flake = self.fill(COMMON_FLAKE).replace("@ZW@", &zw);
+        let without = flake
+            .lines()
+            .filter(|l| !l.contains("nixpkgs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.join("flake.nix"), without + "\n").unwrap();
+        stdout(&self.f.nix(&dir, &["flake", "lock"]));
+        fs::write(dir.join("flake.nix"), flake.replace("@NIXPKGS@", nixpkgs)).unwrap();
+        let mut lock: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("flake.lock")).unwrap()).unwrap();
+        lock["nodes"]["nixpkgs"] = json!({
+            "locked": { "type": "github", "owner": "binarin", "repo": "nixpkgs", "rev": rev,
+                        "lastModified": 1, "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
+            "original": { "type": "github", "owner": "binarin", "repo": "nixpkgs", "ref": nixpkgs },
+        });
+        lock["nodes"]["root"]["inputs"]["nixpkgs"] = "nixpkgs".into();
+        let mut text = serde_json::to_string_pretty(&lock).unwrap();
+        text.push('\n');
+        fs::write(dir.join("flake.lock"), text).unwrap();
+        fs::write(dir.join(file), value).unwrap();
+        self.f.git(&dir, &["add", "-A"]);
+        self.f
+            .git(&dir, &["commit", "-qm", &format!("{branch}: {value}")]);
+        self.f.git(
+            &dir,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+        );
+        fs::remove_dir_all(dir).unwrap();
+        self.rev(COMMON, branch)
+    }
+
+    /// swan-lake running `next` as common-next, with its common-sets.toml.
+    fn swan_lake(&self, next: &str) {
+        let dir = self.f.clone_elsewhere("swan-lake", "declare-swan-lake");
+        fs::write(
+            dir.join("flake.nix"),
+            self.fill(SWAN_LAKE).replace("@NEXT@", next),
+        )
+        .unwrap();
+        fs::remove_file(dir.join("flake.lock")).unwrap();
+        stdout(&self.f.nix(&dir, &["flake", "lock"]));
+        fs::write(dir.join("common-sets.toml"), SETS).unwrap();
+        self.f.git(&dir, &["add", "-A"]);
+        self.f.git(&dir, &["commit", "-qm", "run the experiment"]);
+        self.f.git(&dir, &["push", "-q", "origin", "HEAD:master"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An open MR `n` of common for `branch` at its head, its pull ref too.
+    fn open_mr(&self, n: u64, branch: &str, state: &str) {
+        let head = self.rev(COMMON, branch);
+        self.f.git(
+            &self.f.forge_repo(COMMON),
+            &["update-ref", &format!("refs/pull/{n}/head"), &head],
+        );
+        self.f.api.set_pr(COMMON, n, state, branch, &head, None);
+    }
+
+    fn promote(&self, args: &[&str], token: bool) -> Output {
+        let mut all = vec!["experiment", "promote", "--timeout", "0", "--interval", "1"];
+        all.extend(args);
+        let git = format!("file://{}", self.github.display());
+        let mut env = vec![
+            ("SWL_GITHUB_API", self.gh.base()),
+            ("SWL_GITHUB_GIT", git),
+            ("SWL_FJ_KEYS", self.keys.clone()),
+            ("SWL_ALLOW_FILE_URLS", "1".to_string()),
+        ];
+        if token {
+            env.push(("SWL_GITHUB_TOKEN", TOKEN.to_string()));
+        }
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = self.f.swl_env(&self.f.root, &all, &env);
+        assert!(!text(&out).contains(TOKEN), "{}", text(&out));
+        out
+    }
+
+    /// Every ref of the forge repos and of the fork.
+    fn refs(&self) -> String {
+        let mut all: Vec<String> = ["zwanenzang", COMMON, "nixos-config", "swan-lake"]
+            .iter()
+            .map(|r| self.f.git(&self.f.forge_repo(r), &["for-each-ref"]))
+            .collect();
+        all.push(self.f.git(&self.path(NIXPKGS), &["for-each-ref"]));
+        all.join("\n")
+    }
+
+    /// `swl check --event mr` on `repo`'s `branch`: its log.
+    fn check(&self, repo: &str, branch: &str) -> String {
+        let dir = self.f.clone_elsewhere(repo, &format!("check-{repo}"));
+        self.f.git(&dir, &["checkout", "-q", branch]);
+        let out = self.f.swl_env(
+            &dir,
+            &["check", "--event", "mr", "--base", "origin/master"],
+            &[("SWL_ALLOW_FILE_URLS", "1")],
+        );
+        let log = stdout(&out);
+        fs::remove_dir_all(dir).unwrap();
+        log
+    }
+
+    /// The setup both tests share: the fork's branches, common's master
+    /// declaring swan-lake-current/nixos-26.05, `current` there, swan-lake
+    /// and nixos-config locking it; the experiment `branch` with `zw` for
+    /// zwanenzang, a commit per `(fork branch, rev)` of `nixpkgs` (the last
+    /// one its head), its MR #1 open (a draft), run by swan-lake's
+    /// common-next. The private consumers' and common's pull refs follow
+    /// their branches.
+    fn setup(&self, branch: &str, zw: Option<&str>, nixpkgs: &[(&str, &str)]) -> (String, String) {
+        let u05 = self.commit("NixOS/nixpkgs", "nixos-26.05", "26.05");
+        self.f.git(
+            &self.path(NIXPKGS),
+            &[
+                "update-ref",
+                "refs/heads/swan-lake-current/nixos-26.05",
+                &u05,
+            ],
+        );
+        let c1 = self.common(
+            "master",
+            None,
+            "swan-lake-current/nixos-26.05",
+            &u05,
+            "value.txt",
+            "c1",
+        );
+        self.f.git(
+            &self.f.forge_repo(COMMON),
+            &["update-ref", "refs/heads/current", &c1],
+        );
+        let mut e1 = String::new();
+        for (i, (fork_branch, rev)) in nixpkgs.iter().enumerate() {
+            e1 = self.common(branch, zw, fork_branch, rev, "exp.txt", &format!("e{i}"));
+        }
+        self.swan_lake(branch);
+        self.f.add_consumer("nixos-config");
+        for c in CONSUMERS {
+            self.f.api.make_private(c);
+            self.f.follow_pull_refs(c);
+        }
+        self.f.follow_pull_refs(COMMON);
+        self.open_mr(1, branch, "draft");
+        (c1, e1)
+    }
+}
+
+#[test]
+fn promote_runs_to_the_end_over_reruns() {
+    let t = T::new("experiment-promote");
+    let branch = "sl-0146-exp";
+    let next = "swan-lake-next/nixos-26.11";
+    let beta = "swan-lake-next/nixos-26.11-beta";
+    let cur = "swan-lake-current/nixos-26.11";
+    let cur05 = "swan-lake-current/nixos-26.05";
+    let rerun = format!("rerun swl experiment promote {branch}");
+    // The experiment first ran a beta fork branch, then nixos-26.11 at n1;
+    // that one has moved on to n2 since.
+    let n0 = t.commit("NixOS/nixpkgs", "nixos-26.11", "26.11 beta");
+    t.f.git(
+        &t.path(NIXPKGS),
+        &["update-ref", &format!("refs/heads/{beta}"), &n0],
+    );
+    let n1 = t.commit("NixOS/nixpkgs", "nixos-26.11", "26.11 a");
+    t.f.git(
+        &t.path(NIXPKGS),
+        &["update-ref", &format!("refs/heads/{next}"), &n1],
+    );
+    let x1 = t.f.commit_on_forge("zwanenzang", "swan-lake-next/x", "x1");
+    let (c1, e1) = t.setup(
+        branch,
+        Some("swan-lake-next/x"),
+        &[(beta, n0.as_str()), (next, n1.as_str())],
+    );
+    let n2 = t.commit("NixOS/nixpkgs", "nixos-26.11", "26.11 b");
+    t.f.git(
+        &t.path(NIXPKGS),
+        &["update-ref", &format!("refs/heads/{next}"), &n2],
+    );
+    assert_eq!(t.locked("swan-lake", "master", "common-next"), e1);
+    assert_eq!(t.locked(COMMON, &e1, "zwanenzang"), x1);
+    // A landing moves master on.
+    let c2 = t.f.commit_on_forge(COMMON, "master", "c2");
+
+    // The dry run: the plan, then the first write; nothing written.
+    let refs = t.refs();
+    let log = stdout(&t.promote(&["--dry-run"], false));
+    for want in [
+        format!("swl experiment promote: experiment {branch}\n├─ its MR: swan-lake-common#1\n"),
+        format!("├─ locked by common-next of swan-lake at {}\n", short(&e1)),
+        "swan-lake: alpha on common in common-sets.toml, not on the experiment".to_string(),
+        format!(
+            "├─ 2. fork branches at the revs {branch} locks: nixpkgs {cur} at {}\n",
+            short(&n1)
+        ),
+        format!(
+            "├─ 3. flip {branch}: nixpkgs {next} -> {cur}, zwanenzang swan-lake-next/x -> \
+             swan-lake-current/x, then wait for its CI\n"
+        ),
+        "├─ 5. end MRs: swan-lake (common-next); bump MRs: nixos-config; each merged when green\n"
+            .to_string(),
+        format!(
+            "└─ 6. delete, once no base lock references them: {branch}, binarin/nixpkgs {next}, \
+             binarin/nixpkgs {beta}, binarin/nixpkgs {cur05}\n"
+        ),
+        format!(
+            "├─ would merge master ({}) into {branch} at {}",
+            short(&c2),
+            short(&e1)
+        ),
+        "└─ dry run, nothing was written; then: wait for the CI of the levelled".to_string(),
+    ] {
+        assert!(log.contains(&want), "{want:?} in\n{log}");
+    }
+    assert_eq!(t.refs(), refs);
+
+    // Master is merged into the branch; then its CI is waited for.
+    let out = t.promote(&[], false);
+    let l1 = t.rev(COMMON, branch);
+    failed(
+        &out,
+        5,
+        &format!(
+            "waits for nobody: swan-lake-common#1: waits for CI of {branch} at {} (no CI status \
+             yet); {rerun}\n",
+            short(&l1)
+        ),
+    );
+    assert_eq!(t.rev(COMMON, &format!("{l1}^1")), e1);
+    assert_eq!(t.rev(COMMON, &format!("{l1}^2")), c2);
+    // Its next inputs stay at their revs, not their branches' heads.
+    assert_eq!(t.locked(COMMON, &l1, "nixpkgs"), n1);
+    assert_eq!(t.locked(COMMON, &l1, "zwanenzang"), x1);
+    // A failing CI waits for anyone.
+    t.f.api.set_status(COMMON, &l1, "failure");
+    failed(
+        &t.promote(&[], false),
+        4,
+        &format!(
+            "waits for anyone: swan-lake-common#1: CI failing for {branch} at {}",
+            short(&l1)
+        ),
+    );
+
+    // Green: the fork branch is created at the locked n1, which waits for
+    // the owner without a token, with the command.
+    t.f.api.set_status(COMMON, &l1, "success");
+    let out = t.promote(&[], false);
+    failed(
+        &out,
+        3,
+        &format!(
+            "waits for the owner: create {cur} at {} ({branch} {}'s lock of nixpkgs): gh api -X \
+             POST repos/binarin/nixpkgs/git/refs -f ref=refs/heads/{cur} -f sha={n1}",
+            short(&n1),
+            short(&l1)
+        ),
+    );
+    // With one, it is created; zwanenzang's current branch, on the forge,
+    // is the owner's to make.
+    let out = t.promote(&[], true);
+    assert_eq!(t.head(NIXPKGS, cur).as_deref(), Some(n1.as_str()));
+    let zw = t.f.forge_repo("zwanenzang").display().to_string();
+    failed(
+        &out,
+        3,
+        &format!(
+            "waits for the owner: zwanenzang: {branch} locks swan-lake-next/x at {}, and \
+             file://{zw} swan-lake-current/x cannot tell whether it has it",
+            short(&x1)
+        ),
+    );
+    failed(
+        &out,
+        3,
+        &format!("git push file://{zw} {x1}:refs/heads/swan-lake-current/x"),
+    );
+    assert_eq!(t.rev(COMMON, branch), l1);
+
+    // The flip: a commit declaring both at swan-lake-current, the revs
+    // unchanged; zwanenzang's follows kept; nix finds its lock up to date.
+    // The fork branch moved past n1 meanwhile (fork set --auto): it has n1.
+    t.f.git(
+        &t.f.forge_repo("zwanenzang"),
+        &["update-ref", "refs/heads/swan-lake-current/x", &x1],
+    );
+    t.f.git(
+        &t.path(NIXPKGS),
+        &["update-ref", &format!("refs/heads/{cur}"), &n2],
+    );
+    let out = t.promote(&[], true);
+    let flip = t.rev(COMMON, branch);
+    failed(
+        &out,
+        5,
+        &format!(
+            "└─ {cur} is at {}, which has {} already",
+            short(&n2),
+            short(&n1)
+        ),
+    );
+    failed(
+        &out,
+        5,
+        &format!("waits for CI of {branch} at {}", short(&flip)),
+    );
+    assert_eq!(t.rev(COMMON, &format!("{flip}^")), l1);
+    let message = t.f.git(
+        &t.f.forge_repo(COMMON),
+        &["log", "-1", "--format=%B", &flip],
+    );
+    assert_eq!(
+        message.trim(),
+        format!(
+            "swl: experiment {branch}: its swan-lake-next inputs at swan-lake-current\n\n\
+             nixpkgs: {next} -> {cur} at {}\nzwanenzang: swan-lake-next/x -> swan-lake-current/x \
+             at {}",
+            short(&n1),
+            short(&x1)
+        )
+    );
+    let flake = t.show(COMMON, &flip, "flake.nix");
+    assert!(
+        flake.contains(&format!("\"github:binarin/nixpkgs/{cur}\"")),
+        "{flake}"
+    );
+    assert!(
+        flake.contains("?ref=swan-lake-current/x\";\n    inputs.nixpkgs.follows = \"nixpkgs\";"),
+        "{flake}"
+    );
+    assert_eq!(t.locked(COMMON, &flip, "nixpkgs"), n1);
+    assert_eq!(t.node(COMMON, &flip, "nixpkgs")["original"]["ref"], cur);
+    assert_eq!(t.locked(COMMON, &flip, "zwanenzang"), x1);
+    assert_eq!(
+        t.node(COMMON, &flip, "zwanenzang")["locked"]["ref"],
+        "swan-lake-current/x"
+    );
+    let dir = t.f.clone_elsewhere(COMMON, "flipped");
+    t.f.git(&dir, &["checkout", "-q", branch]);
+    stdout(&t.f.nix(&dir, &["flake", "lock"]));
+    assert_eq!(t.f.git(&dir, &["status", "--porcelain"]), "");
+    fs::remove_dir_all(dir).unwrap();
+
+    // Master moves again before the landing: the flipped branch is
+    // levelled once more, and its CI waited for.
+    let c3 = t.f.commit_on_forge(COMMON, "master", "c3");
+    t.f.api.set_status(COMMON, &flip, "success");
+    let out = t.promote(&[], true);
+    let l2 = t.rev(COMMON, branch);
+    failed(
+        &out,
+        5,
+        &format!("waits for CI of {branch} at {}", short(&l2)),
+    );
+    assert_eq!(t.rev(COMMON, &format!("{l2}^1")), flip);
+    assert_eq!(t.rev(COMMON, &format!("{l2}^2")), c3);
+
+    // Green: merged by fast-forward, keeping its branch; promoted; then
+    // swan-lake's end MR and nixos-config's bump MR, which wait for CI;
+    // cleanup deletes the beta fork branch, which nothing references, and
+    // leaves what the consumers' bases still reference.
+    t.f.api.set_status(COMMON, &l2, "success");
+    let out = t.promote(&[], true);
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    failed(&out, 5, "nixos-config#1 waits for CI");
+    assert_eq!(t.rev(COMMON, "master"), l2);
+    assert_eq!(t.rev(COMMON, "current"), l2);
+    assert_eq!(t.rev(COMMON, branch), l2, "the branch stays");
+    let merge =
+        t.f.api
+            .writes()
+            .into_iter()
+            .find(|w| w.contains("/pulls/1/merge"))
+            .unwrap();
+    assert!(
+        merge.contains("\"delete_branch_after_merge\":false"),
+        "{merge}"
+    );
+    for want in [
+        format!("└─ deleted {beta}"),
+        format!("└─ {branch} is referenced by swan-lake master "),
+        format!("└─ {next} is referenced by "),
+        format!("└─ {cur05} is referenced by "),
+        format!(
+            "swl experiment promote: 3 branch(es) still referenced are left: a later swl \
+             experiment promote {branch} deletes them"
+        ),
+    ] {
+        assert!(text(&out).contains(&want), "{want:?} in\n{}", text(&out));
+    }
+    assert_eq!(t.head(NIXPKGS, beta), None);
+    // swan-lake's end MR: common and common-next at the promoted rev,
+    // common-next declared as common is, the machines back on common.
+    let end = t.rev("swan-lake", END);
+    assert_eq!(
+        t.rev("swan-lake", &format!("{end}^")),
+        t.rev("swan-lake", "master")
+    );
+    let subject = t.f.git(
+        &t.f.forge_repo("swan-lake"),
+        &["log", "-1", "--format=%s", &end],
+    );
+    assert_eq!(
+        subject,
+        format!(
+            "swl: end experiment {branch}: common, common-next at {}",
+            short(&l2)
+        )
+    );
+    assert_eq!(t.locked("swan-lake", &end, "common"), l2);
+    assert_eq!(t.locked("swan-lake", &end, "common-next"), l2);
+    assert_eq!(
+        t.node("swan-lake", &end, "common-next")["original"]["ref"],
+        "current"
+    );
+    let flake = t.show("swan-lake", &end, "flake.nix");
+    assert_eq!(
+        flake,
+        t.fill(SWAN_LAKE).replace("@NEXT@", "current").trim_end()
+    );
+    assert_eq!(
+        t.show("swan-lake", &end, "common-sets.toml"),
+        SETS.replace("beta = \"common-next\"", "beta = \"common\"")
+            .replace("gamma = \"common-next\"", "gamma = \"common\"")
+            .trim_end()
+    );
+    let log = t.check("swan-lake", END);
+    assert!(
+        log.contains("common-next: retargeted to current of"),
+        "{log}"
+    );
+    assert!(log.contains("common: forward move"), "{log}");
+    assert!(log.contains("MR checks passed"), "{log}");
+    // nixos-config's is a plain bump.
+    let tip = t.rev("nixos-config", BUMP);
+    assert_eq!(t.locked("nixos-config", &tip, "lib"), l2);
+    assert_eq!(
+        t.f.git(
+            &t.f.forge_repo("nixos-config"),
+            &["log", "-1", "--format=%s", &tip]
+        ),
+        format!("swl: bump common to {}", short(&l2))
+    );
+    assert_eq!(t.locked("swan-lake", "master", "common"), c1);
+
+    // swan-lake's end MR merges; nixos-config's CI fails. No experiment
+    // runs now: it is named. Its branch and its next fork branch go; 26.05,
+    // which nixos-config locks through common, stays.
+    t.f.api.set_status("swan-lake", &end, "success");
+    t.f.api.set_status("nixos-config", &tip, "failure");
+    assert!(!t.has_branch("swan-lake", END));
+    let out = t.promote(&[], true);
+    failed(&out, 2, "no experiment is running");
+    let out = t.promote(&[branch], true);
+    failed(
+        &out,
+        4,
+        &format!("nixos-config#1: CI failing (failure); fix it, then {rerun}"),
+    );
+    failed(
+        &out,
+        4,
+        &format!(
+            "swl experiment promote: swan-lake\n└─ common is at {} already, common-next at {}",
+            short(&l2),
+            short(&l2)
+        ),
+    );
+    failed(&out, 4, &format!("└─ deleted {branch}"));
+    failed(&out, 4, &format!("└─ deleted {next}"));
+    failed(
+        &out,
+        4,
+        &format!("└─ {cur05} is referenced by nixos-config master"),
+    );
+    assert!(!t.has_branch(COMMON, branch));
+    assert_eq!(t.head(NIXPKGS, next), None);
+    assert!(t.head(NIXPKGS, cur05).is_some());
+
+    // nixos-config's turns green and merges: the last branch goes; a rerun
+    // has nothing to do.
+    t.f.api.set_status("nixos-config", &tip, "success");
+    let log = stdout(&t.promote(&["swan-lake-common#1"], true));
+    assert!(log.contains(&format!("└─ deleted {cur05}")), "{log}");
+    assert!(
+        log.ends_with(&format!(
+            "swl experiment promote: done: {branch} promoted as {}",
+            short(&l2)
+        )),
+        "{log}"
+    );
+    assert_eq!(t.head(NIXPKGS, cur05), None);
+    let refs = t.refs();
+    let log = stdout(&t.promote(&[branch], true));
+    assert!(
+        log.contains(&format!("└─ {branch} is not on origin: gone already")),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "└─ {next} is not on binarin/nixpkgs: gone already"
+        )),
+        "{log}"
+    );
+    assert_eq!(t.refs(), refs);
+}
+
+#[test]
+fn promote_direct_lands_common_alone_and_finishes_a_landing_done_by_hand() {
+    let t = T::new("experiment-promote-direct");
+    let branch = "sl-0146-direct";
+    let n1 = t.commit("NixOS/nixpkgs", "nixos-26.11", "26.11 a");
+    t.f.git(
+        &t.path(NIXPKGS),
+        &[
+            "update-ref",
+            "refs/heads/swan-lake-current/nixos-26.11",
+            &n1,
+        ],
+    );
+    // Flipped already, by hand: no swan-lake-next input is left.
+    let (_, e1) = t.setup(
+        branch,
+        None,
+        &[("swan-lake-current/nixos-26.11", n1.as_str())],
+    );
+    let common = t.f.forge_repo(COMMON);
+
+    // An MR of a branch that no consumer runs is no experiment.
+    let plain = "sl-0146-plain";
+    t.f.commit_on_forge(COMMON, plain, "plain");
+    t.open_mr(2, plain, "open");
+    let refs = t.refs();
+    for arg in [plain, "swan-lake-common#2"] {
+        failed(
+            &t.promote(&[arg], false),
+            2,
+            &format!("swan-lake-common#2 ({plain}) is not a running experiment"),
+        );
+    }
+    // Merged, it is no experiment either: no consumer's base ever ran it.
+    let plain_head = t.rev(COMMON, plain);
+    t.f.api
+        .set_pr(COMMON, 2, "merged", plain, &plain_head, Some(&plain_head));
+    failed(
+        &t.promote(&[plain], false),
+        2,
+        &format!("swan-lake-common#2 ({plain}) was never a running experiment"),
+    );
+    assert_eq!(t.refs(), refs);
+
+    // --direct waits for CI too, and names itself and the branch to rerun.
+    failed(
+        &t.promote(&["--direct"], false),
+        5,
+        &format!(
+            "waits for CI of {branch} at {} (no CI status yet); rerun swl experiment promote \
+             --direct {branch}",
+            short(&e1)
+        ),
+    );
+    // Green: the MR lands by the owner's push, its branch kept, and is
+    // promoted; the consumers' MRs are opened, and wait for their CI.
+    t.f.api.set_status(COMMON, &e1, "success");
+    let sl = t.rev("swan-lake", "master");
+    let nc = t.rev("nixos-config", "master");
+    let out = t.promote(&["--direct"], false);
+    failed(
+        &out,
+        5,
+        "swl experiment promote: swan-lake-common#1\n├─ mark swan-lake-common#1 ready",
+    );
+    failed(&out, 5, "swan-lake-common#1 is merged (master has its head");
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    failed(&out, 5, "nixos-config#1 waits for CI");
+    assert_eq!(t.rev(COMMON, "master"), e1);
+    assert_eq!(t.rev(COMMON, "current"), e1);
+    assert!(t.has_branch(COMMON, branch));
+    assert_eq!(t.rev("swan-lake", "master"), sl);
+    assert_eq!(t.rev("nixos-config", "master"), nc);
+    assert_eq!(t.locked("swan-lake", END, "common-next"), e1);
+
+    // common is promoted further before they merge: they move to its tip.
+    let c4 = t.f.commit_on_forge(COMMON, "master", "c4");
+    t.f.git(&common, &["update-ref", "refs/heads/current", &c4]);
+    let out = t.promote(&["--direct", branch], false);
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    failed(
+        &out,
+        5,
+        &format!(
+            "├─ merged as {}; current at {} has it, and so do its declared sources",
+            short(&e1),
+            short(&c4)
+        ),
+    );
+    let end = t.rev("swan-lake", END);
+    assert_eq!(t.locked("swan-lake", &end, "common"), c4);
+    assert_eq!(t.locked("swan-lake", &end, "common-next"), c4);
+    let bump = t.rev("nixos-config", BUMP);
+    assert_eq!(t.locked("nixos-config", &bump, "lib"), c4);
+
+    // A later bump of nixos-config, past the promoted rev, not promoted
+    // yet: its bump branch is never moved back; nixos-config waits for it.
+    let c5 = t.f.commit_on_forge(COMMON, "master", "c5");
+    let dir = t.f.clone_elsewhere("nixos-config", "later-bump");
+    t.f.git(&dir, &["checkout", "-q", BUMP]);
+    let mut lock: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("flake.lock")).unwrap()).unwrap();
+    let key = lock["nodes"]["root"]["inputs"]["lib"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lock["nodes"][&key]["locked"]["rev"] = c5.as_str().into();
+    fs::write(
+        dir.join("flake.lock"),
+        serde_json::to_string_pretty(&lock).unwrap() + "\n",
+    )
+    .unwrap();
+    let subject = format!("swl: bump common to {}", short(&c5));
+    t.f.git(&dir, &["commit", "-qa", "--amend", "-m", &subject]);
+    t.f.git(&dir, &["push", "-qf", "origin", BUMP]);
+    fs::remove_dir_all(dir).unwrap();
+    let bump = t.rev("nixos-config", BUMP);
+    let out = t.promote(&["--direct", branch], false);
+    failed(
+        &out,
+        5,
+        &format!(
+            "nixos-config: swl-bump-common (at {}) moves lib to {}, past {}: a later bump, left as \
+             it is; its MR is open still, and merges when green (swl bump's); then rerun swl \
+             experiment promote --direct {branch}",
+            short(&bump),
+            short(&c5),
+            short(&c4)
+        ),
+    );
+    assert_eq!(t.rev("nixos-config", BUMP), bump);
+
+    // They merge; the branch goes. The flip was done by hand, and the
+    // forge's merge base of the MR is its merge (a push to master): only
+    // the branch is a candidate.
+    t.f.api.set_status("swan-lake", &end, "success");
+    t.f.api.set_status("nixos-config", &bump, "success");
+    let log = stdout(&t.promote(&["--direct", branch], false));
+    assert!(log.contains(&format!("└─ deleted {branch}")), "{log}");
+    assert!(
+        log.contains("its fork branches are not candidates"),
+        "{log}"
+    );
+    assert!(!log.contains("swan-lake-current/nixos-26.05"), "{log}");
+    assert!(!t.has_branch(COMMON, branch));
+    assert!(
+        log.ends_with(&format!(
+            "swl experiment promote: done: {branch} promoted as {}",
+            short(&e1)
+        )),
+        "{log}"
+    );
+
+    // A landing merged by hand is finished the same way: the MR merged at
+    // a new experiment's head, current behind it. Master has an unrelated
+    // merge below the experiment, which tells nothing of where the
+    // experiment's commits begin: the forge gives no merge base, so only
+    // the branch is a candidate.
+    let side = t.f.commit_on_forge(COMMON, "sl-0052-side", "side");
+    let master = t.rev(COMMON, "master");
+    let merge = t.f.git(
+        &common,
+        &[
+            "commit-tree",
+            &format!("{master}^{{tree}}"),
+            "-p",
+            &master,
+            "-p",
+            &side,
+            "-m",
+            "Merge sl-0052-side",
+        ],
+    );
+    t.f.git(&common, &["update-ref", "refs/heads/master", &merge]);
+    let branch = "sl-0146-by-hand";
+    let e2 = t.common(
+        branch,
+        None,
+        "swan-lake-current/nixos-26.11",
+        &n1,
+        "exp.txt",
+        "e2",
+    );
+    t.swan_lake(branch);
+    t.f.git(&common, &["update-ref", "refs/heads/master", &e2]);
+    t.f.api.set_pr(COMMON, 3, "merged", branch, &e2, Some(&e2));
+    let refs = t.refs();
+    let log = stdout(&t.promote(&["--dry-run"], false));
+    assert!(log.contains("would promote swan-lake-common#3"), "{log}");
+    assert_eq!(t.refs(), refs);
+    let out = t.promote(&[branch], false);
+    failed(&out, 5, "swan-lake#2 waits for CI");
+    failed(
+        &out,
+        5,
+        &format!("where {branch}'s commits begin is not known"),
+    );
+    assert_eq!(t.rev(COMMON, "current"), e2);
+    assert_eq!(t.locked("swan-lake", END, "common-next"), e2);
+    assert!(t.has_branch(COMMON, branch), "swan-lake still locks it");
+}

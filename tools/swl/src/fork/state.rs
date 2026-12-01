@@ -23,7 +23,7 @@ use crate::{
 /// The fork branches that a lock's root inputs declare (by their
 /// `original`, as `flake.nix` declares them): GitHub sources at a
 /// `swan-lake-current…` or `swan-lake-next…` ref, once each.
-pub(super) fn declared_fork_branches(lock: &Value) -> Result<Vec<(Repo, String)>> {
+pub(crate) fn declared_fork_branches(lock: &Value) -> Result<Vec<(Repo, String)>> {
     let mut out: BTreeMap<(String, String), (Repo, String)> = BTreeMap::new();
     for (_, edge) in lock_change::root_inputs(lock)? {
         let Some(key) = edge.as_str() else { continue };
@@ -117,7 +117,8 @@ impl CommonState {
     }
 
     /// The locks that count as references for cleanup, labelled: common's
-    /// master, each consumer's base, and common's own lock at each rev
+    /// master, each consumer's base, common's lock at the head of each
+    /// running experiment's branch, and common's own lock at each rev
     /// that a base locks common (`common`, `common-next…`) at, so that a
     /// fork branch an experiment declares counts also when a consumer's
     /// lock lacks common's nested nodes (a `follows`). An error when a
@@ -160,6 +161,23 @@ impl CommonState {
                 };
                 out.push((
                     format!("{COMMON_REPO} {} ({label}'s {name})", short(rev)),
+                    lock,
+                ));
+            }
+        }
+        // A running experiment's head may declare a fork branch that the
+        // rev its consumers lock does not yet (it was levelled or moved on
+        // since): its lock counts too.
+        for branch in self.experiments(config).into_keys() {
+            let Some((head, lock)) = self.branch_lock(&branch)? else {
+                continue;
+            };
+            if seen.insert(head.clone()) {
+                out.push((
+                    format!(
+                        "{COMMON_REPO} {branch} {} (a running experiment)",
+                        short(&head)
+                    ),
                     lock,
                 ));
             }

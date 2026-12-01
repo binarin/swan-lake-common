@@ -34,7 +34,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -200,10 +200,9 @@ fn stop_at(row: &Row) -> Result<Step> {
 }
 
 /// What a scheduled merge request does, for [`Lander::act`].
-fn schedule_what(which: &str, info: &PrInfo) -> String {
+fn schedule_what(which: &str, info: &PrInfo, fate: &str) -> String {
     format!(
-        "request the merge of {which} at {} (fast-forward only, when its checks succeed, \
-         deleting its branch)",
+        "request the merge of {which} at {} (fast-forward only, when its checks succeed, {fate})",
         short(&info.head_sha)
     )
 }
@@ -340,6 +339,15 @@ pub(crate) struct Lander<'a> {
     /// The landed MRs (`repo#n`) whose CI runs this run has dealt with
     /// ([`Lander::cancel_landed_runs`]).
     runs_checked: RefCell<BTreeSet<String>>,
+    /// The MRs (`repo#n`) whose branch stays when they merge
+    /// ([`Lander::keep_branch`]).
+    kept_branches: RefCell<BTreeSet<String>>,
+    /// What the messages say to rerun, when not [`Lander::cmd`] with its
+    /// `--direct` ([`Lander::set_rerun`]).
+    rerun_as: RefCell<Option<String>>,
+    /// The MRs (`repo#n`) that the owner may land directly with this
+    /// command ([`Lander::offer_direct`]).
+    direct_offers: RefCell<BTreeMap<String, String>>,
 }
 
 impl<'a> Lander<'a> {
@@ -359,11 +367,54 @@ impl<'a> Lander<'a> {
             opts,
             done: RefCell::new(BTreeSet::new()),
             runs_checked: RefCell::new(BTreeSet::new()),
+            kept_branches: RefCell::new(BTreeSet::new()),
+            rerun_as: RefCell::new(None),
+            direct_offers: RefCell::new(BTreeMap::new()),
         }
     }
 }
 
 impl Lander<'_> {
+    /// The branch of `repo`'s MR `number` stays when this run merges it,
+    /// by the forge's merge or `--direct`: a running experiment's, which the
+    /// consumers' locks pin until their end MRs land.
+    pub(crate) fn keep_branch(&self, repo: &str, number: u64) {
+        self.kept_branches
+            .borrow_mut()
+            .insert(format!("{repo}#{number}"));
+    }
+
+    /// The messages say to rerun `rerun` (`swl experiment promote
+    /// <branch>`), not the bare command.
+    pub(crate) fn set_rerun(&self, rerun: String) {
+        *self.rerun_as.borrow_mut() = Some(rerun);
+    }
+
+    /// A stop at a merge of `repo`'s MR `number` that the user may not do
+    /// says that the owner can land it with `command` instead, as `land`'s
+    /// stops name `swl land --direct`.
+    pub(crate) fn offer_direct(&self, repo: &str, number: u64, command: &str) {
+        self.direct_offers
+            .borrow_mut()
+            .insert(format!("{repo}#{number}"), command.to_string());
+    }
+
+    /// Whether [`Lander::keep_branch`] keeps the MR's branch.
+    fn keeps_branch(&self, repo: &str, number: u64) -> bool {
+        self.kept_branches
+            .borrow()
+            .contains(&format!("{repo}#{number}"))
+    }
+
+    /// What becomes of the branch of `repo`'s MR `number` when it merges,
+    /// for the messages.
+    fn branch_fate(&self, repo: &str, number: u64) -> &'static str {
+        match self.keeps_branch(repo, number) {
+            true => "keeping its branch",
+            false => "deleting its branch",
+        }
+    }
+
     /// Whether this run wrote anything.
     pub(crate) fn wrote(&self) -> bool {
         !self.done.borrow().is_empty()
@@ -377,6 +428,9 @@ impl Lander<'_> {
     /// What the messages say to rerun: `cmd`, with `--direct` when this run
     /// has it, so that a rerun goes on as it began.
     pub(crate) fn rerun(&self) -> String {
+        if let Some(rerun) = &*self.rerun_as.borrow() {
+            return rerun.clone();
+        }
         match self.opts.direct {
             true => format!("{} --direct", self.cmd),
             false => self.cmd.to_string(),
@@ -740,9 +794,10 @@ impl Lander<'_> {
     /// does not contain the base, that is [`MergeOutcome::NotFastForward`],
     /// else an error.
     fn request_merge(&self, repo: &str, info: &PrInfo, when: MergeWhen) -> Result<MergeOutcome> {
+        let keep = self.keeps_branch(repo, info.number);
         let outcome = self
             .writer
-            .request_merge(repo, info.number, &info.head_sha, when)?;
+            .request_merge(repo, info.number, &info.head_sha, when, keep)?;
         let MergeOutcome::ServerError(why) = outcome else {
             return Ok(outcome);
         };
@@ -799,7 +854,10 @@ impl Lander<'_> {
         if ci == Some(CiState::Green) {
             return self.merge_now(which, repo, info, rebase, false);
         }
-        if !self.act(&format!("merge {which}"), &schedule_what(which, info))? {
+        if !self.act(
+            &format!("merge {which}"),
+            &schedule_what(which, info, self.branch_fate(repo, info.number)),
+        )? {
             return self.dry_stop(&format!("{which} merges when its checks succeed"));
         }
         let outcome = self.request_merge(repo, info, MergeWhen::ChecksSucceed)?;
@@ -836,9 +894,9 @@ impl Lander<'_> {
     ) -> Result<Step> {
         let cmd = self.rerun();
         let what = format!(
-            "merge {which} at {} now, its checks being green (fast-forward only, deleting its \
-             branch)",
-            short(&info.head_sha)
+            "merge {which} at {} now, its checks being green (fast-forward only, {})",
+            short(&info.head_sha),
+            self.branch_fate(repo, info.number)
         );
         if !self.act(&format!("merge now {which}"), &what)? {
             return self.dry_stop(&format!("{which} is merged"));
@@ -859,7 +917,7 @@ impl Lander<'_> {
                 } else {
                     self.schedule_after_refusal(which, repo, info)?
                 };
-                self.refusal(which, outcome, &note)
+                self.refusal(which, repo, info.number, outcome, &note)
             }
             _ => self.merge_answer(which, repo, info, outcome, rebase),
         }
@@ -868,7 +926,10 @@ impl Lander<'_> {
     /// Requests the scheduled merge of an MR whose direct merge was refused;
     /// what came of it, for the message.
     fn schedule_after_refusal(&self, which: &str, repo: &str, info: &PrInfo) -> Result<String> {
-        self.act(&format!("merge {which}"), &schedule_what(which, info))?;
+        self.act(
+            &format!("merge {which}"),
+            &schedule_what(which, info, self.branch_fate(repo, info.number)),
+        )?;
         let answer = self.request_merge(repo, info, MergeWhen::ChecksSucceed);
         Ok(match answer {
             Ok(MergeOutcome::Scheduled) => {
@@ -884,7 +945,14 @@ impl Lander<'_> {
 
     /// The stop for a refused direct merge; `note` says what became of the
     /// schedule.
-    fn refusal(&self, which: &str, outcome: MergeOutcome, note: &str) -> Result<Step> {
+    fn refusal(
+        &self,
+        which: &str,
+        repo: &str,
+        number: u64,
+        outcome: MergeOutcome,
+        note: &str,
+    ) -> Result<Step> {
         let cmd = self.rerun();
         match outcome {
             MergeOutcome::ChecksPending(why) => stop(
@@ -898,27 +966,35 @@ impl Lander<'_> {
                 Waits::Owner,
                 format!(
                     "approve {which} on the forge ({why}); {note}; then rerun {cmd}{}",
-                    self.direct_hint()
+                    self.direct_hint(repo, number)
                 ),
             ),
             MergeOutcome::Refused(why) => stop(
                 Waits::Owner,
                 format!(
                     "merge {which} (the forge refused: {why}); {note}{}",
-                    self.direct_hint()
+                    self.direct_hint(repo, number)
                 ),
             ),
             other => unreachable!("not a refusal: {other:?}"),
         }
     }
 
-    /// For `land`'s stops at a merge that the user may not do: the owner
-    /// can land the MR with `--direct` instead.
-    fn direct_hint(&self) -> &'static str {
-        match self.cmd {
-            CMD => "; or, as the owner, swl land --direct pushes it to its base instead",
-            _ => "",
-        }
+    /// For the stops at a merge that the user may not do: the owner can
+    /// land the MR with `swl land --direct` instead, or with what
+    /// [`Lander::offer_direct`] offers for it.
+    fn direct_hint(&self, repo: &str, number: u64) -> String {
+        let command = match self.cmd {
+            CMD => Some("swl land --direct".to_string()),
+            _ => self
+                .direct_offers
+                .borrow()
+                .get(&format!("{repo}#{number}"))
+                .cloned(),
+        };
+        command.map_or_else(String::new, |c| {
+            format!("; or, as the owner, {c} pushes it to its base instead")
+        })
     }
 
     /// Whether the forge shows the MR merged (by hand, or by its schedule).
@@ -963,7 +1039,7 @@ impl Lander<'_> {
                 Waits::Owner,
                 format!(
                     "merge {which} (the forge refused: {why}){}",
-                    self.direct_hint()
+                    self.direct_hint(repo, info.number)
                 ),
             ),
             MergeOutcome::ChecksPending(why) => stop(
@@ -974,7 +1050,7 @@ impl Lander<'_> {
                 Waits::Owner,
                 format!(
                     "approve {which} on the forge ({why}), then rerun {cmd}{}",
-                    self.direct_hint()
+                    self.direct_hint(repo, info.number)
                 ),
             ),
             MergeOutcome::NotFastForward(why) => stop(
@@ -1008,7 +1084,13 @@ impl Lander<'_> {
     /// `--direct`: lands an open MR without the forge's merge, as the owner
     /// may, in place of [`Lander::merge`]: [`Lander::merge_direct_onto`] its
     /// base, fetched.
-    fn merge_direct(&self, which: &str, repo: &str, info: &PrInfo, rebase: &str) -> Result<Step> {
+    pub(crate) fn merge_direct(
+        &self,
+        which: &str,
+        repo: &str,
+        info: &PrInfo,
+        rebase: &str,
+    ) -> Result<Step> {
         let base = self
             .fetch_base(repo, info)
             .with_context(|| format!("{which}: reading its base"))?;
@@ -1197,8 +1279,9 @@ impl Lander<'_> {
     }
 
     /// `--direct`: deletes the merged MR's branch, as the forge's merge
-    /// does: only a branch of the repo itself, not the base, and only at the
-    /// merged head (a lease). Unlike the forge's merge, deleting a branch by
+    /// does: only a branch of the repo itself, not the base nor one that
+    /// [`Lander::keep_branch`] keeps, and only at the merged head (a
+    /// lease). Unlike the forge's merge, deleting a branch by
     /// a push closes every open MR that has it as head or base: a branch
     /// that another open MR has, or one when the open MRs cannot be listed,
     /// is kept. A deletion that fails is a warning.
@@ -1214,7 +1297,12 @@ impl Lander<'_> {
             .head_repo
             .as_deref()
             .is_some_and(|r| r.eq_ignore_ascii_case(&slug(repo)));
-        if !own || *branch == base.branch || branch.starts_with("refs/") || !valid_branch(branch) {
+        if !own
+            || *branch == base.branch
+            || branch.starts_with("refs/")
+            || !valid_branch(branch)
+            || self.keeps_branch(repo, info.number)
+        {
             return Ok(());
         }
         let listed = match self.reader.open_prs(repo) {
@@ -1960,7 +2048,14 @@ impl ForgeWriter for DryRunWriter {
         bail!("a dry run writes nothing")
     }
 
-    fn request_merge(&self, _: &str, _: u64, _: &str, _: MergeWhen) -> Result<MergeOutcome> {
+    fn request_merge(
+        &self,
+        _: &str,
+        _: u64,
+        _: &str,
+        _: MergeWhen,
+        _: bool,
+    ) -> Result<MergeOutcome> {
         bail!("a dry run writes nothing")
     }
 
@@ -2300,6 +2395,7 @@ mod tests {
             draft: false,
             base_ref: Some(base_ref.into()),
             head_repo: head_repo.map(str::to_string),
+            merge_base: None,
         };
         assert!(uses_branch(&pr("x", Some("binarin/c"), "master"), "c", "x"));
         assert!(uses_branch(&pr("x", None, "master"), "c", "x"));

@@ -853,6 +853,7 @@ mod tests {
                 draft: false,
                 base_ref: Some("master".into()),
                 head_repo: None,
+                merge_base: None,
             }))
         }
     }

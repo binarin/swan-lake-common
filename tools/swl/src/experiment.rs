@@ -8,6 +8,8 @@
 //! not use one either (before its consumer MR lands, no base locks the
 //! branch, so `land` would merge and promote it).
 
+pub(crate) mod promote;
+
 use std::{collections::BTreeMap, fmt};
 
 use serde_json::Value;

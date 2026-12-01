@@ -74,6 +74,9 @@ pub struct PrInfo {
     /// The repo of its head branch, `owner/name` (another one for an MR
     /// from a fork).
     pub head_repo: Option<String>,
+    /// The merge base of its head and base as the forge last computed it
+    /// (on a push to either); for a merged MR, as it was when it merged.
+    pub merge_base: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +135,9 @@ impl PrInfo {
             draft,
             base_ref: s("/base/ref").map(str::to_string),
             head_repo: s("/head/repo/full_name").map(str::to_string),
+            merge_base: s("/merge_base")
+                .filter(|r| crate::git::is_rev(r))
+                .map(str::to_string),
         })
     }
 }
@@ -1089,13 +1095,14 @@ pub trait ForgeWriter {
     /// Sets the MR's description.
     fn set_body(&self, repo: &str, number: u64, body: &str) -> Result<()>;
     /// Requests a fast-forward merge of `head`, now or when checks succeed,
-    /// deleting the branch after the merge.
+    /// deleting the branch after the merge unless `keep_branch`.
     fn request_merge(
         &self,
         repo: &str,
         number: u64,
         head: &str,
         when: MergeWhen,
+        keep_branch: bool,
     ) -> Result<MergeOutcome>;
     /// Opens an MR of the branch `head` into `base`; the MR as the forge
     /// has it. A [`PrExists`] error when the forge has one already.
@@ -1182,11 +1189,12 @@ impl FjWriter {
 }
 
 /// The body of a merge request: fast-forward only, at `head`, deleting the
-/// branch; with `merge_when_checks_succeed` for [`MergeWhen::ChecksSucceed`].
-pub fn merge_request_body(head: &str, when: MergeWhen) -> Value {
+/// branch unless `keep_branch`; with `merge_when_checks_succeed` for
+/// [`MergeWhen::ChecksSucceed`].
+pub fn merge_request_body(head: &str, when: MergeWhen, keep_branch: bool) -> Value {
     let mut body = serde_json::json!({
         "Do": "fast-forward-only",
-        "delete_branch_after_merge": true,
+        "delete_branch_after_merge": !keep_branch,
         "head_commit_id": head,
     });
     if when == MergeWhen::ChecksSucceed {
@@ -1217,9 +1225,10 @@ impl ForgeWriter for FjWriter {
         number: u64,
         head: &str,
         when: MergeWhen,
+        keep_branch: bool,
     ) -> Result<MergeOutcome> {
         let path = format!("repos/{}/pulls/{number}/merge", slug(repo));
-        let body = merge_request_body(head, when);
+        let body = merge_request_body(head, when, keep_branch);
         let (code, text) = self.send("POST", &path, Some(&body))?;
         merge_outcome(code, &text).with_context(|| format!("POST {path}"))
     }
@@ -1577,14 +1586,20 @@ mod tests {
     #[test]
     fn merge_request_bodies() {
         assert_eq!(
-            merge_request_body("abc", MergeWhen::Now),
+            merge_request_body("abc", MergeWhen::Now, false),
             serde_json::json!({"Do": "fast-forward-only", "delete_branch_after_merge": true,
                                "head_commit_id": "abc"})
         );
         assert_eq!(
-            merge_request_body("abc", MergeWhen::ChecksSucceed),
+            merge_request_body("abc", MergeWhen::ChecksSucceed, false),
             serde_json::json!({"Do": "fast-forward-only", "delete_branch_after_merge": true,
                                "head_commit_id": "abc", "merge_when_checks_succeed": true})
+        );
+        // An experiment's branch stays when its MR merges.
+        assert_eq!(
+            merge_request_body("abc", MergeWhen::Now, true),
+            serde_json::json!({"Do": "fast-forward-only", "delete_branch_after_merge": false,
+                               "head_commit_id": "abc"})
         );
     }
 

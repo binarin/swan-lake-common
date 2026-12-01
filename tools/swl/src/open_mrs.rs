@@ -279,6 +279,7 @@ mod tests {
                 draft: false,
                 base_ref: Some("master".to_string()),
                 head_repo: None,
+                merge_base: None,
             },
         }
     }

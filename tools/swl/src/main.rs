@@ -239,6 +239,11 @@ enum Commands {
         #[command(subcommand)]
         command: ForkCommands,
     },
+    /// A running common-next experiment: promote it
+    Experiment {
+        #[command(subcommand)]
+        command: ExperimentCommands,
+    },
     /// Push a consumer's changed shared checkouts and the consumer, open their MRs, and record them in swl.toml
     Publish {
         /// The consumer checkout, e.g. swan-lake
@@ -339,6 +344,33 @@ enum ForkCommands {
         /// Print what would be deleted; write nothing
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExperimentCommands {
+    // In `about`, not a doc comment, so that rustdoc does not read the
+    // placeholders as HTML tags.
+    #[command(
+        about = "Promote a running experiment: level its branch, its fork branches as swan-lake-current, flip, land its common MR, end it in the consumers, clean up",
+        after_help = "Exit status: 0 when promoted and ended (branches still referenced are left for a later run), and for a dry run; 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors."
+    )]
+    Promote {
+        /// swan-lake-common#<MR> or the experiment's branch [default: the one running experiment]
+        #[arg(value_name = "EXPERIMENT")]
+        experiment: Option<String>,
+        /// Print the plan and the first write; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// As the owner: land common's MR by pushing its head to master, as swl land --direct does; the consumers' MRs still merge when green
+        #[arg(long)]
+        direct: bool,
+        /// Seconds to wait for the mirror and the forge
+        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        timeout: u64,
+        /// Seconds between checks while waiting
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        interval: u64,
     },
 }
 
@@ -744,6 +776,46 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     dry_run,
                 } => fork::run_cleanup(&config, &branches, &common_branches, dry_run),
             };
+        }
+        Commands::Experiment {
+            command:
+                ExperimentCommands::Promote {
+                    experiment,
+                    dry_run,
+                    direct,
+                    timeout,
+                    interval,
+                },
+        } => {
+            let config = Config::load(config_flag)?;
+            let opts = bump::Options {
+                land: land::Options {
+                    dry_run,
+                    keep: false,
+                    direct,
+                    force: false,
+                    timeout: Duration::from_secs(timeout),
+                    interval: Duration::from_secs(interval),
+                },
+                check: false,
+            };
+            let writer: Box<dyn forge::ForgeWriter> = if dry_run {
+                Box::new(land::DryRunWriter)
+            } else {
+                Box::new(forge::FjWriter::from_env()?)
+            };
+            let code = experiment::promote::run(
+                &config,
+                experiment.as_deref(),
+                &forge::ForgeReader::from_env(),
+                writer.as_ref(),
+                &ancestry::RemoteHistory::from_env(),
+                &opts,
+            )?;
+            if code == ExitCode::SUCCESS && !dry_run {
+                views::quietly("swl experiment promote", &config);
+            }
+            return Ok(code);
         }
         Commands::Publish {
             consumer,

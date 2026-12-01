@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod github;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env, fs,
@@ -69,7 +71,8 @@ pub struct Seen {
 #[derive(Clone, Debug)]
 pub enum MergeReply {
     /// Merges now, as Forgejo's fast-forward-only merge does: the base
-    /// branch moves to the head, the head branch is deleted, the MR is
+    /// branch moves to the head, the head branch is deleted (unless the
+    /// request keeps it, `delete_branch_after_merge: false`), the MR is
     /// merged. 409 when the head is not the asked `head_commit_id`; 500
     /// with an empty message, as Forgejo 17 answers, when it is not a
     /// fast-forward of master.
@@ -111,6 +114,9 @@ pub struct FakeApi {
     pub merge_replies: Arc<Mutex<BTreeMap<String, VecDeque<MergeReply>>>>,
     /// The MRs (API paths) whose merge is scheduled for when checks succeed.
     pub scheduled: Arc<Mutex<BTreeSet<String>>>,
+    /// The MRs (API paths) whose merge, now or scheduled, keeps their head
+    /// branch: requested with `delete_branch_after_merge: false`.
+    pub keep_branch: Arc<Mutex<BTreeSet<String>>>,
     /// The forge's bare repos, `<forge>/binarin/<repo>`, for merges and,
     /// with `follow_pull_refs`, the heads of open MRs.
     pub forge: Arc<Mutex<Option<PathBuf>>>,
@@ -493,19 +499,24 @@ impl FakeApi {
             .map(|v| v.to_string())
     }
 
-    /// An open MR's head as the forge has it, with `follow_pull_refs`.
+    /// An open MR as the forge has it: its head, with `follow_pull_refs`;
+    /// its `merge_base` with master, as Forgejo computes it on a push (a
+    /// merged MR keeps the one it had when it merged).
     fn live(&self, path: &str, repo: &str, body: String) -> String {
         let Some(n) = path.rsplit_once("/pulls/").map(|(_, n)| n.to_string()) else {
             return body;
         };
-        let forge = self.forge.lock().unwrap().clone();
-        let Some(forge) = forge.filter(|_| *self.follow_pull_refs.lock().unwrap()) else {
+        let Some(forge) = self.forge.lock().unwrap().clone() else {
             return body;
         };
         let mut v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        if v["state"] == "open"
+        if v["state"] != "open" {
+            return body;
+        }
+        let dir = forge.join("binarin").join(repo);
+        if *self.follow_pull_refs.lock().unwrap()
             && let Some(head) = git_in(
-                &forge.join("binarin").join(repo),
+                &dir,
                 &[
                     "rev-parse",
                     "--verify",
@@ -515,6 +526,10 @@ impl FakeApi {
             )
         {
             v["head"]["sha"] = head.into();
+        }
+        let head = v["head"]["sha"].as_str().unwrap_or("").to_string();
+        if let Some(mb) = git_in(&dir, &["merge-base", &head, "refs/heads/master"]) {
+            v["merge_base"] = mb.into();
         }
         v.to_string()
     }
@@ -582,6 +597,9 @@ impl FakeApi {
         }
         if req["Do"] == "manually-merged" {
             return self.mark_merged(pr_path, repo, req["MergeCommitID"].as_str().unwrap_or(""));
+        }
+        if req["delete_branch_after_merge"] == false {
+            self.keep_branch.lock().unwrap().insert(pr_path.to_string());
         }
         let reply = self
             .merge_replies
@@ -752,14 +770,16 @@ impl FakeApi {
             return message(500, "Internal Server Error", "");
         }
         git_in(&dir, &["update-ref", "refs/heads/master", &head]).unwrap();
-        if let Some(branch) = v["head"]["ref"].as_str() {
-            git_in(&dir, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
-        }
         let n = v["number"].clone();
+        if !self.keep_branch.lock().unwrap().contains(pr_path) {
+            if let Some(branch) = v["head"]["ref"].as_str() {
+                git_in(&dir, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
+            }
+            v["head"]["ref"] = format!("refs/pull/{n}/head").into();
+        }
         v["state"] = "closed".into();
         v["merged"] = true.into();
         v["merge_commit_sha"] = head.into();
-        v["head"]["ref"] = format!("refs/pull/{n}/head").into();
         self.responses
             .lock()
             .unwrap()

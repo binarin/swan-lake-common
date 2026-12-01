@@ -63,7 +63,10 @@ use crate::{
     ws_add::{Fetcher, base_remote},
 };
 
+mod end;
 mod level;
+
+pub(crate) use end::{SETS_FILE, machines_on};
 
 use level::Level;
 
@@ -315,17 +318,34 @@ struct CommonInput {
 /// A repo of the config that pins common: its source, the head of its base
 /// branch on the forge, and its lock there.
 #[derive(Debug)]
-struct Consumer {
-    name: String,
-    source: PathBuf,
+pub(crate) struct Consumer {
+    pub(crate) name: String,
+    pub(crate) source: PathBuf,
     remote: String,
     branch: String,
-    head: String,
+    pub(crate) head: String,
     lock: Value,
     inputs: Vec<CommonInput>,
     /// Its experiment inputs (`common-next…`) declared at a branch of
     /// common: a running experiment's, or the idle slot.
     next: Vec<CommonInput>,
+}
+
+impl Consumer {
+    /// Its base's `flake.lock`.
+    pub(crate) fn lock(&self) -> &Value {
+        &self.lock
+    }
+
+    /// Its experiment inputs (`common-next…`) that `flake.nix` declares at
+    /// common's `branch`, as its base locks them.
+    pub(crate) fn inputs_at(&self, branch: &str) -> Vec<String> {
+        self.next
+            .iter()
+            .filter(|i| i.branch.as_deref() == Some(branch))
+            .map(|i| i.name.clone())
+            .collect()
+    }
 }
 
 /// The root inputs of `lock` that are common: direct nodes of the repo by
@@ -747,7 +767,11 @@ enum Common {
     Stopped(Step),
 }
 
-struct Bumper<'a> {
+/// The steps of `bump` that `swl experiment promote` shares: levelling an
+/// experiment ([`Bumper::level`]) and a consumer's MR, a bump
+/// ([`Bumper::bump_consumer`]) or an experiment's end
+/// ([`Bumper::end_experiment`]).
+pub(crate) struct Bumper<'a> {
     config: &'a Config,
     reader: &'a dyn PrReader,
     writer: &'a dyn ForgeWriter,
@@ -758,7 +782,110 @@ struct Bumper<'a> {
     nix: std::cell::OnceCell<Nix>,
 }
 
+impl<'a> Bumper<'a> {
+    /// The steps of one run of `cmd`, which the messages say to rerun.
+    pub(crate) fn new(
+        cmd: &'static str,
+        config: &'a Config,
+        reader: &'a dyn PrReader,
+        writer: &'a dyn ForgeWriter,
+        history: &'a dyn History,
+        opts: &'a Options,
+    ) -> Self {
+        Self {
+            config,
+            reader,
+            writer,
+            history,
+            opts,
+            lander: Lander::new(cmd, config, reader, writer, &opts.land),
+            fetcher: Fetcher::new(true),
+            nix: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The `land` steps of the run: its report, merges and promotion.
+    pub(crate) fn lander(&self) -> &Lander<'a> {
+        &self.lander
+    }
+
+    /// The consumers ([`consumers`]), each fetched.
+    pub(crate) fn consumers(&self) -> Result<Vec<Consumer>> {
+        consumers(self.config, &self.fetcher)
+    }
+
+    /// Where common is promoted for `consumers` ([`target_of`]).
+    pub(crate) fn promotion_target(&self, consumers: &[Consumer]) -> Result<PromotionTarget> {
+        target_of(self.config, consumers, self.lander.cmd)
+    }
+
+    /// Step 4 of `bump` for one consumer outside a bump run: its bump MR
+    /// moving common (and an idle slot) to `rev`, promoted to `promoted`;
+    /// its running experiments' inputs stay.
+    pub(crate) fn bump_consumer(
+        &self,
+        c: &Consumer,
+        rev: &str,
+        promoted: &str,
+        common_src: &Path,
+    ) -> Result<Step> {
+        if let Some(step) = self.bump_branch_past(c, rev, common_src)? {
+            return Ok(step);
+        }
+        let levels = BTreeMap::new();
+        let targets = Targets {
+            rev,
+            promoted,
+            levels: &levels,
+        };
+        self.consumer(c, &targets, common_src)
+    }
+}
+
 impl Bumper<'_> {
+    /// When `c`'s bump branch, not in its base, moves one of its common
+    /// inputs past `rev` (in common's history, asked of `common_src`), a
+    /// later bump than `rev`: that branch is left as it is, never moved
+    /// back, and the consumer waits for nobody, until that bump MR merges
+    /// when green (`swl bump`'s).
+    fn bump_branch_past(&self, c: &Consumer, rev: &str, common_src: &Path) -> Result<Option<Step>> {
+        let refname = format!("refs/heads/{BUMP_BRANCH}");
+        let remote_tip = git(&c.source, &["ls-remote", &c.remote, &refname])?;
+        let Some(tip) = remote_tip.split_whitespace().next() else {
+            return Ok(None);
+        };
+        self.fetch_tip(c, tip)?;
+        if is_ancestor(&c.source, tip, &c.head) {
+            return Ok(None);
+        }
+        let Some(lock) = check::lock_at(&c.source, tip)? else {
+            return Ok(None);
+        };
+        for i in &c.inputs {
+            let Some(at) = locked_rev(&lock, &i.name) else {
+                continue;
+            };
+            if at != rev && is_ancestor(common_src, rev, &at) {
+                return stop(
+                    Waits::Nobody,
+                    format!(
+                        "{}: {BUMP_BRANCH} (at {}) moves {} to {}, past {}: a later bump, left \
+                         as it is; its MR is open still, and merges when green (swl bump's); \
+                         then rerun {}",
+                        c.name,
+                        short(tip),
+                        i.name,
+                        short(&at),
+                        short(rev),
+                        self.lander.rerun()
+                    ),
+                )
+                .map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     fn nix(&self) -> Result<&Nix> {
         if self.nix.get().is_none() {
             let _ = self.nix.set(Nix::find()?);
@@ -1047,10 +1174,22 @@ impl Bumper<'_> {
     /// over it: the base is fetched and the step starts over, up to
     /// [`BASE_RESTARTS`] times, then waits for nobody.
     fn consumer(&self, first: &Consumer, targets: &Targets, common_src: &Path) -> Result<Step> {
+        self.restarting(first, &|c| self.consumer_pass(c, targets, common_src))
+    }
+
+    /// `pass` on the consumer `first`, started over on its base read again
+    /// when it moved before a write ([`BaseMoved`]), up to
+    /// [`BASE_RESTARTS`] times; then it waits for nobody.
+    fn restarting(
+        &self,
+        first: &Consumer,
+        pass_on: &dyn Fn(&Consumer) -> Result<Step>,
+    ) -> Result<Step> {
+        let cmd = self.lander.rerun();
         let mut reread: Option<Consumer> = None;
         for pass in 0..=BASE_RESTARTS {
             let c = reread.as_ref().unwrap_or(first);
-            let moved = match self.consumer_pass(c, targets, common_src) {
+            let moved = match pass_on(c) {
                 Err(e) => e.downcast::<BaseMoved>()?,
                 done => return done,
             };
@@ -1059,7 +1198,7 @@ impl Bumper<'_> {
             if pass == BASE_RESTARTS {
                 return stop(
                     Waits::Nobody,
-                    format!("{moved}, {} times in this run; rerun {CMD}", pass + 1),
+                    format!("{moved}, {} times in this run; rerun {cmd}", pass + 1),
                 );
             }
             self.report()
@@ -1220,6 +1359,7 @@ impl Bumper<'_> {
 
     /// One pass of [`Bumper::consumer`] on the base as read in `c`.
     fn consumer_pass(&self, c: &Consumer, targets: &Targets, common_src: &Path) -> Result<Step> {
+        let cmd = self.lander.rerun();
         let _span = tracing::debug_span!("consumer", name = %c.name).entered();
         let name = &c.name;
         let target = targets.rev;
@@ -1273,9 +1413,10 @@ impl Bumper<'_> {
             said.push(format!("Moves {input} to {}, {why}.", short(rev)));
         }
         let body = format!(
-            "{}\n\nOpened by `{CMD}`, which updates `{BUMP_BRANCH}` (with a lease on the head it \
+            "{}\n\nOpened by `{}`, which updates `{BUMP_BRANCH}` (with a lease on the head it \
              read) while it has nothing but its own commit.",
-            said.join(" ")
+            said.join(" "),
+            self.lander.cmd
         );
         let mut mr = None;
         let mut up_to_date = false;
@@ -1287,7 +1428,7 @@ impl Bumper<'_> {
                     format!(
                         "{name}: {BUMP_BRANCH} at {} {why}; swl bump updates that branch only \
                          while it has nothing but its bump commit: delete it on the forge, then \
-                         rerun {CMD}",
+                         rerun {cmd}",
                         short(tip)
                     ),
                 );
@@ -1311,7 +1452,7 @@ impl Bumper<'_> {
                     format!(
                         "{name}#{}, the bump MR of {BUMP_BRANCH} at {}, was closed without \
                          merging: reopen it, or delete {BUMP_BRANCH} on the forge for a new one; \
-                         then rerun {CMD}",
+                         then rerun {cmd}",
                         newest.number,
                         short(tip)
                     ),
@@ -1373,7 +1514,7 @@ impl Bumper<'_> {
                     None => Err(e.context(format!("pushing {name}'s bump"))),
                     Some(Rejection::Moved) => stop(
                         Waits::Nobody,
-                        format!("{name}: {BUMP_BRANCH} moved since it was read; rerun {CMD}"),
+                        format!("{name}: {BUMP_BRANCH} moved since it was read; rerun {cmd}"),
                     ),
                     Some(Rejection::Refused(reason)) => stop(
                         Waits::Owner,
@@ -1423,7 +1564,7 @@ impl Bumper<'_> {
             return stop(
                 Waits::Nobody,
                 format!(
-                    "{which}: the forge has its head at {}, not {} yet; rerun {CMD}",
+                    "{which}: the forge has its head at {}, not {} yet; rerun {cmd}",
                     short(&info.head_sha),
                     short(&head)
                 ),
@@ -1439,7 +1580,7 @@ impl Bumper<'_> {
             self.writer.set_title(name, info.number, &title)?;
             self.writer.set_body(name, info.number, &body)?;
         }
-        let rebase = format!("rerun {CMD}, which rebuilds {BUMP_BRANCH} on {}", c.branch);
+        let rebase = format!("rerun {cmd}, which rebuilds {BUMP_BRANCH} on {}", c.branch);
         match self.lander.merge(&which, name, &info, &rebase)? {
             Step::Progress => {
                 self.report().end(
@@ -1477,6 +1618,7 @@ impl Bumper<'_> {
         target: &str,
         common_src: &Path,
     ) -> Result<Step> {
+        let cmd = self.lander.rerun();
         let name = &c.name;
         let unneeded = format!(
             "{name}: {BUMP_BRANCH} (at {}) is not needed any more",
@@ -1495,7 +1637,7 @@ impl Bumper<'_> {
                 Waits::Nobody,
                 format!(
                     "{name}: {BUMP_BRANCH} (at {}) moves {input} to {}, past {}, which this run \
-                     bumps to: another run's newer bump, maybe; left as it is; rerun {CMD}",
+                     bumps to: another run's newer bump, maybe; left as it is; rerun {cmd}",
                     short(tip),
                     short(&rev),
                     short(target)
@@ -1517,7 +1659,7 @@ impl Bumper<'_> {
                 return stop(
                     Waits::Nobody,
                     format!(
-                        "{which}: the forge has its head at {}, not {} yet; rerun {CMD}",
+                        "{which}: the forge has its head at {}, not {} yet; rerun {cmd}",
                         short(&info.head_sha),
                         short(tip)
                     ),
@@ -1553,7 +1695,7 @@ impl Bumper<'_> {
                         Waits::Owner,
                         format!(
                             "close {which} on the forge, {} (the forge refused: {why}); then \
-                             rerun {CMD}, which deletes {BUMP_BRANCH}",
+                             rerun {cmd}, which deletes {BUMP_BRANCH}",
                             pr_url(name, info.number)
                         ),
                     );
@@ -1575,7 +1717,7 @@ impl Bumper<'_> {
                 None => Err(e.context(format!("deleting {name}'s {BUMP_BRANCH}"))),
                 Some(Rejection::Moved) => stop(
                     Waits::Nobody,
-                    format!("{name}: {BUMP_BRANCH} moved since it was read; rerun {CMD}"),
+                    format!("{name}: {BUMP_BRANCH} moved since it was read; rerun {cmd}"),
                 ),
                 Some(Rejection::Refused(reason)) => stop(
                     Waits::Owner,
@@ -1978,7 +2120,7 @@ impl Bumper<'_> {
             .filter(|i| i.branch.as_deref() == Some(branch))
             .filter_map(|i| i.declared_source.clone())
             .collect();
-        self.level(branch, inputs, target, &mirrors)
+        self.level(branch, inputs, target, &mirrors, true)
     }
 
     /// Says which consumers failed, after what each stopped item waits for
@@ -2008,15 +2150,5 @@ pub fn run(
     history: &dyn History,
     opts: &Options,
 ) -> Result<ExitCode> {
-    let bumper = Bumper {
-        config,
-        reader,
-        writer,
-        history,
-        opts,
-        lander: Lander::new(CMD, config, reader, writer, &opts.land),
-        fetcher: Fetcher::new(true),
-        nix: std::cell::OnceCell::new(),
-    };
-    bumper.run()
+    Bumper::new(CMD, config, reader, writer, history, opts).run()
 }

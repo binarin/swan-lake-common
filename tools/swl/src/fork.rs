@@ -36,7 +36,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
-pub(crate) use self::state::CommonState;
+pub(crate) use self::state::{CommonState, declared_fork_branches};
 use self::{
     follow::{Follow, by_name, ref_sha, upstream_head},
     state::{declared_by_common, find_fork},
@@ -137,6 +137,23 @@ struct Tally {
     stops: Vec<Waits>,
     errors: Vec<String>,
     wrote: bool,
+    /// A dry run reached a write.
+    planned: bool,
+    /// The branches cleanup left, referenced.
+    left: usize,
+}
+
+/// How the fork steps of a run went so far ([`Forks::outcome`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ForksOutcome {
+    /// Errors, which the run ends with.
+    Failed(Vec<String>),
+    /// A step waits, the most urgent for this one, said already.
+    Stopped(Waits),
+    /// A dry run would write.
+    Planned,
+    /// Everything is done (or was already).
+    Done,
 }
 
 /// The fork steps of one run of `cmd`, which SL-146's `swl experiment
@@ -270,7 +287,7 @@ impl<'a> Forks<'a> {
             Some(_) => format!("{} of {what}", short(&target)),
             None => what,
         };
-        self.move_branch(fork, branch, &target, &what, true);
+        self.move_branch(fork, branch, &target, &what, true, false);
     }
 
     /// `swl fork set --auto`: each fork branch of `branches` fast-forwarded
@@ -294,7 +311,7 @@ impl<'a> Forks<'a> {
             match upstream_head(&upstream.git_url(), &follow) {
                 Ok((head, name)) => {
                     let what = format!("{upstream} {name}");
-                    self.move_branch(fork, branch, &head, &what, false);
+                    self.move_branch(fork, branch, &head, &what, false, false);
                 }
                 Err(e) => self.fail(format!("{upstream}: {e}")),
             }
@@ -304,8 +321,9 @@ impl<'a> Forks<'a> {
     /// Fork promotion: for each fork branch `swan-lake-next/<X>` that
     /// `lock` (common's at `label`, an experiment's rev) declares,
     /// `swan-lake-current/<X>` created at the rev `lock` pins it at, or
-    /// fast-forwarded there; one that has commits that rev lacks is left
-    /// for the owner.
+    /// fast-forwarded there; one that has the rev already (and more) is
+    /// done; one that has commits that rev lacks, and lacks the rev, is
+    /// left for the owner.
     pub(crate) fn promote(&self, label: &str, lock: &Value) -> Result<()> {
         let mut targets: BTreeMap<(String, String), Promotion> = BTreeMap::new();
         for (name, edge) in lock_change::root_inputs(lock)? {
@@ -357,7 +375,7 @@ impl<'a> Forks<'a> {
         for p in targets.into_values() {
             self.report.section(format!("{} {}", p.fork, p.current));
             let what = format!("{label}'s lock of {}", p.inputs.join(", "));
-            self.move_branch(&p.fork, &p.current, &p.rev, &what, true);
+            self.move_branch(&p.fork, &p.current, &p.rev, &what, true, true);
         }
         Ok(())
     }
@@ -365,7 +383,8 @@ impl<'a> Forks<'a> {
     /// Unreferenced-branch cleanup: each candidate deleted (with a lease on
     /// the head read) unless a base branch's lock references it
     /// ([`CommonState::reference_locks`]: common's master, each consumer's
-    /// base, and common's lock at each rev they lock it at); a referenced
+    /// base, common's lock at each rev they lock it at and at each running
+    /// experiment's head); a referenced
     /// one is reported and left for a later run. A branch of common that is
     /// the head of an open MR is refused. The locks are read once, at the
     /// start.
@@ -492,6 +511,7 @@ impl<'a> Forks<'a> {
         if refs.is_empty() {
             return false;
         }
+        self.tally.borrow_mut().left += 1;
         self.report.end(
             Tone::Plain,
             format!(
@@ -513,6 +533,7 @@ impl<'a> Forks<'a> {
         );
         let action = format!("delete {branch} at {}", short(head));
         if self.dry_run {
+            self.tally.borrow_mut().planned = true;
             self.report.step(format!("would {action}"));
             self.report.detail(&cmd);
             return;
@@ -549,9 +570,20 @@ impl<'a> Forks<'a> {
 
     /// Moves `branch` of `fork` to `target` (`what` says where it comes
     /// from): created when missing and `create`, else left for the owner;
-    /// fast-forwarded when `target` descends from its head; else (commits
-    /// that `target` lacks: patches) left for the owner, with both revs.
-    fn move_branch(&self, fork: &Repo, branch: &str, target: &str, what: &str, create: bool) {
+    /// fast-forwarded when `target` descends from its head; one that has
+    /// `target` already is done when `contained` (a promotion needs the rev
+    /// in the branch, which `fork set --auto` may have moved past it); else
+    /// (commits that `target` lacks: patches) left for the owner, with both
+    /// revs.
+    fn move_branch(
+        &self,
+        fork: &Repo,
+        branch: &str,
+        target: &str,
+        what: &str,
+        create: bool,
+        contained: bool,
+    ) {
         let refname = format!("refs/heads/{branch}");
         let head = match ancestry::remote_refs(&fork.git_url(), &[&refname]) {
             Ok(refs) => ref_sha(&refs, &refname),
@@ -580,6 +612,14 @@ impl<'a> Forks<'a> {
             Ok(Compare::Identical) => self.report.end(
                 Tone::Good,
                 format!("{branch} is at {} already ({what})", short(target)),
+            ),
+            Ok(Compare::Behind) if contained => self.report.end(
+                Tone::Good,
+                format!(
+                    "{branch} is at {}, which has {} already ({what})",
+                    short(&head),
+                    short(target)
+                ),
             ),
             Ok(Compare::Behind | Compare::Diverged) => self.stop(
                 Waits::Owner,
@@ -625,6 +665,7 @@ impl<'a> Forks<'a> {
             ),
         };
         if self.dry_run {
+            self.tally.borrow_mut().planned = true;
             self.report.step(format!("would {action}"));
             self.report.detail(&cmd);
             return;
@@ -698,6 +739,26 @@ impl<'a> Forks<'a> {
                 }
             }
         }
+    }
+
+    /// How the steps so far went: their errors, else the most urgent wait,
+    /// else whether a dry run would write; for a caller that goes on.
+    pub(crate) fn outcome(&self) -> ForksOutcome {
+        let tally = self.tally.borrow();
+        if !tally.errors.is_empty() {
+            return ForksOutcome::Failed(tally.errors.clone());
+        }
+        let urgent = tally.stops.iter().min_by_key(|w| land::waits_code(**w));
+        match (urgent, tally.planned) {
+            (Some(w), _) => ForksOutcome::Stopped(*w),
+            (None, true) => ForksOutcome::Planned,
+            (None, false) => ForksOutcome::Done,
+        }
+    }
+
+    /// How many branches [`Forks::cleanup`] left, referenced.
+    pub(crate) fn left(&self) -> usize {
+        self.tally.borrow().left
     }
 
     /// The end of the run: the errors, then the exit status: 2 with an
