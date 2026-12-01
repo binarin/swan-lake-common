@@ -1,7 +1,7 @@
 //! `swl check`: the CI gate. On an MR, `flake.lock` is unchanged against
-//! the merge base with the target branch, or changed only by a landing or
-//! forward moves (`lock_rules`), and `swl.toml` is valid. On master, there
-//! is no `swl.toml` and the common pin policy holds.
+//! the merge base with the target branch, or changed only by a landing,
+//! forward moves or experiment retargets (`lock_rules`), and `swl.toml` is
+//! valid. On master, there is no `swl.toml` and the common pin policy holds.
 
 use std::{collections::BTreeMap, fs, path::Path, process::ExitCode};
 
@@ -87,12 +87,9 @@ fn merge_base(root: &Path, base: &str) -> Result<String> {
     }
 }
 
-fn lock_differs(root: &Path, mb: &str) -> Result<bool> {
-    Ok(!git(
-        root,
-        &["diff", "--name-only", mb, "HEAD", "--", "flake.lock"],
-    )?
-    .is_empty())
+/// Whether `file` at HEAD differs from the merge base `mb`.
+fn file_differs(root: &Path, mb: &str, file: &str) -> Result<bool> {
+    Ok(!git(root, &["diff", "--name-only", mb, "HEAD", "--", file])?.is_empty())
 }
 
 /// The failure, if `flake.lock` at HEAD differs from the merge base of HEAD
@@ -145,31 +142,36 @@ fn declaration_changed(base: Option<&Value>, head: &Value, new: bool) -> bool {
     }
 }
 
-/// A root input's declaration in HEAD's `flake.nix`: its ref, and whether
-/// it changed from the merge base's (`declaration_changed`). A merge base
-/// whose `flake.nix` cannot be read is an error with its reason.
+/// A root input's declaration in HEAD's `flake.nix` (`None`: not declared):
+/// its ref, and whether it changed from the merge base's
+/// (`declaration_changed`). A merge base whose `flake.nix` cannot be read is
+/// an error with its reason.
 fn declaration(
     decls: &mut Decls,
     base: &Result<BTreeMap<String, Value>, String>,
     input: &str,
     new: bool,
-) -> Result<lock_rules::Declaration, String> {
+) -> Result<Option<lock_rules::Declaration>, String> {
+    let (nix, d) = decls.get().map_err(|e| format!("{e:#}"))?;
+    let Some(decl) = d.get(input) else {
+        return Ok(None);
+    };
     let base = base
         .as_ref()
         .map_err(|e| format!("cannot read the merge base's flake.nix: {e}"))?;
-    let (nix, d) = decls.get().map_err(|e| format!("{e:#}"))?;
-    let decl = d
-        .get(input)
-        .ok_or_else(|| format!("flake.nix does not declare {input}"))?;
-    let attrs = match decl.get("url").and_then(Value::as_str) {
-        Some(url) => nix.parse_flake_ref(url).map_err(|e| format!("{e:#}"))?,
-        None if decl.get("type").is_some() => decl.clone(),
+    let (attrs, plain) = match decl.get("url").and_then(Value::as_str) {
+        Some(url) => (
+            nix.parse_flake_ref(url).map_err(|e| format!("{e:#}"))?,
+            decl == &serde_json::json!({ "url": url }),
+        ),
+        None if decl.get("type").is_some() => (decl.clone(), false),
         None => return Err(format!("{input} has no url in flake.nix")),
     };
-    Ok(lock_rules::Declaration {
+    Ok(Some(lock_rules::Declaration {
         branch: attrs.get("ref").and_then(Value::as_str).map(str::to_string),
         changed: declaration_changed(base.get(input), decl, new),
-    })
+        plain_original: plain.then_some(attrs),
+    }))
 }
 
 /// The lock nix makes for the flake at `root` from `reference`, with the
@@ -219,7 +221,8 @@ pub(crate) fn node_names_repo(config: &Config, node: &Value, repo: &str) -> bool
 }
 
 /// The lock rules for an MR whose `flake.lock` differs from the merge base
-/// `mb`: a landing or forward moves (`lock_rules`), and the pin policy.
+/// `mb`: a landing, forward moves or experiment retargets (`lock_rules`),
+/// and the pin policy.
 #[allow(clippy::too_many_arguments)]
 fn check_lock_change(
     root: &Path,
@@ -269,21 +272,30 @@ fn check_lock_change(
     .judge()?;
     out.notes.extend(j.notes);
     out.errors.extend(j.errors);
-    let mut decls = decls.borrow_mut();
+    head_pin_policy(&mut decls.borrow_mut(), &new, out);
+    Ok(())
+}
+
+/// The pin policy of HEAD's `flake.nix` and lock (`Null` without one).
+fn head_pin_policy(decls: &mut Decls, lock: &Value, out: &mut Outcome) {
     match decls.get() {
-        Ok((nix, d)) => match pin_policy::check(d, &new, &|url| nix.parse_flake_ref(url)) {
+        Ok((nix, d)) => match pin_policy::check(d, lock, &|url| nix.parse_flake_ref(url)) {
             Ok(Some(pins)) => out.notes.push(format!(
                 "HEAD's flake.lock passes the pin policy: common is canonical at {}",
                 short(&pins.common_rev)
             )),
             Ok(None) => {}
-            Err(e) => out
-                .errors
-                .push(format!("HEAD's flake.lock breaks the pin policy: {e:#}")),
+            // A refused retarget has said this already.
+            Err(e) => {
+                let retarget = format!("{}: {e:#}", lock_rules::NOT_A_RETARGET);
+                if !out.errors.iter().any(|x| x.ends_with(&retarget)) {
+                    out.errors
+                        .push(format!("HEAD's flake.lock breaks the pin policy: {e:#}"));
+                }
+            }
         },
         Err(e) => out.errors.push(format!("{e:#}")),
     }
-    Ok(())
 }
 
 /// The MR states for CI: open and merged MRs are usable (merged with a note
@@ -407,10 +419,15 @@ pub fn check_mr(
         nix,
         cache: None,
     };
-    if lock_differs(root, &mb)? {
+    if file_differs(root, &mb, "flake.lock")? {
         check_lock_change(
             root, &mb, &manifest, config, api, history, &mut decls, &mut out,
         )?;
+    } else if file_differs(root, &mb, "flake.nix")? {
+        // A declaration changed without its lock (a retarget not relocked)
+        // would break master's pin policy once merged.
+        let lock = lock_at(root, "HEAD")?.unwrap_or(Value::Null);
+        head_pin_policy(&mut decls, &lock, &mut out);
     }
     let lock = Lock::read(root)?;
     for (path, entry) in &manifest.inputs {

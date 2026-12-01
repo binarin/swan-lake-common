@@ -254,7 +254,7 @@ enum Commands {
         #[arg(long, default_value_t = 10, value_name = "SECONDS")]
         interval: u64,
     },
-    /// CI gate: on an MR, flake.lock unchanged or changed by a landing or forward moves, and swl.toml valid; on master, no swl.toml and the pin policy
+    /// CI gate: on an MR, flake.lock unchanged or changed by a landing, forward moves or experiment retargets, and swl.toml valid; on master, no swl.toml and the pin policy
     Check {
         /// The repo [default: current directory]
         dir: Option<PathBuf>,

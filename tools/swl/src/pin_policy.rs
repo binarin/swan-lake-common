@@ -188,13 +188,18 @@ fn check_next(
     };
     let original = parse(url)?;
     check_next_original(name, &original)?;
-    let node = direct_node(lock, name)?;
+    check_next_node(name, &original, direct_node(lock, name)?)
+}
+
+/// An experiment input's lock node is a flake locked as its declaration's
+/// `original` says (`check_next_locked`); its locked source.
+pub fn check_next_node(name: &str, original: &Value, node: &Value) -> Result<Value> {
     require_flake(name, node)?;
-    if node.get("original") != Some(&original) {
+    if node.get("original") != Some(original) {
         bail!("{name} declaration/lock mismatch; run nix flake lock");
     }
     let locked = node.get("locked").cloned().unwrap_or(Value::Null);
-    check_next_locked(name, &original, &locked)?;
+    check_next_locked(name, original, &locked)?;
     Ok(locked)
 }
 

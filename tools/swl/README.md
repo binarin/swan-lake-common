@@ -1091,13 +1091,16 @@ mr = 7
 - The format and code are not specific to consumers; a shared repo such as
   common can have a manifest for its own inputs (zwanenzang, the forks).
 
-Rules shared by all commands: an MR may change `flake.lock` in two ways
+Rules shared by all commands: an MR may change `flake.lock` in three ways
 only, which `swl check` enforces per root input: a landing (the relock of
 manifest entries whose MRs merged and were promoted, made by `swl
-finalize`, with those entries removed), or a forward move (a routine bump to
-a descendant of the old rev on the declared branch). Anything else in the
-lock is refused. A branch with entries lands once they are merged: its lock
-commit comes from `swl finalize`.
+finalize`, with those entries removed), a forward move (a routine bump to
+a descendant of the old rev on the declared branch), or the retarget of an
+experiment input (`common-next`, `common-next-<label>`) to another branch
+or rev of swan-lake-common, with its `flake.nix` declaration (a labelled
+one may also be removed with it). Anything else in the lock is refused. A
+branch with entries lands once they are merged: its lock commit comes from
+`swl finalize`.
 
 ### `swl publish [--workspace NAME|TICKET|PATH] <consumer>`
 
@@ -1162,7 +1165,7 @@ Exit status 1 with one line per problem.
   shallow checkout; `fetch-depth: 0` is better). Several merge bases
   (criss-cross merges) fail the check: rebase onto the base.
   - `flake.lock` at HEAD equals the one at the merge base, or changes only
-    by the two accepted kinds of change. The removed entries are those named
+    by the three accepted kinds of change. The removed entries are those named
     in `swl.toml` at the merge base or at any commit since, minus HEAD's
     entries. Each root input whose locked graph changed (its node, its
     dependencies, or for a `follows` input its path) is one of:
@@ -1172,7 +1175,7 @@ Exit status 1 with one line per problem.
       and the input moved as in (ii), or, new in the lock, is the repo its
       entry names and is in its declared branch. A removed entry whose MR is
       open, closed or unknown was dropped, not landed: a note, and its root
-      must be a forward move.
+      must be a forward move or a retarget.
     - (ii) a forward move: the input keeps its source (its `original` and
       `flake` unchanged, its `locked` unchanged but for `rev`, `narHash`,
       `lastModified` and `revCount`), and the new rev descends from the old
@@ -1182,28 +1185,58 @@ Exit status 1 with one line per problem.
       ref, `flake`, and nested `inputs.<input>.inputs.*` overrides and
       follows) must be the merge base's: a moved input whose declaration
       changes fails the check; change the declaration and the lock in
-      separate MRs. Only an input new in the lock may lack a declaration at
-      the merge base; a moved one that had none there (an implicit input)
-      counts as changed. A merge base `flake.nix` that cannot be evaluated
-      fails the check with its error.
+      separate MRs (but for (iii)). Only an input new in the lock may lack a
+      declaration at the merge base; a moved one that had none there (an
+      implicit input) counts as changed. A merge base `flake.nix` that cannot
+      be evaluated fails the check with its error.
+    - (iii) a retarget: an experiment input (`common-next` or
+      `common-next-<label>`) whose `flake.nix` declaration changed (or
+      cannot be read, which fails with the reason), or that is new in the
+      lock without a landing. Its declaration is exactly a URL (no `flake`,
+      nested overrides or follows) of swan-lake-common at any branch or rev,
+      on GitHub (`github:binarin/swan-lake-common/<branch>` or
+      `git+https://github.com/binarin/swan-lake-common`) or on Forgejo
+      (`git+https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common`),
+      as the master pin policy allows; it is a direct input; its lock node is
+      a flake whose `original` is that URL's and whose `locked` source is
+      that repo at a full rev with a NAR hash (as the pin policy wants); and
+      the locked rev is in the declared branch (the default branch without
+      one; a tag or other ref that is not a branch fails that). A declared
+      rev is not checked: it must equal the locked rev, but GitHub serves
+      any fork's commit under the repo's URL, as the master pin policy also
+      allows. Its old lock node does not matter. This is how an experiment
+      starts (the idle slot `github:binarin/swan-lake-common/swan-lake-current`
+      to the experiment branch, or a labelled input added), and ends or is
+      abandoned (back to `swan-lake-current` at any rev in it: `check` does
+      not require `common`'s rev, which an end uses), each one MR with the
+      `flake.nix` change, any other files (opt-ins) and, for an end,
+      `common`'s forward move. A `common-next-<label>` input may instead be
+      removed from the lock with its `flake.nix` declaration; `common-next`
+      may not (it stays as the idle slot). Any other input whose declaration
+      changes is still refused, `common` included.
 
-    Besides, no root input was removed, only a landing adds one, a
-    reformatted lock is not a change, nothing else in the lock changed
-    (other nodes, other inputs' graphs, shared nodes; a moved input that
-    keeps its rev keeps its graph), and the lock below the moved inputs is
-    exactly what nix locks for them at their new revisions: `check` runs
-    `nix flake lock` on HEAD's flake with the merge base's lock as the
-    reference, without the moved inputs, and each overridden
-    (`--override-input`) to its new locked source, into a scratch lock;
-    nix then takes their inputs from their own `flake.lock` at that
-    revision, with the consumer's `follows`, and the result must equal
-    HEAD's lock as a graph (every field of every node). That fetches the
-    moved inputs' sources, as CI does anyway. It needs Nix 2.34 or later
-    (the version it is tested with): `--reference-lock-file`, and an
+    Besides, no other root input was removed, only a landing or a retarget
+    adds one, a reformatted lock is not a change, nothing else in the lock
+    changed (other nodes, other inputs' graphs, shared nodes; a moved input
+    that keeps its rev keeps its graph; a removed input takes only what it
+    alone reached), and the lock below the moved inputs is exactly what nix
+    locks for them at their new revisions (for a retarget: at its new
+    source and rev): `check` runs `nix flake lock` on HEAD's flake with the
+    merge base's lock as the reference, without the moved inputs, and each
+    overridden (`--override-input`) to its new locked source, into a
+    scratch lock; nix then takes their inputs from their own `flake.lock`
+    at that revision, with the consumer's `follows`, and the result must
+    equal HEAD's lock as a graph (every field of every node). That fetches
+    the moved inputs' sources, as CI does anyway. It needs Nix 2.34 or
+    later (the version it is tested with): `--reference-lock-file`, and an
     `--override-input` that keeps `flake.nix`'s `original` in the lock.
-    HEAD's lock passes the pin policy below. A partial landing
-    (entries remain) passes; a removed entry whose input did not change is a
-    note. Entries still at HEAD are checked as below.
+    HEAD's lock passes the pin policy below (a refused retarget's reason is
+    not repeated). A partial landing (entries remain) passes; a removed
+    entry whose input did not change, or was removed with it, is a note.
+    Entries still at HEAD are checked as below.
+  - With `flake.lock` unchanged but `flake.nix` changed, HEAD still passes
+    the pin policy below, so that a declaration changed without its lock
+    (a retarget not relocked) fails on the MR, not on master.
 
     Only GitHub sources on github.com and git sources over `https://` are
     judged; their revs must be full, and owner and repo names plain. Other
