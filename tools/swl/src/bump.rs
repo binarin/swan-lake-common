@@ -13,8 +13,15 @@
 //! 2. The branch the consumers declare for common (`swan-lake-current`) is
 //!    promoted to master by fast-forward, and the declared source (the
 //!    GitHub mirror) waited for, as `land` does.
-//! 3. Each consumer: a bump MR from the swl-owned branch [`BUMP_BRANCH`]
-//!    that moves only `common` to the promoted rev, merged as `land` merges;
+//! 3. Each running experiment ([`RunningExperiments`]) levelled with the
+//!    promoted rev ([`Bumper::level`]): master merged into its branch, its
+//!    `swan-lake-next…` inputs moved forward, pushed fast-forward. One that
+//!    stops does not stop the rest.
+//! 4. Each consumer: a bump MR from the swl-owned branch [`BUMP_BRANCH`]
+//!    that moves `common` to the promoted rev, its running experiments'
+//!    `common-next…` to their levelled heads, and an idle `common-next…`
+//!    (declared at the promoted branch) to the promoted rev, and nothing
+//!    else; merged as `land` merges;
 //!    started over when the consumer's base moves before the push. A bump
 //!    branch that is not needed any more is deleted, its open MR closed.
 //!    A bump MR that has landed, now or on its schedule since an earlier
@@ -38,7 +45,7 @@ use crate::{
     ancestry::{self, History, Source},
     check,
     config::{Config, RepoConfig},
-    experiment::RunningExperiments,
+    experiment::{ExperimentInput, RunningExperiments},
     forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, pr_url, slug},
     git::{base_lock_moved, git, git_ok, is_rev, short, valid_branch},
     land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
@@ -55,6 +62,10 @@ use crate::{
     workspace_location::directories,
     ws_add::{Fetcher, base_remote},
 };
+
+mod level;
+
+use level::Level;
 
 const CMD: &str = "swl bump";
 
@@ -218,6 +229,20 @@ fn relock(
     Ok(bytes)
 }
 
+/// `nix flake check --no-build` of the relocked flake in `dir`.
+fn check_flake(nix: &Nix, dir: &Path) -> Result<()> {
+    let dir_s = dir.to_string_lossy();
+    nix.run(&[
+        "flake",
+        "check",
+        "--no-build",
+        "--no-write-lock-file",
+        &dir_s,
+    ])
+    .context("checking the relocked flake")
+    .map(drop)
+}
+
 /// Writes the relocked lock into the worktree, checks it with `nix flake
 /// check --no-build` if asked, and commits it; the new HEAD. The source's
 /// hooks are not run: they are for its checkouts, which may have tools
@@ -232,15 +257,7 @@ fn commit_lock(
 ) -> Result<String> {
     fs::write(dir.join("flake.lock"), bytes).context("writing flake.lock")?;
     if check {
-        let dir_s = dir.to_string_lossy();
-        nix.run(&[
-            "flake",
-            "check",
-            "--no-build",
-            "--no-write-lock-file",
-            &dir_s,
-        ])
-        .context("checking the relocked flake")?;
+        check_flake(nix, dir)?;
     }
     git(
         dir,
@@ -306,6 +323,9 @@ struct Consumer {
     head: String,
     lock: Value,
     inputs: Vec<CommonInput>,
+    /// Its experiment inputs (`common-next…`) declared at a branch of
+    /// common: a running experiment's, or the idle slot.
+    next: Vec<CommonInput>,
 }
 
 /// The root inputs of `lock` that are common: direct nodes of the repo by
@@ -339,6 +359,33 @@ fn common_inputs(config: &Config, lock: &Value) -> Result<Vec<CommonInput>> {
         });
     }
     Ok(out)
+}
+
+/// The root inputs of `lock` that are experiment inputs (`common-next…`)
+/// of common declared at a branch, with a full locked rev: the ones a bump
+/// can move.
+fn next_inputs(config: &Config, lock: &Value) -> Vec<CommonInput> {
+    crate::experiment::common_roots(config, lock)
+        .into_iter()
+        .filter(|(name, _)| pin_policy::is_next_name(name))
+        .filter_map(|(name, node)| {
+            let original = &node["original"];
+            let rev = node
+                .pointer("/locked/rev")
+                .and_then(Value::as_str)
+                .filter(|r| is_rev(r))?;
+            if original.get("rev").is_some() {
+                return None;
+            }
+            Some(CommonInput {
+                name,
+                locked: node["locked"].clone(),
+                rev: rev.to_string(),
+                branch: Some(original.get("ref")?.as_str()?.to_string()),
+                declared_source: ancestry::git_url(original),
+            })
+        })
+        .collect()
 }
 
 /// How each of common's root inputs stands against the head of its
@@ -503,6 +550,7 @@ fn consumer_of(
         tracing::debug!(%name, "not a consumer: no common input");
         return Ok(None);
     }
+    let next = next_inputs(config, &lock);
     Ok(Some(Consumer {
         name: name.to_string(),
         source: rc.source.clone(),
@@ -511,6 +559,7 @@ fn consumer_of(
         head,
         lock,
         inputs,
+        next,
     }))
 }
 
@@ -660,6 +709,34 @@ pub(crate) fn promotion_target(
     cmd: &str,
 ) -> Result<PromotionTarget> {
     target_of(config, &consumers(config, fetcher)?, cmd)
+}
+
+/// What the consumers' bump MRs move their inputs of common to.
+struct Targets<'a> {
+    /// The promoted rev, for `common` and the idle slot.
+    rev: &'a str,
+    /// The branch it is promoted to (`swan-lake-current`), which the idle
+    /// slot declares.
+    promoted: &'a str,
+    /// The running experiments, by branch, as [`Bumper::level`] left them.
+    levels: &'a BTreeMap<String, Level>,
+}
+
+/// What one consumer's bump MR moves ([`Bumper::plan_bump`]).
+#[derive(Debug, Default)]
+struct ConsumerBump {
+    /// `(input, its locked source, the new rev)`, as [`relock`] takes them.
+    moves: Vec<(String, Value, String)>,
+    /// The experiment inputs among them: `(input, the new rev, what that
+    /// is)`, for the MR's title and description.
+    next: Vec<(String, String, String)>,
+    /// `(input, branch)`: an experiment input that moves to the head of
+    /// its branch once a dry run's levelling is done.
+    pending: Vec<(String, String)>,
+    /// The rev each input of common is locked at once bumped.
+    wanted: Vec<(String, String)>,
+    /// The experiment inputs at their target already: `common-next at <rev>`.
+    already: Vec<String>,
 }
 
 /// Where common stands for the consumers.
@@ -964,16 +1041,16 @@ impl Bumper<'_> {
         }
     }
 
-    /// Step 3 for one consumer: its bump MR to `target`, pushed, opened and
+    /// Step 4 for one consumer: its bump MR to `targets`, pushed, opened and
     /// merged. When its base moved between the read and the push of the bump
     /// branch, or the opening of its MR ([`BaseMoved`]), nothing is pushed
     /// over it: the base is fetched and the step starts over, up to
     /// [`BASE_RESTARTS`] times, then waits for nobody.
-    fn consumer(&self, first: &Consumer, target: &str, common_src: &Path) -> Result<Step> {
+    fn consumer(&self, first: &Consumer, targets: &Targets, common_src: &Path) -> Result<Step> {
         let mut reread: Option<Consumer> = None;
         for pass in 0..=BASE_RESTARTS {
             let c = reread.as_ref().unwrap_or(first);
-            let moved = match self.consumer_pass(c, target, common_src) {
+            let moved = match self.consumer_pass(c, targets, common_src) {
                 Err(e) => e.downcast::<BaseMoved>()?,
                 done => return done,
             };
@@ -1032,58 +1109,136 @@ impl Bumper<'_> {
         .into())
     }
 
+    /// Whether `c`'s input `input`, locked at `rev`, moves forward to `to`
+    /// (`of` names it: `the promoted`), asked of `common_src`; when not, it is
+    /// reported and left.
+    fn moves_forward(
+        &self,
+        c: &Consumer,
+        input: &str,
+        rev: &str,
+        to: &str,
+        of: &str,
+        common_src: &Path,
+    ) -> bool {
+        let name = &c.name;
+        if git_ok(
+            common_src,
+            &["cat-file", "-e", &format!("{rev}^{{commit}}")],
+        )
+        .is_none()
+        {
+            self.report().warn(format!(
+                "{name}: {input} locks {}, which {COMMON_REPO} does not have; not bumped",
+                short(rev)
+            ));
+        } else if is_ancestor(common_src, to, rev) {
+            self.report().warn(format!(
+                "{name}: not bumped: {input} locks {}, which is ahead of {of} {}; left at {}",
+                short(rev),
+                short(to),
+                short(rev)
+            ));
+        } else if !is_ancestor(common_src, rev, to) {
+            self.report().warn(format!(
+                "{name}: not bumped: {input} {} -> {} is not a forward move; left at {}",
+                short(rev),
+                short(to),
+                short(rev)
+            ));
+        } else {
+            return true;
+        }
+        false
+    }
+
+    /// What `c`'s bump MR moves to `targets`: its common inputs to the
+    /// promoted rev, each running experiment's input to the head of its
+    /// levelled branch, and the idle slot (declared at the promoted branch)
+    /// to the promoted rev; forward moves only.
+    fn plan_bump(&self, c: &Consumer, targets: &Targets, common_src: &Path) -> ConsumerBump {
+        let name = &c.name;
+        let mut out = ConsumerBump::default();
+        for i in &c.inputs {
+            let moves = i.rev != targets.rev
+                && self.moves_forward(c, &i.name, &i.rev, targets.rev, "the promoted", common_src);
+            if moves {
+                out.moves
+                    .push((i.name.clone(), i.locked.clone(), targets.rev.to_string()));
+            }
+            out.wanted.push((
+                i.name.clone(),
+                if moves { targets.rev } else { &i.rev }.to_string(),
+            ));
+        }
+        for i in &c.next {
+            let Some(branch) = i.branch.as_deref() else {
+                continue;
+            };
+            let (to, why) = if branch == targets.promoted {
+                (targets.rev.to_string(), "the idle slot".to_string())
+            } else {
+                match targets.levels.get(branch) {
+                    Some(Level::Ready(head)) => (
+                        head.clone(),
+                        format!("the head of the running experiment {branch}, level with it"),
+                    ),
+                    Some(Level::Planned) => {
+                        out.pending.push((i.name.clone(), branch.to_string()));
+                        continue;
+                    }
+                    Some(Level::Stopped) => {
+                        self.report().step(format!(
+                            "{name}: {} stays at {}: {branch} is not level",
+                            i.name,
+                            short(&i.rev)
+                        ));
+                        out.wanted.push((i.name.clone(), i.rev.clone()));
+                        continue;
+                    }
+                    None => {
+                        out.wanted.push((i.name.clone(), i.rev.clone()));
+                        continue;
+                    }
+                }
+            };
+            let of = format!("{branch}'s head");
+            let moves = i.rev != to && self.moves_forward(c, &i.name, &i.rev, &to, &of, common_src);
+            if i.rev == to {
+                out.already.push(format!("{} at {}", i.name, short(&to)));
+            }
+            if moves {
+                out.moves
+                    .push((i.name.clone(), i.locked.clone(), to.clone()));
+                out.next.push((i.name.clone(), to.clone(), why));
+            }
+            out.wanted
+                .push((i.name.clone(), if moves { to } else { i.rev.clone() }));
+        }
+        out
+    }
+
     /// One pass of [`Bumper::consumer`] on the base as read in `c`.
-    fn consumer_pass(&self, c: &Consumer, target: &str, common_src: &Path) -> Result<Step> {
+    fn consumer_pass(&self, c: &Consumer, targets: &Targets, common_src: &Path) -> Result<Step> {
         let _span = tracing::debug_span!("consumer", name = %c.name).entered();
         let name = &c.name;
+        let target = targets.rev;
         self.cancel_landed_bump(c);
-        let mut moves = Vec::new();
-        for i in &c.inputs {
-            if i.rev == target {
-                continue;
-            }
-            if git_ok(
-                common_src,
-                &["cat-file", "-e", &format!("{}^{{commit}}", i.rev)],
-            )
-            .is_none()
-            {
-                self.report().warn(format!(
-                    "{name}: {} locks {}, which {COMMON_REPO} does not have; not bumped",
-                    i.name,
-                    short(&i.rev)
-                ));
-            } else if is_ancestor(common_src, target, &i.rev) {
-                self.report().warn(format!(
-                    "{name}: not bumped: {} locks {}, which is ahead of the promoted {}; left at {}",
-                    i.name,
-                    short(&i.rev),
-                    short(target),
-                    short(&i.rev)
-                ));
-            } else if !is_ancestor(common_src, &i.rev, target) {
-                self.report().warn(format!(
-                    "{name}: not bumped: {} {} -> {} is not a forward move; left at {}",
-                    i.name,
-                    short(&i.rev),
-                    short(target),
-                    short(&i.rev)
-                ));
-            } else {
-                moves.push((i.name.clone(), i.locked.clone(), target.to_string()));
-            }
-        }
+        let bump = self.plan_bump(c, targets, common_src);
+        let moves = &bump.moves;
         let remote_tip = git(
             &c.source,
             &["ls-remote", &c.remote, &format!("refs/heads/{BUMP_BRANCH}")],
         )?;
         let tip = remote_tip.split_whitespace().next().map(str::to_string);
-        if moves.is_empty() {
-            let at = c
-                .inputs
-                .iter()
-                .all(|i| i.rev == target)
-                .then(|| format!("{name}: common is at {} already", short(target)));
+        if moves.is_empty() && bump.pending.is_empty() {
+            let at = c.inputs.iter().all(|i| i.rev == target).then(|| {
+                let mut at = format!("{name}: common is at {} already", short(target));
+                for a in &bump.already {
+                    at.push_str(&format!(", {a}"));
+                }
+                at
+            });
             return match (at, &tip) {
                 (Some(at), Some(tip)) => {
                     self.report().outcome(Tone::Good, at);
@@ -1097,17 +1252,30 @@ impl Bumper<'_> {
                 (None, None) => Ok(Step::Done),
             };
         }
-        let title = format!("{CONSUMER_SUBJECT}{}", short(target));
+        // The title starts with the promoted rev, as swl's own commit does
+        // ([`own_commit`]); the description names only what moves.
+        let common: Vec<&str> = moves
+            .iter()
+            .map(|(n, _, _)| n.as_str())
+            .filter(|n| c.inputs.iter().any(|i| i.name == *n))
+            .collect();
+        let mut title = format!("{CONSUMER_SUBJECT}{}", short(target));
+        let mut said = Vec::new();
+        if !common.is_empty() {
+            said.push(format!(
+                "Moves {} to {}, the promoted {COMMON_REPO}.",
+                common.join(", "),
+                short(target)
+            ));
+        }
+        for (input, rev, why) in &bump.next {
+            title.push_str(&format!(", {input} to {}", short(rev)));
+            said.push(format!("Moves {input} to {}, {why}.", short(rev)));
+        }
         let body = format!(
-            "Moves {} to {}, the promoted {COMMON_REPO}.\n\nOpened by `{CMD}`, which updates \
-             `{BUMP_BRANCH}` (with a lease on the head it read) while it has nothing but its own \
-             commit.",
-            c.inputs
-                .iter()
-                .map(|i| i.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-            short(target)
+            "{}\n\nOpened by `{CMD}`, which updates `{BUMP_BRANCH}` (with a lease on the head it \
+             read) while it has nothing but its own commit.",
+            said.join(" ")
         );
         let mut mr = None;
         let mut up_to_date = false;
@@ -1125,12 +1293,13 @@ impl Bumper<'_> {
                 );
             }
             let lock = check::lock_at(&c.source, tip)?;
-            up_to_date = git_ok(&c.source, &["rev-parse", &format!("{tip}^")]).as_deref()
-                == Some(c.head.as_str())
+            up_to_date = bump.pending.is_empty()
+                && git_ok(&c.source, &["rev-parse", &format!("{tip}^")]).as_deref()
+                    == Some(c.head.as_str())
                 && lock.is_some_and(|l| {
-                    c.inputs
+                    bump.wanted
                         .iter()
-                        .all(|i| locked_rev(&l, &i.name).as_deref() == Some(target))
+                        .all(|(n, rev)| locked_rev(&l, n).as_deref() == Some(rev.as_str()))
                 });
             let mrs = self.mrs_at(c, tip)?;
             mr = mrs.iter().find(|i| i.state == PrState::Open).cloned();
@@ -1154,14 +1323,19 @@ impl Bumper<'_> {
         // Kept until the forge has the pushed head, for await_pull_head.
         let mut _scratch = None;
         if !up_to_date {
+            let mut what: Vec<String> = Vec::new();
+            if !common.is_empty() {
+                what.push(format!("{} to {}", common.join(", "), short(target)));
+            }
+            for (input, rev, _) in &bump.next {
+                what.push(format!("{input} to {}", short(rev)));
+            }
+            for (input, branch) in &bump.pending {
+                what.push(format!("{input} to the levelled head of {branch}"));
+            }
             let what = format!(
-                "push {name}'s bump of {} to {} as {}'s {BUMP_BRANCH}{}",
-                moves
-                    .iter()
-                    .map(|(n, _, _)| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                short(target),
+                "push {name}'s bump of {} as {}'s {BUMP_BRANCH}{}",
+                what.join(", "),
                 c.remote,
                 match &tip {
                     Some(t) => format!(" (replacing its own commit {})", short(t)),
@@ -1179,8 +1353,11 @@ impl Bumper<'_> {
                     if mr.is_some() { "update" } else { "open" }
                 )));
             }
+            if !bump.pending.is_empty() {
+                bail!("{name}: an experiment is not levelled yet, but this is no dry run");
+            }
             let scratch = Scratch::new(&c.source, name, &c.head)?;
-            head = self.build(c, &scratch, &moves, &title)?;
+            head = self.build(c, &scratch, moves, &title)?;
             // The relock takes a while, and another bump may land meanwhile.
             self.base_unmoved(c, "pushing its bump")?;
             let lease = format!(
@@ -1432,7 +1609,7 @@ impl Bumper<'_> {
         let Some(lock) = check::lock_at(&c.source, tip)? else {
             return Ok(None);
         };
-        for i in &c.inputs {
+        for i in c.inputs.iter().chain(&c.next) {
             let Some(rev) = locked_rev(&lock, &i.name) else {
                 continue;
             };
@@ -1465,7 +1642,12 @@ impl Bumper<'_> {
         ) else {
             return Ok(Some("has no flake.lock".into()));
         };
-        let names: Vec<String> = c.inputs.iter().map(|i| i.name.clone()).collect();
+        let names: Vec<String> = c
+            .inputs
+            .iter()
+            .chain(&c.next)
+            .map(|i| i.name.clone())
+            .collect();
         Ok(lock_change::verify(&old, &new, &names)
             .err()
             .map(|e| format!("has a commit that changes flake.lock beyond common ({e:#})")))
@@ -1666,13 +1848,20 @@ impl Bumper<'_> {
             mirrors,
         } = target_of(self.config, &consumers, CMD)?;
         let names: Vec<&str> = consumers.iter().map(|c| c.name.as_str()).collect();
-        tracing::debug!(%promoted, ?mirrors, consumers = ?names, "what bump works on");
+        let bases = consumers.iter().map(|c| (c.name.as_str(), &c.lock));
+        let running = RunningExperiments::of(self.config, bases, &promoted);
+        let experiments: Vec<&str> = running.iter().map(|(b, _)| b.as_str()).collect();
+        tracing::debug!(%promoted, ?mirrors, consumers = ?names, ?experiments, "what bump works on");
         let target = match self.common(&promoted, &mirrors)? {
             Common::Ready(target) => target,
             Common::Stopped(Step::Planned(then)) => {
+                let level = match experiments.is_empty() {
+                    true => String::new(),
+                    false => format!("; then level {} with it", experiments.join(", ")),
+                };
                 let code = land::planned(
                     self.report(),
-                    &format!("{then}; then the bump MRs of {}", names.join(", ")),
+                    &format!("{then}{level}; then the bump MRs of {}", names.join(", ")),
                 );
                 self.refresh_hints(&consumers, &promoted);
                 return Ok(code);
@@ -1687,9 +1876,48 @@ impl Bumper<'_> {
         let mut stops = Vec::new();
         let mut planned = false;
         let mut errors = Vec::new();
+        let mut levels = BTreeMap::new();
+        for (branch, inputs) in running.iter() {
+            let step = match self.level_experiment(&consumers, branch, inputs, &target) {
+                Ok(Ok(head)) => {
+                    levels.insert(branch.clone(), Level::Ready(head));
+                    continue;
+                }
+                Ok(Err(step)) => step,
+                Err(e) => match e.downcast_ref::<Repeated>() {
+                    Some(r) => Step::Stop(Waits::Nobody, r.0.clone()),
+                    None => {
+                        tracing::debug!(%branch, "levelling the experiment failed: {e:#}");
+                        errors.push(format!("{branch}: {e:#}"));
+                        levels.insert(branch.clone(), Level::Stopped);
+                        continue;
+                    }
+                },
+            };
+            tracing::debug!(%branch, ?step, "the experiment's step");
+            let level = match step {
+                Step::Planned(then) => {
+                    land::planned(self.report(), &then);
+                    planned = true;
+                    Level::Planned
+                }
+                Step::Stop(waits, msg) => {
+                    land::say_waits(self.report(), waits, &msg);
+                    stops.push(waits);
+                    Level::Stopped
+                }
+                step => bail!("{branch}: levelling stopped at an unexpected step: {step:?}"),
+            };
+            levels.insert(branch.clone(), level);
+        }
+        let targets = Targets {
+            rev: &target,
+            promoted: &promoted,
+            levels: &levels,
+        };
         for c in &consumers {
             self.report().section(&c.name);
-            let step = match self.consumer(c, &target, &common_rc.source) {
+            let step = match self.consumer(c, &targets, &common_rc.source) {
                 Err(e) => match e.downcast_ref::<Repeated>() {
                     Some(r) => Step::Stop(Waits::Nobody, r.0.clone()),
                     None => {
@@ -1716,8 +1944,12 @@ impl Bumper<'_> {
         self.refresh_hints(&consumers, &promoted);
         if stops.is_empty() && !planned && errors.is_empty() {
             let msg = if self.lander.wrote() {
+                let level = match experiments.is_empty() {
+                    true => String::new(),
+                    false => format!("; {} level with it", experiments.join(", ")),
+                };
                 format!(
-                    "done: {} lock common at {}",
+                    "done: {} lock common at {}{level}",
                     names.join(", "),
                     short(&target)
                 )
@@ -1728,6 +1960,25 @@ impl Bumper<'_> {
             return Ok(ExitCode::SUCCESS);
         }
         Ok(self.end(&stops, &errors))
+    }
+
+    /// Step 3 for the running experiment of `branch`, which the consumers'
+    /// `inputs` lock: [`Bumper::level`] with `target`, waited for in the
+    /// declared sources of those inputs (the GitHub mirror).
+    fn level_experiment(
+        &self,
+        consumers: &[Consumer],
+        branch: &str,
+        inputs: &[ExperimentInput],
+        target: &str,
+    ) -> Result<Result<String, Step>> {
+        let mirrors: BTreeSet<String> = consumers
+            .iter()
+            .flat_map(|c| &c.next)
+            .filter(|i| i.branch.as_deref() == Some(branch))
+            .filter_map(|i| i.declared_source.clone())
+            .collect();
+        self.level(branch, inputs, target, &mirrors)
     }
 
     /// Says which consumers failed, after what each stopped item waits for
