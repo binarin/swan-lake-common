@@ -864,6 +864,27 @@ push: two MRs that made the same bump each pass against the old master, and
 the second to merge fails `master`, to be fixed with a further bump. The push
 that creates `master` is not checked.
 
+So an open MR's bump conflicts with every other bump that lands first.
+`swl refresh` aborts at the conflict and `swl publish` never force-pushes:
+rebase it by hand, in its checkout, then push with a lease on the head that
+was published and let `swl publish` confirm the MR:
+
+```sh
+git fetch origin
+git rebase origin/master   # on the conflict: the base's version, bumped once more
+                           # (in Cargo.toml and swl's entry of Cargo.lock);
+                           # the bump commit's subject says the new version
+nix build -L .#checks.x86_64-linux.swl
+python3 scripts/check-swl-version-bump.py origin/master
+git push --force-with-lease=refs/heads/<branch>:<published head> origin HEAD:refs/heads/<branch>
+swl publish swan-lake-common
+```
+
+A checkout of the branch elsewhere (one that `swl land --from` made on
+another machine) is left at the old head: it diverged, and swl does not
+move it; there, `git reset --hard origin/<branch>` once its own
+commits are only the old ones.
+
 ## Config
 
 The repos config is `--config FILE`, else `$SWL_CONFIG`, else
