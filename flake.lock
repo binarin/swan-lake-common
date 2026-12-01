@@ -336,11 +336,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795778401,
-        "narHash": "sha256-/hGBl7SuhOdVvCMMUygCWygeRlFRx0qUlCBNfXAd69A=",
+        "lastModified": 1796069489,
+        "narHash": "sha256-vGovXABge3QFgRsaMYek53n1QG5DDYjNiWALfC0w/6M=",
         "ref": "refs/heads/master",
-        "rev": "4ddabe8d9c6aaf7cdf202c3ce3000966cf95864b",
-        "revCount": 196,
+        "rev": "675df5cccdae10d3daff12a7c8d0f2043766e48a",
+        "revCount": 198,
         "type": "git",
         "url": "https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang"
       },
