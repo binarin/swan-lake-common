@@ -1452,8 +1452,10 @@ section: `cancel CI run <id> (<workflow>) of <repo>#<n>` (`would cancel …`
 in a dry run, which cancels nothing). A repo without the list gets no such
 request. A cancel that fails (refused, a forge that cannot be reached, runs
 that cannot be listed) is a warning step: it never stops the run or changes
-its exit status. A cancelled run may leave a failed (or cancelled) status
-on the MR's head, which is the base's tip now; swl does not read it.
+its exit status. Forgejo (17.0.1) reports each job of a cancelled run as
+a `failure` status of the MR's head, which is the base's tip now, so the
+combined status of that commit is `failure` while the base's own runs are
+green; swl reads the CI of open MRs' heads only, so it does not see it.
 
 A consumer at its base (`no change`, `not a change`) is skipped, unless the
 workspace's branch has an open MR in its repo (see [Status](#status)): then
