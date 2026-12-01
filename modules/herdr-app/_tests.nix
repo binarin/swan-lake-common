@@ -11,7 +11,7 @@ let
     mkdir -p $out/bin $out/share/icons/hicolor/scalable/apps
     cat > $out/bin/herdr-app <<'EOF'
     #!${pkgs.runtimeShell}
-    echo "$HERDR_APP_HOME|$HERDR_APP_ID|$HC_SESSION|$HERDR_APP_TITLE"
+    echo "$HERDR_APP_HOME|$HERDR_APP_ID|$HC_SESSION"
     EOF
     chmod +x $out/bin/herdr-app
     echo '<svg/>' > $out/share/icons/hicolor/scalable/apps/herdr-app.svg
@@ -44,8 +44,6 @@ let
   };
 
   plain = hm { };
-  defaultPackage = plain.options.programs.herdr-app.package.default;
-  needsLinkedAssetsFix = pkgs.llm-agents.herdr-app.version == "0.1.14";
   persisted = hm impermanenceStub;
   fails = extra: !(builtins.tryEval (hm extra).activationPackage.drvPath).success;
 
@@ -63,6 +61,7 @@ let
 
   uiModDirs = lib.attrNames (lib.filterAttrs (_: t: t == "directory") (builtins.readDir ./_ui/mods));
   withUi = hm {
+    programs.herdr-app.instances.bk = "BK";
     programs.herdr-app.ui = {
       enable = true;
       hostTags = {
@@ -106,12 +105,6 @@ let
   expect = cond: msg: lib.assertMsg cond "herdr-app test: ${msg}";
 in
 assert expect (
-  !needsLinkedAssetsFix || builtins.elem ./linked-assets.patch defaultPackage.patches
-) "the default 0.1.14 package includes upstream's linked-assets fix";
-assert expect (
-  !needsLinkedAssetsFix || builtins.elem ./instance-title.patch defaultPackage.patches
-) "the default 0.1.14 package supports instance window titles";
-assert expect (
   persisted.config.impermanence.persist-directories == [
     ".config/herdrs/sl"
     ".local/state/herdr-core/sl"
@@ -153,6 +146,10 @@ assert expect (
   }
 ) "host tags are written per instance, strings as aliases, unset colors left out";
 assert expect (
+  uiFiles.".config/herdrs/sl/window-title.txt".text == "Herdr (Swan Lake)"
+  && uiFiles.".config/herdrs/bk/window-title.txt".text == "Herdr (BK)"
+) "each instance's window title is written to its home";
+assert expect (
   lib.all (
     m:
     removeAttrs uiCheckoutLinks.".config/herdrs/shared/mods/${m}" [ "enable" ] == {
@@ -168,6 +165,7 @@ assert expect (
 ) "with a checkout, the ui links from it (keys only when asked), host tags stay generated";
 assert expect (
   !(plain.config.home.file ? ".config/herdrs/sl/host-tags.json")
+  && !(plain.config.home.file ? ".config/herdrs/sl/window-title.txt")
 ) "no ui unless enabled";
 assert expect (sharedBlock "host tags" [
   "host-spaces"
@@ -179,28 +177,12 @@ assert expect (sharedBlock "background runs" [
   "host-agents"
   "host-spaces"
 ]) "the background runs block is the same in every mod that has it";
-pkgs.runCommand "herdr-app-instances" { nativeBuildInputs = [ pkgs.patch ]; } ''
-  ${lib.optionalString needsLinkedAssetsFix ''
-    # Apply against the pinned release, not a newer reference checkout. Only
-    # the affected files are needed; don't build the GUI for wrapper tests.
-    mkdir -p source/src source/vendor/gpui-kit/crates/shell/src
-    cp ${pkgs.llm-agents.herdr-app.src}/src/{main,setup}.rs source/src/
-    cp ${pkgs.llm-agents.herdr-app.src}/vendor/gpui-kit/crates/shell/src/assets.rs \
-      source/vendor/gpui-kit/crates/shell/src/
-    chmod -R u+w source
-    patch --batch --fuzz=0 -d source -p1 < ${./linked-assets.patch}
-    patch --batch --fuzz=0 -d source -p1 < ${./instance-title.patch}
-    grep -q 'HERDR_APP_TITLE' source/src/main.rs
-    grep -q 'HERDR_APP_TITLE' source/src/setup.rs
-    grep -q 'AppAssets::new(mods::app_dir()).following_links()' source/src/main.rs
-    grep -q 'fn following_links_serves_a_linked_folder_but_not_traversal()' \
-      source/vendor/gpui-kit/crates/shell/src/assets.rs
-  ''}
+pkgs.runCommand "herdr-app-instances" { } ''
   p=${plain.config.home.path}
   out_=$("$p/bin/herdr-sl")
-  [ "$out_" = "/home/tester/.config/herdrs/sl|herdr-sl|sl|Herdr (Swan Lake)" ] || { echo "env: $out_"; exit 1; }
+  [ "$out_" = "/home/tester/.config/herdrs/sl|herdr-sl|sl" ] || { echo "env: $out_"; exit 1; }
   out_=$(${withSettings.config.home.path}/bin/herdr-bk)
-  [ "$out_" = "/home/tester/.config/herdrs/bk|herdr-bk|bk|Herdr (BK)" ] || { echo "env: $out_"; exit 1; }
+  [ "$out_" = "/home/tester/.config/herdrs/bk|herdr-bk|bk" ] || { echo "env: $out_"; exit 1; }
   d="$p/share/applications/herdr-sl.desktop"
   grep -qx 'Name=Herdr (Swan Lake)' "$d"
   grep -qx 'Exec=herdr-sl' "$d"
@@ -223,5 +205,9 @@ pkgs.runCommand "herdr-app-instances" { nativeBuildInputs = [ pkgs.patch ]; } ''
   done
   [ -e "$u/.config/herdrs/shared/layouts/main-hosts.json" ]
   grep -q '"mod:tmux-prefix"' "$u/.config/herdrs/sl/keys.json"
+  [ "$(cat "$u/.config/herdrs/sl/window-title.txt")" = "Herdr (Swan Lake)" ]
+  [ "$(cat "$u/.config/herdrs/bk/window-title.txt")" = "Herdr (BK)" ]
+  # The mod that sets the title reads that file.
+  grep -q 'const TITLE_FILE = "window-title.txt";' "$u/.config/herdrs/shared/mods/host-spaces/main.js"
   touch $out
 ''

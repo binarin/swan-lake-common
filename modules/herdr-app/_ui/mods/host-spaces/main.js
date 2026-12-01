@@ -10,10 +10,13 @@
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder. In the overview, a tab whose
 // terminals report background runs (see below) shows a marker after its name.
+//
+// It also sets the instance's window title (see window title below), since it
+// is always in the layout.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, readTextFile, appHome, nextCommand, props, closeOverlay } from "herdr";
+import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, readTextFile, appHome, nextCommand, props, closeOverlay, setWindowTitle } from "herdr";
 
 // ---- host tags: the same block in host-spaces, host-picker and host-agents; keep them in sync ----
 // A colored [alias] for the machine a space or agent runs on, read from
@@ -81,6 +84,27 @@ class HostTags {
   }
 }
 // ---- end host tags ----
+
+// Window title: <app home>/window-title.txt, written per instance by the Nix
+// module ("Herdr (<Title>)"). The title does not outlive the app, so it is set
+// on start, then again only when the file changes (re-read every 3 s). No file:
+// Herdr's own title.
+const TITLE_FILE = "window-title.txt";
+const TITLE_POLL = 3000;
+
+function startWindowTitle(cx) {
+  let applied;
+  const read = (cx) => cx.spawn(async () => {
+    let text = null;
+    try { text = await readTextFile(`${appHome()}/${TITLE_FILE}`); } catch {}
+    const title = text?.trim() || null;
+    if (title === applied) return;
+    applied = title;
+    setWindowTitle(title);
+  });
+  read(cx);
+  cx.timer.every(TITLE_POLL, read);
+}
 
 // ---- background runs: the same block in host-tabs, host-agents and host-spaces; keep them in sync ----
 // Work a program reports beside its own status, as OSC 7501 records in
@@ -296,6 +320,7 @@ export default class Spaces extends View {
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.tags = new HostTags();
     this.tags.start(cx);
+    startWindowTitle(cx);
     cx.spawn(async (cx) => {
       for (;;) {
         if ((await nextCommand()) === "toggle") setShared(OVERVIEW, !shared(OVERVIEW));
