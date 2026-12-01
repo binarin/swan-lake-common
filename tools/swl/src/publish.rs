@@ -4,13 +4,21 @@
 //! MR. Rerunnable: what is already current is left alone. The forge is
 //! asked and written through its REST API with fj's login, never through
 //! `fj` itself.
+//!
+//! A checkout on a running experiment's branch of common
+//! ([`crate::experiment`]) is only pushed, and only when HEAD has each rev
+//! the consumers lock the experiment at: no MR is looked up or opened and
+//! no entry written, since the consumers lock the branch itself, and `swl
+//! land` refuses an entry of it.
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
+    bump::{COMMON_REPO, running_experiments},
     config::Config,
+    experiment::{ExperimentInput, RunningExperiments},
     forge::{ForgeWriter, PrExists, PrInfo, PrReader, PrState},
     git::{git, git_ok, short},
     lock::Lock,
@@ -18,7 +26,7 @@ use crate::{
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace},
-    ws_add::behind_warning,
+    ws_add::{Fetcher, behind_warning},
 };
 
 /// A branch to bring to origin, checked before anything is pushed.
@@ -176,6 +184,43 @@ fn refuse_merged(c: &Checkout, repo: &str, b: &Branch, reader: &dyn PrReader) ->
     )
 }
 
+/// Refuses to push a running experiment's branch whose HEAD lacks the rev
+/// that `input` locks: the branch would lose it, and the mirror with it.
+/// The rev, when not known here, is fetched with the branch.
+fn has_locked_rev(c: &Checkout, branch: &str, input: &ExperimentInput) -> Result<()> {
+    let Some(rev) = &input.rev else {
+        bail!(
+            "{}: {input} has no full locked rev, so whether {branch} keeps it is not known",
+            c.name
+        );
+    };
+    let known = || git_ok(&c.dir, &["cat-file", "-e", &format!("{rev}^{{commit}}")]).is_some();
+    if !known() {
+        let refspec = format!("refs/heads/{branch}");
+        let _ = git(
+            &c.dir,
+            &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        );
+    }
+    if !known() {
+        bail!(
+            "{}: {} that {input} locks is not known here, so whether {branch} keeps it is not \
+             known; fetch it first",
+            c.name,
+            short(rev)
+        );
+    }
+    if git_ok(&c.dir, &["merge-base", "--is-ancestor", rev, "HEAD"]).is_none() {
+        bail!(
+            "{}: HEAD does not contain {}, which {input} locks: pushing it would drop that rev \
+             from {branch} (merge it in first)",
+            c.name,
+            short(rev)
+        );
+    }
+    Ok(())
+}
+
 fn push(report: &Report, c: &Checkout, b: &Branch) -> Result<()> {
     report.section(&c.name);
     if b.pushed {
@@ -311,6 +356,7 @@ pub fn run(
 
     // Check everything before pushing anything.
     let mut shared = Vec::new();
+    let mut experiments: Option<RunningExperiments> = None;
     for (checkout, paths) in changed.into_values() {
         let (repo, _) = checkout
             .shared
@@ -336,7 +382,27 @@ pub fn run(
             report.section(&checkout.name);
             report.warn(format!("warning: {w}"));
         }
-        shared.push((checkout, repo.as_str(), paths, branch));
+        let experiment: Vec<ExperimentInput> = match repo == COMMON_REPO {
+            true => {
+                if experiments.is_none() {
+                    let read = running_experiments(config, &Fetcher::new(true), "swl publish")
+                        .with_context(|| {
+                            format!(
+                                "{}: cannot tell whether {} is a running experiment's branch",
+                                checkout.name, branch.name
+                            )
+                        })?;
+                    experiments = Some(read);
+                }
+                let running = experiments.as_ref().expect("read above");
+                running.of_mr(repo, &branch.name).to_vec()
+            }
+            false => Vec::new(),
+        };
+        for input in &experiment {
+            has_locked_rev(checkout, &branch.name, input)?;
+        }
+        shared.push((checkout, repo.as_str(), paths, branch, experiment));
     }
     fetch_base(target, config.base_for(consumer))?;
     let consumer_branch = publishable(target, config.base_for(consumer))?;
@@ -347,8 +413,30 @@ pub fn run(
 
     let mut manifest = Manifest::read(&target.dir)?.unwrap_or_default();
     let mut depends = String::new();
-    for (checkout, repo, paths, branch) in &shared {
+    let mut entries = false;
+    for (checkout, repo, paths, branch, experiment) in &shared {
         push(report, checkout, branch)?;
+        if !experiment.is_empty() {
+            let inputs: Vec<String> = experiment.iter().map(ToString::to_string).collect();
+            let lock = match inputs.len() {
+                1 => "locks",
+                _ => "lock",
+            };
+            report.end(
+                Tone::Plain,
+                format!(
+                    "{}: {} is the running experiment {}, which {lock} the branch itself, not \
+                     a {MANIFEST_FILE} entry: none is written for {consumer}'s {}; swl \
+                     experiment promote lands its MR",
+                    checkout.name,
+                    branch.name,
+                    inputs.join(", "),
+                    paths.join(", ")
+                ),
+            );
+            continue;
+        }
+        entries = true;
         let extra = format!("\nUsed by {consumer} as {}.\n", paths.join(", "));
         let mr = find_or_open(
             report, writer, reader, repo, checkout, branch, true, &extra, false,
@@ -366,7 +454,7 @@ pub fn run(
     }
     // Only published entries are written; an existing file is otherwise left
     // as it is.
-    if !shared.is_empty() && manifest.write(&target.dir)? {
+    if entries && manifest.write(&target.dir)? {
         let names: Vec<String> = manifest
             .inputs
             .values()

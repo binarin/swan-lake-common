@@ -2,14 +2,15 @@
 //! config's `workspaces` directory, with where its change stands (from
 //! `swl status`'s rows) and whether `swl ws prune` would remove it; then the
 //! forge's open MRs that no workspace holds, grouped by change, each group
-//! with the `swl start --from` that joins it.
+//! with the `swl start --from` that joins it; common's MR of a running
+//! experiment is marked so.
 
 use std::{io::Write, path::Path};
 
 use anyhow::{Result, bail};
 
 use crate::{
-    bump::consumer_names,
+    bump::{consumer_names, running_experiments},
     config::Config,
     forge::{CiState, ForgeReader, PrInfo, PrReader},
     git::git_ok,
@@ -69,7 +70,7 @@ fn rank(stage: &Stage) -> u8 {
         Stage::Local => 1,
         Stage::NeedsPublish => 2,
         Stage::Pushed => 3,
-        Stage::MrOpen { .. } | Stage::Obsolete(_) => 4,
+        Stage::MrOpen { .. } | Stage::Obsolete(_) | Stage::Experiment(_) => 4,
         Stage::Ci(_) => 5,
         Stage::Merged => 6,
         Stage::Promoted => 7,
@@ -83,8 +84,10 @@ fn rank(stage: &Stage) -> u8 {
 
 /// The workspace's one line from its rows: of the roots of `status`'s tree
 /// (the consumers, and rows under no consumer), whose verdicts already wait
-/// for the rows below them, an unknown one first, else the least advanced
-/// that has a next step, else the least advanced. Its next step ends with
+/// for the rows below them, and the rows of a running experiment (a
+/// consumer at its base does not wait for its checkout on the experiment's
+/// branch), an unknown one first, else the least advanced that has a next
+/// step, else the least advanced. Its next step ends with
 /// the other roots that have a next step at another stage, `(+ <row>:
 /// <stage>, …)`.
 fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
@@ -97,7 +100,10 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
             base_lock_moved: false,
         };
     }
-    let roots: Vec<&Row> = rows.iter().filter(|r| r.under.is_empty()).collect();
+    let roots: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.under.is_empty() || matches!(r.verdict.stage, Stage::Experiment(_)))
+        .collect();
     let Some((chosen, _)) = roots.iter().enumerate().min_by_key(|(i, r)| {
         let v = &r.verdict;
         let class = match (&v.stage, v.next == "-") {
@@ -297,7 +303,18 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
     } else {
         consumer_names(config, &fetcher).map_err(|e| format!("{e:#}"))
     };
-    for l in open_mrs::lines(&groups, &consumers) {
+    let experiments = match groups.is_empty() {
+        true => Default::default(),
+        false => running_experiments(config, &fetcher, "swl ls").unwrap_or_else(|e| {
+            tracing::debug!(
+                target: "swl::ls",
+                error = %format!("{e:#}"),
+                "no MR is shown as a running experiment"
+            );
+            Default::default()
+        }),
+    };
+    for l in open_mrs::lines(&groups, &consumers, &experiments) {
         let _ = writeln!(stdout, "{l}");
     }
     for (repo, why) in &listing.unread {

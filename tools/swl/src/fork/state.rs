@@ -13,8 +13,9 @@ use crate::{
     bump::{self, BaseLock, COMMON_REPO, base_branch, rev_parse},
     check,
     config::Config,
+    experiment::{RunningExperiments, common_roots},
     git::{is_rev, short},
-    lock_change, pin_policy,
+    lock_change,
     report::Report,
     ws_add::{Fetcher, base_remote},
 };
@@ -89,27 +90,20 @@ impl CommonState {
         })
     }
 
-    /// The running experiments: each branch of common that a consumer's
-    /// base locks as `common-next…`, other than the promotion branch and
-    /// master, with who locks it (`swan-lake's common-next`).
+    /// The running experiments ([`RunningExperiments`]), each with who
+    /// locks it (`swan-lake's common-next`).
     pub(crate) fn experiments(&self, config: &Config) -> BTreeMap<String, Vec<String>> {
-        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for base in &self.consumers {
-            for (name, node) in common_roots(config, &base.lock) {
-                if !pin_policy::is_next_name(&name) {
-                    continue;
-                }
-                let Some(branch) = node.pointer("/original/ref").and_then(Value::as_str) else {
-                    continue;
-                };
-                if branch != self.promoted && branch != self.master {
-                    out.entry(branch.to_string())
-                        .or_default()
-                        .push(format!("{}'s {name}", base.repo));
-                }
-            }
-        }
-        out
+        let bases = self.consumers.iter().map(|b| (b.repo.as_str(), &b.lock));
+        RunningExperiments::of(config, bases, &self.promoted)
+            .iter()
+            .map(|(branch, inputs)| {
+                let by = inputs
+                    .iter()
+                    .map(|i| format!("{}'s {}", i.consumer, i.input))
+                    .collect();
+                (branch.clone(), by)
+            })
+            .collect()
     }
 
     /// The lock of common's `branch` on its remote, as fetched; `None` when
@@ -172,21 +166,6 @@ impl CommonState {
         }
         Ok(out)
     }
-}
-
-/// The root inputs of `lock` that are common (`common`, `common-next…`):
-/// nodes of the repo by both their sources.
-fn common_roots<'a>(config: &Config, lock: &'a Value) -> Vec<(String, &'a Value)> {
-    let Ok(inputs) = lock_change::root_inputs(lock) else {
-        return Vec::new();
-    };
-    inputs
-        .into_iter()
-        .filter_map(|(name, edge)| {
-            let node = &lock["nodes"][edge.as_str()?];
-            check::node_names_repo(config, node, COMMON_REPO).then_some((name, node))
-        })
-        .collect()
 }
 
 /// The fork branches that common's master and its running experiment

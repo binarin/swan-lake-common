@@ -3,12 +3,12 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
     config::Config,
@@ -23,16 +23,17 @@ use crate::{
 /// `--no-fetch`.
 pub struct Fetcher {
     enabled: bool,
-    /// `(git common dir, remote)` already fetched; worktrees of one source
-    /// share their common dir.
-    done: RefCell<BTreeSet<(PathBuf, String)>>,
+    /// `(git common dir, remote)` already fetched, with the error of a
+    /// fetch that failed, given again to a later caller; worktrees of one
+    /// source share their common dir.
+    done: RefCell<BTreeMap<(PathBuf, String), Option<String>>>,
 }
 
 impl Fetcher {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            done: RefCell::new(BTreeSet::new()),
+            done: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -41,7 +42,8 @@ impl Fetcher {
     }
 
     /// `git fetch --prune <remote>` in the repository at `dir`, unless
-    /// fetching is off or that repository and remote were fetched already.
+    /// fetching is off or that repository and remote were fetched already
+    /// (one that failed fails again, with its error).
     /// Pruned, so that a branch gone on the remote is gone here too, as
     /// status reads it, whatever the git config's `fetch.prune`.
     pub fn fetch(&self, dir: &Path, remote: &str) -> Result<()> {
@@ -51,16 +53,22 @@ impl Fetcher {
         let common = git(dir, &["rev-parse", "--git-common-dir"])?;
         let common = dir.join(common);
         let common = common.canonicalize().unwrap_or(common);
-        if !self.done.borrow_mut().insert((common, remote.to_string())) {
-            return Ok(());
+        let key = (common, remote.to_string());
+        if let Some(failed) = self.done.borrow().get(&key) {
+            return match failed {
+                Some(e) => Err(anyhow!("{e}")),
+                None => Ok(()),
+            };
         }
-        git(dir, &["fetch", "--quiet", "--prune", remote]).with_context(|| {
+        let fetched = git(dir, &["fetch", "--quiet", "--prune", remote]).with_context(|| {
             format!(
                 "fetching {remote} in {} (pass --no-fetch to work on the refs already known)",
                 dir.display()
             )
-        })?;
-        Ok(())
+        });
+        let failed = fetched.as_ref().err().map(|e| format!("{e:#}"));
+        self.done.borrow_mut().insert(key, failed);
+        fetched.map(|_| ())
     }
 }
 

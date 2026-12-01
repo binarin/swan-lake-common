@@ -4,6 +4,7 @@ mod check;
 mod ci;
 mod config;
 mod env;
+mod experiment;
 mod finalize;
 mod forge;
 mod fork;

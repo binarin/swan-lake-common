@@ -38,6 +38,7 @@ use crate::{
     ancestry::{self, History, Source},
     check,
     config::{Config, RepoConfig},
+    experiment::RunningExperiments,
     forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, pr_url, slug},
     git::{base_lock_moved, git, git_ok, is_rev, short, valid_branch},
     land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
@@ -591,6 +592,24 @@ pub(crate) fn consumer_base_locks(
         promoted: target.branch,
         unread,
     })
+}
+
+/// The running experiments that the [`consumers`]' base locks run (each
+/// fetched); none without a consumer. An error when the consumers' bases,
+/// or the branch they declare for common, cannot be read; `cmd` names who
+/// reads them.
+pub(crate) fn running_experiments(
+    config: &Config,
+    fetcher: &Fetcher,
+    cmd: &str,
+) -> Result<RunningExperiments> {
+    let consumers = consumers(config, fetcher)?;
+    if consumers.is_empty() {
+        return Ok(RunningExperiments::default());
+    }
+    let target = target_of(config, &consumers, cmd)?;
+    let bases = consumers.iter().map(|c| (c.name.as_str(), &c.lock));
+    Ok(RunningExperiments::of(config, bases, &target.branch))
 }
 
 /// Where common is promoted: the one branch its consumers declare for it
@@ -1485,16 +1504,16 @@ impl Bumper<'_> {
         )
     }
 
-    /// After the run: the open change MRs (not bump's own) of common and of
-    /// `consumers` whose base moved `flake.lock` since their merge base, by
-    /// whatever moved it (this run, an earlier one, a landing), from the
-    /// forge's list of open MRs that `swl ls` reads; each with the command
-    /// that refreshes it. What cannot be read is a warning: it does not
-    /// change the run.
-    fn refresh_hints(&self, consumers: &[Consumer]) {
+    /// After the run: the open change MRs (not bump's own, nor a running
+    /// experiment's common MR) of common and of `consumers` whose base moved
+    /// `flake.lock` since their merge base, by whatever moved it (this run,
+    /// an earlier one, a landing), from the forge's list of open MRs that
+    /// `swl ls` reads; each with the command that refreshes it. What cannot
+    /// be read is a warning: it does not change the run.
+    fn refresh_hints(&self, consumers: &[Consumer], promoted: &str) {
         let report = self.report();
         report.section(REFRESH_SECTION);
-        let (stale, unchecked) = self.stale_mrs(consumers);
+        let (stale, unchecked) = self.stale_mrs(consumers, promoted);
         unchecked.iter().for_each(|w| report.warn(w));
         if let Some((last, rest)) = stale.split_last() {
             rest.iter().for_each(|l| report.step(l));
@@ -1504,8 +1523,9 @@ impl Bumper<'_> {
     }
 
     /// The lines of [`Bumper::refresh_hints`]: `<repo>#<n> (<branch>):
-    /// <command>` per stale MR, and what was not checked, with why.
-    fn stale_mrs(&self, consumers: &[Consumer]) -> (Vec<String>, Vec<String>) {
+    /// <command>` per stale MR, and what was not checked, with why;
+    /// `promoted` is the branch the consumers declare for common.
+    fn stale_mrs(&self, consumers: &[Consumer], promoted: &str) -> (Vec<String>, Vec<String>) {
         let repos: Vec<&str> = std::iter::once(COMMON_REPO)
             .chain(consumers.iter().map(|c| c.name.as_str()))
             .collect();
@@ -1524,6 +1544,14 @@ impl Bumper<'_> {
         if changes.is_empty() {
             return (Vec::new(), unchecked);
         }
+        // A running experiment's common MR is not rebased: the consumers'
+        // locks pin its revs, and `swl experiment promote` lands it.
+        let bases = consumers.iter().map(|c| (c.name.as_str(), &c.lock));
+        let experiments = RunningExperiments::of(self.config, bases, promoted);
+        let changes: Vec<OpenMr> = changes
+            .into_iter()
+            .filter(|m| experiments.of_mr(&m.repo, &m.info.head_ref).is_empty())
+            .collect();
         let groups = open_mrs::groups(changes.clone());
         let names: Vec<String> = consumers.iter().map(|c| c.name.clone()).collect();
         let holders = self.holders();
@@ -1646,12 +1674,12 @@ impl Bumper<'_> {
                     self.report(),
                     &format!("{then}; then the bump MRs of {}", names.join(", ")),
                 );
-                self.refresh_hints(&consumers);
+                self.refresh_hints(&consumers, &promoted);
                 return Ok(code);
             }
             Common::Stopped(Step::Stop(waits, msg)) => {
                 land::say_waits(self.report(), waits, &msg);
-                self.refresh_hints(&consumers);
+                self.refresh_hints(&consumers, &promoted);
                 return Ok(self.end(&[waits], &[]));
             }
             Common::Stopped(step) => bail!("common stopped at an unexpected step: {step:?}"),
@@ -1685,7 +1713,7 @@ impl Bumper<'_> {
                 }
             }
         }
-        self.refresh_hints(&consumers);
+        self.refresh_hints(&consumers, &promoted);
         if stops.is_empty() && !planned && errors.is_empty() {
             let msg = if self.lander.wrote() {
                 format!(

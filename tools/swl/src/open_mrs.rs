@@ -7,6 +7,7 @@ use std::{cmp::Ordering, collections::BTreeMap};
 use crate::{
     bump::{BUMP_BRANCH, COMMON_REPO},
     config::Config,
+    experiment::RunningExperiments,
     forge::{PrInfo, PrReader},
     style::{BOLD, DIM, pad, paint, width},
     workspace_location::{ticket_in, ticket_spelling},
@@ -209,13 +210,22 @@ pub fn start_line(group: &Group, consumers: &Result<Vec<String>, String>) -> Str
     }
 }
 
-/// The groups' lines: the group, then per MR `<repo>#<n>[ (bump)]  open
-/// [(draft)]  <branch>  <title>`, then the `swl start --from` line.
-pub fn lines(groups: &[Group], consumers: &Result<Vec<String>, String>) -> Vec<String> {
+/// The groups' lines: the group, then per MR `<repo>#<n>[ (bump)| (experiment
+/// <input> of <consumer>)]  open [(draft)]  <branch>  <title>`, then the
+/// `swl start --from` line.
+pub(crate) fn lines(
+    groups: &[Group],
+    consumers: &Result<Vec<String>, String>,
+    experiments: &RunningExperiments,
+) -> Vec<String> {
     let mrs: Vec<&OpenMr> = groups.iter().flat_map(|g| &g.mrs).collect();
     let which = |m: &OpenMr| {
+        let inputs = experiments.of_mr(&m.repo, &m.info.head_ref);
         if m.is_bump() {
             format!("{} (bump)", m.which())
+        } else if !inputs.is_empty() {
+            let inputs: Vec<String> = inputs.iter().map(ToString::to_string).collect();
+            format!("{} (experiment {})", m.which(), inputs.join(", "))
         } else {
             m.which()
         }

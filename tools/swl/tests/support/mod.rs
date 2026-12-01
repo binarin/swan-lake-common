@@ -1361,6 +1361,52 @@ impl Forge {
         dir
     }
 
+    /// `consumer`'s master locks common's `branch` as `input` (`common-next…`),
+    /// a copy of its `lib` node at that ref, so that common's MR of `branch`
+    /// is a running experiment; `None` drops `input` again. Its `flake.nix`
+    /// stays: swl reads experiments from the lock.
+    pub fn lock_experiment(&self, consumer: &str, input: &str, branch: Option<&str>) {
+        self.lock_experiment_at(consumer, input, branch, None);
+    }
+
+    /// [`Forge::lock_experiment`], locked at `rev` rather than lib's rev.
+    pub fn lock_experiment_at(
+        &self,
+        consumer: &str,
+        input: &str,
+        branch: Option<&str>,
+        rev: Option<&str>,
+    ) {
+        let dir = self.clone_elsewhere(consumer, &format!("experiment-{consumer}"));
+        let path = dir.join("flake.lock");
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let root = lock["root"].as_str().unwrap().to_string();
+        match branch {
+            Some(branch) => {
+                let mut node = lock["nodes"]["lib"].clone();
+                node["original"]["ref"] = branch.into();
+                node["locked"]["ref"] = branch.into();
+                if let Some(rev) = rev {
+                    node["locked"]["rev"] = rev.into();
+                }
+                lock["nodes"][input] = node;
+                lock["nodes"][&root]["inputs"][input] = input.into();
+            }
+            None => {
+                lock["nodes"].as_object_mut().unwrap().remove(input);
+                lock["nodes"][&root]["inputs"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(input);
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+        self.git(&dir, &["commit", "-qam", &format!("{input}: {branch:?}")]);
+        self.git(&dir, &["push", "-q", "origin", "HEAD:master"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A commit on the forge's `branch` of `repo`, made in a scratch clone;
     /// returns its sha.
     pub fn commit_on_forge(&self, repo: &str, branch: &str, value: &str) -> String {

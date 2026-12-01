@@ -124,6 +124,72 @@ pub(crate) fn stop(waits: Waits, msg: impl Into<String>) -> Result<Step> {
     Ok(Step::Stop(waits, msg.into()))
 }
 
+/// Why `cmd` stops at common's MR `which` of a running experiment (its row
+/// at [`Stage::Experiment`]): `does_not` says what `cmd` does not do to it;
+/// `swl experiment promote` lands it. The stop waits for the owner, whose
+/// promotion it is. The `swl.toml` entries that name it (`(consumer, input
+/// path)`, [`naming_entries`]) are to be removed: `swl publish` writes none
+/// for it. `None` for any other row.
+pub(crate) fn experiment_refusal(
+    which: &str,
+    row: &Row,
+    entries: &[(String, String)],
+    does_not: &str,
+) -> Option<Step> {
+    let Stage::Experiment(inputs) = &row.verdict.stage else {
+        return None;
+    };
+    let inputs: Vec<String> = inputs.iter().map(ToString::to_string).collect();
+    let mut msg = format!(
+        "{which} is the running experiment {}: {does_not}; swl experiment promote lands it",
+        inputs.join(", ")
+    );
+    if !entries.is_empty() {
+        let entries: Vec<String> = entries.iter().map(|(c, p)| format!("{c} {p}")).collect();
+        msg.push_str(&format!(
+            "; remove its {MANIFEST_FILE} entry ({}): swl publish writes none for it",
+            entries.join(", ")
+        ));
+    }
+    Some(Step::Stop(Waits::Owner, msg))
+}
+
+/// The `swl.toml` entries that name the MR a row follows, `(consumer, input
+/// path)`: an entry row's own; for a shared checkout's, those of the
+/// consumer checkouts of `ws` (not every consumer it overrides an input
+/// of); none for a consumer's row.
+pub(crate) fn naming_entries(row: &Row, ws: Option<&Workspace>) -> Vec<(String, String)> {
+    match (&row.facts, ws, &row.follows) {
+        (RowFacts::Entry { .. }, _, _) => row.under.clone(),
+        (RowFacts::Shared(_), Some(ws), Some(which)) => {
+            let mut out = Vec::new();
+            for c in ws.checkouts.iter().filter(|c| c.is_consumer()) {
+                let Ok(Some(m)) = Manifest::read(&c.dir) else {
+                    continue;
+                };
+                for (path, e) in &m.inputs {
+                    if format!("{}#{}", e.repo, e.mr) == *which {
+                        out.push((c.name.clone(), path.clone()));
+                    }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `swl land`'s [`experiment_refusal`]: no option of `land` overrides it.
+fn refuse_experiment(which: &str, row: &Row, ws: Option<&Workspace>) -> Option<Step> {
+    let entries = naming_entries(row, ws);
+    experiment_refusal(
+        which,
+        row,
+        &entries,
+        "swl land does not merge or promote it",
+    )
+}
+
 /// A row's own verdict as the reason to stop.
 fn stop_at(row: &Row) -> Result<Step> {
     let v = &row.verdict;
@@ -484,6 +550,10 @@ impl Lander<'_> {
         else {
             return stop(Waits::Nobody, format!("{which}: no status; rerun {cmd}"));
         };
+        // Before anything is written for it, its CI runs' cancels too.
+        if let Some(step) = refuse_experiment(&which, row, ws) {
+            return Ok(step);
+        }
         if let Some((n, MrRead::Merged { .. })) = row.mr_read() {
             self.cancel_landed_runs(&which, &e.repo, n, None);
         }
@@ -559,6 +629,7 @@ impl Lander<'_> {
             MrRead::Merged {
                 merge_commit,
                 promotion,
+                ..
             } => {
                 let Some(p) = promotion else {
                     return stop_at(row);
@@ -1364,6 +1435,10 @@ impl Lander<'_> {
         {
             let which = format!("{}#{number}", c.name);
             self.report.section_also(which.clone(), &[&c.name]);
+            // Before anything is written for it, its CI runs' cancels too.
+            if let Some(step) = refuse_experiment(&which, row, None) {
+                return Ok(step);
+            }
             if let MrRead::Merged { .. } = read {
                 self.cancel_landed_runs(&which, &c.name, *number, None);
             }
@@ -1932,6 +2007,20 @@ pub fn run(
             Ok(step) => step,
         };
         tracing::debug!(?step, "the pass ends");
+        // A checkout on a running experiment's branch is no change to
+        // publish and land: its row's step (push it, or the owner's
+        // promotion) instead.
+        if step == Step::Done
+            && status::holds_no_change(&ws, &rows).is_some()
+            && let Some((row, detail)) = rows
+                .iter()
+                .find_map(|r| r.experiment_detail().map(|d| (r, d)))
+        {
+            let v = &row.verdict;
+            let msg = format!("{}: {detail}; next: {}", row.name, v.next);
+            report.leave();
+            return Ok(exit(report, v.waits, &msg, opts.dry_run));
+        }
         if step == Step::Done
             && let Some(why) = status::holds_no_change(&ws, &rows)
         {
@@ -1999,6 +2088,16 @@ pub fn run_from(
     let (consumer, n) = start::parse_from(from)?;
     let fetcher = Fetcher::new(true);
     let rows = status::collect_from(config, from, reader, &fetcher)?;
+    // Common's MR of a running experiment, the consumer MR's entry or
+    // common's own: refused before a workspace is made for it.
+    for row in &rows {
+        let which = row.follows.clone().unwrap_or_else(|| from.to_string());
+        if let Some(Step::Stop(waits, msg)) = refuse_experiment(&which, row, None) {
+            let report = Report::new(CMD);
+            report.section(&which);
+            return Ok(exit(&report, waits, &msg, opts.dry_run));
+        }
+    }
     let row = rows
         .iter()
         .find(|r| r.name == consumer && r.follows.is_none());
@@ -2234,5 +2333,62 @@ mod tests {
                 "a: common-next swan-lake-common#30",
             ]
         );
+    }
+
+    #[test]
+    fn a_running_experiment_is_refused_for_the_owner() {
+        let row = |stage: Stage, under: &[(&str, &str)]| Row {
+            name: "swan-lake-common@lib".into(),
+            follows: Some("swan-lake-common#1".into()),
+            under: under
+                .iter()
+                .map(|(c, p)| (c.to_string(), p.to_string()))
+                .collect(),
+            verdict: status::Verdict {
+                stage,
+                next: "-".into(),
+                waits: Waits::Owner,
+                landable: false,
+                base_lock_moved: false,
+            },
+            details: Vec::new(),
+            facts: RowFacts::Entry {
+                repo: COMMON_REPO.into(),
+                read: MrRead::Closed,
+            },
+        };
+        let experiment = || {
+            Stage::Experiment(vec![crate::experiment::ExperimentInput {
+                consumer: "swan-lake".into(),
+                input: "common-next".into(),
+                rev: None,
+            }])
+        };
+        assert_eq!(
+            refuse_experiment("swan-lake-common#1", &row(experiment(), &[]), None),
+            Some(Step::Stop(
+                Waits::Owner,
+                "swan-lake-common#1 is the running experiment common-next of swan-lake: swl land \
+                 does not merge or promote it; swl experiment promote lands it"
+                    .into()
+            ))
+        );
+        // Named by an entry: remove it.
+        assert_eq!(
+            refuse_experiment(
+                "swan-lake-common#1",
+                &row(experiment(), &[("swan-lake", "lib")]),
+                None
+            ),
+            Some(Step::Stop(
+                Waits::Owner,
+                "swan-lake-common#1 is the running experiment common-next of swan-lake: swl land \
+                 does not merge or promote it; swl experiment promote lands it; remove its \
+                 swl.toml entry (swan-lake lib): swl publish writes none for it"
+                    .into()
+            ))
+        );
+        let plain = row(Stage::Ci(CiState::Green), &[("swan-lake", "lib")]);
+        assert_eq!(refuse_experiment("swan-lake-common#1", &plain, None), None);
     }
 }

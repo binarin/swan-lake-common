@@ -1685,6 +1685,20 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
         "{log}"
     );
     assert!(log.contains("swl bump: nothing to bump"), "{log}");
+
+    // swan-lake-common#8 as a running experiment, its branch locked as
+    // common-next by nixos-config's base (which moves that base's lock):
+    // not to refresh, a rebase would drop the revs the lock pins.
+    t.f.lock_experiment("nixos-config", "common-next", Some(away));
+    let log = stdout(&t.bump(&[]));
+    assert!(
+        log.contains(&format!(
+            "nixos-config#7 ({away}): swl start --from nixos-config#7, then swl refresh"
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("swan-lake-common#8"), "{log}");
+    assert!(log.contains("swl bump: nothing to bump"), "{log}");
 }
 
 #[test]

@@ -22,7 +22,8 @@ use crate::{
     forge::{PrInfo, PrReader, slug},
     git::{base_lock_moved, git, git_ok, short, valid_branch},
     land::{
-        DryRunWriter, Lander, Options, Rejection, Step, push_rejection, say_waits, stop, waits_code,
+        DryRunWriter, Lander, Options, Rejection, Step, experiment_refusal, naming_entries,
+        push_rejection, say_waits, stop, waits_code,
     },
     manifest::MANIFEST_FILE,
     report::Report,
@@ -608,8 +609,8 @@ fn depth(row: &Row) -> usize {
 }
 
 /// The open MRs of the workspace's rows, bottom-up: the shared ones (nested
-/// first), then the consumers'.
-fn parts<'a>(ws: &'a Workspace, rows: &'a [Row]) -> Vec<Part<'a>> {
+/// first), then the consumers'; each with its row.
+fn parts<'a>(ws: &'a Workspace, rows: &'a [Row]) -> Vec<(&'a Row, Part<'a>)> {
     let mut shared: Vec<(&Row, Part)> = Vec::new();
     let mut consumers = Vec::new();
     for row in rows {
@@ -652,34 +653,34 @@ fn parts<'a>(ws: &'a Workspace, rows: &'a [Row]) -> Vec<Part<'a>> {
             }
             RowFacts::Consumer(f) => {
                 if let (Some((n, info)), Some(c)) = (open(&f.mr), checkout) {
-                    consumers.push(Part {
-                        which: format!("{}#{n}", c.name),
-                        repo: &c.name,
-                        info,
-                        place: Place::Checkout {
-                            dir: &c.dir,
-                            root: &ws.root,
+                    consumers.push((
+                        row,
+                        Part {
+                            which: format!("{}#{n}", c.name),
+                            repo: &c.name,
+                            info,
+                            place: Place::Checkout {
+                                dir: &c.dir,
+                                root: &ws.root,
+                            },
+                            consumer: true,
                         },
-                        consumer: true,
-                    });
+                    ));
                 }
             }
             _ => {}
         }
     }
     shared.sort_by_key(|(row, _)| std::cmp::Reverse(depth(row)));
-    shared
-        .into_iter()
-        .map(|(_, p)| p)
-        .chain(consumers)
-        .collect()
+    shared.into_iter().chain(consumers).collect()
 }
 
 const CMD: &str = "swl refresh";
 
 /// `swl refresh`: every open MR branch of the workspace's change, bottom-up,
 /// rebased onto its base and pushed when it does not contain the base's
-/// tip. Stops at the first that cannot be.
+/// tip. Stops at the first that cannot be, and at common's MR of a running
+/// experiment ([`experiment_refusal`]).
 pub fn run(
     root: &Path,
     config: &Config,
@@ -699,10 +700,18 @@ pub fn run(
         return Ok(ExitCode::SUCCESS);
     }
     let mut pushed: Vec<&str> = Vec::new();
-    for part in &parts {
+    for (row, part) in &parts {
         let _span = tracing::debug_span!("refresh", which = %part.which).entered();
         report.section(&part.which);
-        match refresh(&lander, part)? {
+        // The consumers' locks pin a running experiment's revs: a rebase
+        // would drop them.
+        let refused = experiment_refusal(
+            &part.which,
+            row,
+            &naming_entries(row, Some(&ws)),
+            "swl refresh does not rebase it, the consumers' locks pin its revs",
+        );
+        match refused.map_or_else(|| refresh(&lander, part), Ok)? {
             Step::Done => report.end(
                 Tone::Plain,
                 format!(
