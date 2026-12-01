@@ -8,15 +8,22 @@
 // Workspace spaces: stable colored avatars, worktrees under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
-// switch, right-click for its menu, drag to reorder. In the overview, a tab whose
+// switch, right-click for its menu. In the overview, a tab whose
 // terminals report background runs (see below) shows a marker after its name.
+//
+// Drag a space to reorder it among its machine's spaces, or (in the overview)
+// a tab among its space's tabs. Moved a few px, the row lifts: a copy follows
+// the pointer anywhere in the window, and the other rows close up round a slot
+// where it would land. Letting go over the list moves it there; elsewhere, or
+// on Escape, or a move with no button held (let go outside the window), it
+// stays. Every space row drags on its own, worktrees under a checkout too.
 //
 // It also sets the instance's window title (see window title below), since it
 // is always in the layout.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, readTextFile, appHome, nextCommand, props, closeOverlay, setWindowTitle } from "herdr";
+import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
+import { spaces, machines, panes, agents, terminals, focused, run, openOverlay, exec, hc, theme, shared, setShared, settings, watchFolder, window, layout, readTextFile, appHome, nextCommand, props, closeOverlay, setWindowTitle } from "herdr";
 
 // ---- host tags: the same block in host-spaces, host-picker and host-agents; keep them in sync ----
 // A colored [alias] for the machine a space or agent runs on, read from
@@ -163,8 +170,32 @@ function place(s, ps) {
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
+const TAB_ROW = 24; // an overview tab row's height
 const RAIL_CELL = 32;
 const OVERVIEW = "host-spaces.overview";
+
+// Dragging: a row pressed and moved this many px (at zoom 1) lifts; less is a click.
+const LIFT = 4;
+// What a lifted row moves among: "space" rows of one machine, or "tab" rows of one space.
+const dragGroup = (kind, owner) => JSON.stringify([kind, owner ?? null]);
+// Where a lifted row lands among `members` ({ id, h } in list order, it at `from`),
+// moved `dy` px from its place: past the middle of a neighbour, that one makes room.
+// Measured from where the rows rest, so the slot opening doesn't move the thresholds.
+function landing(members, from, dy) {
+  const tops = [];
+  let y = 0;
+  for (const m of members) { tops.push(y); y += m.h; }
+  const top = tops[from] + dy, bottom = top + members[from].h;
+  let to = from;
+  members.forEach((m, j) => {
+    const mid = tops[j] + m.h / 2;
+    if (j > from && bottom > mid) to++;
+    if (j < from && top < mid) to--;
+  });
+  return to;
+}
+const inBounds = (p, b) => p.x >= b.x && p.y >= b.y && p.x < b.x + b.width && p.y < b.y + b.height;
+
 // Set while the C-o prefix popup is open: spaces show the number C-o C-1..9 selects.
 const PREFIX_OPEN = "tmux-prefix.open";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
@@ -342,8 +373,13 @@ export default class Spaces extends View {
     // worktree appears under its repo instead of jumping there.
     this.shown = new Set(spaces().map((s) => s.id));
     this.born = {};
-    this.pressed = null;
-    this.over = null;
+    // The left press on a space or overview tab row, until let go: { kind, id,
+    // machine | space, down, bounds, scrolled, lifted }; once lifted also
+    // { inside, to, at, pane }.
+    this.drag = null;
+    this.keys = cx.focus_handle(); // holds the keyboard while a row is lifted, for Escape
+    this.groups = new Map(); // dragGroup() -> its rows as last drawn: [{ id, h }]
+    this.liftedCopy = null; // the lifted row's copy, as last drawn
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
@@ -617,18 +653,36 @@ export default class Spaces extends View {
     const ps = overview ? panes() : [];
     const ags = overview ? agents() : [];
     const byAddress = new Map(overview ? terminals().map((x) => [x.address, x]) : []);
-    const draw = (r) => (collapsed ? [this.compact(r, t)] : [this.row(r, t), ...(overview ? this.tabRows(r, t, ps, ags, byAddress) : [])]);
+    const draw = (r, lifted = false) => (r.slot ? [r.slot] : collapsed ? [this.compact(r, t)]
+      : [this.row(r, t, lifted), ...(overview ? this.tabRows(r, t, ps, ags, byAddress, lifted) : [])]);
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes, loading rows and the overview's tab rows count too.
     this.activeAt = -1;
     let before = 0;
-    // These rows drawn, the first of them landing at child `at`.
-    const drawFrom = (list, at) => list.flatMap((r) => {
-      const els = draw(r);
-      if (r.w.active) this.activeAt = at;
-      at += els.length;
-      return els;
-    });
+    this.groups = new Map();
+    this.liftedCopy = null;
+    // Machine m's rows drawn, the first of them landing at child `at`. While one
+    // of them is lifted, it is drawn as the copy, and a slot where it would land.
+    const drawFrom = (m, mine, at) => {
+      let list = mine;
+      if (!collapsed) {
+        const members = mine.map((r) => ({ id: r.w.id, h: rowHeight(r) + (overview ? (r.w.tabs ?? []).length * TAB_ROW : 0) }));
+        this.groups.set(dragGroup("space", m), members);
+        const d = this.drag?.lifted && this.drag.kind === "space" && this.drag.machine === m ? this.drag : null;
+        const from = d ? mine.findIndex((r) => r.w.id === d.id) : -1;
+        if (from >= 0) {
+          this.liftedCopy = draw(mine[from], true);
+          list = mine.filter((_r, j) => j !== from);
+          list.splice(Math.min(d.inside ? d.to : from, list.length), 0, { slot: this.slot(d, members[from].h, t) });
+        }
+      }
+      return list.flatMap((r) => {
+        const els = draw(r);
+        if (r.w?.active) this.activeAt = at;
+        at += els.length;
+        return els;
+      });
+    };
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
@@ -638,7 +692,7 @@ export default class Spaces extends View {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      return drawFrom(rows, 0);
+      return drawFrom(null, rows, 0);
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
@@ -695,7 +749,7 @@ export default class Spaces extends View {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? drawFrom(mine, before + 1 + guidance.length) : [loading(m) ? loadingRow(m) : cell(empty)])];
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? drawFrom(m, mine, before + 1 + guidance.length) : [loading(m) ? loadingRow(m) : cell(empty)])];
       before += items.length;
       return items;
     });
@@ -730,52 +784,26 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t) {
+  // A space's row; `lifted`: its copy following the pointer, which takes no input.
+  row({ w, g, tree }, t, lifted = false) {
     const on = w.active;
-    const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     return v_flex()
-      .relative()
-      .id(`space-${w.id}`)
+      .id(lifted ? `space-lifted-${w.id}` : `space-${w.id}`)
       .px(8)
       .h(rowHeight({ tree }))
       .flex_none()
       .justify_center()
       .rounded(8)
       .when(on, (el) => el.bg(t.selected))
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
-      .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
-        div().absolute().left(0).right(0).h(2).bg(t.accent)
-          .when(fromIndex < i, line => line.bottom(0))
-          .when(fromIndex > i, line => line.top(0)),
-      ))
-      .on_mouse_down("left", () => {
-        this.pressed = w.id;
-        this.over = w.id;
-      })
-      .on_mouse_move((_e, cx) => {
-        const source = spaces().find(s => s.id === this.pressed);
-        const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
-        if (this.pressed !== null && this.over !== over) {
-          this.over = over;
-          cx.notify();
-        }
-      })
-      .on_mouse_up("left", (_e, cx) => {
-        const from = this.pressed;
-        const over = this.over;
-        this.pressed = null;
-        this.over = null;
-        if (from !== null && over === w.id && from !== w.id) {
-          const index = spaces().findIndex(s => s.id === w.id);
-          if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
-        cx.notify();
-      })
-      .on_mouse_down("right", () => this.menu(w))
+      .when(lifted && !on, (el) => el.bg(t.hover))
+      // Rows passing under a lifted one don't light up.
+      .when(!on && !lifted && !this.drag?.lifted, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(!lifted, (el) => el
+        .on_mouse_down("left", (e, cx) => this.press(e, cx, { kind: "space", id: w.id, machine: w.machine ?? null }))
+        .on_mouse_down("right", () => this.menu(w)))
       .child(
         h_flex()
           .gap(9)
@@ -798,48 +826,135 @@ export default class Spaces extends View {
     return n >= 1 && n <= 9 ? String(n) : null;
   }
 
-  // The overview's rows under a space: one per tab.
-  tabRows({ w, tree }, t, ps, ags, byAddress) {
-    return (w.tabs ?? []).map((tab, i) => {
-      const mine = ags.filter((a) => a.tab === tab.id);
-      const tabPanes = ps.filter((p) => p.tab === tab.id);
-      const lead = tabPanes.find((p) => p.program?.agent) ?? tabPanes.find((p) => p.focused) ?? tabPanes[0];
-      const here = w.active && tab.active;
-      const st = tab.status;
-      const runs = backgroundRuns(tabPanes.filter((p) => p.terminal).map((p) => byAddress.get(p.terminal)));
-      const mark = st === "working" ? svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)
-        : st === "blocked" || st === "done" ? div().size(7).mx(1.5).flex_none().rounded(4).bg(t[st])
-        : st === "idle" ? div().size(7).mx(1.5).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim)
-        : div().w(10).flex_none();
-      const agentChip = (a) => h_flex().flex_none().gap(3).items_center()
-        .child(div().text_size(10.5).text_color(a.status === "idle" ? t.dim : (t[a.status] ?? t.dim)).child(a.program?.name ?? a.app ?? "agent"));
-      return h_flex()
-        .id(`space-tab-${tab.id}`)
-        .h(24)
-        .flex_none()
-        .pl(tree ? 50 : 36)
-        .pr(8)
-        .gap(7)
-        .rounded(6)
-        .items_center()
-        .text_size(12)
-        .when(here, (el) => el.bg(t.hover))
-        .hover((s) => s.bg(t.hover))
-        .on_click(() => run("tab.select", { id: tab.id }))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "host-spaces", kind: "popup", width: 200, height: 220, props: { contextMenu: true, tab: "tab", target: { id: tab.id, space: w.id } } }); })
-        .child(div().w(12).flex_none().text_size(10.5).text_color(shared(PREFIX_OPEN) && w.active ? t.accent : t.dim).when(Boolean(shared(PREFIX_OPEN)) && w.active, el => el.font_bold()).child(String(i + 1)))
-        .child(mark)
-        .child(div().flex_shrink(1).min_w(0).truncate()
-          .text_color(here ? t.foreground : st === "blocked" ? t.blocked : t.muted)
-          .when(here, (el) => el.font_semibold())
-          .child(tabName(tab, lead) + (tab.zoomed ? "  Z" : "")))
-        .when(Boolean(runs), (el) => el.child(backgroundEl(t, runs, `space-tab-runs-${tab.id}`)))
-        .child(div().flex_1())
-        .when(st === "blocked", (el) => el.child(div().flex_none().px(5).h(16).rounded(4).bg(t.blocked + "26").text_size(10).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you")))
-        .children(mine.slice(0, 3).map(agentChip))
-        .when(mine.length > 3, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`+${mine.length - 3}`)))
-        .when(tabPanes.length > 1, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${tabPanes.length}▦`)));
-    });
+  // The overview's rows under a space: one per tab. While one of them is
+  // lifted, it is drawn as the copy, and a slot where it would land.
+  // `lifted`: the rows of a lifted space's copy.
+  tabRows({ w, tree }, t, ps, ags, byAddress, lifted = false) {
+    const tabs = w.tabs ?? [];
+    const row = (tab, i, copy) => this.tabRow(w, tree, tab, i, t, ps, ags, byAddress, copy);
+    if (lifted) return tabs.map((tab, i) => row(tab, i, true));
+    this.groups.set(dragGroup("tab", w.id), tabs.map((tab) => ({ id: tab.id, h: TAB_ROW })));
+    const d = this.drag?.lifted && this.drag.kind === "tab" && this.drag.space === w.id ? this.drag : null;
+    const from = d ? tabs.findIndex((tab) => tab.id === d.id) : -1;
+    if (from < 0) return tabs.map((tab, i) => row(tab, i, false));
+    this.liftedCopy = [row(tabs[from], from, true)];
+    const els = tabs.flatMap((tab, i) => (i === from ? [] : [row(tab, i, false)]));
+    els.splice(Math.min(d.inside ? d.to : from, els.length), 0, this.slot(d, TAB_ROW, t));
+    return els;
+  }
+
+  // One overview tab row; `lifted`: its copy following the pointer, which takes no input.
+  tabRow(w, tree, tab, i, t, ps, ags, byAddress, lifted) {
+    const mine = ags.filter((a) => a.tab === tab.id);
+    const tabPanes = ps.filter((p) => p.tab === tab.id);
+    const lead = tabPanes.find((p) => p.program?.agent) ?? tabPanes.find((p) => p.focused) ?? tabPanes[0];
+    const here = w.active && tab.active;
+    const st = tab.status;
+    const runs = backgroundRuns(tabPanes.filter((p) => p.terminal).map((p) => byAddress.get(p.terminal)));
+    const mark = st === "working" ? svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)
+      : st === "blocked" || st === "done" ? div().size(7).mx(1.5).flex_none().rounded(4).bg(t[st])
+      : st === "idle" ? div().size(7).mx(1.5).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim)
+      : div().w(10).flex_none();
+    const agentChip = (a) => h_flex().flex_none().gap(3).items_center()
+      .child(div().text_size(10.5).text_color(a.status === "idle" ? t.dim : (t[a.status] ?? t.dim)).child(a.program?.name ?? a.app ?? "agent"));
+    return h_flex()
+      .id(lifted ? `space-tab-lifted-${tab.id}` : `space-tab-${tab.id}`)
+      .h(TAB_ROW)
+      .flex_none()
+      .pl(tree ? 50 : 36)
+      .pr(8)
+      .gap(7)
+      .rounded(6)
+      .items_center()
+      .text_size(12)
+      .when(here || lifted, (el) => el.bg(t.hover))
+      .when(!lifted && !this.drag?.lifted, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(!lifted, (el) => el
+        .on_mouse_down("left", (e, cx) => this.press(e, cx, { kind: "tab", id: tab.id, space: w.id }))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "host-spaces", kind: "popup", width: 200, height: 220, props: { contextMenu: true, tab: "tab", target: { id: tab.id, space: w.id } } }); }))
+      .child(div().w(12).flex_none().text_size(10.5).text_color(shared(PREFIX_OPEN) && w.active ? t.accent : t.dim).when(Boolean(shared(PREFIX_OPEN)) && w.active, el => el.font_bold()).child(String(i + 1)))
+      .child(mark)
+      .child(div().flex_shrink(1).min_w(0).truncate()
+        .text_color(here ? t.foreground : st === "blocked" ? t.blocked : t.muted)
+        .when(here, (el) => el.font_semibold())
+        .child(tabName(tab, lead) + (tab.zoomed ? "  Z" : "")))
+      .when(Boolean(runs), (el) => el.child(backgroundEl(t, runs, `space-tab-${lifted ? "lifted-" : ""}runs-${tab.id}`)))
+      .child(div().flex_1())
+      .when(st === "blocked", (el) => el.child(div().flex_none().px(5).h(16).rounded(4).bg(t.blocked + "26").text_size(10).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you")))
+      .children(mine.slice(0, 3).map(agentChip))
+      .when(mine.length > 3, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`+${mine.length - 3}`)))
+      .when(tabPanes.length > 1, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${tabPanes.length}▦`)));
+  }
+
+  // A left press on a space or overview tab row (`what`: { kind, id, machine | space }).
+  // It stays a click until it moves LIFT px; see follow().
+  press(e, cx, what) {
+    this.drag = { ...what, down: e.position, bounds: e.bounds ?? null, scrolled: this.scroll.offset().y, lifted: false };
+    cx.notify();
+  }
+
+  // The pointer anywhere in the window while a row is pressed (`released`: let
+  // go). Positions are window px; the list's offset and row heights are px at zoom 1.
+  follow(e, cx, released) {
+    const d = this.drag;
+    if (!d) return;
+    // No button held: it was let go outside the window.
+    if (!released && e.pressed_button !== "left") return this.drop(cx);
+    const zoom = settings().zoom || 1;
+    if (!d.lifted) {
+      if (released) {
+        this.drag = null;
+        if (!d.bounds || inBounds(e.position, d.bounds)) run(d.kind === "tab" ? "tab.select" : "space.select", { id: d.id });
+        cx.notify();
+        return;
+      }
+      if (!d.bounds || Math.max(Math.abs(e.position.x - d.down.x), Math.abs(e.position.y - d.down.y)) < LIFT * zoom) return;
+      d.lifted = true;
+      d.pane = focused()?.pane ?? null;
+      this.keys.focus();
+    }
+    const members = this.groups.get(dragGroup(d.kind, d.kind === "tab" ? d.space : d.machine)) ?? [];
+    const from = members.findIndex((m) => m.id === d.id);
+    if (from < 0) return this.drop(cx);
+    const p = e.local_position, b = e.bounds;
+    const inside = Boolean(p && b) && p.x >= 0 && p.y >= 0 && p.x < b.width && p.y < b.height;
+    const dy = (e.position.y - d.down.y) / zoom + this.scroll.offset().y - d.scrolled;
+    const to = inside ? landing(members, from, dy) : from;
+    if (released) {
+      if (to !== from) this.move(d, members[to].id);
+      return this.drop(cx);
+    }
+    d.inside = inside;
+    d.to = to;
+    // The copy keeps the pointer where it took the row.
+    d.at = { x: ((p?.x ?? 0) - (d.down.x - d.bounds.x)) / zoom, y: ((p?.y ?? 0) - (d.down.y - d.bounds.y)) / zoom };
+    cx.notify();
+  }
+
+  // The press ends; a lifted row gives the keyboard back to the pane that had it.
+  drop(cx) {
+    const d = this.drag;
+    this.drag = null;
+    if (d?.lifted && d.pane) run("pane.focus", { pane: d.pane });
+    cx.notify();
+  }
+
+  // Moves the dragged space or tab to where `target` is now (1-based indexes
+  // over spaces(), or over its space's tabs, settled ones included).
+  move(d, target) {
+    if (d.kind === "tab") {
+      const index = (spaces().find((s) => s.id === d.space)?.tabs ?? []).findIndex((x) => x.id === target);
+      if (index >= 0) run("tab.move", { id: d.id, index: index + 1 });
+    } else {
+      const index = spaces().findIndex((s) => s.id === target);
+      if (index >= 0) run("space.move", { id: d.id, index: index + 1 });
+    }
+  }
+
+  // Where the lifted row would land: its height, outlined while the pointer is over the list.
+  slot(d, h, t) {
+    return div().id(`${d.kind}-slot`).h(h).flex_none().rounded(d.kind === "tab" ? 6 : 8)
+      .when(Boolean(d.inside), (el) => el.border_1().border_color(t.accent));
   }
 
   compact({ w, i }, t) {
@@ -876,9 +991,12 @@ export default class Spaces extends View {
     }
     if (changed) setShared("space.colors", kept);
     const list = this.grouped(t, collapsed);
+    const lifted = this.drag?.lifted ? this.drag : null;
+    const copy = lifted && this.liftedCopy;
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
+    // Not while a row is lifted: the list stays where the pointer found it.
     const active = sp.find(p => p.active)?.id;
-    if (active !== this.revealed || this.activeAt !== this.revealedAt) {
+    if (!lifted && (active !== this.revealed || this.activeAt !== this.revealedAt)) {
       this.revealed = active;
       this.revealedAt = this.activeAt;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
@@ -894,10 +1012,20 @@ export default class Spaces extends View {
           .child(shared(OVERVIEW) ? "Tabs ▾" : "Tabs ▸")))
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
-      .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
-        // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
-        .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
-        .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
-        .children(list));
+      // The list's area: pointer positions are taken relative to it, and the lifted copy is placed in it.
+      .child(v_flex().id("space-list-area").relative().flex_1().min_h(0)
+        .when(Boolean(this.drag), el => el.on_window_mouse_move((e, cx) => this.follow(e, cx, false)))
+        .on_window_mouse_up("left", (e, cx) => this.follow(e, cx, true))
+        .when(Boolean(lifted), el => el.track_focus(this.keys)
+          .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.drop(cx); } }))
+        .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+          // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
+          .on_size_change((_size, cx) => { if (!this.drag?.lifted && this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
+          .children(list))
+        // A popup layer, so the copy shows over the rest of the window too.
+        .when(Boolean(this.drag), el => el.child(Popup.new("space-lift-layer", div().size(0)).absolute().size(0)
+          .left(lifted?.at?.x ?? 0).top(lifted?.at?.y ?? 0)
+          .when(Boolean(copy), layer => layer.content(v_flex().w(lifted.bounds.width / (settings().zoom || 1)).rounded(8)
+            .bg(t.chrome).border_1().border_color(t.border).shadow_md().children(copy))))));
   }
 }
