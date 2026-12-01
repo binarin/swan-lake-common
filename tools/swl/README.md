@@ -780,6 +780,21 @@ that need the forge are `unknown (--no-fetch: the forge is not read)`; the
 line waits for them through the consumer's verdict only. The exit status is
 0, also with unknown lines.
 
+## Testing
+
+From a checkout of swan-lake-common:
+
+- `nix build -L .#checks.x86_64-linux.swl`: `cargo fmt --check`, `cargo
+  clippy --all-targets -- -D warnings` and every test, as CI runs them.
+- `python3 scripts/check-swl-version-bump.py origin/master`: whether the
+  branch bumps swl's version as it must (see [Version](#version));
+  `nix build .#checks.x86_64-linux.swl-version-bump` tests that script.
+- `nix flake check` runs all of common's checks.
+
+The default dev shell has no Rust toolchain (no `cargo`), and its `swl`
+is a built package, so `nix develop` builds swl and runs its tests first:
+build and test swl with the checks above.
+
 ## Diagnostics
 
 `SWL_LOG` sets what swl logs on stderr, as a `tracing` filter: `debug`,
@@ -877,6 +892,23 @@ and the forge is not asked about the repo's runs. swl before 0.16.0 refuses
 a config with the key (an unknown field), and workspace wrappers run the
 swl they were made with: rerun `swl env` in existing workspaces with swl
 0.16.0 or later before adding it.
+
+`source` is the repo that swl makes worktrees from, usually a bare clone.
+A plain `git clone --bare` copies every remote branch as a local branch,
+and those copies go stale: once the remote branch is force-pushed (as the
+bots do with theirs), `start --from` and `land --from` of its MR refuse to
+reset the local branch, whose commit is on no remote branch any more. So
+make a bare source that fetches into remote-tracking branches and keeps
+only `master` as a local branch:
+
+```sh
+git clone --bare <url> nixos-config.git
+cd nixos-config.git
+git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git fetch origin
+git for-each-ref --format='delete %(refname)' refs/heads \
+  | grep -v ' refs/heads/master$' | git update-ref --stdin
+```
 
 `view` is optional: a read-only checkout of the repo on `master`, which
 `swl views` fast-forwards to the repo's base. It is usually a worktree of
