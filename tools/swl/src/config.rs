@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 /// URL forms that name the repo `{repo}` when a config does not set
@@ -27,6 +27,10 @@ pub struct Config {
     workspaces: Option<PathBuf>,
     #[serde(default)]
     repos: BTreeMap<String, RepoConfig>,
+    /// The exceptions to `swl fork set --auto`'s rules, by fork
+    /// (`owner/repo` on GitHub).
+    #[serde(default)]
+    forks: BTreeMap<String, ForkConfig>,
     /// The file read and where its path came from; `None` for no file.
     #[serde(skip)]
     source: Option<(PathBuf, ConfigSource)>,
@@ -54,6 +58,33 @@ impl RepoConfig {
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or(DEFAULT_BASE)
     }
+}
+
+/// A fork that does not follow its GitHub parent, or whose branches do not
+/// follow the upstream branch of their name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkConfig {
+    /// The upstream repo (`owner/repo`) of all its branches, instead of the
+    /// fork's GitHub parent.
+    pub upstream: Option<String>,
+    /// Exceptions by fork branch (`swan-lake-next/nixos-26.11`).
+    #[serde(default)]
+    pub branches: BTreeMap<String, ForkBranchConfig>,
+}
+
+/// What one fork branch follows, when not the upstream branch of its name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkBranchConfig {
+    /// The upstream repo (`owner/repo`), instead of the fork's.
+    pub upstream: Option<String>,
+    /// An upstream branch or tag to follow, instead of the branch's name.
+    #[serde(rename = "ref")]
+    pub upstream_ref: Option<String>,
+    /// `tag:<glob>`: the highest upstream tag matching the glob, by version
+    /// sort.
+    pub follow: Option<String>,
 }
 
 /// Where the config path came from: only the default location may be
@@ -113,7 +144,29 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(toml::from_str(text)?)
+        let config: Self = toml::from_str(text)?;
+        for (fork, fc) in &config.forks {
+            for (branch, bc) in &fc.branches {
+                if bc.upstream_ref.is_some() && bc.follow.is_some() {
+                    bail!("forks.{fork:?}.branches.{branch:?}: set ref or follow, not both");
+                }
+                if let Some(f) = &bc.follow
+                    && f.strip_prefix("tag:").is_none_or(str::is_empty)
+                {
+                    bail!("forks.{fork:?}.branches.{branch:?}: follow = {f:?} is not tag:<glob>");
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    /// The exceptions configured for the fork `owner/repo` (compared
+    /// case-insensitively, as GitHub names are); `None` without.
+    pub fn fork(&self, fork: &str) -> Option<&ForkConfig> {
+        self.forks
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(fork))
+            .map(|(_, fc)| fc)
     }
 
     /// Workspace names live below this directory, independently of the cwd.
@@ -273,6 +326,36 @@ source = "/srv/sl"
         assert!(
             Config::parse("[repos.x]\nsource = \"/x\"\ncancel_after_merge = \"a.yaml\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn fork_exceptions() {
+        let c = Config::parse(
+            r#"
+[forks."binarin/nixpkgs"]
+upstream = "NixOS/nixpkgs"
+[forks."binarin/nixpkgs".branches."swan-lake-next/nixos-26.11"]
+follow = "tag:26.11*"
+[forks."binarin/home-manager".branches."swan-lake-next/release-26.11"]
+ref = "master"
+upstream = "nix-community/home-manager"
+"#,
+        )
+        .unwrap();
+        let nixpkgs = c.fork("BinArin/NixPkgs").unwrap();
+        assert_eq!(nixpkgs.upstream.as_deref(), Some("NixOS/nixpkgs"));
+        let next = &nixpkgs.branches["swan-lake-next/nixos-26.11"];
+        assert_eq!(next.follow.as_deref(), Some("tag:26.11*"));
+        let hm = &c.fork("binarin/home-manager").unwrap().branches;
+        assert_eq!(
+            hm["swan-lake-next/release-26.11"].upstream_ref.as_deref(),
+            Some("master")
+        );
+        assert!(c.fork("binarin/disko").is_none());
+        let both = "[forks.\"o/r\".branches.b]\nref = \"x\"\nfollow = \"tag:*\"\n";
+        assert!(Config::parse(both).is_err());
+        assert!(Config::parse("[forks.\"o/r\".branches.b]\nfollow = \"x*\"\n").is_err());
+        assert!(Config::parse("[forks.\"o/r\"]\nbranch = \"x\"\n").is_err());
     }
 
     #[test]

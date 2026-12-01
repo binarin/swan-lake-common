@@ -21,6 +21,21 @@ pub const TOKEN_ENV: &str = "SWL_GITHUB_TOKEN";
 
 const DEFAULT_API: &str = "https://api.github.com";
 
+/// Overrides the base of GitHub's git URLs, `https://github.com`, e.g. for
+/// tests.
+pub const GIT_ENV: &str = "SWL_GITHUB_GIT";
+
+const DEFAULT_GIT: &str = "https://github.com";
+
+/// The git URL of `owner/repo` on GitHub: `https://github.com/{owner}/{repo}.git`.
+pub fn git_url(owner: &str, repo: &str) -> String {
+    let base = env::var(GIT_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GIT.to_string());
+    format!("{}/{owner}/{repo}.git", base.trim_end_matches('/'))
+}
+
 /// How `head` relates to `base` (the compare API's `status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compare {
@@ -143,6 +158,96 @@ impl GitHub {
             .map(str::to_string)
             .ok_or_else(|| format!("GitHub API: {owner}/{repo} has no default_branch"))
     }
+
+    /// The repo that `owner/repo` is a fork of (`owner/repo`), `None` for a
+    /// repo that is no fork.
+    pub fn parent(&self, owner: &str, repo: &str) -> Result<Option<String>, String> {
+        let v = self.get(&repo_path(owner, repo)?)?;
+        Ok(v.pointer("/parent/full_name")
+            .and_then(Value::as_str)
+            .map(str::to_string))
+    }
+
+    /// Whether writes have a token to go with.
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// Creates the branch `branch` of `owner/repo` at `sha` (`POST
+    /// /repos/{owner}/{repo}/git/refs`).
+    pub fn create_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+    ) -> Result<RefWrite, String> {
+        let body = serde_json::json!({ "ref": format!("refs/heads/{branch}"), "sha": sha });
+        self.write_ref(
+            "POST",
+            &format!("{}/git/refs", repo_path(owner, repo)?),
+            &body,
+        )
+    }
+
+    /// Moves the branch `branch` of `owner/repo` to `sha`, never forced: GitHub
+    /// refuses a move that is not a fast-forward (`PATCH
+    /// /repos/{owner}/{repo}/git/refs/heads/{branch}` with `force: false`).
+    pub fn fast_forward_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+    ) -> Result<RefWrite, String> {
+        let body = serde_json::json!({ "sha": sha, "force": false });
+        let path = format!(
+            "{}/git/refs/heads/{}",
+            repo_path(owner, repo)?,
+            encode(branch)
+        );
+        self.write_ref("PATCH", &path, &body)
+    }
+
+    fn write_ref(&self, method: &str, path: &str, body: &Value) -> Result<RefWrite, String> {
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| format!("no {TOKEN_ENV} to write with"))?;
+        let url = format!("{}/{path}", self.base.trim_end_matches('/'));
+        let body = body.to_string();
+        let (code, answer) = http(&Request {
+            method,
+            url: &url,
+            token: Some(token),
+            accept: "application/vnd.github+json",
+            body: Some(&body),
+            what: "GitHub API",
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        if matches!(code, 200 | 201) {
+            return Ok(RefWrite::Written);
+        }
+        let message = serde_json::from_str::<Value>(&answer)
+            .ok()
+            .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+            .unwrap_or_default();
+        Ok(RefWrite::Refused { code, message })
+    }
+}
+
+/// GitHub's answer to a branch write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefWrite {
+    Written,
+    /// Any other HTTP status, with GitHub's message: 401, 403 or 404 for a
+    /// token that may not write, 422 for a move that is not a fast-forward
+    /// (`Update is not a fast forward`), a branch that exists already, or a
+    /// commit that the fork does not know (`Object does not exist`).
+    Refused {
+        code: u16,
+        message: String,
+    },
 }
 
 /// `repos/{owner}/{repo}`, for names that cannot leave that path.
@@ -232,15 +337,21 @@ mod tests {
                 let mut request = String::new();
                 reader.read_line(&mut request).unwrap();
                 let mut auth = String::from("-");
+                let mut length = 0;
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                         break;
                     }
-                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("authorization:") {
                         auth = line.trim().to_string();
+                    } else if let Some(n) = lower.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
                     }
                 }
+                let mut request_body = vec![0; length];
+                let _ = std::io::Read::read_exact(&mut reader, &mut request_body);
                 log.lock()
                     .unwrap()
                     .push(format!("{} {auth}", request.trim()));
@@ -317,6 +428,55 @@ mod tests {
             format!(
                 "GET /repos/NixOS/nixpkgs/compare/{rev}...nixos-unstable?per_page=1 HTTP/1.1 -"
             )
+        );
+    }
+
+    #[test]
+    fn branch_writes_and_the_parent() {
+        let (base, seen) = serve(vec![
+            ("200 OK", r#"{"parent":{"full_name":"NixOS/nixpkgs"}}"#),
+            ("200 OK", r#"{"full_name":"o/plain"}"#),
+            ("201 Created", r#"{"ref":"refs/heads/swan-lake-next/x"}"#),
+            (
+                "422 Unprocessable Entity",
+                r#"{"message":"Update is not a fast forward"}"#,
+            ),
+        ]);
+        let gh = GitHub::new(base.clone(), Some("gh-secret".into()));
+        assert_eq!(
+            gh.parent("binarin", "nixpkgs").unwrap().as_deref(),
+            Some("NixOS/nixpkgs")
+        );
+        assert_eq!(gh.parent("o", "plain").unwrap(), None);
+        let rev = "a".repeat(40);
+        assert_eq!(
+            gh.create_branch("binarin", "nixpkgs", "swan-lake-next/x", &rev),
+            Ok(RefWrite::Written)
+        );
+        assert_eq!(
+            gh.fast_forward_branch("binarin", "nixpkgs", "swan-lake-next/x", &rev),
+            Ok(RefWrite::Refused {
+                code: 422,
+                message: "Update is not a fast forward".into()
+            })
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[2],
+            "POST /repos/binarin/nixpkgs/git/refs HTTP/1.1 Authorization: token gh-secret"
+        );
+        assert_eq!(
+            seen[3],
+            "PATCH /repos/binarin/nixpkgs/git/refs/heads/swan-lake-next/x HTTP/1.1 \
+             Authorization: token gh-secret"
+        );
+        let anonymous = GitHub::new(base, None);
+        assert!(!anonymous.has_token());
+        assert!(
+            anonymous
+                .create_branch("o", "r", "b", &rev)
+                .unwrap_err()
+                .contains(TOKEN_ENV)
         );
     }
 

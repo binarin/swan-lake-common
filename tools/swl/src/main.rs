@@ -6,6 +6,7 @@ mod config;
 mod env;
 mod finalize;
 mod forge;
+mod fork;
 mod git;
 mod github;
 mod hook;
@@ -232,6 +233,11 @@ enum Commands {
         #[arg(long, default_value_t = 10, value_name = "SECONDS")]
         interval: u64,
     },
+    /// Move the branches of the owner's GitHub forks that common's inputs point at
+    Fork {
+        #[command(subcommand)]
+        command: ForkCommands,
+    },
     /// Push a consumer's changed shared checkouts and the consumer, open their MRs, and record them in swl.toml
     Publish {
         /// The consumer checkout, e.g. swan-lake
@@ -280,6 +286,58 @@ enum Commands {
         /// Arguments for the tool
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
+    },
+}
+
+const FORK_EXIT: &str = "Exit status: 0 when done or nothing is to do (and for a dry run), 3 when a step waits for the owner, 5 for nobody (a branch moved: rerun), 2 on errors.";
+
+#[derive(Subcommand)]
+enum ForkCommands {
+    // In `about`, not a doc comment, so that rustdoc does not read the
+    // placeholders as HTML tags.
+    #[command(
+        about = "Create or fast-forward a fork branch to an upstream ref: <fork> <branch> <upstream-ref>[@rev]; or --auto [<fork>...]: fast-forward the fork branches common declares to the upstream branches they follow",
+        after_help = FORK_EXIT
+    )]
+    Set {
+        /// Fast-forward every fork branch that common's master and its running experiments declare (or those of the named forks) to what it follows upstream; with no fork named, a dry run unless --apply
+        #[arg(long)]
+        auto: bool,
+        /// With --auto and no fork named: write
+        #[arg(long, requires = "auto", conflicts_with = "dry_run")]
+        apply: bool,
+        /// Print what would be done; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// <fork> <branch> <upstream-ref>[@rev]; with --auto, the forks (<owner>/<repo> or <repo>) to cover [default: all]
+        #[arg(value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    #[command(
+        about = "Promote an experiment's fork branches: swan-lake-current/<X> created or fast-forwarded to the rev that <common-rev>'s lock pins swan-lake-next/<X> at",
+        after_help = FORK_EXIT
+    )]
+    Promote {
+        /// A commit of swan-lake-common, e.g. origin/<experiment branch>
+        common_rev: String,
+        /// Print what would be done; write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(
+        about = "Delete fork branches (<owner>/<repo>:<branch>) and common's experiment branches that no base branch's lock references",
+        after_help = FORK_EXIT
+    )]
+    Cleanup {
+        /// <owner>/<repo>:<branch>, a swan-lake-next/* or swan-lake-current/* branch of a fork
+        #[arg(value_name = "FORK:BRANCH")]
+        branches: Vec<String>,
+        /// An experiment branch of swan-lake-common
+        #[arg(long = "common-branch", value_name = "BRANCH")]
+        common_branches: Vec<String>,
+        /// Print what would be deleted; write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -664,6 +722,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 interval: Duration::from_secs(interval),
             };
             return promote::run(&config, rev.as_deref(), &opts);
+        }
+        Commands::Fork { command } => {
+            let config = Config::load(config_flag)?;
+            return match command {
+                ForkCommands::Set {
+                    auto: true,
+                    apply,
+                    dry_run,
+                    args,
+                } => fork::run_set_auto(&config, &args, apply, dry_run),
+                ForkCommands::Set { args, dry_run, .. } => fork::run_set(&config, &args, dry_run),
+                ForkCommands::Promote {
+                    common_rev,
+                    dry_run,
+                } => fork::run_promote(&config, &common_rev, dry_run),
+                ForkCommands::Cleanup {
+                    branches,
+                    common_branches,
+                    dry_run,
+                } => fork::run_cleanup(&config, &branches, &common_branches, dry_run),
+            };
         }
         Commands::Publish {
             consumer,

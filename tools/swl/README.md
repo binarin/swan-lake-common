@@ -15,7 +15,8 @@ where it stands (and `swl ls` where all work in progress stands), `swl
 refresh` rebases its MR branches onto their bases, and `swl land` takes it
 to master. `swl bump` moves
 common's inputs forward and the consumers after it; `swl promote` promotes
-what reached common's master without a consumer. `swl views` keeps the
+what reached common's master without a consumer; `swl fork` moves the
+branches of the owner's GitHub forks that common's inputs point at. `swl views` keeps the
 umbrella's `master` checkouts current. `plan` is not part of swl yet.
 
 ## Workspace layout
@@ -55,6 +56,10 @@ swl land --direct [--force]               # the same, the owner pushing each MR 
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
 swl bump [--dry-run] [--check]            # common's inputs forward, promoted, a bump MR per consumer
 swl promote [<rev>] [--dry-run]           # common's swan-lake-current fast-forwarded to master (or <rev> of it)
+swl fork set <fork> <branch> <upstream-ref>[@rev] [--dry-run]   # a fork branch created or fast-forwarded to an upstream ref
+swl fork set --auto [<fork>...] [--apply] [--dry-run]   # the fork branches common declares fast-forwarded to what they follow upstream
+swl fork promote <common-rev> [--dry-run] # an experiment's swan-lake-next/<X> fork branches as swan-lake-current/<X>
+swl fork cleanup [--dry-run] <fork>:<branch>... [--common-branch B]   # branches that no base lock references deleted
 swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases
 swl hook zsh|bash                         # the shell function swl, which cds after start: eval "$(swl hook zsh)"
 ```
@@ -918,7 +923,26 @@ view = "/home/binarin/personal-workspace/swan-lake-umbrella/zwanenzang"   # opti
 [repos.nixos-config]
 source = "/home/binarin/personal-workspace/bare-repos/nixos-config.git"
 cancel_after_merge = ["fork-pr.yaml"]   # optional
+
+# Optional: exceptions to what `swl fork set --auto` follows (see Fork).
+[forks."binarin/nixpkgs"]
+upstream = "NixOS/nixpkgs"            # optional; default: the fork's GitHub parent
+[forks."binarin/nixpkgs".branches."swan-lake-next/nixos-26.11"]
+follow = "tag:26.11*"                 # the highest tag matching the glob
+[forks."binarin/home-manager".branches."swan-lake-next/release-26.11"]
+ref = "master"                        # another upstream branch (or tag)
+upstream = "nix-community/home-manager"   # optional, for this branch only
 ```
+
+`forks` is optional, and only for exceptions: a fork branch without one
+follows the upstream branch of its name (see [Fork](#fork)). Its keys are
+GitHub repos, `<owner>/<repo>`, compared case-insensitively; under a fork,
+`upstream` replaces its GitHub parent for all its branches, and each
+`branches."<branch>"` table may set `upstream` (for that branch), and
+either `ref` (an upstream branch, else a tag, of that name) or `follow =
+"tag:<glob>"` (the highest upstream tag matching `<glob>`, `*` any run of
+characters and `?` one), not both. An swl without `swl fork` refuses a
+config with `forks` (an unknown field).
 
 `cancel_after_merge` is optional: the file names of workflows (as in
 `.forgejo/workflows/`) whose runs of an MR that has landed, not finished,
@@ -2015,7 +2039,163 @@ and prints the push it would do, writing nothing. Exit status as `bump`'s: 0
 when promoted and in the declared sources, also when it was already (and for
 a dry run), 3 when it waits for the owner, 5 for nobody (the mirror), 2 on
 errors. Only common is promoted: the forks' `swan-lake-current…` branches
-are not.
+are not (see [Fork](#fork)).
+
+## Fork
+
+Common's inputs point at branches of the owner's GitHub forks: `github:binarin/nixpkgs/swan-lake-current/nixos-26.05`,
+`…/swan-lake-current/nixpkgs-unstable`, `github:binarin/home-manager/swan-lake-current/release-26.05`,
+and a bare `swan-lake-current` for disko, sops-nix, flake-parts and the
+others; an experiment's at `swan-lake-next/<X>`. `swl bump` moves common to
+whatever these branches have; `swl fork` moves the branches. It needs no
+workspace. A fork is named `<owner>/<repo>` (`binarin/nixpkgs`), or by its
+repo name alone when only one of the forks that common declares has it.
+
+Rules for every command:
+- A fork branch is written with GitHub's git-refs API, never forced:
+  created with `POST /repos/{owner}/{repo}/git/refs`, moved with `PATCH
+  /repos/{owner}/{repo}/git/refs/heads/{branch}` and `force: false`, which
+  GitHub refuses for a move that is not a fast-forward. No history is
+  fetched: a fork has its parent's commits (GitHub keeps a fork network's
+  objects together), so a branch of the fork can point at any upstream
+  commit. A commit outside that network (an `upstream` from the config
+  that is not the fork's parent, say) GitHub refuses (`Object does not
+  exist`): that waits for the owner, to push it with git from a clone
+  that has it (the command is given).
+- Writing needs `SWL_GITHUB_TOKEN`, a token with contents write access to
+  the forks (a fine-grained token with "Contents: read and write", or a
+  classic one with `repo`). It is sent only to `https://api.github.com`
+  (or a loopback test server), as for the compare API. Without it, or when
+  GitHub refuses the write (401, 403, 404, or 422 for a move that is not a
+  fast-forward), the step waits for the owner, with the command: `gh api
+  -X POST repos/binarin/nixpkgs/git/refs -f ref=refs/heads/<branch> -f
+  sha=<rev>` to create, `gh api -X PATCH
+  repos/binarin/nixpkgs/git/refs/heads/<branch> -f sha=<rev> -F
+  force=false` to fast-forward; or rerun with the token set.
+- After a write, `git ls-remote` must show the branch at the new rev; when
+  it does not yet, it is read once more 2 s later, then the step fails.
+- Ancestry is asked of GitHub's compare API in the fork (`GET
+  /repos/{owner}/{repo}/compare/{head}...{rev}`, which sees the parent's
+  commits); the heads are read with `git ls-remote` of
+  `https://github.com/<owner>/<repo>.git`. The upstream is the fork's
+  GitHub parent (`GET /repos/{owner}/{repo}`), unless the config names
+  another (see [Config](#config)).
+- The API is read anonymously unless `SWL_GITHUB_TOKEN` is set, and
+  anonymous reads are limited to 60 an hour. A run asks about one request
+  per fork (its parent) and one per branch whose upstream moved (the
+  compare): a dry run of `swl fork set --auto` over common's ten forks
+  took 26 in 2026-12. So set
+  the token for reads too (any token will do for public forks) when
+  running it more than about twice an hour.
+- Each fork branch is one section of the output. One that cannot move (it
+  waits for the owner) or fails does not stop the others. The exit status
+  is 0 when everything is done or there is nothing to do (and for a dry
+  run), 3 when a step waits for the owner, 5 for nobody (a branch moved
+  since it was read: rerun), 2 on errors (also when one branch failed and
+  the others went on). `--dry-run` reads as a run does and writes nothing.
+- `SWL_GITHUB_API` (default `https://api.github.com`) and `SWL_GITHUB_GIT`
+  (default `https://github.com`, the base of the git URLs) redirect them,
+  for tests.
+
+### `swl fork set <fork> <branch> <upstream-ref>[@rev]`
+
+Creates `<branch>` of the fork at the head of `<upstream-ref>` (an upstream
+branch, else a tag, peeled to its commit), or at `<rev>` (a full
+revision), which must be in that ref; or fast-forwards it there when it
+exists. Anything else is refused: a rev outside the ref is an error, and a
+branch with commits that the new rev lacks is left for the owner, with
+both revs. `<branch>` is one that `--auto` would cover: `swan-lake-current`,
+`swan-lake-current/<X>`, `swan-lake-next` or `swan-lake-next/<X>`; others
+are an error. Used at an experiment's start:
+
+```sh
+swl fork set binarin/nixpkgs swan-lake-next/nixos-26.11 nixos-26.11
+swl fork set home-manager swan-lake-next/master master@<rev>
+```
+
+### `swl fork set --auto [<fork>...] [--apply]`
+
+Fast-forwards each fork branch that common declares to the head of what it
+follows upstream. Common declares the fork branches of its master's
+`flake.nix` and of each running experiment branch's, as their `flake.lock`
+records them (each root input's `original`: a GitHub repo at a
+`swan-lake-current…` or `swan-lake-next…` ref). A running experiment is a
+branch of common that a consumer's base locks as `common-next…` (see
+[Bump](#bump) for the consumers), other than the promotion branch
+(`swan-lake-current`) and master. By name:
+- `swan-lake-current/<X>` and `swan-lake-next/<X>` follow upstream `<X>`;
+- a bare `swan-lake-current` (or `swan-lake-next`) follows upstream's
+  default branch (its `HEAD`);
+- the config's `forks` table names exceptions: another upstream repo,
+  another ref, or the highest tag matching a glob (see [Config](#config)).
+  Tags sort by version: runs of digits compare as numbers, the
+  pre-release suffixes `-pre`, `-alpha`, `-beta`, `-rc` in that order, the
+  rest by bytes; a tag that extends another sorts after it, but for an
+  extension starting with `-` (a pre-release), which sorts before it. So
+  `26.11-pre`, `26.11-beta`, `26.11`, `26.11.1`, as `git tag
+  --sort=version:refname` sorts them with
+  `versionsort.suffix=-pre,-alpha,-beta,-rc`: `tag:26.05*` follows `26.05`
+  once nixpkgs tags it, and `26.11-beta` until then.
+
+With no fork named it is a dry run: it prints the plan and writes nothing,
+unless `--apply` is given. Naming forks (`swl fork set --auto nixpkgs
+home-manager`) covers only theirs, and writes. It moves by fast-forward
+only and never creates a branch: a declared branch missing on the fork
+waits for the owner (`swl fork set <fork> <branch> <upstream-ref>`
+creates it); one whose upstream head does not descend from it (patches on
+top) is left and reported with both revs, and waits for the owner; the
+others still move. Rebasing a fork's patches is not done (SL-87). The
+routine is `swl fork set --auto --apply`, then `swl bump`.
+
+### `swl fork promote <common-rev>`
+
+The fork step of promoting an experiment: for each root input that
+`<common-rev>` (a commit of common's source after a fetch, such as
+`origin/<experiment branch>`) declares at `swan-lake-next/<X>`,
+`swan-lake-current/<X>` of that fork is created at the rev that
+`<common-rev>`'s lock pins (not the next branch's head, which may have
+moved), or fast-forwarded there when it exists and is an ancestor of it.
+Else (the current branch has commits that the rev lacks) it waits for the
+owner. Two inputs that lock the same next branch at different revs are an
+error. The next branches are left; `cleanup` deletes them once nothing
+references them.
+
+### `swl fork cleanup [<fork>:<branch>...] [--common-branch <branch>...]`
+
+Deletes each named branch that no base branch's lock references. The
+locks read, listed first under `references`, are common's master
+`flake.lock`, each consumer's base `flake.lock`, and common's own
+`flake.lock` at each rev that a consumer's base locks common at (`common`,
+`common-next…`): so a fork branch that a running experiment declares
+counts as referenced also when a consumer's lock lacks common's nested node
+for it (a `follows`). A branch is referenced by any node whose `original`
+is that fork at that ref, or common at that ref. A referenced branch is
+reported with the locks (and nodes) that reference it, and left for a
+later run; that is not a wait (exit 0). The consumers are the config's
+repos (see [Bump](#bump)), so the config must list every one: a configured
+repo whose base cannot be read (it names no remote) is an error, as is a
+rev of common that a base locks and common's source lacks, and nothing is
+deleted. A repo without a `flake.lock` locks nothing and does not count.
+The locks are read once, at the start: one that lands during the run is
+not seen.
+
+Fork branches are `<owner>/<repo>:<branch>`, of `swan-lake-next/*` or
+`swan-lake-current/*` only; `--common-branch` names a branch of common (an
+experiment's), not its master or promotion branch, and not the head of an
+open MR on the forge (from the list of open MRs, as `ls` reads it; one that
+cannot be listed is an error): promote merges the experiment's MR first,
+abandon closes it. A branch is deleted with a lease on the head just read,
+from common's source, never prompting for credentials: `git -C <source>
+push --force-with-lease=refs/heads/<branch>:<head> <url> --delete
+refs/heads/<branch>`, with the fork's GitHub URL, or common's remote. A
+deletion that fails waits for the owner, with that command; one whose
+branch moved meanwhile waits for nobody: rerun. A branch that is gone
+already is reported. Common's branch is deleted on its forge only (its
+source's remote).
+
+A fork branch just set for an experiment (`swl fork set
+swan-lake-next/<X>`, before the experiment's start MR lands in a consumer)
+is referenced by no base lock yet: do not name it to `cleanup` until then.
 
 ## Limits
 

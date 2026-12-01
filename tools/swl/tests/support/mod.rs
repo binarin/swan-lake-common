@@ -208,7 +208,7 @@ pub fn write_test_gitconfig(home: &Path) {
 
 /// git in the fake API's thread, which has no test HOME: the config of
 /// [`NO_AUTO_MAINTENANCE`] comes through the environment.
-fn git_in(dir: &Path, args: &[&str]) -> Option<String> {
+pub fn git_in(dir: &Path, args: &[&str]) -> Option<String> {
     let mut c = Command::new("git");
     c.env("GIT_CONFIG_COUNT", NO_AUTO_MAINTENANCE.len().to_string());
     for (i, (name, value)) in NO_AUTO_MAINTENANCE.iter().enumerate() {

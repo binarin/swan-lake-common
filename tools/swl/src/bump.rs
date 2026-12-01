@@ -450,7 +450,17 @@ fn report_plan(report: &Report, plans: &[InputPlan]) {
 /// The repos of the config other than common whose base branch locks
 /// common, each fetched.
 fn consumers(config: &Config, fetcher: &Fetcher) -> Result<Vec<Consumer>> {
+    Ok(consumers_and_unread(config, fetcher)?.0)
+}
+
+/// The [`consumers`], and the repos of the config whose base could not be
+/// read (it names no remote), with why.
+fn consumers_and_unread(
+    config: &Config,
+    fetcher: &Fetcher,
+) -> Result<(Vec<Consumer>, Vec<String>)> {
     let mut out = Vec::new();
+    let mut unread = Vec::new();
     for (name, rc) in config.repos() {
         if name == COMMON_REPO {
             continue;
@@ -458,12 +468,16 @@ fn consumers(config: &Config, fetcher: &Fetcher) -> Result<Vec<Consumer>> {
         let base = rc.base();
         let Some(remote) = base_remote(&rc.source, base)? else {
             tracing::debug!(%name, %base, "not a consumer: its base names no remote");
+            unread.push(format!(
+                "{name}: its base {base} names no remote of {}",
+                rc.source.display()
+            ));
             continue;
         };
         fetcher.fetch(&rc.source, &remote)?;
         out.extend(consumer_of(config, name, rc, remote)?);
     }
-    Ok(out)
+    Ok((out, unread))
 }
 
 /// The repo `name` as a consumer at its base's remote-tracking branch of
@@ -533,6 +547,50 @@ pub(crate) fn consumer_names(config: &Config, fetcher: &Fetcher) -> Result<Vec<S
         .into_iter()
         .map(|c| c.name)
         .collect())
+}
+
+/// One consumer's base branch as `swl fork` reads it: its name, the base
+/// branch and its head, and its `flake.lock` there.
+pub(crate) struct BaseLock {
+    pub(crate) repo: String,
+    pub(crate) branch: String,
+    pub(crate) head: String,
+    pub(crate) lock: Value,
+}
+
+/// The consumers' base locks, as `swl fork` reads what they reference.
+pub(crate) struct ConsumerBaseLocks {
+    pub(crate) locks: Vec<BaseLock>,
+    /// The branch they declare for common (`swan-lake-current`).
+    pub(crate) promoted: String,
+    /// The repos of the config whose base could not be read, with why: a
+    /// consumer among them would go unseen.
+    pub(crate) unread: Vec<String>,
+}
+
+/// The base `flake.lock` of each of the [`consumers`] (each fetched), and
+/// the branch they declare for common; for `swl fork`.
+pub(crate) fn consumer_base_locks(
+    config: &Config,
+    fetcher: &Fetcher,
+    cmd: &str,
+) -> Result<ConsumerBaseLocks> {
+    let (consumers, unread) = consumers_and_unread(config, fetcher)?;
+    let target = target_of(config, &consumers, cmd)?;
+    let locks = consumers
+        .into_iter()
+        .map(|c| BaseLock {
+            repo: c.name,
+            branch: c.branch,
+            head: c.head,
+            lock: c.lock,
+        })
+        .collect();
+    Ok(ConsumerBaseLocks {
+        locks,
+        promoted: target.branch,
+        unread,
+    })
 }
 
 /// Where common is promoted: the one branch its consumers declare for it

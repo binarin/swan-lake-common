@@ -158,6 +158,25 @@ pub fn remote_head(url: &str, refname: &str) -> Result<String, String> {
         .ok_or_else(|| format!("no {refname} in {url}"))
 }
 
+/// The refs of the repository at `url` that match `patterns` (as `git
+/// ls-remote` matches them), as `(sha, refname)`; peeled tags as
+/// `refname^{}`. Never prompts for credentials.
+pub fn remote_refs(url: &str, patterns: &[&str]) -> Result<Vec<(String, String)>, String> {
+    let mut args = vec!["ls-remote", "--end-of-options", url];
+    args.extend(patterns);
+    let (code, stdout, stderr) = run_output(&args)?;
+    if code != 0 {
+        return Err(last_line(&stderr, "git ls-remote failed"));
+    }
+    Ok(stdout
+        .lines()
+        .filter_map(|l| {
+            let (sha, name) = l.split_once('\t')?;
+            Some((sha.to_string(), name.to_string()))
+        })
+        .collect())
+}
+
 fn check_rev(rev: &str) -> Result<(), String> {
     if is_rev(rev) {
         Ok(())
