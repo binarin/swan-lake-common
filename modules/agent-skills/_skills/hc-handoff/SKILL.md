@@ -1,10 +1,18 @@
 ---
 name: hc-handoff
-description: Hand this conversation off to an independent agent session in a new Herdr tab, e.g. to continue in another directory or worktree. Use when the user asks to hand off, move or continue the session elsewhere, or fork the conversation into a new tab or terminal.
+description: Hand work off to an independent agent session in a new Herdr tab, e.g. to continue in another directory or worktree. Starts a fresh session by default, and forks this conversation on request. Use when the user asks to hand off, move or continue the session elsewhere, or fork the conversation into a new tab or terminal.
 ---
 
 A handoff starts an independent agent in a visible tab of the user's Herdr
 desktop window. It is not a hidden child or a background-only terminal.
+
+## Fresh or fork
+
+A handoff starts a fresh pi session by default. Fork this conversation only
+when the human asks for the conversation itself to be carried on ("fork",
+"continue this session in …", "move this conversation to …"). Handing off a
+task or ticket means a fresh session. An ambiguous request also means a
+fresh session, without asking.
 
 ## Find the caller's core and space
 
@@ -31,8 +39,16 @@ the core's files on disk.
 
 Resolve a requested model with `pi --list-models` on the execution host.
 Choose a unique terminal/tab name, target directory and first message. The
-message states that this is an independent continuation, its assigned work,
-and its next step. It must not ask the new session to report to the launcher.
+first message depends on the mode, and must not ask the new session to report
+to the launcher:
+
+- Fresh: the session knows nothing of this conversation, so the message is
+  self-contained. It gives the ticket(s), the documents to read first, the
+  repository or workspace, the authority (for example publish but not land),
+  the scope and the next step, and tells the session not to report to the
+  launcher.
+- Fork: the message states that this is an independent continuation, its
+  assigned work, and its next step.
 
 Use `scripts/handoff.py`, resolved relative to this skill's directory (not
 the project working directory). It requires Python 3, `hc` and `pi`, uses
@@ -43,16 +59,20 @@ Set these environment variables before invoking it:
 - `HANDOFF_DIR`: absolute target working directory.
 - `HANDOFF_TASK`: the first message.
 - `HANDOFF_MODEL`: resolved provider/model ID.
+- `HANDOFF_FORK`: `1` to fork this conversation; unset for a fresh session.
+  Any other non-empty value is an error.
 
-It also reads the inherited `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID` and
-`PI_SESSION_FILE`. Run:
+It also reads the inherited `HC_TERMINAL_SOCKET` and `HC_TERMINAL_ID`, and,
+only for a fork, `PI_SESSION_FILE`, which a fork requires. A fresh launch
+neither needs nor reads it, so other agents (Claude Code, Codex) can start
+a fresh pi tab too. Run:
 
 ```sh
 python3 <absolute-skill-directory>/scripts/handoff.py
 ```
 
-The helper forks the conversation with `pi --fork`, prints the created
-terminal/tab/space IDs, then registers and verifies the tab and the
+The helper starts `pi`, with `--fork "$PI_SESSION_FILE"` for a fork, prints
+the created terminal/tab/space IDs, then registers and verifies the tab and the
 agent's startup. Labels alone
 do not create a tab: both terminal labels and the layout entry are required.
 The app observes the document update and shows the new tab in the caller's
@@ -101,7 +121,9 @@ new sessions' tickets or product files.
 ## Context and fallback boundaries
 
 - Never use `pi --session "$PI_SESSION_FILE"`: two live processes would write
-  the same session. Never silently substitute a fresh context for a fork.
+  the same session. Never silently substitute a fresh session for a
+  requested fork: when a fork is impossible (for example `PI_SESSION_FILE`
+  is missing), stop and tell the human.
 - For a different agent, use its native fork mechanism and session ID
   (Claude Code: `claude --resume <session-id> --fork-session`).
 - `hc run --bg --no-parent` without registering a desktop tab is **hidden**.
