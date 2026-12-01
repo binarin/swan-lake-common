@@ -71,5 +71,8 @@ custom or legacy server policy.
 
 Tested with disposable software CAs (Ed25519, ECDSA) and disposable
 `ssh-agent`s. Signing with YubiKey resident keys, `--yubikey-serial`, and
-Trezor through trezor-agent are not yet verified on hardware. Resident-key
-recovery (`ssh-keygen -K`) is not part of this tool.
+Trezor through trezor-agent are not yet verified on hardware. trezor-agent
+pads the integers of its ECDSA signatures with a redundant leading zero byte,
+which OpenSSH accepts; ssh-ca re-encodes them minimally before validating and
+keeps that canonical certificate. Resident-key recovery (`ssh-keygen -K`) is
+not part of this tool.
