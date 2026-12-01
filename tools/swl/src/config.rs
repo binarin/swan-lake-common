@@ -44,6 +44,10 @@ pub struct RepoConfig {
     pub urls: Vec<String>,
     /// A read-only checkout on `master` that `swl views` fast-forwards.
     pub view: Option<PathBuf>,
+    /// Workflow file names (`fork-pr.yaml`) whose unfinished runs of an MR
+    /// `swl land` and `swl bump` cancel once the MR has landed.
+    #[serde(default)]
+    pub cancel_after_merge: Vec<String>,
 }
 
 impl RepoConfig {
@@ -139,6 +143,15 @@ impl Config {
             };
             anyhow!("repo {name:?} is not in the swl config {read} (add a [repos.{name}] table)")
         })
+    }
+
+    /// The workflows whose runs of a landed MR of `repo` are cancelled
+    /// ([`RepoConfig::cancel_after_merge`]); none for repos not in the
+    /// config.
+    pub fn cancel_after_merge(&self, repo: &str) -> &[String] {
+        self.repos
+            .get(repo)
+            .map_or(&[], |r| r.cancel_after_merge.as_slice())
     }
 
     /// The repo's base revision, also for repos not in the config.
@@ -240,6 +253,26 @@ view = "/u/zw"
         assert_eq!(c.repo("zw").unwrap().base(), "origin/master");
         assert_eq!(c.repo("zw").unwrap().view, Some(PathBuf::from("/u/zw")));
         assert!(c.repo("other").is_err());
+    }
+
+    #[test]
+    fn cancel_after_merge_lists_workflows_and_defaults_to_none() {
+        let c = Config::parse(
+            r#"
+[repos.nixos-config]
+source = "/srv/nc"
+cancel_after_merge = ["fork-pr.yaml"]
+[repos.swan-lake]
+source = "/srv/sl"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.cancel_after_merge("nixos-config"), ["fork-pr.yaml"]);
+        assert!(c.cancel_after_merge("swan-lake").is_empty());
+        assert!(c.cancel_after_merge("other").is_empty());
+        assert!(
+            Config::parse("[repos.x]\nsource = \"/x\"\ncancel_after_merge = \"a.yaml\"\n").is_err()
+        );
     }
 
     #[test]

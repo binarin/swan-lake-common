@@ -2,7 +2,7 @@
 //! removed workspace: the merge requested, refused, not fast-forward,
 //! merged; the promotion refused by a protected branch, pushed; the mirror
 //! waited for; the consumer finalized, pushed and merged; `--dry-run` and
-//! `--keep`.
+//! `--keep`; the leftover CI runs of landed MRs cancelled.
 
 mod support;
 
@@ -12,7 +12,7 @@ use std::{
     process::Output,
 };
 
-use support::{Forge, MergeReply, failed, stdout, text};
+use support::{Forge, MergeReply, failed, mr_run, stdout, text};
 
 /// A pre-receive hook that refuses pushes to `master`, as a protected branch
 /// does for anyone but the owner.
@@ -2469,4 +2469,348 @@ fn land_direct_refuses_a_failing_check_unless_forced() {
     assert!(log.contains("every MR of the change is merged"), "{log}");
     assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), c2);
     assert_eq!(t.pr("swan-lake-common", 1)["merge_commit_sha"], c2.as_str());
+}
+
+const COMMON: &str = "swan-lake-common";
+
+impl Change {
+    /// The `POST`s that cancel Actions runs: the runs' ids.
+    fn cancelled_runs(&self) -> Vec<String> {
+        self.f
+            .api
+            .run_requests()
+            .iter()
+            .filter_map(|r| r.strip_prefix("POST "))
+            .filter_map(|p| p.rsplit('/').nth(1).map(str::to_string))
+            .collect()
+    }
+}
+
+#[test]
+fn land_cancels_the_unfinished_ci_runs_of_the_configured_workflows_of_a_landed_mr() {
+    let t = Change::new("land-cancel-ci");
+    t.mirror_at_once();
+    t.f.set_cancel_after_merge(COMMON, &["fork-pr.yaml"]);
+    t.f.set_cancel_after_merge("swan-lake", &["fork-pr.yaml"]);
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "success");
+    t.f.api
+        .add_run(COMMON, mr_run(11, "fork-pr.yaml", "running", 1, &c2));
+    t.f.api
+        .add_run(COMMON, mr_run(12, "fork-pr.yaml", "waiting", 1, &c2));
+    // A finished run, another workflow's, master's own, another MR's and
+    // one of an older head: left as they are.
+    t.f.api
+        .add_run(COMMON, mr_run(13, "fork-pr.yaml", "success", 1, &c2));
+    t.f.api
+        .add_run(COMMON, mr_run(14, "check.yaml", "running", 1, &c2));
+    let mut push = mr_run(15, "fork-pr.yaml", "running", 1, &c2);
+    push["event"] = "push".into();
+    push["prettyref"] = "master".into();
+    t.f.api.add_run(COMMON, push);
+    t.f.api
+        .add_run(COMMON, mr_run(16, "fork-pr.yaml", "running", 3, &c2));
+    let old = t.f.git(&t.common, &["rev-parse", "HEAD^"]);
+    t.f.api
+        .add_run(COMMON, mr_run(17, "fork-pr.yaml", "blocked", 1, &old));
+
+    // common#1 is merged now, and its runs cancelled; the consumer's merge
+    // is scheduled, as without them.
+    let out = t.land(&[]);
+    failed(&out, 5, "swan-lake#2 waits for CI, then it merges");
+    let log = out_text(&out);
+    assert!(
+        log.contains(
+            "├─ swan-lake-common#1 is merged\n├─ cancel CI run 12 (fork-pr.yaml) of \
+             swan-lake-common#1\n├─ cancel CI run 11 (fork-pr.yaml) of swan-lake-common#1\n"
+        ),
+        "{log}"
+    );
+    assert_eq!(t.cancelled_runs(), ["12", "11"]);
+    for (id, status) in [
+        (11, "cancelled"),
+        (12, "cancelled"),
+        (13, "success"),
+        (14, "running"),
+        (15, "running"),
+        (16, "running"),
+        (17, "blocked"),
+    ] {
+        assert_eq!(t.f.api.run_status(COMMON, id), status, "run {id}");
+    }
+
+    // The consumer's MR merges on its schedule; `land --from` finds it
+    // landed, without a workspace to land in, and cancels its run.
+    let landing = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(21, "fork-pr.yaml", "running", 2, &landing),
+    );
+    t.f.api.set_status("swan-lake", &landing, "success");
+    let log = stdout(&t.land_from(&[]));
+    assert!(
+        log.contains(
+            "swl land: swan-lake#2\n├─ cancel CI run 21 (fork-pr.yaml) of swan-lake#2\n╵\nswl \
+             land: swan-lake#2 has landed: nothing left to do"
+        ),
+        "{log}"
+    );
+    assert_eq!(t.f.api.run_status("swan-lake", 21), "cancelled");
+
+    // The rerun in the workspace cancels what has started since; common#1
+    // has nothing left to cancel.
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(22, "fork-pr.yaml", "running", 2, &landing),
+    );
+    let log = stdout(&t.land(&[]));
+    assert!(
+        log.contains("swl land: swan-lake#2\n├─ cancel CI run 22 (fork-pr.yaml) of swan-lake#2\n"),
+        "{log}"
+    );
+    assert!(!log.contains("swl land: swan-lake-common#1"), "{log}");
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert_eq!(t.cancelled_runs(), ["12", "11", "21", "22"]);
+}
+
+#[test]
+fn land_cancels_the_ci_runs_of_an_mr_merged_on_its_schedule_since_and_only_warns_when_refused() {
+    let t = Change::new("land-cancel-ci-scheduled");
+    t.mirror_at_once();
+    t.f.set_cancel_after_merge(COMMON, &["fork-pr.yaml"]);
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "pending");
+    failed(
+        &t.land(&[]),
+        5,
+        "swan-lake-common#1 waits for CI, then it merges",
+    );
+    assert!(t.f.api.run_requests().is_empty(), "nothing has landed");
+
+    // CI succeeds: the forge merges common#1 on its schedule, its run of
+    // fork-pr.yaml still going.
+    t.f.api
+        .add_run(COMMON, mr_run(31, "fork-pr.yaml", "running", 1, &c2));
+    t.f.api.set_status(COMMON, &c2, "success");
+    assert_eq!(t.pr(COMMON, 1)["merged"], true);
+
+    // A dry run says it would cancel it, and cancels nothing.
+    let writes = t.f.api.writes().len();
+    let log = stdout(&t.land(&["--dry-run"]));
+    assert!(
+        log.contains(
+            "swl land: swan-lake-common#1\n├─ would cancel CI run 31 (fork-pr.yaml) of \
+             swan-lake-common#1\n"
+        ),
+        "{log}"
+    );
+    assert_eq!(t.f.api.writes().len(), writes, "{:?}", t.f.api.writes());
+    assert_eq!(t.f.api.run_status(COMMON, 31), "running");
+
+    // The forge refuses the cancel: a warning, and the run goes on to the
+    // consumer as it would without it.
+    t.f.api.refuse_cancel(COMMON, true);
+    let out = t.land(&[]);
+    failed(&out, 5, "swan-lake#2 waits for CI, then it merges");
+    let log = out_text(&out);
+    assert!(
+        log.contains(
+            "swl land: swan-lake-common#1\n├─ cancel CI run 31 (fork-pr.yaml) of \
+             swan-lake-common#1\n├─ CI run 31 (fork-pr.yaml) is not cancelled: POST \
+             repos/binarin/swan-lake-common/actions/runs/31/cancel: HTTP 403: user does not have \
+             permission to cancel the run\n"
+        ),
+        "{log}"
+    );
+    assert_eq!(t.f.api.run_status(COMMON, 31), "running");
+
+    // The consumer's MR merges on its schedule, and the forge refuses to
+    // cancel its run too: the run that finds it merged still succeeds.
+    t.f.set_cancel_after_merge("swan-lake", &["fork-pr.yaml"]);
+    t.f.api.refuse_cancel("swan-lake", true);
+    let landing = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(32, "fork-pr.yaml", "running", 2, &landing),
+    );
+    t.f.api.set_status("swan-lake", &landing, "success");
+    let out = t.land(&[]);
+    let log = stdout(&out);
+    assert!(
+        log.contains(
+            "swl land: swan-lake#2\n├─ cancel CI run 32 (fork-pr.yaml) of swan-lake#2\n├─ CI run \
+             32 (fork-pr.yaml) is not cancelled: POST \
+             repos/binarin/swan-lake/actions/runs/32/cancel: HTTP 403"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert!(!t.ws.exists(), "{log}");
+    assert_eq!(t.f.api.run_status("swan-lake", 32), "running");
+}
+
+#[test]
+fn land_direct_cancels_an_mrs_ci_runs_after_the_push_also_when_the_marking_is_refused() {
+    let t = Change::new("land-direct-cancel-ci");
+    t.mirror_at_once();
+    t.f.set_cancel_after_merge(COMMON, &["fork-pr.yaml"]);
+    let c2 = t.common_head();
+    let source = t.f.source(COMMON).display().to_string();
+    t.f.api
+        .add_run(COMMON, mr_run(41, "fork-pr.yaml", "running", 1, &c2));
+
+    // A dry run says it would cancel it after the push, and writes nothing.
+    let log = stdout(&t.land(&["--direct", "--dry-run"]));
+    assert!(
+        log.contains(&format!(
+            "│  git -C {source} push origin {c2}:refs/heads/master\n├─ would cancel CI run 41 \
+             (fork-pr.yaml) of swan-lake-common#1\n├─ would mark swan-lake-common#1 merged at"
+        )),
+        "{log}"
+    );
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert_eq!(t.f.api.run_status(COMMON, 41), "running");
+
+    // The marking is refused: pushed, its run cancelled, for the owner.
+    t.f.api.refuse_manual_merge(COMMON, true);
+    let out = t.land(&["--direct"]);
+    failed(&out, 3, "but the forge refused to mark it merged");
+    let log = out_text(&out);
+    assert!(
+        log.contains(&format!(
+            "│  git -C {source} push origin {c2}:refs/heads/master\n├─ cancel CI run 41 \
+             (fork-pr.yaml) of swan-lake-common#1\n├─ mark swan-lake-common#1 merged at"
+        )),
+        "{log}"
+    );
+    assert_eq!(t.forge_head(COMMON, "master"), c2);
+    assert_eq!(t.pr(COMMON, 1)["state"], "open");
+    assert_eq!(t.f.api.run_status(COMMON, 41), "cancelled");
+
+    // The rerun that only marks it cancels what has started since.
+    t.f.api
+        .add_run(COMMON, mr_run(42, "fork-pr.yaml", "waiting", 1, &c2));
+    t.f.api.refuse_manual_merge(COMMON, false);
+    let log = stdout(&t.land(&["--direct"]));
+    assert!(
+        log.contains(
+            "swl land: swan-lake-common#1\n├─ cancel CI run 42 (fork-pr.yaml) of \
+             swan-lake-common#1\n├─ mark swan-lake-common#1 merged at"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert_eq!(t.f.api.run_status(COMMON, 42), "cancelled");
+    assert_eq!(t.cancelled_runs(), ["41", "42"]);
+    // swan-lake lists no workflows: none of its runs is asked for.
+    assert!(
+        t.f.api
+            .run_requests()
+            .iter()
+            .all(|r| r.contains("/swan-lake-common/")),
+        "{:?}",
+        t.f.api.run_requests()
+    );
+}
+
+#[test]
+fn land_cancels_every_page_of_an_mrs_ci_runs_and_warns_when_they_cannot_be_listed() {
+    let t = Change::new("land-cancel-ci-pages");
+    t.mirror_at_once();
+    t.f.set_cancel_after_merge(COMMON, &["fork-pr.yaml", "other.yaml"]);
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "success");
+    // More runs than one page of the list holds.
+    for id in 100..155 {
+        t.f.api
+            .add_run(COMMON, mr_run(id, "fork-pr.yaml", "running", 1, &c2));
+    }
+    t.f.api
+        .add_run(COMMON, mr_run(200, "other.yaml", "running", 1, &c2));
+    let out = t.land(&[]);
+    failed(&out, 5, "swan-lake#2 waits for CI, then it merges");
+    assert!(
+        out_text(&out).contains("├─ cancel CI run 100 (fork-pr.yaml) of swan-lake-common#1\n"),
+        "{}",
+        text(&out)
+    );
+    for id in 100..155 {
+        assert_eq!(t.f.api.run_status(COMMON, id), "cancelled", "run {id}");
+    }
+    assert_eq!(t.f.api.run_status(COMMON, 200), "cancelled");
+    let lists: Vec<String> =
+        t.f.api
+            .run_requests()
+            .into_iter()
+            .filter(|r| r.starts_with("GET ") && r.contains("workflow_id=fork-pr.yaml"))
+            .collect();
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert!(lists[1].ends_with("&page=2"), "{lists:?}");
+
+    // The consumer's MR merges on its schedule, and its runs cannot be
+    // listed: a warning, and the run that finds it merged still succeeds.
+    t.f.set_cancel_after_merge("swan-lake", &["fork-pr.yaml"]);
+    t.f.api.fail_run_lists("swan-lake", 500);
+    let landing = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(21, "fork-pr.yaml", "running", 2, &landing),
+    );
+    t.f.api.set_status("swan-lake", &landing, "success");
+    let log = stdout(&t.land(&[]));
+    assert!(
+        log.contains(
+            "swl land: swan-lake#2\n├─ its CI runs of fork-pr.yaml are not cancelled: they \
+             cannot be listed: GET repos/binarin/swan-lake/actions/runs?"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert_eq!(t.f.api.run_status("swan-lake", 21), "running");
+}
+
+#[test]
+fn land_cancels_the_ci_runs_of_a_consumer_mr_in_its_base_but_open_before_it_stops() {
+    let t = Change::new("land-cancel-ci-pushed");
+    t.mirror_at_once();
+
+    // The consumer's landing is pushed to master, but the forge refuses to
+    // mark its MR merged.
+    t.f.api.refuse_manual_merge("swan-lake", true);
+    failed(
+        &t.land(&["--direct"]),
+        3,
+        "waits for the owner: swan-lake#2 is in master, but the forge refused to mark it merged",
+    );
+    let landing = t.forge_head("swan-lake", "master");
+    assert_eq!(t.pr("swan-lake", 2)["state"], "open");
+
+    // `land` without --direct finds it landed: it cancels its run, then
+    // stops for the owner as it would without it.
+    t.f.set_cancel_after_merge("swan-lake", &["fork-pr.yaml"]);
+    t.f.api.refuse_manual_merge("swan-lake", false);
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(71, "fork-pr.yaml", "running", 2, &landing),
+    );
+    let writes = t.f.api.writes().len();
+    let out = t.land(&[]);
+    failed(
+        &out,
+        3,
+        "waits for the owner: swan-lake#2 is in origin/master, but open",
+    );
+    assert!(
+        out_text(&out)
+            .contains("swl land: swan-lake#2\n├─ cancel CI run 71 (fork-pr.yaml) of swan-lake#2\n"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(t.f.api.run_status("swan-lake", 71), "cancelled");
+    // The cancel is its only write.
+    assert_eq!(
+        t.f.api.writes()[writes..],
+        ["POST /api/v1/repos/binarin/swan-lake/actions/runs/71/cancel ".to_string()]
+    );
+    assert_eq!(t.pr("swan-lake", 2)["state"], "open");
 }

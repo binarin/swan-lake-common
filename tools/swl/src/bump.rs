@@ -17,6 +17,9 @@
 //!    that moves only `common` to the promoted rev, merged as `land` merges;
 //!    started over when the consumer's base moves before the push. A bump
 //!    branch that is not needed any more is deleted, its open MR closed.
+//!    A bump MR that has landed, now or on its schedule since an earlier
+//!    run, has its unfinished CI runs of the configured workflows cancelled
+//!    ([`Lander::cancel_landed_runs`]).
 //!
 //! Everything runs in scratch worktrees of the repos' configured sources,
 //! removed at the end. `--dry-run` writes nothing.
@@ -825,6 +828,14 @@ impl Bumper<'_> {
     /// The bump MRs (of [`BUMP_BRANCH`]) whose head is `sha`, by the forge's
     /// pull refs, newest first.
     fn mrs_at(&self, c: &Consumer, sha: &str) -> Result<Vec<PrInfo>> {
+        let mut out = self.prs_at(c, sha)?;
+        out.retain(|i| i.head_ref == BUMP_BRANCH);
+        out.sort_by_key(|i| std::cmp::Reverse(i.number));
+        Ok(out)
+    }
+
+    /// The consumer's MRs whose head is `sha`, by the forge's pull refs.
+    fn prs_at(&self, c: &Consumer, sha: &str) -> Result<Vec<PrInfo>> {
         let refs = git(&c.source, &["ls-remote", &c.remote, "refs/pull/*/head"])?;
         let mut out = Vec::new();
         for (at, refname) in start::parse_ls_remote(&refs) {
@@ -835,14 +846,45 @@ impl Bumper<'_> {
             let (true, Some(n)) = (at == sha, n) else {
                 continue;
             };
-            if let Some(info) = self.reader.pr(&c.name, n)?
-                && info.head_ref == BUMP_BRANCH
-            {
+            if let Some(info) = self.reader.pr(&c.name, n)? {
                 out.push(info);
             }
         }
-        out.sort_by_key(|i| std::cmp::Reverse(i.number));
         Ok(out)
+    }
+
+    /// When the consumer's base tip is swl bump's own commit, the bump MR at
+    /// it that the forge shows merged (by its schedule, since an earlier
+    /// run) has landed, whether or not common has moved on since, and
+    /// [`Lander::cancel_landed_runs`] cancels the CI runs it left. Only for a
+    /// consumer whose config lists workflows to cancel; a failure is a
+    /// warning.
+    fn cancel_landed_bump(&self, c: &Consumer) {
+        if self.config.cancel_after_merge(&c.name).is_empty() {
+            return;
+        }
+        let merged = own_commit(&c.source, &c.head, CONSUMER_SUBJECT).and_then(|own| match own {
+            true => self.prs_at(c, &c.head),
+            false => Ok(Vec::new()),
+        });
+        let merged = match merged {
+            Ok(prs) => prs,
+            Err(e) => {
+                self.report().warn(format!(
+                    "{}: the CI runs of its merged bump MR are not cancelled: {e:#}",
+                    c.name
+                ));
+                return;
+            }
+        };
+        for info in merged.iter().filter(|i| {
+            matches!(i.state, PrState::Merged { .. })
+                && i.base_ref.as_deref() == Some(c.branch.as_str())
+        }) {
+            let which = format!("{}#{}", c.name, info.number);
+            self.lander
+                .cancel_landed_runs(&which, &c.name, info.number, Some(&info.head_sha));
+        }
     }
 
     /// Step 3 for one consumer: its bump MR to `target`, pushed, opened and
@@ -917,6 +959,7 @@ impl Bumper<'_> {
     fn consumer_pass(&self, c: &Consumer, target: &str, common_src: &Path) -> Result<Step> {
         let _span = tracing::debug_span!("consumer", name = %c.name).entered();
         let name = &c.name;
+        self.cancel_landed_bump(c);
         let mut moves = Vec::new();
         for i in &c.inputs {
             if i.rev == target {

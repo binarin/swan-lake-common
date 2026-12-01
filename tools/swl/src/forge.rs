@@ -1,7 +1,7 @@
 //! The forge (Forgejo): MR state and commit status through the REST API,
 //! anonymously or with the login of the `fj` CLI (its `keys.json`), and the
-//! writes (opening, retitling and merging MRs) with that login. swl never
-//! runs `fj`, and has no token configuration of its own.
+//! writes (opening, retitling and merging MRs, cancelling CI runs) with that
+//! login. swl never runs `fj`, and has no token configuration of its own.
 
 use std::{
     env,
@@ -161,6 +161,61 @@ impl CiState {
     }
 }
 
+/// A run of a Forgejo Actions workflow, as `GET
+/// /repos/{owner}/{repo}/actions/runs` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRun {
+    pub id: u64,
+    /// The workflow's file name, `fork-pr.yaml` (the API's `workflow_id`).
+    pub workflow: String,
+    pub event: String,
+    pub status: String,
+    /// `#N` for a run of MR N.
+    pub prettyref: Option<String>,
+    pub commit_sha: String,
+}
+
+impl ActionRun {
+    /// Parses one of `workflow_runs`; `None` without an id.
+    pub fn from_api(v: &Value) -> Option<Self> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
+        Some(Self {
+            id: v.get("id").and_then(Value::as_u64)?,
+            workflow: s("workflow_id").to_string(),
+            event: s("event").to_string(),
+            status: s("status").to_string(),
+            prettyref: v
+                .get("prettyref")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            commit_sha: s("commit_sha").to_string(),
+        })
+    }
+
+    /// Whether the run has finished: Forgejo's `success`, `failure`,
+    /// `cancelled` and `skipped`; `waiting`, `running`, `blocked` and the
+    /// others have not.
+    pub fn finished(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "success" | "failure" | "cancelled" | "skipped"
+        )
+    }
+
+    /// Whether this is a run of `workflow` for the MR `number` at `head`:
+    /// a `pull_request` event on that commit, its `prettyref` `#N` when the
+    /// forge gives one.
+    pub fn of_mr(&self, number: u64, head: &str, workflow: &str) -> bool {
+        self.event == "pull_request"
+            && self.workflow == workflow
+            && self.commit_sha == head
+            && self
+                .prettyref
+                .as_deref()
+                .is_none_or(|r| r == format!("#{number}"))
+    }
+}
+
 /// What a 404 from the anonymous API means: Forgejo answers 404 for a
 /// private repo too.
 pub const NOT_FOUND: &str = "no such MR (or the repo is not public)";
@@ -190,6 +245,18 @@ pub trait PrReader {
     fn open_prs(&self, repo: &str) -> Result<Option<Vec<PrInfo>>> {
         let _ = repo;
         bail!("this reader does not list MRs")
+    }
+    /// The runs of the workflow file `workflow` for the MR `repo#number` at
+    /// `head` ([`ActionRun::of_mr`]), finished or not.
+    fn mr_runs(
+        &self,
+        repo: &str,
+        number: u64,
+        head: &str,
+        workflow: &str,
+    ) -> Result<Vec<ActionRun>> {
+        let _ = (repo, number, head, workflow);
+        bail!("this reader does not list CI runs")
     }
     /// What a 404 means for this reader.
     fn not_found(&self) -> &'static str {
@@ -462,6 +529,61 @@ fn read_open_prs(
     Ok(Some(out))
 }
 
+/// Pages of `GET /repos/{owner}/{repo}/actions/runs` hold this many runs,
+/// the most Forgejo gives.
+const RUNS_PAGE_LIMIT: usize = 50;
+
+/// The runs of `workflow` for the MR `repo#number` at `head`, from `GET
+/// /repos/{owner}/{repo}/actions/runs` filtered by event, head sha and
+/// workflow, page by page (up to 20 pages), and matched again here
+/// ([`ActionRun::of_mr`]).
+fn read_mr_runs(
+    base: &str,
+    token: Option<&str>,
+    repo: &str,
+    number: u64,
+    head: &str,
+    workflow: &str,
+) -> Result<Vec<ActionRun>> {
+    let mut out = Vec::new();
+    for page in 1..=20 {
+        let path = format!(
+            "repos/{}/actions/runs?event=pull_request&head_sha={}&workflow_id={}&limit=\
+             {RUNS_PAGE_LIMIT}&page={page}",
+            slug(repo),
+            encode_path(head, false),
+            encode_path(workflow, false)
+        );
+        let body = match api_get(base, &path, token)? {
+            (200, body) => body,
+            (code, _) => {
+                let hint = if token.is_some() {
+                    AUTH_HINT
+                } else {
+                    ANON_HINT
+                };
+                return Err(http_error(&path, code, token, hint));
+            }
+        };
+        let v: Value =
+            serde_json::from_str(&body).with_context(|| format!("GET {path}: not JSON"))?;
+        let runs = match v.get("workflow_runs") {
+            Some(Value::Array(runs)) => runs.as_slice(),
+            Some(Value::Null) | None => &[],
+            Some(_) => bail!("GET {path}: workflow_runs is not a list"),
+        };
+        out.extend(
+            runs.iter()
+                .filter_map(ActionRun::from_api)
+                .filter(|r| r.of_mr(number, head, workflow)),
+        );
+        if runs.len() < RUNS_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// `s` for a URL path: anything but letters, digits, `._-` and, with
 /// `keep_slash`, `/` percent-encoded.
 fn encode_path(s: &str, keep_slash: bool) -> String {
@@ -667,7 +789,9 @@ pub fn token_allowed(base: &str) -> bool {
 /// The reader for `status` and `start`: the anonymous API first, so that
 /// public repos never see the token; on a 404 again with fj's login, when
 /// there is one, so that private repos (the consumers) are readable too.
-/// Reads only. The token never reaches a command line or the output.
+/// The exception is the list of an MR's CI runs, which `land` and `bump`
+/// read with the login whenever there is one. Reads only. The token never
+/// reaches a command line or the output.
 pub struct ForgeReader {
     anon: AnonApi,
     token: Option<String>,
@@ -771,6 +895,19 @@ impl PrReader for ForgeReader {
             || self.anon.open_prs(repo),
             |t| read_open_prs(&self.anon.base, Some(t), repo, AUTH_HINT),
         )
+    }
+
+    /// With fj's login, as the cancels that follow are asked; anonymously
+    /// without one (a dry run).
+    fn mr_runs(
+        &self,
+        repo: &str,
+        number: u64,
+        head: &str,
+        workflow: &str,
+    ) -> Result<Vec<ActionRun>> {
+        let token = self.token.as_deref();
+        read_mr_runs(&self.anon.base, token, repo, number, head, workflow)
     }
 
     fn not_found(&self) -> &'static str {
@@ -943,7 +1080,8 @@ pub enum CloseOutcome {
 
 /// The forge writes of `swl land`, `swl bump` and `swl publish`: marking an
 /// MR ready, opening one, requesting its merge, and closing one; for `swl
-/// land --direct`, cancelling a scheduled merge and marking an MR merged.
+/// land --direct`, cancelling a scheduled merge and marking an MR merged;
+/// cancelling a landed MR's CI runs.
 pub trait ForgeWriter {
     /// Sets the MR's title (a draft is marked ready by dropping `WIP:`).
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()>;
@@ -974,6 +1112,8 @@ pub trait ForgeWriter {
     fn cancel_scheduled_merge(&self, repo: &str, number: u64) -> Result<CancelOutcome>;
     /// Marks the MR merged by hand at `commit`, which its base branch has.
     fn mark_merged(&self, repo: &str, number: u64, commit: &str) -> Result<MarkOutcome>;
+    /// Cancels the Actions run `run` (also a finished one: nothing to do).
+    fn cancel_run(&self, repo: &str, run: u64) -> Result<()>;
 }
 
 /// The MR's page on the forge, where it can be closed by hand.
@@ -1135,6 +1275,15 @@ impl ForgeWriter for FjWriter {
         let path = format!("repos/{}/pulls/{number}/merge", slug(repo));
         let (code, text) = self.send("POST", &path, Some(&mark_merged_body(commit)))?;
         mark_outcome(code, &text).with_context(|| format!("POST {path}"))
+    }
+
+    fn cancel_run(&self, repo: &str, run: u64) -> Result<()> {
+        let path = format!("repos/{}/actions/runs/{run}/cancel", slug(repo));
+        match self.send("POST", &path, None)? {
+            (200 | 204, _) => Ok(()),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
+        }
     }
 }
 
@@ -1477,6 +1626,48 @@ mod tests {
         assert_eq!(
             mark_merged_body("abc"),
             serde_json::json!({"Do": "manually-merged", "MergeCommitID": "abc"})
+        );
+    }
+
+    #[test]
+    fn the_runs_of_an_mr_are_its_pull_request_runs_of_the_workflow_at_its_head() {
+        // As Forgejo 17 lists them (nixos-config#395's run 9923).
+        let run = |id: u64, workflow: &str, event: &str, status: &str, r: Option<&str>| {
+            let mut v = serde_json::json!({
+                "id": id, "workflow_id": workflow, "event": event, "status": status,
+                "commit_sha": "6e97ce2b10", "title": "t",
+            });
+            if let Some(r) = r {
+                v["prettyref"] = r.into();
+            }
+            ActionRun::from_api(&v).unwrap()
+        };
+        let fork_pr = run(
+            9923,
+            "fork-pr.yaml",
+            "pull_request",
+            "cancelled",
+            Some("#395"),
+        );
+        assert_eq!(fork_pr.id, 9923);
+        assert!(fork_pr.of_mr(395, "6e97ce2b10", "fork-pr.yaml"));
+        assert!(fork_pr.finished());
+        assert!(!fork_pr.of_mr(396, "6e97ce2b10", "fork-pr.yaml"));
+        assert!(!fork_pr.of_mr(395, "0000000000", "fork-pr.yaml"));
+        assert!(!fork_pr.of_mr(395, "6e97ce2b10", "check.yaml"));
+        let push = run(1, "fork-pr.yaml", "push", "running", Some("master"));
+        assert!(!push.of_mr(395, "6e97ce2b10", "fork-pr.yaml"));
+        let unnamed = run(2, "fork-pr.yaml", "pull_request", "waiting", None);
+        assert!(unnamed.of_mr(395, "6e97ce2b10", "fork-pr.yaml"));
+        for status in ["waiting", "running", "blocked", "unknown"] {
+            assert!(!run(3, "w", "e", status, None).finished(), "{status}");
+        }
+        for status in ["success", "failure", "skipped"] {
+            assert!(run(3, "w", "e", status, None).finished(), "{status}");
+        }
+        assert_eq!(
+            ActionRun::from_api(&serde_json::json!({ "status": "running" })),
+            None
         );
     }
 

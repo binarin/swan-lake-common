@@ -98,7 +98,9 @@ pub enum MergeReply {
 /// .../pulls` to open an MR, `POST .../pulls/N/merge`, `DELETE
 /// .../pulls/N/merge` to cancel a scheduled merge) need the token, and
 /// merges answer as programmed with [`FakeApi::on_merge`]; marking an MR
-/// merged by hand (`manually-merged`) answers as Forgejo does.
+/// merged by hand (`manually-merged`) answers as Forgejo does. Actions runs
+/// ([`FakeApi::add_run`]) are listed (`GET .../actions/runs`) and cancelled
+/// (`POST .../actions/runs/{id}/cancel`) as Forgejo 17 does.
 #[derive(Clone, Default)]
 pub struct FakeApi {
     pub port: u16,
@@ -124,6 +126,28 @@ pub struct FakeApi {
     /// The repos whose settings do not allow marking an MR merged by hand,
     /// with [`FakeApi::refuse_manual_merge`].
     pub no_manual_merge: Arc<Mutex<BTreeSet<String>>>,
+    /// The Actions runs of each repo, as the API lists them.
+    pub runs: Arc<Mutex<BTreeMap<String, Vec<serde_json::Value>>>>,
+    /// The repos whose runs the user may not cancel, with
+    /// [`FakeApi::refuse_cancel`].
+    pub uncancellable: Arc<Mutex<BTreeSet<String>>>,
+    /// Repos whose list of runs answers this HTTP status, with
+    /// [`FakeApi::fail_run_lists`].
+    pub failing_run_lists: Arc<Mutex<BTreeMap<String, u16>>>,
+}
+
+/// A run of `workflow` for MR `n` at `sha` (event `pull_request`), as
+/// Forgejo 17 lists it: `status` `waiting`, `running`, `success`, ….
+pub fn mr_run(id: u64, workflow: &str, status: &str, n: u64, sha: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "title": "t",
+        "workflow_id": workflow,
+        "event": "pull_request",
+        "status": status,
+        "prettyref": format!("#{n}"),
+        "commit_sha": sha,
+    })
 }
 
 /// A URL path segment percent-decoded, as Forgejo routes it.
@@ -280,6 +304,15 @@ impl FakeApi {
         {
             return ("200 OK".into(), self.list_prs(&repo, query));
         }
+        if let Some(query) = path
+            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/actions/runs?"))
+            .filter(|_| allowed)
+        {
+            if let Some(code) = self.failing_run_lists.lock().unwrap().get(&repo) {
+                return (format!("{code} Failing"), r#"{"message":"failing"}"#.into());
+            }
+            return ("200 OK".into(), self.list_runs(&repo, query));
+        }
         if let Some((base, head)) = path
             .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/pulls/"))
             .and_then(|r| r.split_once('/'))
@@ -352,6 +385,74 @@ impl FakeApi {
             .take(limit)
             .collect();
         serde_json::Value::Array(page).to_string()
+    }
+
+    /// `GET .../actions/runs?event=E&head_sha=S&workflow_id=W&status=T&limit=L&page=P`:
+    /// the runs that match the filters given, newest first, paged.
+    fn list_runs(&self, repo: &str, query: &str) -> String {
+        let param = |k: &str| {
+            query
+                .split('&')
+                .find_map(|p| p.strip_prefix(&format!("{k}=")))
+                .map(percent_decode)
+        };
+        let limit: usize = param("limit").and_then(|l| l.parse().ok()).unwrap_or(30);
+        let page: usize = param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let filters = [
+            ("event", "event"),
+            ("head_sha", "commit_sha"),
+            ("workflow_id", "workflow_id"),
+            ("status", "status"),
+        ];
+        let mut runs: Vec<serde_json::Value> = self
+            .runs
+            .lock()
+            .unwrap()
+            .get(repo)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|run| {
+                filters
+                    .iter()
+                    .all(|(q, field)| param(q).is_none_or(|want| run[*field] == want.as_str()))
+            })
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r["id"].as_u64()));
+        let total = runs.len();
+        let page: Vec<_> = runs
+            .into_iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .collect();
+        serde_json::json!({ "total_count": total, "workflow_runs": page }).to_string()
+    }
+
+    /// `POST .../actions/runs/{id}/cancel`: 204, also for a finished run,
+    /// which stays as it is; 404 without such a run; 403 in a repo of
+    /// [`FakeApi::refuse_cancel`].
+    fn cancel_run(&self, repo: &str, id: &str) -> (String, String) {
+        if self.uncancellable.lock().unwrap().contains(repo) {
+            return (
+                "403 Forbidden".into(),
+                r#"{"message":"user does not have permission to cancel the run"}"#.into(),
+            );
+        }
+        let id: u64 = id.parse().unwrap_or(0);
+        let mut runs = self.runs.lock().unwrap();
+        let run = runs
+            .get_mut(repo)
+            .and_then(|runs| runs.iter_mut().find(|r| r["id"] == id));
+        let Some(run) = run else {
+            return ("404 Not Found".into(), r#"{"message":"not found"}"#.into());
+        };
+        if !matches!(
+            run["status"].as_str(),
+            Some("success" | "failure" | "cancelled" | "skipped")
+        ) {
+            run["status"] = "cancelled".into();
+        }
+        ("204 No Content".into(), String::new())
     }
 
     /// `GET .../pulls/{base}/{head}`: an MR from the branch `head` (its
@@ -440,6 +541,13 @@ impl FakeApi {
         }
         if method == "POST" && path == format!("/api/v1/repos/binarin/{repo}/pulls") {
             return self.open_pr(repo, &req);
+        }
+        if let Some(id) = path
+            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/actions/runs/"))
+            .and_then(|r| r.strip_suffix("/cancel"))
+            .filter(|_| method == "POST")
+        {
+            return self.cancel_run(repo, id);
         }
         let Some(pr_path) = path.strip_suffix("/merge") else {
             return not_found();
@@ -734,6 +842,54 @@ impl FakeApi {
             true => unclosable.insert(path),
             false => unclosable.remove(&path),
         };
+    }
+
+    /// Adds an Actions run of `repo` ([`mr_run`]).
+    pub fn add_run(&self, repo: &str, run: serde_json::Value) {
+        self.runs
+            .lock()
+            .unwrap()
+            .entry(repo.to_string())
+            .or_default()
+            .push(run);
+    }
+
+    /// The status of `repo`'s run `id`.
+    pub fn run_status(&self, repo: &str, id: u64) -> String {
+        self.runs.lock().unwrap()[repo]
+            .iter()
+            .find(|r| r["id"] == id)
+            .and_then(|r| r["status"].as_str())
+            .unwrap_or_else(|| panic!("no run {id} in {repo}"))
+            .to_string()
+    }
+
+    /// Every list of `repo`'s runs answers `code`; its other reads do not.
+    pub fn fail_run_lists(&self, repo: &str, code: u16) {
+        self.failing_run_lists
+            .lock()
+            .unwrap()
+            .insert(repo.to_string(), code);
+    }
+
+    /// Cancelling the runs of `repo` is refused (403).
+    pub fn refuse_cancel(&self, repo: &str, refused: bool) {
+        let mut repos = self.uncancellable.lock().unwrap();
+        match refused {
+            true => repos.insert(repo.to_string()),
+            false => repos.remove(repo),
+        };
+    }
+
+    /// The requests about Actions runs: `METHOD path`.
+    pub fn run_requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.contains("/actions/runs"))
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect()
     }
 
     pub fn make_private(&self, repo: &str) {
@@ -1128,6 +1284,18 @@ impl Forge {
             _ => lines.insert(at + 1, line),
         }
         fs::write(config, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// Sets `cancel_after_merge` of `repo` in the config, after its
+    /// `source`.
+    pub fn set_cancel_after_merge(&self, repo: &str, workflows: &[&str]) {
+        let config = self.root.join("repos.toml");
+        let source = format!("source = \"{}\"", self.source(repo).display());
+        let text = fs::read_to_string(&config).unwrap();
+        let line = format!("cancel_after_merge = {workflows:?}");
+        let text = text.replacen(&source, &format!("{source}\n{line}"), 1);
+        assert!(text.contains(&line), "no {source:?} in the config");
+        fs::write(config, text).unwrap();
     }
 
     pub fn source(&self, repo: &str) -> PathBuf {
