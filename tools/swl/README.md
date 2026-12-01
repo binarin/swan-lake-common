@@ -51,6 +51,7 @@ swl check                                 # CI: the MR or master gate
 swl ci env                                # CI: nix wrapper with the MR overrides
 swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [--dry-run] [--keep] [--from swan-lake#12]   # merge, promote, finalize, merge, clean up
+swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
 swl bump [--dry-run] [--check]            # common's inputs forward, promoted, a bump MR per consumer
 swl promote [<rev>] [--dry-run]           # common's swan-lake-current fast-forwarded to master (or <rev> of it)
@@ -1252,7 +1253,7 @@ rest has landed. `swl publish` refuses to push a lock change.
 
 ### Landing
 
-`swl land [WORKSPACE] [--dry-run] [--keep] [--workspace NAME|TICKET|PATH] [--timeout S] [--interval S]`
+`swl land [WORKSPACE] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--timeout S] [--interval S]`
 takes the workspace's change to master, and `swl land --from CONSUMER#MR`
 does so for a published change: it runs `swl start --from` first (or reuses
 its workspace, `--workspace NAME|TICKET|PATH` or
@@ -1429,6 +1430,52 @@ is, instead of saying it has nothing to land. The hint is not `swl land
 an existing checkout as it is: into this workspace it would leave the consumer
 detached. To join elsewhere, pass `--workspace <new-path>` explicitly.
 
+`--direct` is for the owner: it replaces the merges of steps 1 and 3, for
+every MR of the change, and nothing else (rebases, marking ready,
+promotion, finalize, the workspace removal stay as above). Per MR, its head
+fetched into the repo's source with its base branch:
+
+1. it cancels the MR's scheduled merge, if any (`DELETE
+   /repos/{owner}/{repo}/pulls/{n}/merge`; a 404 is none);
+2. it pushes the head to the base branch from the source, `git push origin
+   <head>:refs/heads/<base>`, never forced;
+3. it marks the MR merged at the head, `POST
+   /repos/{owner}/{repo}/pulls/{n}/merge` with `{"Do": "manually-merged",
+   "MergeCommitID": <head>}`;
+4. it deletes the MR's branch, `git push
+   --force-with-lease=refs/heads/<branch>:<head> origin :refs/heads/<branch>`
+   (a branch of the repo itself only; a failure is a warning). Unlike the
+   forge's merge, a deleting push closes every open MR that has the branch
+   as its head or base: such a branch is kept, and said so (as is any when
+   the open MRs cannot be listed, with a warning).
+
+It does not wait for CI: pending, missing or unreadable checks are a
+warning. Failing checks stop it for anyone, as for `land`, unless
+`--force` (valid with `--direct` only), which goes on with a warning. The
+push asks nothing of what the forge's merge asks for (approvals, required
+checks), as the push step says; who may push is the branch protection's
+business alone, swl checks no identity. A refused push waits for the
+owner, with the exact command, as a refused promotion does (the MR's
+scheduled merge is cancelled by then; `land` schedules it again); a base that
+moved since the fetch waits for nobody, rerun; a head that does not contain
+the base's tip is rebased first, as above. A refused marking waits for the
+owner: naming the repo setting "Allow manual merge" when the forge says the
+merge style is not allowed (the setting is off; the API does not tell it
+beforehand), else with the forge's reason (the merge whitelist). A rerun
+that finds the head in the base and the MR open (after such a stop, or a
+run that stopped after the push), `swl land --direct` or `swl land --from
+<consumer>#<MR> --direct`, only marks it (3, then 4); an MR that the forge
+shows merged (Forgejo may detect the push as a manual merge itself) is
+passed over. Its consumer MR is the open MR of the consumer's branch, as
+the forge lists them. The stops of a `--direct` run say to rerun `swl land
+--direct`. `--dry-run --direct` prints each cancel, push, mark and delete it
+would do. `land` never switches to `--direct` by itself: when it stops for
+the owner at a merge the forge refused (permissions, the merge whitelist,
+approvals), it adds `or, as the owner, swl land --direct pushes it to its
+base instead`; and a consumer MR in its base but open (pushed without the
+forge's merge) waits for the owner, `swl land --direct` marking it, where
+`land` (also `--from`) would otherwise find nothing to land.
+
 `--dry-run` reads as a run does and prints the first writes it would do and
 what follows, writing nothing (no forge request other than reads, no push,
 commit or removal), and needs no fj login for that (only for private
@@ -1446,8 +1493,10 @@ is not green). Each repo's master protection must therefore require the
 `swl check` status (and CI) for `land` to be safe.
 
 Writes are only those: the title and merge requests through fj's login (see
-[Forge access](#forge-access)), the git pushes of the promotion, of the
-landing commit and of rebased MR branches (with a lease, the checkouts
+[Forge access](#forge-access)), with `--direct` the cancels and markings
+instead of merge requests, the git pushes of the promotion, of the
+landing commit and of rebased MR branches, with `--direct` of the MR heads
+to their bases and the deletions of their branches (with a lease, the checkouts
 moved to them, and `swl env` rerun when a lock moved), the finalize commit,
 the workspace removal, and the views' fast-forwards; besides, the scratch
 worktrees of rebases, and fetches of the base branches and the MRs'
@@ -1570,8 +1619,9 @@ warning naming it (`<repo>#<n>`); a read of one MR fails instead.
 
 `land` reads the same way, and writes with fj's login, which it needs: the
 title of a draft (`PATCH /repos/{owner}/{repo}/pulls/{n}`) and merge
-requests (`POST /repos/{owner}/{repo}/pulls/{n}/merge`), under the same
-token rules (stdin, no redirect, only the forge).
+requests (`POST /repos/{owner}/{repo}/pulls/{n}/merge`; with `--direct`,
+`DELETE` there to cancel a scheduled merge, and the `manually-merged`
+marking), under the same token rules (stdin, no redirect, only the forge).
 A 403 or 405 to a merge request is a refusal (see [Landing](#landing)), not
 a rejected login; a 401 is. `bump` reads and writes as `land` does, and
 opens its MRs too (`POST /repos/{owner}/{repo}/pulls`, see [Bump](#bump)).
@@ -1853,7 +1903,10 @@ are not.
   scheduled auto-merge that fails shows as the MR still open on the next
   run. These answers, Forgejo's scheduled merge that waits for a status
   event, and the schedule that a direct merge deletes, are tested against
-  the fake forge of the tests only, not against Forgejo itself.
+  the fake forge of the tests only, not against Forgejo itself; so are
+  `--direct`'s cancel (204, 404 for none) and marking (405 when manual
+  merges are not allowed, 409 for a commit not in the base), and branch
+  protection, which the tests fake with a pre-receive hook.
 - `refresh` (and `land`'s rebase) knows a protected MR branch only from a
   refused push. It refuses branches with merge commits rather than
   linearizing them. It rebases with the user's git identity and signing

@@ -5,6 +5,8 @@
     let
       inherit (pkgs) lib;
       src = ../tools/secretctl;
+      # The committed PGP public keys (checked by checks.pgp-keys).
+      pgpKeys = ../keys/pgp;
     in
     {
       packages.secretctl = pkgs.rustPlatform.buildRustPackage {
@@ -22,17 +24,20 @@
         cargoLock.lockFile = src + "/Cargo.lock";
         nativeBuildInputs = [ pkgs.makeWrapper ];
         # The integration tests drive real sops, age, age-keygen and
-        # ssh-keygen with throwaway age identities; PGP is only exercised at
-        # the policy level.
+        # ssh-keygen with throwaway age identities, and gpg with throwaway
+        # GNUPGHOMEs for the PGP keyring check and import.
         nativeCheckInputs = [
           pkgs.git
           pkgs.sops
           pkgs.age
           pkgs.openssh
+          pkgs.gnupg
         ];
         # Prefixed, not replaced: gpg, gpg-agent and age plugins (for example
         # age-plugin-yubikey) still come from the caller's PATH. age-keygen and
-        # ssh-keygen generate the keys of `machine add`.
+        # ssh-keygen generate the keys of `machine add`. SECRETCTL_PGP_KEYS
+        # names the committed PGP public keys that secretctl offers to import
+        # into the caller's keyring; a caller's own value wins.
         postInstall = ''
           wrapProgram "$out/bin/secretctl" --prefix PATH : ${
             lib.makeBinPath [
@@ -41,7 +46,7 @@
               pkgs.age
               pkgs.openssh
             ]
-          }
+          } --set-default SECRETCTL_PGP_KEYS ${pgpKeys}
         '';
         meta = {
           description = "Recipient-policy driven sops encryption for a secrets tree";
