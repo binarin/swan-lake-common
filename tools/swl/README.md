@@ -1443,9 +1443,10 @@ order to cancel, the rerun does it. `land --from` of an MR that has
 landed, without a workspace, does it too. Of each workflow that the repo's
 `cancel_after_merge` lists (see [Config](#config)), the MR's runs at its
 head that are not finished (`waiting`, `running`, `blocked`, …): `GET
-/repos/{owner}/{repo}/actions/runs` with `event=pull_request`, `head_sha`
-and `workflow_id`, the runs matched again by those and, when a run has
-one, by its `prettyref` `#N`; each is cancelled, `POST
+/repos/{owner}/{repo}/actions/runs` with `head_sha` and `workflow_id`,
+the runs matched again by those, by their event `pull_request` and, when a
+run has one, by its `prettyref` `#N` (not with `event=pull_request`: Forgejo
+17's filter leaves out the runs of a push to the MR's branch); each is cancelled, `POST
 /repos/{owner}/{repo}/actions/runs/{id}/cancel`, a step of the MR's
 section: `cancel CI run <id> (<workflow>) of <repo>#<n>` (`would cancel …`
 in a dry run, which cancels nothing). A repo without the list gets no such

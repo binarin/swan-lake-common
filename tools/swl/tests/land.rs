@@ -12,7 +12,7 @@ use std::{
     process::Output,
 };
 
-use support::{Forge, MergeReply, failed, mr_run, stdout, text};
+use support::{Forge, MergeReply, failed, mr_run, mr_sync_run, stdout, text};
 
 /// A pre-receive hook that refuses pushes to `master`, as a protected branch
 /// does for anyone but the owner.
@@ -2542,9 +2542,10 @@ fn land_cancels_the_unfinished_ci_runs_of_the_configured_workflows_of_a_landed_m
     // The consumer's MR merges on its schedule; `land --from` finds it
     // landed, without a workspace to land in, and cancels its run.
     let landing = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
+    // Its run was started by a push to its branch, as after a rebase.
     t.f.api.add_run(
         "swan-lake",
-        mr_run(21, "fork-pr.yaml", "running", 2, &landing),
+        mr_sync_run(21, "fork-pr.yaml", "running", 2, &landing),
     );
     t.f.api.set_status("swan-lake", &landing, "success");
     let log = stdout(&t.land_from(&[]));
@@ -2752,9 +2753,10 @@ fn land_cancels_every_page_of_an_mrs_ci_runs_and_warns_when_they_cannot_be_liste
     t.f.set_cancel_after_merge("swan-lake", &["fork-pr.yaml"]);
     t.f.api.fail_run_lists("swan-lake", 500);
     let landing = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
+    // Its run was started by a push to its branch, as after a rebase.
     t.f.api.add_run(
         "swan-lake",
-        mr_run(21, "fork-pr.yaml", "running", 2, &landing),
+        mr_sync_run(21, "fork-pr.yaml", "running", 2, &landing),
     );
     t.f.api.set_status("swan-lake", &landing, "success");
     let log = stdout(&t.land(&[]));

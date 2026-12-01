@@ -534,9 +534,11 @@ fn read_open_prs(
 const RUNS_PAGE_LIMIT: usize = 50;
 
 /// The runs of `workflow` for the MR `repo#number` at `head`, from `GET
-/// /repos/{owner}/{repo}/actions/runs` filtered by event, head sha and
-/// workflow, page by page (up to 20 pages), and matched again here
-/// ([`ActionRun::of_mr`]).
+/// /repos/{owner}/{repo}/actions/runs` filtered by head sha and workflow,
+/// page by page (up to 20 pages), and matched here ([`ActionRun::of_mr`]).
+/// Not by `event=pull_request`: Forgejo 17's filter leaves out the runs
+/// of a push to the MR's branch (`synchronize`), though it lists them as
+/// `pull_request` runs.
 fn read_mr_runs(
     base: &str,
     token: Option<&str>,
@@ -548,8 +550,7 @@ fn read_mr_runs(
     let mut out = Vec::new();
     for page in 1..=20 {
         let path = format!(
-            "repos/{}/actions/runs?event=pull_request&head_sha={}&workflow_id={}&limit=\
-             {RUNS_PAGE_LIMIT}&page={page}",
+            "repos/{}/actions/runs?head_sha={}&workflow_id={}&limit={RUNS_PAGE_LIMIT}&page={page}",
             slug(repo),
             encode_path(head, false),
             encode_path(workflow, false)

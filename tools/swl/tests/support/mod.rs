@@ -150,6 +150,15 @@ pub fn mr_run(id: u64, workflow: &str, status: &str, n: u64, sha: &str) -> serde
     })
 }
 
+/// [`mr_run`] started by a push to the MR's branch (`synchronize`):
+/// listed as a `pull_request` run, but, as on Forgejo 17, not matched by
+/// the list's `event=pull_request` filter.
+pub fn mr_sync_run(id: u64, workflow: &str, status: &str, n: u64, sha: &str) -> serde_json::Value {
+    let mut run = mr_run(id, workflow, status, n, sha);
+    run["trigger_event"] = "pull_request_sync".into();
+    run
+}
+
 /// A URL path segment percent-decoded, as Forgejo routes it.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -413,9 +422,13 @@ impl FakeApi {
             .unwrap_or_default()
             .into_iter()
             .filter(|run| {
-                filters
-                    .iter()
-                    .all(|(q, field)| param(q).is_none_or(|want| run[*field] == want.as_str()))
+                filters.iter().all(|(q, field)| {
+                    let have = match (*field, run.get("trigger_event")) {
+                        ("event", Some(trigger)) => trigger,
+                        _ => &run[*field],
+                    };
+                    param(q).is_none_or(|want| have == want.as_str())
+                })
             })
             .collect();
         runs.sort_by_key(|r| std::cmp::Reverse(r["id"].as_u64()));
