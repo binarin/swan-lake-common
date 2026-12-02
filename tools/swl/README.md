@@ -504,11 +504,11 @@ A workspace directory removed with `rm -rf` leaves two things in each source
 land --from swan-lake#61` then failed with `branch … is already checked out
 at <gone path>`), and its local branches stay where they were, which after
 the MR was rebased and force-pushed is a stale, diverged head (that `land`
-then asked to merge or rebase). Since swl 0.10.0, `start`, `start --from`,
-`land --from` and `ws add` prune such a worktree and reset such a branch
-when they join (see `ws add` above), and `ws remove` is the way to drop a
-workspace. With an older swl, by hand, in each source of the workspace's
-checkouts:
+then asked to merge or rebase). `start`, `start --from`, `land --from` and
+`ws add` prune such a worktree and reset such a branch when they join (see
+`ws add` above), and `ws remove` is the way to drop a workspace. With an
+swl that does not (one whose `--version` prints a version number below
+0.10.0), by hand, in each source of the workspace's checkouts:
 
 ```sh
 git -C <source> worktree prune                         # forget worktrees whose directories are gone
@@ -1163,10 +1163,10 @@ config with `forks` (an unknown field).
 `swl land` and `swl bump` cancel (see [Landing](#landing)). For workflows
 that no check requires and that the base's own run makes redundant, such as
 nixos-config's `fork-pr.yaml`. Without it, or empty, nothing is cancelled
-and the forge is not asked about the repo's runs. swl before 0.16.0 refuses
-a config with the key (an unknown field), and workspace wrappers run the
-swl they were made with: rerun `swl env` in existing workspaces with swl
-0.16.0 or later before adding it.
+and the forge is not asked about the repo's runs. An swl whose `--version`
+prints a version number below 0.16.0 refuses a config with the key (an
+unknown field), and workspace wrappers run the swl they were made with:
+rerun `swl env` in existing workspaces with a newer swl before adding it.
 
 `source` is the repo that swl makes worktrees from, usually a bare clone.
 A plain `git clone --bare` copies every remote branch as a local branch,
