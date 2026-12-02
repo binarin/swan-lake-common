@@ -87,8 +87,9 @@
           }
         '';
         description = ''
-          Agent skills by name. Three are predefined and enabled:
-          `grilling`, `hc-handoff` and `claudy-comment-detector`.
+          Agent skills by name. Four are predefined and enabled:
+          `grilling`, `hc-handoff`, `clipboard` and `claudy-comment-detector`.
+          With `clipboard` enabled, its command `osc-copy` is installed too.
         '';
       };
 
@@ -96,6 +97,7 @@
         programs.agent-skills.skills = {
           grilling.source = lib.mkDefault ./_skills/grilling;
           hc-handoff.source = lib.mkDefault ./_skills/hc-handoff;
+          clipboard.source = lib.mkDefault ./_skills/clipboard;
           claudy-comment-detector.source = lib.mkDefault (builtins.fetchurl {
             url = "https://raw.githubusercontent.com/citelao/dotfiles/d804f322eac538576230ddeeeafc780542bd98f3/dotfiles/.chezmoitemplates/skills/claudy-comment-detector/SKILL.md";
             sha256 = "sha256-4kE0FLldUuutxrWjmCEU7j38uNb0p0SngFAxG+pncbw=";
@@ -115,6 +117,10 @@
           }
         ) enabled;
 
+        home.packages = lib.mkIf (enabled ? clipboard) [
+          self.packages.${pkgs.stdenv.hostPlatform.system}.osc-copy
+        ];
+
         programs.claude-code.skills = lib.mkIf (enabled != { }) (lib.mapAttrs (_: s: s.source) enabled);
         programs.codex.skills = lib.mkIf (enabled != { }) (lib.mapAttrs (_: s: s.source) enabled);
 
@@ -130,6 +136,7 @@
       checks.agent-skills = import ./_tests.nix {
         inherit pkgs inputs;
         module = self.homeModules.agent-skills;
+        oscCopyModule = self.homeModules.osc-copy;
       };
     };
 }

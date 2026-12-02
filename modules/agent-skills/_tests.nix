@@ -2,6 +2,7 @@
   pkgs,
   inputs,
   module,
+  oscCopyModule,
 }:
 let
   inherit (pkgs) lib;
@@ -58,6 +59,10 @@ let
 
   defaults = hm agents;
   piOnly = hm { };
+  noClipboard = hm { programs.agent-skills.skills.clipboard.enable = false; };
+  # Both install osc-copy: through the clipboard skill and the module that
+  # consumers share with every home.
+  withOscCopyModule = hm { imports = [ oscCopyModule ]; };
   extended = hm {
     imports = [ agents ];
     programs.agent-skills.skills = {
@@ -95,13 +100,18 @@ pkgs.runCommand "agent-skills" { nativeBuildInputs = [ pkgs.python3 ]; } ''
 
   f=${defaults.config.home-files}
   for d in .claude/skills .codex/skills .pi/agent/skills; do
-    check "$f/$d" claudy-comment-detector grilling hc-handoff
+    check "$f/$d" claudy-comment-detector clipboard grilling hc-handoff
   done
   grep -qx 'name: claudy-comment-detector' "$f/.pi/agent/skills/claudy-comment-detector/SKILL.md"
   for d in .claude/skills .codex/skills .pi/agent/skills; do
     cmp ${./_skills/hc-handoff/SKILL.md} "$f/$d/hc-handoff/SKILL.md"
     cmp ${./_skills/hc-handoff/scripts/handoff.py} "$f/$d/hc-handoff/scripts/handoff.py"
+    cmp ${./_skills/clipboard/SKILL.md} "$f/$d/clipboard/SKILL.md"
   done
+  # The clipboard skill brings its command.
+  [ -x ${defaults.config.home.path}/bin/osc-copy ] || { echo "osc-copy not installed with the clipboard skill"; exit 1; }
+  [ ! -e ${noClipboard.config.home.path}/bin/osc-copy ] || { echo "osc-copy installed without the clipboard skill"; exit 1; }
+  [ -x ${withOscCopyModule.config.home.path}/bin/osc-copy ] || { echo "osc-copy missing with homeModules.osc-copy"; exit 1; }
   python3 - <<'PY'
   from pathlib import Path
   path = Path('${./_skills/hc-handoff/scripts/handoff.py}')
@@ -109,9 +119,9 @@ pkgs.runCommand "agent-skills" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   PY
 
   f=${extended.config.home-files}
-  check "$f/.claude/skills" direct from-dir from-file grilling hc-handoff
-  check "$f/.codex/skills" from-dir from-file grilling hc-handoff
-  check "$f/.pi/agent/skills" from-dir from-file grilling hc-handoff
+  check "$f/.claude/skills" clipboard direct from-dir from-file grilling hc-handoff
+  check "$f/.codex/skills" clipboard from-dir from-file grilling hc-handoff
+  check "$f/.pi/agent/skills" clipboard from-dir from-file grilling hc-handoff
   # Codex skips a symlinked SKILL.md (openai/codex#10470); pi gets the same copy.
   for d in .codex/skills .pi/agent/skills; do
     [ ! -L "$(readlink -f "$f/$d/from-file")/SKILL.md" ] || { echo "$d/from-file/SKILL.md is a symlink"; exit 1; }
@@ -119,6 +129,6 @@ pkgs.runCommand "agent-skills" { nativeBuildInputs = [ pkgs.python3 ]; } ''
 
   f=${piOnly.config.home-files}
   [ ! -e "$f/.claude" ] && [ ! -e "$f/.codex" ]
-  check "$f/.pi/agent/skills" claudy-comment-detector grilling hc-handoff
+  check "$f/.pi/agent/skills" claudy-comment-detector clipboard grilling hc-handoff
   touch $out
 ''
