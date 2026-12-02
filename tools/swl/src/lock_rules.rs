@@ -9,12 +9,19 @@
 //!   and its `locked` but for the rev and its metadata), and the new rev
 //!   descends from the old one and is in the branch `flake.nix` declares
 //!   (the default branch without a ref).
+//! - (iii) a retarget of an experiment input (`common-next`,
+//!   `common-next-<label>`) whose `flake.nix` declaration changed, or that is
+//!   new: the declaration is exactly a URL of swan-lake-common at any branch
+//!   or rev, and the lock node matches it (`pin_policy::check_next_node`),
+//!   at a rev in the declared branch (the default branch without one; not
+//!   asked for a declared rev). An experiment input with a label may also be
+//!   removed, with its declaration; `common-next` stays, as the idle slot.
 //!
-//! Besides: no root input was removed, only a landing adds one, nothing else
-//! in the lock changed (`lock_change::verify`), and the lock below the moved
-//! inputs is exactly what nix locks for them at their new revisions (the
-//! caller's `relock`). The pin policy of HEAD's lock is checked by the
-//! caller.
+//! Besides: no other root input was removed, only a landing or a retarget
+//! adds one, nothing else in the lock changed (`lock_change::verify`), and
+//! the lock below the moved inputs is exactly what nix locks for them at
+//! their new revisions (the caller's `relock`). The pin policy of HEAD's
+//! lock is checked by the caller.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,7 +34,16 @@ use crate::{
     git::{git, git_ok, is_rev, short},
     lock_change,
     manifest::{Entry, MANIFEST_FILE, Manifest},
+    pin_policy,
 };
+
+/// What a retarget whose lock node breaks the experiment pin policy fails
+/// with, before the policy's reason.
+pub const NOT_A_RETARGET: &str = "not a retarget of the experiment input";
+
+/// The lock changes an MR may make, for messages.
+const ACCEPTED: &str = "a landing, forward moves or experiment retargets";
+const ACCEPTED_ONE: &str = "a landing, a forward move or an experiment retarget";
 
 fn root_of(path: &str) -> &str {
     path.split('/').next().unwrap_or(path)
@@ -99,11 +115,21 @@ pub struct Declaration {
     /// HEAD's declaration differs from the merge base's: also absent there,
     /// but for a new input.
     pub changed: bool,
+    /// The attribute form of its URL when the declaration is exactly a URL
+    /// (no `flake` attribute, nested overrides or follows): what an
+    /// experiment input may be retargeted to.
+    ///
+    /// `check` computes it with the real nix (`builtins.parseFlakeRef`).
+    /// No offline test covers that end to end: a retarget must name
+    /// swan-lake-common on GitHub or Forgejo (`check_next_original` refuses
+    /// the `git+file` repos the integration tests use), and locking those
+    /// needs the network.
+    pub plain_original: Option<Value>,
 }
 
 /// The declaration of a root input in HEAD's `flake.nix`, for an input new
-/// in the lock or not, or why it cannot be read.
-pub type Declared<'a> = &'a dyn Fn(&str, bool) -> Result<Declaration, String>;
+/// in the lock or not (`None`: not declared), or why it cannot be read.
+pub type Declared<'a> = &'a dyn Fn(&str, bool) -> Result<Option<Declaration>, String>;
 
 /// The lock nix makes from a reference lock with `(input, flake ref)`
 /// overrides, or why it cannot.
@@ -235,11 +261,10 @@ impl Rules<'_> {
     pub fn judge(&self) -> Result<Judgement> {
         let mut out = Judgement::default();
         if self.old == self.new {
-            out.errors.push(
+            out.errors.push(format!(
                 "flake.lock differs from the merge base only in its formatting: an MR must not \
-                 change flake.lock except by a landing or forward moves"
-                    .into(),
-            );
+                 change flake.lock except by {ACCEPTED}"
+            ));
             return Ok(out);
         }
         let changes = lock_change::root_changes(self.old, self.new)?;
@@ -250,23 +275,22 @@ impl Rules<'_> {
             .cloned()
             .collect();
         if changes.all().is_empty() {
-            out.errors.push(
+            out.errors.push(format!(
                 "flake.lock changes without moving a root input: an MR must not change \
-                 flake.lock except by a landing or forward moves"
-                    .into(),
-            );
+                 flake.lock except by {ACCEPTED}"
+            ));
             return Ok(out);
         }
         for name in &changes.removed {
-            out.errors.push(format!(
-                "{name}: the root input was removed from flake.lock; an MR may only move inputs"
-            ));
+            self.removed_input(name, &mut out);
         }
-        let landed = self.landed_entries(&moved, &mut out);
+        let landed = self.landed_entries(&moved, &changes.removed, &mut out);
         let landing_roots: BTreeSet<&str> = landed.keys().map(|p| root_of(p)).collect();
         for name in &changes.added {
             if landing_roots.contains(name.as_str()) {
                 self.added_landing(name, &landed, &mut out);
+            } else if pin_policy::is_next_name(name) {
+                self.retarget(name, (self.declared)(name, true), &mut out);
             } else {
                 out.errors.push(format!(
                     "{name}: the root input was added to flake.lock without a landed {MANIFEST_FILE} \
@@ -277,35 +301,111 @@ impl Rules<'_> {
         for name in &changes.changed {
             if !self.direct(name) {
                 out.errors.push(format!(
-                    "{name}: its follows changed in flake.lock; not a landing or a forward move"
+                    "{name}: its follows changed in flake.lock; not {ACCEPTED_ONE}"
                 ));
+                continue;
+            }
+            // An experiment input whose declaration changed, or cannot be
+            // read (which retarget reports), is a retarget.
+            let next_decl = pin_policy::is_next_name(name).then(|| (self.declared)(name, false));
+            if let Some(decl) = next_decl
+                .as_ref()
+                .filter(|d| !matches!(d, Ok(Some(d)) if !d.changed))
+            {
+                if landing_roots.contains(name.as_str()) {
+                    self.merged_in(name, &landed, &mut out);
+                }
+                self.retarget(name, decl.clone(), &mut out);
             } else if self.same_source(name, &mut out) {
                 if landing_roots.contains(name.as_str()) {
                     self.merged_in(name, &landed, &mut out);
                 }
-                self.forward(name, &mut out);
+                self.forward(name, next_decl, &mut out);
             }
         }
         if !out.errors.is_empty() {
             return Ok(out);
         }
-        if let Err(e) = lock_change::verify(self.old, self.new, &moved) {
-            out.errors.push(format!(
-                "flake.lock changes more than the moved inputs {}: {e:#}",
-                moved.join(", ")
-            ));
+        // A removed input is gone from both locks for the comparisons: what
+        // it alone reached may go, nothing else may change.
+        let mut old = self.old.clone();
+        if let Some(inputs) = old
+            .get("root")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .and_then(|root| old["nodes"][&root]["inputs"].as_object_mut())
+        {
+            for name in &changes.removed {
+                inputs.remove(name);
+            }
+        }
+        if let Err(e) = lock_change::verify(&old, self.new, &moved) {
+            let what = if moved.is_empty() {
+                format!("the removed inputs {}", changes.removed.join(", "))
+            } else {
+                format!("the moved inputs {}", moved.join(", "))
+            };
+            out.errors
+                .push(format!("flake.lock changes more than {what}: {e:#}"));
             return Ok(out);
         }
-        self.compare_relock(&moved, &mut out);
+        if !moved.is_empty() {
+            self.compare_relock(&old, &moved, &mut out);
+        }
         Ok(out)
     }
 
+    /// A root input gone from the lock: only an experiment input with a
+    /// label (rule (iii)), whose `flake.nix` declaration went with it.
+    fn removed_input(&self, name: &str, out: &mut Judgement) {
+        if name == "common-next" {
+            out.errors.push(
+                "common-next: the root input was removed from flake.lock; it stays as the idle \
+                 slot: retarget it to swan-lake-current instead"
+                    .into(),
+            );
+            return;
+        }
+        if !pin_policy::is_next_name(name) {
+            out.errors.push(format!(
+                "{name}: the root input was removed from flake.lock; an MR may only move inputs \
+                 or remove an experiment input common-next-<label>"
+            ));
+            return;
+        }
+        match (self.declared)(name, false) {
+            Ok(None) => out.notes.push(format!(
+                "{name}: the experiment input was removed with its flake.nix declaration"
+            )),
+            Ok(Some(_)) => out.errors.push(format!(
+                "{name}: the root input was removed from flake.lock, but flake.nix still declares \
+                 it; remove both, or run nix flake lock"
+            )),
+            Err(e) => out.errors.push(format!(
+                "{name}: cannot read its flake.nix declaration: {e}"
+            )),
+        }
+    }
+
     /// The removed entries whose root moved and whose MR is merged, with
-    /// their merge commits. Others are notes: their root is a forward move.
-    fn landed_entries(&self, moved: &[String], out: &mut Judgement) -> BTreeMap<String, String> {
+    /// their merge commits. Others are notes: their root is a forward move,
+    /// a retarget, or `gone` from the lock.
+    fn landed_entries(
+        &self,
+        moved: &[String],
+        gone: &[String],
+        out: &mut Judgement,
+    ) -> BTreeMap<String, String> {
         let mut landed = BTreeMap::new();
         for (path, e) in self.removed {
             let which = format!("{path}: {}#{}", e.repo, e.mr);
+            if gone.iter().any(|r| r == root_of(path)) {
+                out.notes.push(format!(
+                    "{path}: the {MANIFEST_FILE} entry {}#{} was removed with its input",
+                    e.repo, e.mr
+                ));
+                continue;
+            }
             if !moved.iter().any(|r| r == root_of(path)) {
                 out.notes.push(format!(
                     "{path}: the {MANIFEST_FILE} entry {}#{} was removed; the input is unchanged",
@@ -330,7 +430,7 @@ impl Rules<'_> {
             };
             out.notes.push(format!(
                 "{which} was removed from {MANIFEST_FILE} but is {state}: not a landing; {} must \
-                 be a forward move",
+                 be a forward move or an experiment retarget",
                 root_of(path)
             ));
         }
@@ -373,16 +473,18 @@ impl Rules<'_> {
     }
 
     /// The new rev of `root` is in the branch its `flake.nix` declaration
-    /// names.
+    /// `decl` names.
     fn declared_branch(
         &self,
         root: &str,
-        new: bool,
+        decl: Result<Option<Declaration>, String>,
         rev: &str,
         source: &Source,
         out: &mut Judgement,
     ) {
-        let decl = match (self.declared)(root, new) {
+        let decl = match decl
+            .and_then(|d| d.ok_or_else(|| format!("flake.nix does not declare {root}")))
+        {
             Ok(d) => d,
             Err(e) => {
                 out.errors.push(format!(
@@ -398,23 +500,94 @@ impl Rules<'_> {
             ));
             return;
         }
-        let which = decl
-            .branch
-            .as_deref()
-            .map_or_else(|| "the default branch".to_string(), str::to_string);
-        match self.history.in_branch(source, rev, decl.branch.as_deref()) {
+        let hint = "promote it first";
+        self.in_branch(root, decl.branch.as_deref(), rev, source, hint, out);
+    }
+
+    /// The rev locked for `root` is in `branch` (the default branch for
+    /// `None`) of its source; `hint` says what to do when it is not.
+    fn in_branch(
+        &self,
+        root: &str,
+        branch: Option<&str>,
+        rev: &str,
+        source: &Source,
+        hint: &str,
+        out: &mut Judgement,
+    ) {
+        let which = branch.map_or_else(|| "the default branch".to_string(), str::to_string);
+        match self.history.in_branch(source, rev, branch) {
             Ok(true) => out
                 .notes
                 .push(format!("{root}: {} is in {which} of {source}", short(rev))),
             Ok(false) => out.errors.push(format!(
-                "{root}: {} is not in {which} of {source}, which flake.nix declares; promote it \
-                 first",
+                "{root}: {} is not in {which} of {source}, which flake.nix declares; {hint}",
                 short(rev)
             )),
             Err(e) => out.errors.push(format!(
                 "{root}: cannot determine whether {} is in {which} of {source}: {e}",
                 short(rev)
             )),
+        }
+    }
+
+    /// Rule (iii): the experiment input `name`, whose HEAD declaration is
+    /// `decl`, is declared exactly as a URL of swan-lake-common, its lock
+    /// node is that source, and the locked rev is in the declared branch.
+    fn retarget(&self, name: &str, decl: Result<Option<Declaration>, String>, out: &mut Judgement) {
+        let decl = match decl
+            .and_then(|d| d.ok_or_else(|| format!("flake.nix does not declare {name}")))
+        {
+            Ok(d) => d,
+            Err(e) => {
+                out.errors.push(format!(
+                    "{name}: cannot read its flake.nix declaration: {e}"
+                ));
+                return;
+            }
+        };
+        let Some(original) = decl.plain_original else {
+            out.errors.push(format!(
+                "{name}: a retargeted experiment input must be declared exactly as a url (no \
+                 follows or options)"
+            ));
+            return;
+        };
+        if !self.direct(name) {
+            out.errors.push(format!(
+                "{name}: a retargeted experiment input must be direct, not follows"
+            ));
+            return;
+        }
+        let Some(node) = root_node(self.new, name) else {
+            out.errors.push(format!("{name}: not a node in flake.lock"));
+            return;
+        };
+        let policy = pin_policy::check_next_original(name, &original)
+            .and_then(|()| pin_policy::check_next_node(name, &original, node));
+        if let Err(e) = policy {
+            out.errors.push(format!("{name}: {NOT_A_RETARGET}: {e:#}"));
+            return;
+        }
+        let (source, rev) = match locked_at(self.new, name) {
+            Ok(x) => x,
+            Err(e) => {
+                out.errors.push(format!("{name}: {e}"));
+                return;
+            }
+        };
+        let target = match (decl.branch.as_deref(), original.get("rev")) {
+            (_, Some(_)) => "its declared rev".to_string(),
+            (Some(branch), None) => branch.to_string(),
+            (None, None) => "the default branch".to_string(),
+        };
+        out.notes.push(format!(
+            "{name}: retargeted to {target} of {source} at {}",
+            short(&rev)
+        ));
+        if original.get("rev").is_none() {
+            let hint = "relock it with nix flake lock, or push the branch";
+            self.in_branch(name, decl.branch.as_deref(), &rev, &source, hint, out);
         }
     }
 
@@ -474,13 +647,21 @@ impl Rules<'_> {
         }
         self.merged_in(root, landed, out);
         match locked_at(self.new, root) {
-            Ok((source, rev)) => self.declared_branch(root, true, &rev, &source, out),
+            Ok((source, rev)) => {
+                self.declared_branch(root, (self.declared)(root, true), &rev, &source, out)
+            }
             Err(e) => out.errors.push(format!("{root}: {e}")),
         }
     }
 
-    /// Rule (ii) for the root input `root`, and the forward part of (i).
-    fn forward(&self, root: &str, out: &mut Judgement) {
+    /// Rule (ii) for the root input `root`, and the forward part of (i);
+    /// `decl` is its declaration when already read.
+    fn forward(
+        &self,
+        root: &str,
+        decl: Option<Result<Option<Declaration>, String>>,
+        out: &mut Judgement,
+    ) {
         let (source, new_rev) = match locked_at(self.new, root) {
             Ok(x) => x,
             Err(e) => {
@@ -515,15 +696,17 @@ impl Rules<'_> {
                 }
             }
         }
-        self.declared_branch(root, false, &new_rev, &source, out);
+        let decl = decl.unwrap_or_else(|| (self.declared)(root, false));
+        self.declared_branch(root, decl, &new_rev, &source, out);
     }
 
     /// The lock below the moved inputs is what nix locks for them at their
-    /// new revisions: the merge base's lock without them, relocked with each
-    /// overridden to its new locked source, equals HEAD's.
-    fn compare_relock(&self, moved: &[String], out: &mut Judgement) {
-        let mut reference = self.old.clone();
-        let root = self.old["root"].as_str().unwrap_or("root").to_string();
+    /// new revisions: the merge base's lock `old` (without removed inputs)
+    /// without them, relocked with each overridden to its new locked source,
+    /// equals HEAD's.
+    fn compare_relock(&self, old: &Value, moved: &[String], out: &mut Judgement) {
+        let mut reference = old.clone();
+        let root = old["root"].as_str().unwrap_or("root").to_string();
         if let Some(inputs) = reference["nodes"][&root]["inputs"].as_object_mut() {
             for name in moved {
                 inputs.remove(name);
@@ -665,6 +848,7 @@ mod tests {
                 draft: false,
                 base_ref: None,
                 head_repo: None,
+                merge_base: None,
             }))
         }
 
@@ -708,16 +892,19 @@ mod tests {
         h
     }
 
-    fn declared(name: &str, _new: bool) -> Result<Declaration, String> {
-        let branch = match name {
-            "common" | "common-next" => "swan-lake-current",
-            "nixpkgs" => "nixos-unstable",
+    fn declared(name: &str, _new: bool) -> Result<Option<Declaration>, String> {
+        let (owner, repo, branch) = match name {
+            "common" | "common-next" => ("binarin", "swan-lake-common", "swan-lake-current"),
+            "nixpkgs" => ("NixOS", "nixpkgs", "nixos-unstable"),
             _ => return Err(format!("{name} is not declared")),
         };
-        Ok(Declaration {
+        Ok(Some(Declaration {
             branch: Some(branch.into()),
             changed: false,
-        })
+            plain_original: Some(
+                json!({"type": "github", "owner": owner, "repo": repo, "ref": branch}),
+            ),
+        }))
     }
 
     /// Like `check`'s: both `original` and `locked` name the repo.
@@ -741,6 +928,10 @@ mod tests {
     type Asked = Vec<(Value, Vec<(String, String)>)>;
 
     fn run(c: Case, h: &FakeHistory) -> (Judgement, Asked) {
+        run_declared(c, h, &declared)
+    }
+
+    fn run_declared(c: Case, h: &FakeHistory, declared: Declared) -> (Judgement, Asked) {
         let removed: BTreeMap<String, Entry> = c
             .removed
             .iter()
@@ -758,7 +949,7 @@ mod tests {
             old: c.old,
             new: c.new,
             removed: &removed,
-            declared: &declared,
+            declared,
             api: &api,
             history: h,
             names_repo: &names_repo,
@@ -1072,9 +1263,11 @@ mod tests {
         let mut new = lock();
         set_rev(&mut new, "nixpkgs", '2');
         let changed = |name: &str, new: bool| {
-            declared(name, new).map(|d| Declaration {
-                changed: name == "nixpkgs",
-                ..d
+            declared(name, new).map(|d| {
+                d.map(|d| Declaration {
+                    changed: name == "nixpkgs",
+                    ..d
+                })
             })
         };
         let api = Api(BTreeMap::new());
@@ -1192,10 +1385,8 @@ mod tests {
             &judge(&old, &landed, &other, &[(24, merged('c'))], &h),
             "common-next: the new input is not the repo \"zwanenzang\"",
         );
-        fails(
-            &judge(&old, &landed, &removed, &[(24, PrState::Open)], &h),
-            "common-next: the root input was added",
-        );
+        // Not landed: an experiment input added as a retarget (rule (iii)).
+        ok(&judge(&old, &landed, &removed, &[(24, PrState::Open)], &h));
     }
 
     #[test]
@@ -1234,6 +1425,500 @@ mod tests {
             j.notes.iter().any(|n| n.contains("the input is unchanged")),
             "{:?}",
             j.notes
+        );
+    }
+
+    const FORGEJO: &str = "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common";
+
+    fn common_at(branch: &str) -> Value {
+        json!({"type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": branch})
+    }
+
+    /// `l` with the experiment input `name` declared as `original`, locked
+    /// at `r` with a dependency `dep` locked at `dep`.
+    fn with_next(mut l: Value, name: &str, original: &Value, r: char, dep: char) -> Value {
+        let mut locked = original.clone();
+        locked.as_object_mut().unwrap().remove("ref");
+        locked["rev"] = json!(rev(r));
+        locked["narHash"] = json!(HASH);
+        let (key, dep_key) = (format!("{name}-node"), format!("{name}-dep"));
+        l["nodes"]["root"]["inputs"][name] = json!(key);
+        l["nodes"][&key] =
+            json!({"original": original, "locked": locked, "inputs": {"dep": dep_key}});
+        l["nodes"][&dep_key] = json!({"locked": {"type": "github", "owner": "o", "repo": "dep",
+                                                 "rev": rev(dep), "narHash": HASH}});
+        l
+    }
+
+    /// The fixture's declarations, but `targets` as declared now: changed
+    /// from the merge base, or new.
+    fn retargeted<'a>(
+        targets: &'a [(&'a str, Value)],
+    ) -> impl Fn(&str, bool) -> Result<Option<Declaration>, String> + 'a {
+        move |name, new| match targets.iter().find(|(n, _)| *n == name) {
+            Some((_, original)) => Ok(Some(Declaration {
+                branch: original
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                changed: !new,
+                plain_original: Some(original.clone()),
+            })),
+            None => declared(name, new),
+        }
+    }
+
+    fn judge_retarget(
+        old: &Value,
+        new: &Value,
+        targets: &[(&str, Value)],
+        h: &FakeHistory,
+        relocked: Option<Value>,
+    ) -> (Judgement, Asked) {
+        let declared = retargeted(targets);
+        let case = Case {
+            old,
+            new,
+            removed: vec![],
+            api: vec![],
+            relocked,
+        };
+        run_declared(case, h, &declared)
+    }
+
+    /// The experiment branch `sl-0106-x` at f, on GitHub and on Forgejo,
+    /// branched from common's a.
+    fn experiment_history() -> FakeHistory {
+        let mut h = history();
+        h.pairs.push((rev('a'), rev('f')));
+        for source in ["github:binarin/swan-lake-common", FORGEJO] {
+            h.tips.insert((source.into(), "sl-0106-x".into()), rev('f'));
+        }
+        h
+    }
+
+    #[test]
+    fn an_experiment_starts_by_retargeting_the_idle_slot() {
+        let h = experiment_history();
+        // The idle slot: swan-lake-current at common's rev.
+        let old = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        let forgejo = json!({"type": "git", "url": FORGEJO, "ref": "sl-0106-x"});
+        let github_git = json!({"type": "git", "url": "https://github.com/binarin/swan-lake-common",
+                                "ref": "sl-0106-x"});
+        for target in [common_at("sl-0106-x"), forgejo, github_git] {
+            let new = with_next(lock(), "common-next", &target, 'f', '5');
+            let targets = [("common-next", target.clone())];
+            let (j, asked) = judge_retarget(&old, &new, &targets, &h, None);
+            ok(&j);
+            assert!(
+                j.notes
+                    .iter()
+                    .any(|n| n.starts_with("common-next: retargeted to sl-0106-x of")),
+                "{:?}",
+                j.notes
+            );
+            // Relocked like a forward move: without it, overridden to its
+            // new locked source.
+            let (reference, overrides) = &asked[0];
+            assert!(
+                reference
+                    .pointer("/nodes/root/inputs/common-next")
+                    .is_none()
+            );
+            assert_eq!(overrides.len(), 1);
+            assert_eq!(overrides[0].0, "common-next");
+            assert!(overrides[0].1.contains(&rev('f')), "{overrides:?}");
+        }
+        // A labelled experiment, new in the lock, starts the same way.
+        let target = common_at("sl-0106-x");
+        let new = with_next(lock(), "common-next-x", &target, 'f', '5');
+        let targets = [("common-next-x", target.clone())];
+        let (j, _) = judge_retarget(&lock(), &new, &targets, &h, None);
+        ok(&j);
+        // Not yet in the experiment branch.
+        let new = with_next(lock(), "common-next-x", &target, '3', '5');
+        let (j, _) = judge_retarget(&lock(), &new, &targets, &h, None);
+        fails(
+            &j,
+            "common-next-x: 333333333333 is not in sl-0106-x of github:binarin/swan-lake-common, \
+             which flake.nix declares; relock it with nix flake lock, or push the branch",
+        );
+    }
+
+    #[test]
+    fn an_experiment_ends_back_in_the_idle_slot_with_common_moved_forward() {
+        let h = experiment_history();
+        let old = with_next(lock(), "common-next", &common_at("sl-0106-x"), 'f', '5');
+        // common moves a -> b, the promoted rev; common-next back to
+        // swan-lake-current at b.
+        let mut new = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'b',
+            '4',
+        );
+        set_rev(&mut new, "common", 'b');
+        let targets = [("common-next", common_at("swan-lake-current"))];
+        let (j, asked) = judge_retarget(&old, &new, &targets, &h, None);
+        ok(&j);
+        for note in [
+            "common: forward move",
+            "common-next: retargeted to swan-lake-current of github:binarin/swan-lake-common",
+        ] {
+            assert!(
+                j.notes.iter().any(|n| n.starts_with(note)),
+                "{note:?} in {:?}",
+                j.notes
+            );
+        }
+        let names: Vec<&str> = asked[0].1.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["common", "common-next"]);
+        // A rev the declaration pins needs no branch.
+        let pinned = json!({"type": "github", "owner": "binarin", "repo": "swan-lake-common",
+                            "rev": rev('9')});
+        let new = with_next(lock(), "common-next", &pinned, '9', '4');
+        let (j, _) = judge_retarget(&old, &new, &[("common-next", pinned)], &h, None);
+        ok(&j);
+    }
+
+    #[test]
+    fn a_retarget_must_stay_in_swan_lake_common() {
+        let h = experiment_history();
+        let old = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        let elsewhere = json!({"type": "github", "owner": "binarin", "repo": "swan-lake",
+                               "ref": "sl-0106-x"});
+        let new = with_next(lock(), "common-next", &elsewhere, 'f', '5');
+        let (j, asked) = judge_retarget(&old, &new, &[("common-next", elsewhere)], &h, None);
+        fails(
+            &j,
+            "common-next: not a retarget of the experiment input: common-next must point at the \
+             swan-lake-common repository",
+        );
+        assert!(asked.is_empty());
+        // Declared there, but locked elsewhere.
+        let target = common_at("sl-0106-x");
+        let mut new = with_next(lock(), "common-next", &target, 'f', '5');
+        new["nodes"]["common-next-node"]["locked"]["owner"] = json!("evil");
+        let targets = [("common-next", target.clone())];
+        fails(
+            &judge_retarget(&old, &new, &targets, &h, None).0,
+            "common-next locked source must match its original repository",
+        );
+        // A lock node that is not the declaration.
+        let new = with_next(lock(), "common-next", &common_at("other"), 'f', '5');
+        fails(
+            &judge_retarget(&old, &new, &targets, &h, None).0,
+            "common-next declaration/lock mismatch",
+        );
+        // A declaration with more than a url.
+        let new = with_next(lock(), "common-next", &target, 'f', '5');
+        let declared = |name: &str, new: bool| {
+            retargeted(&targets)(name, new).map(|d| {
+                d.map(|d| Declaration {
+                    plain_original: None,
+                    ..d
+                })
+            })
+        };
+        let case = Case {
+            old: &old,
+            new: &new,
+            removed: vec![],
+            api: vec![],
+            relocked: None,
+        };
+        fails(
+            &run_declared(case, &h, &declared).0,
+            "common-next: a retargeted experiment input must be declared exactly as a url",
+        );
+    }
+
+    #[test]
+    fn only_experiment_inputs_are_retargeted() {
+        let h = experiment_history();
+        // common itself to the experiment branch.
+        let target = common_at("sl-0106-x");
+        let mut new = lock();
+        new["nodes"]["common"]["original"] = target.clone();
+        set_rev(&mut new, "common", 'f');
+        let (j, _) = judge_retarget(&lock(), &new, &[("common", target.clone())], &h, None);
+        fails(&j, "common: its original changed in flake.lock");
+        // A name that is not common-next or common-next-<label>.
+        let old = with_next(
+            lock(),
+            "common-nextish",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        let new = with_next(lock(), "common-nextish", &target, 'f', '5');
+        let (j, _) = judge_retarget(&old, &new, &[("common-nextish", target.clone())], &h, None);
+        fails(&j, "common-nextish: its original changed in flake.lock");
+        // Added: only through a landing.
+        let new = with_next(lock(), "common-nextish", &target, 'f', '5');
+        let (j, _) = judge_retarget(&lock(), &new, &[("common-nextish", target)], &h, None);
+        fails(&j, "common-nextish: the root input was added");
+    }
+
+    #[test]
+    fn a_retarget_moves_nothing_else() {
+        let h = experiment_history();
+        let old = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        let target = common_at("sl-0106-x");
+        let targets = [("common-next", target.clone())];
+        let legit = with_next(lock(), "common-next", &target, 'f', '5');
+        // Another input's graph changed.
+        let mut churn = legit.clone();
+        set_rev(&mut churn, "zwanenzang", 'e');
+        fails(
+            &judge_retarget(&old, &churn, &targets, &h, None).0,
+            "same revision changed",
+        );
+        // A node no input reaches.
+        let mut stray = legit.clone();
+        stray["nodes"]["stray"] = json!({"locked": {"rev": "s"}});
+        fails(
+            &judge_retarget(&old, &stray, &targets, &h, None).0,
+            "flake.lock changes more than the moved inputs common-next: unexpected new lock node \
+             stray",
+        );
+        // Below the retargeted input, not what nix locks for it.
+        let mut below = legit.clone();
+        below["nodes"]["common-next-dep"]["locked"]["rev"] = json!(rev('6'));
+        let (j, _) = judge_retarget(&old, &below, &targets, &h, Some(legit.clone()));
+        fails(
+            &j,
+            "flake.lock is not what nix locks for common-next at the new revisions: it differs at \
+             common-next/dep (its locked)",
+        );
+        ok(&judge_retarget(&old, &legit, &targets, &h, Some(legit.clone())).0);
+    }
+
+    fn case<'a>(old: &'a Value, new: &'a Value) -> Case<'a> {
+        Case {
+            old,
+            new,
+            removed: vec![],
+            api: vec![],
+            relocked: None,
+        }
+    }
+
+    /// The fixture's declarations, but none for experiment inputs.
+    fn undeclared_next(name: &str, new: bool) -> Result<Option<Declaration>, String> {
+        if pin_policy::is_next_name(name) {
+            Ok(None)
+        } else {
+            declared(name, new)
+        }
+    }
+
+    /// Review: a lock-only change to an experiment input, its declaration
+    /// kept, is not a retarget.
+    #[test]
+    fn an_experiment_input_is_retargeted_only_with_its_declaration() {
+        let h = experiment_history();
+        let old = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        let new = with_next(lock(), "common-next", &common_at("sl-0106-x"), 'f', '5');
+        // The fixture declares common-next at swan-lake-current, unchanged.
+        fails(
+            &judge_retarget(&old, &new, &[], &h, None).0,
+            "common-next: its original changed in flake.lock",
+        );
+        // A declaration that cannot be read, or none, says so.
+        let unreadable = |name: &str, new: bool| match name {
+            "common-next" => Err("no eval".to_string()),
+            _ => declared(name, new),
+        };
+        fails(
+            &run_declared(case(&old, &new), &h, &unreadable).0,
+            "common-next: cannot read its flake.nix declaration: no eval",
+        );
+        fails(
+            &run_declared(case(&old, &new), &h, &undeclared_next).0,
+            "common-next: cannot read its flake.nix declaration: flake.nix does not declare \
+             common-next",
+        );
+    }
+
+    #[test]
+    fn a_retargeted_experiment_input_is_a_direct_flake() {
+        let h = experiment_history();
+        let target = common_at("sl-0106-x");
+        let targets = [("common-next-x", target.clone())];
+        let mut follows = lock();
+        follows["nodes"]["root"]["inputs"]["common-next-x"] = json!(["common"]);
+        fails(
+            &judge_retarget(&lock(), &follows, &targets, &h, None).0,
+            "common-next-x: a retargeted experiment input must be direct, not follows",
+        );
+        let new = with_next(lock(), "common-next-x", &target, 'f', '5');
+        fails(
+            &judge_retarget(&follows, &new, &targets, &h, None).0,
+            "common-next-x: its follows changed in flake.lock",
+        );
+        let mut not_flake = new.clone();
+        not_flake["nodes"]["common-next-x-node"]["flake"] = json!(false);
+        fails(
+            &judge_retarget(&lock(), &not_flake, &targets, &h, None).0,
+            "common-next-x: not a retarget of the experiment input: common-next-x must be a flake",
+        );
+    }
+
+    #[test]
+    fn a_landing_under_a_retargeted_input_is_in_its_new_rev() {
+        let h = experiment_history();
+        let old = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        let target = common_at("sl-0106-x");
+        let new = with_next(lock(), "common-next", &target, 'f', '5');
+        let targets = [("common-next", target)];
+        let declared = retargeted(&targets);
+        let landing = |merge_commit: char| Case {
+            removed: vec![("common-next", entry("swan-lake-common", 24))],
+            api: vec![(24, merged(merge_commit))],
+            ..case(&old, &new)
+        };
+        let (j, _) = run_declared(landing('a'), &h, &declared);
+        ok(&j);
+        assert!(
+            j.notes
+                .iter()
+                .any(|n| n.contains("swan-lake-common#24 lands")),
+            "{:?}",
+            j.notes
+        );
+        fails(
+            &run_declared(landing('3'), &h, &declared).0,
+            "common-next: swan-lake-common#24: its merge commit 333333333333 is not in \
+             ffffffffffff",
+        );
+    }
+
+    /// The experiment branch deleted, or GitHub not answering.
+    #[test]
+    fn a_retarget_whose_branch_cannot_be_asked_fails() {
+        let h = experiment_history();
+        let old = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        let target = common_at("gone");
+        let new = with_next(lock(), "common-next", &target, 'f', '5');
+        fails(
+            &judge_retarget(&old, &new, &[("common-next", target)], &h, None).0,
+            "common-next: cannot determine whether ffffffffffff is in gone of \
+             github:binarin/swan-lake-common: rate limited",
+        );
+    }
+
+    #[test]
+    fn a_labelled_experiment_input_is_removed_with_its_declaration() {
+        let h = experiment_history();
+        let old = with_next(lock(), "common-next-x", &common_at("sl-0106-x"), 'f', '5');
+        let (j, asked) = run_declared(case(&old, &lock()), &h, &undeclared_next);
+        ok(&j);
+        assert!(
+            j.notes.iter().any(|n| n
+                == "common-next-x: the experiment input was removed with its flake.nix declaration"),
+            "{:?}",
+            j.notes
+        );
+        // Nothing moved: nothing to relock.
+        assert!(asked.is_empty());
+        // A swl.toml entry under it goes with it.
+        let without = lock();
+        let entry_gone = Case {
+            removed: vec![("common-next-x", entry("swan-lake-common", 24))],
+            ..case(&old, &without)
+        };
+        let (j, _) = run_declared(entry_gone, &h, &undeclared_next);
+        ok(&j);
+        assert!(
+            j.notes.iter().any(|n| n
+                == "common-next-x: the swl.toml entry swan-lake-common#24 was removed with its \
+                    input"),
+            "{:?}",
+            j.notes
+        );
+        // Together with common's forward move, which alone is relocked.
+        let mut moved = lock();
+        set_rev(&mut moved, "common", 'b');
+        let (j, asked) = run_declared(case(&old, &moved), &h, &undeclared_next);
+        ok(&j);
+        let (reference, overrides) = &asked[0];
+        assert!(
+            reference
+                .pointer("/nodes/root/inputs/common-next-x")
+                .is_none()
+        );
+        let names: Vec<&str> = overrides.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["common"]);
+        // Still declared.
+        let targets = [("common-next-x", common_at("sl-0106-x"))];
+        fails(
+            &run_declared(case(&old, &lock()), &h, &retargeted(&targets)).0,
+            "common-next-x: the root input was removed from flake.lock, but flake.nix still \
+             declares it",
+        );
+        // Anything else the removal does not drop.
+        let mut stray = lock();
+        stray["nodes"]["stray"] = json!({"locked": {"rev": "s"}});
+        fails(
+            &run_declared(case(&old, &stray), &h, &undeclared_next).0,
+            "flake.lock changes more than the removed inputs common-next-x: unexpected new lock \
+             node stray",
+        );
+        let mut churn = lock();
+        set_rev(&mut churn, "zwanenzang", 'e');
+        fails(
+            &run_declared(case(&old, &churn), &h, &undeclared_next).0,
+            "same revision changed",
+        );
+        // The idle slot stays.
+        let idle = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        fails(
+            &run_declared(case(&idle, &lock()), &h, &undeclared_next).0,
+            "common-next: the root input was removed from flake.lock; it stays as the idle slot",
         );
     }
 

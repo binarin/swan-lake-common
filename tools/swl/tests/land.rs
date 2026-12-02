@@ -2816,3 +2816,162 @@ fn land_cancels_the_ci_runs_of_a_consumer_mr_in_its_base_but_open_before_it_stop
     );
     assert_eq!(t.pr("swan-lake", 2)["state"], "open");
 }
+
+#[test]
+fn land_refuses_a_running_experiments_common_mr_and_leaves_it_to_promote() {
+    let t = Change::new("land-experiment");
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    let c2 = t.f.git(&t.common, &["rev-parse", "HEAD"]);
+    let master = t.f.git(&forge_common, &["rev-parse", "master"]);
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    // swan-lake's master locks common#1's branch as common-next.
+    t.f.lock_experiment("swan-lake", "common-next", Some("sl-0020-land"));
+    let refused = "swan-lake-common#1 is the running experiment common-next of swan-lake: swl \
+                   land does not merge or promote it; swl experiment promote lands it";
+    let entry = format!(
+        "{refused}; remove its swl.toml entry (swan-lake lib): swl publish writes none for it"
+    );
+    let refs = t.forge_refs();
+
+    // The workspace's land, also with --direct, stops for the owner, whose
+    // promotion it is, and writes nothing; a dry run shows the refusal.
+    let log = stdout(&t.land(&["--dry-run"]));
+    assert!(
+        log.contains(&format!("waits for the owner: {entry}")),
+        "{log}"
+    );
+    failed(&t.land(&[]), 3, &format!("waits for the owner: {entry}"));
+    failed(&t.land(&["--direct"]), 3, &entry);
+    // From the published consumer MR, and from common's MR itself.
+    let log = stdout(&t.land_from(&["--dry-run"]));
+    assert!(log.contains(&entry), "{log}");
+    failed(&t.land_from(&[]), 3, &entry);
+    failed(&t.land_from(&["--direct"]), 3, &entry);
+    let from_common = t.f.swl_env(
+        &t.f.root.join("work"),
+        &["land", "--from", "swan-lake-common#1", "--timeout", "0"],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    failed(
+        &from_common,
+        3,
+        &format!("waits for the owner: {refused}\n"),
+    );
+    assert!(
+        !t.f.root.join("work/sl-0020-land").exists(),
+        "no workspace is made for it"
+    );
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert_eq!(t.forge_refs(), refs);
+
+    // Merged by hand: not promoted either, and its CI runs not cancelled.
+    t.f.set_cancel_after_merge("swan-lake-common", &["fork-pr.yaml"]);
+    t.f.api.add_run(
+        "swan-lake-common",
+        mr_run(41, "fork-pr.yaml", "running", 1, &c2),
+    );
+    t.f.git(&forge_common, &["update-ref", "refs/heads/master", &c2]);
+    t.f.api.set_pr(
+        "swan-lake-common",
+        1,
+        "merged",
+        "sl-0020-land",
+        &c2,
+        Some(&c2),
+    );
+    let refs = t.forge_refs();
+    failed(&t.land(&[]), 3, &entry);
+    assert_eq!(t.forge_refs(), refs);
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert_eq!(t.f.api.run_status("swan-lake-common", 41), "running");
+    t.f.git(&forge_common, &["update-ref", "refs/heads/master", &master]);
+    t.f.api
+        .set_pr("swan-lake-common", 1, "draft", "sl-0020-land", &c2, None);
+
+    // An experiment of another branch leaves common#1 a plain MR, which land
+    // merges as before.
+    t.f.lock_experiment("swan-lake", "common-next", Some("sl-0099-other"));
+    let log = stdout(&t.land(&["--dry-run"]));
+    assert!(!log.contains("running experiment"), "{log}");
+    assert!(log.contains("would mark swan-lake-common#1 ready"), "{log}");
+    t.f.lock_experiment("swan-lake", "common-next", None);
+    let log = stdout(&t.land(&["--dry-run"]));
+    assert!(log.contains("would mark swan-lake-common#1 ready"), "{log}");
+
+    // swl refresh does not rebase a running experiment's branch behind its
+    // base either: the consumers' locks pin its revs.
+    t.f.commit_on_forge("swan-lake-common", "master", "c-master");
+    t.f.lock_experiment("swan-lake", "common-next", Some("sl-0020-land"));
+    let refs = t.forge_refs();
+    failed(
+        &t.refresh(&[]),
+        3,
+        "waits for the owner: swan-lake-common#1 is the running experiment common-next of \
+         swan-lake: swl refresh does not rebase it, the consumers' locks pin its revs; swl \
+         experiment promote lands it; remove its swl.toml entry (swan-lake lib)",
+    );
+    assert_eq!(t.forge_refs(), refs);
+    assert_eq!(t.f.git(&t.common, &["rev-parse", "HEAD"]), c2);
+    // A plain MR is rebased.
+    t.f.lock_experiment("swan-lake", "common-next", None);
+    let log = stdout(&t.refresh(&["--dry-run"]));
+    assert!(
+        log.contains("sl-0020-land is behind origin/master by 1: it would be rebased"),
+        "{log}"
+    );
+}
+
+#[test]
+fn land_refuses_commons_own_experiment_mr_in_its_workspace() {
+    let f = Forge::new("land-experiment-common");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0108-exp", "swan-lake-common"]));
+    let ws = work.join("SL-0108-exp");
+    let common = ws.join("swan-lake-common");
+    let branch = "sl-0108-exp";
+    fs::write(common.join("value.txt"), "c2").unwrap();
+    f.git(&common, &["commit", "-qam", "c2"]);
+    f.git(&common, &["push", "-q", "origin", branch]);
+    let c2 = f.git(&common, &["rev-parse", "HEAD"]);
+    f.git(
+        &f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/pull/1/head", &c2],
+    );
+    f.api
+        .set_pr("swan-lake-common", 1, "open", branch, &c2, None);
+    f.api.set_status("swan-lake-common", &c2, "success");
+    f.lock_experiment("swan-lake", "common-next-x", Some(branch));
+    let refs = f.git(&f.forge_repo("swan-lake-common"), &["for-each-ref"]);
+    let land = |extra: &[&str]| {
+        let ws = ws.display().to_string();
+        let mut args = vec!["land", "--workspace", &ws, "--timeout", "0"];
+        args.extend(extra);
+        f.swl_env(&f.root, &args, &[("SWL_FJ_KEYS", &keys)])
+    };
+
+    let refused = "waits for the owner: swan-lake-common#1 is the running experiment \
+                   common-next-x of swan-lake: swl land does not merge or promote it; swl \
+                   experiment promote lands it\n";
+    let log = stdout(&land(&["--dry-run"]));
+    assert!(log.contains(refused.trim_end()), "{log}");
+    failed(&land(&[]), 3, refused);
+    failed(&land(&["--direct"]), 3, refused);
+    assert!(f.api.writes().is_empty(), "{:?}", f.api.writes());
+    assert_eq!(
+        f.git(&f.forge_repo("swan-lake-common"), &["for-each-ref"]),
+        refs
+    );
+    let status = stdout(&f.swl_env(
+        &f.root,
+        &["status", "--workspace", &ws.display().to_string()],
+        &[("SWL_FJ_KEYS", &keys)],
+    ));
+    assert!(
+        status.lines().any(|l| l.starts_with("swan-lake-common ")
+            && l.contains("experiment (common-next-x of swan-lake)")
+            && l.ends_with("next: swl experiment promote")),
+        "{status}"
+    );
+}

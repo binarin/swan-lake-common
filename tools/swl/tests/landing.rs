@@ -839,6 +839,105 @@ fn check_gates_mrs_and_master() {
     failed(&w.swl(&w.consumer, &["check"], &[]), 2, "pass --event");
 }
 
+/// A consumer with `common` and the idle `common-next`, locked by hand at
+/// one rev (nothing is fetched: the lock does not change on the MR).
+const PINNED_FLAKE: &str = r#"{
+  inputs.common.url = "github:binarin/swan-lake-common/swan-lake-current";
+  inputs.common-next.url = "@NEXT@";
+  outputs = { self, ... }: { };
+}
+"#;
+
+fn pinned_lock() -> String {
+    let rev = "a".repeat(40);
+    let hash = format!("sha256-{}=", "A".repeat(43));
+    let node = serde_json::json!({
+        "locked": {"type": "github", "owner": "binarin", "repo": "swan-lake-common",
+                   "rev": rev, "narHash": hash, "lastModified": 1},
+        "original": {"type": "github", "owner": "binarin", "repo": "swan-lake-common",
+                     "ref": "swan-lake-current"},
+    });
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"common": "common", "common-next": "common-next"}},
+            "common": node, "common-next": node,
+        }
+    }))
+    .unwrap()
+}
+
+/// Review: a retarget's declaration without its lock passed the MR and
+/// broke master's pin policy once merged.
+#[test]
+fn check_holds_an_mr_that_changes_flake_nix_alone_to_the_pin_policy() {
+    let w = World::new("pinned");
+    let dir = w.root.join("pinned");
+    fs::create_dir_all(&dir).unwrap();
+    let flake = |next: &str| PINNED_FLAKE.replace("@NEXT@", next);
+    fs::write(
+        dir.join("flake.nix"),
+        flake("github:binarin/swan-lake-common/swan-lake-current"),
+    )
+    .unwrap();
+    fs::write(dir.join("flake.lock"), pinned_lock()).unwrap();
+    w.git(&dir, &["init", "-q", "-b", "master"]);
+    w.git(&dir, &["add", "."]);
+    w.git(&dir, &["commit", "-qm", "idle slot"]);
+    let out = stdout(&w.swl(&dir, &["check", "--event", "master"], &[]));
+    assert!(out.contains("common-next aaaaaaaaaaaa equals"), "{out}");
+    w.git(&dir, &["checkout", "-qb", "start"]);
+    fs::write(
+        dir.join("flake.nix"),
+        flake("github:binarin/swan-lake-common/sl-0106-x"),
+    )
+    .unwrap();
+    w.git(&dir, &["commit", "-qam", "start, not relocked"]);
+    failed(
+        &w.swl(&dir, &["check", "--event", "mr", "--base", "master"], &[]),
+        1,
+        "HEAD's flake.lock breaks the pin policy: common-next declaration/lock mismatch",
+    );
+    // Back to the idle slot, in another form: flake.nix changed, the policy
+    // holds.
+    fs::write(
+        dir.join("flake.nix"),
+        flake("github:binarin/swan-lake-common/swan-lake-current").replace("{ }", "{ x = 1; }"),
+    )
+    .unwrap();
+    w.git(&dir, &["commit", "-qam", "back"]);
+    let out = stdout(&w.swl(&dir, &["check", "--event", "mr", "--base", "master"], &[]));
+    assert!(out.contains("passes the pin policy"), "{out}");
+
+    // A retarget to another repo, relocked: refused once, by the retarget
+    // rule, not again by the pin policy.
+    w.git(&dir, &["checkout", "-qb", "elsewhere", "master"]);
+    fs::write(
+        dir.join("flake.nix"),
+        flake("github:binarin/swan-lake/sl-0106-x"),
+    )
+    .unwrap();
+    let mut lock: serde_json::Value = serde_json::from_str(&pinned_lock()).unwrap();
+    let next = &mut lock["nodes"]["common-next"];
+    next["original"] = serde_json::json!({"type": "github", "owner": "binarin",
+                                          "repo": "swan-lake", "ref": "sl-0106-x"});
+    next["locked"]["repo"] = serde_json::json!("swan-lake");
+    next["locked"]["rev"] = serde_json::json!("b".repeat(40));
+    fs::write(
+        dir.join("flake.lock"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+    w.git(&dir, &["commit", "-qam", "retarget elsewhere"]);
+    let out = w.swl(&dir, &["check", "--event", "mr", "--base", "master"], &[]);
+    let reason = "common-next must point at the swan-lake-common repository";
+    failed(
+        &out,
+        1,
+        &format!("common-next: not a retarget of the experiment input: {reason}"),
+    );
+    assert_eq!(text(&out).matches(reason).count(), 1, "{}", text(&out));
+}
+
 #[test]
 fn finalize_relocks_landed_entries_in_one_commit() {
     let w = World::new("finalize");

@@ -15,7 +15,8 @@ where it stands (and `swl ls` where all work in progress stands), `swl
 refresh` rebases its MR branches onto their bases, and `swl land` takes it
 to master. `swl bump` moves
 common's inputs forward and the consumers after it; `swl promote` promotes
-what reached common's master without a consumer. `swl views` keeps the
+what reached common's master without a consumer; `swl fork` moves the
+branches of the owner's GitHub forks that common's inputs point at. `swl views` keeps the
 umbrella's `master` checkouts current. `plan` is not part of swl yet.
 
 ## Workspace layout
@@ -55,6 +56,14 @@ swl land --direct [--force]               # the same, the owner pushing each MR 
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
 swl bump [--dry-run] [--check]            # common's inputs forward, promoted, a bump MR per consumer
 swl promote [<rev>] [--dry-run]           # common's swan-lake-current fast-forwarded to master (or <rev> of it)
+swl fork set <fork> <branch> <upstream-ref>[@rev] [--dry-run]   # a fork branch created or fast-forwarded to an upstream ref
+swl fork set --auto [<fork>...] [--apply] [--dry-run]   # the fork branches common declares fast-forwarded to what they follow upstream
+swl fork promote <common-rev> [--dry-run] # an experiment's swan-lake-next/<X> fork branches as swan-lake-current/<X>
+swl fork cleanup [--dry-run] <fork>:<branch>... [--common-branch B]   # branches that no base lock references deleted
+swl experiment start swan-lake [<machine>...] [--input common-next-<label>] [--dry-run]   # the workspace's common branch pushed, its draft MR, the consumer's MR retargeting its idle slot to it
+swl experiment opt-in|opt-out swan-lake <machine>... [--input I] [--dry-run]   # machines on a running experiment, or back on common, by an MR
+swl experiment promote [<experiment>] [--dry-run] [--direct]   # a running experiment landed, promoted, ended in the consumers, cleaned up
+swl experiment abandon [<experiment>] [--dry-run]   # its MR closed, the consumers' slots idle again by MRs, its branches cleaned up
 swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases
 swl hook zsh|bash                         # the shell function swl, which cds after start: eval "$(swl hook zsh)"
 ```
@@ -586,6 +595,7 @@ The stages, in order:
 | `promoted` | the merge commit is in the declared branch on the forge (`swan-lake-current` for common; an input without a ref is promoted when merged) | common, landed as below and promoted, but not in a declared source yet: wait for it, nobody |
 | `landing pushed`, `landing pushed, CI failing` | | the MR is open, and its branch has no pending `swl.toml` entries, had some (its commits since the merge base touch `swl.toml`), and changes `flake.lock` |
 | `obsolete: its change is in <base>` | | the MR is open, and its change is in its base already (below): close it, for anyone |
+| `experiment (<input> of <consumer>, …)` | common's MR, open or merged, of a running experiment, or its checkout on such a branch (below) | likewise, common's own MR as the consumer |
 | `landed` | merged, and every consumer that names it in `swl.toml` has landed | the MR is merged, or both the local and the remote branch heads are in the base, or the branch is gone on the remote (a merge deletes it) and HEAD, in the base, is the head of the branch's merged MR or has its merge commit; common as a consumer, its MR merged, also promoted and in the declared sources |
 
 A shared checkout without an MR whose HEAD is in the rev each consumer
@@ -640,6 +650,36 @@ conflicts with how the base changed the same lines since (a bump to an
 older rev), is not obsolete. A rebase onto the tip would tell the same but
 needs a worktree; a diff against the merge base, or `git cherry`, misses a
 change that landed as other commits.
+Common's MR of a running experiment (its head branch locked as
+`common-next…` by a configured consumer's base, or by its start branch,
+see [Landing](#landing)), open or merged, is `experiment (<input> of
+<consumer>, …)`, e.g. `experiment (common-next of swan-lake)`, next `swl
+experiment promote` (owner), whatever its CI or base: not `publish`,
+`refresh`, `merge` or `land`, none of which takes it further (`land` and
+`refresh` refuse it, `publish` only pushes the branch); a detail line says
+`<repo>#<n> is the running experiment <input> of <consumer>: swl
+experiment promote lands it, not swl land`. So is a shared checkout of
+common on such a branch without an entry (as `swl publish` leaves it: it
+writes none for it), with or without an MR, its detail line naming `the
+branch <branch>`; and a consumer does not count that checkout as changed
+without an entry, so a consumer at its base stays `no change` or `not a
+change`. A checkout on the experiment's branch whose HEAD the remote
+branch does not have (or that has no remote branch) is still `experiment`,
+but its next step is `git push origin <branch>` (anyone), with a detail
+line `<branch> has commits not on origin: push them; swl experiment
+promote works from the forge`; with uncommitted changes, `commit, then git
+push origin <branch>`. A consumer MR whose entry it is (an entry written
+by an older swl, or by hand) waits for it (`wait for <repo>#<n> (swl
+experiment promote)`, owner). To tell, `status` reads each configured
+consumer's base `flake.lock`, as `swl bump` does (fetching their remotes),
+once, for the first such MR or checkout of common; when that fails (a
+fetch, the branch the consumers declare for common), an MR's row is
+`unknown (cannot tell whether it is a running experiment: …)`, and a
+checkout's branch gets a detail line saying so, its row as it is. The
+experiment is told by the branch alone, whichever input the checkout
+overrides. A merged MR whose branch was deleted by hand shows
+`refs/pull/N/head` as its head and is not seen as one; the experiment's
+branch is kept after its merge, until no base references it.
 When no consumer holds a change (each is `no change` or `not a change`), a
 line after the rows says so. A consumer MR with entries is not merged on its
 own: while its own step waits for the owner (merge) or nobody (CI), its next
@@ -661,10 +701,12 @@ rebases it anyway.
 
 The next steps are `swl publish <consumer>` (anyone), `mark <repo>#N ready`
 (anyone), wait for CI (nobody), `merge <repo>#N` (owner),
-`promote <branch>` (owner), `swl refresh` and `swl land` (anyone), `open the MR` (anyone) and
-`request merge when checks succeed` (owner) once the landing is pushed
-(`fix CI`, anyone, while it fails), and `close <consumer>#N` (anyone) for an
-obsolete consumer MR.
+`promote <branch>` (owner), `swl experiment promote` (owner) for a running
+experiment's MR or branch (`git push origin <branch>`, anyone, while the
+forge lacks its work), `swl refresh` and `swl land` (anyone), `open the MR`
+(anyone) and `request merge when checks succeed` (owner) once the landing
+is pushed (`fix CI`, anyone, while it fails), and `close <consumer>#N`
+(anyone) for an obsolete consumer MR.
 
 By default `status` fetches each checkout's remote (as `ws add` does, once
 per source, with `--prune`) so that the stages are current, also "gone on
@@ -736,9 +778,13 @@ open on the forge, in no workspace:
 The workspaces are the directories below the repos config's `workspaces`
 (see [Config](#config)), dot directories aside, by name. Each gets one
 line: its stage, who it waits for and the next step, from the rows that
-`swl status` computes for it (and as it colours them). Of the roots of its
-tree (the consumers, and rows under no consumer), whose verdicts already
-wait for the rows below them, the line is an `unknown` one first, else the
+`swl status` computes for it (and as it colours them); a workspace on a
+running experiment's common MR or branch is `experiment (common-next of
+swan-lake)`, next `swl experiment promote` (see [Status](#status)). Of the
+roots of its tree (the consumers, and rows under no consumer), whose
+verdicts already wait for the rows below them, and its rows at
+`experiment` (a consumer at its base does not wait for its checkout on the
+experiment's branch), the line is an `unknown` one first, else the
 least advanced (in the order of the stages, see [Status](#status)) that has
 a next step, else the least advanced. Its next step ends with the other
 roots that have a next step at another stage, `(+ <row>: <stage>, …)`: a
@@ -775,7 +821,11 @@ that is not a letter or digit, compared case-insensitively and without
 leading zeros, as workspace names are; shown as the first MR's branch spells
 it), else by branch: tickets by number first, then branches by name; in a
 group, by repo and number. An MR of the branch `swl-bump-common` (`swl
-bump`'s) is labelled `bump`. Each group ends with the MR to join it from,
+bump`'s) is labelled `bump`; common's MR of a running experiment (see
+[Landing](#landing)) `experiment <input> of <consumer>`, e.g.
+`swan-lake-common#53 (experiment common-next of swan-lake)`, which `swl
+experiment promote` lands, not `swl land`; when the consumers' bases cannot
+be read, none is labelled. Each group ends with the MR to join it from,
 `swl start --from <consumer>#<MR>`: the first MR of a consumer (a repo
 whose base branch locks common, as for `swl bump`), naming the other
 consumer MRs too; with none, common's MR, as a change of common alone (common
@@ -918,7 +968,26 @@ view = "/home/binarin/personal-workspace/swan-lake-umbrella/zwanenzang"   # opti
 [repos.nixos-config]
 source = "/home/binarin/personal-workspace/bare-repos/nixos-config.git"
 cancel_after_merge = ["fork-pr.yaml"]   # optional
+
+# Optional: exceptions to what `swl fork set --auto` follows (see Fork).
+[forks."binarin/nixpkgs"]
+upstream = "NixOS/nixpkgs"            # optional; default: the fork's GitHub parent
+[forks."binarin/nixpkgs".branches."swan-lake-next/nixos-26.11"]
+follow = "tag:26.11*"                 # the highest tag matching the glob
+[forks."binarin/home-manager".branches."swan-lake-next/release-26.11"]
+ref = "master"                        # another upstream branch (or tag)
+upstream = "nix-community/home-manager"   # optional, for this branch only
 ```
+
+`forks` is optional, and only for exceptions: a fork branch without one
+follows the upstream branch of its name (see [Fork](#fork)). Its keys are
+GitHub repos, `<owner>/<repo>`, compared case-insensitively; under a fork,
+`upstream` replaces its GitHub parent for all its branches, and each
+`branches."<branch>"` table may set `upstream` (for that branch), and
+either `ref` (an upstream branch, else a tag, of that name) or `follow =
+"tag:<glob>"` (the highest upstream tag matching `<glob>`, `*` any run of
+characters and `?` one), not both. An swl without `swl fork` refuses a
+config with `forks` (an unknown field).
 
 `cancel_after_merge` is optional: the file names of workflows (as in
 `.forgejo/workflows/`) whose runs of an MR that has landed, not finished,
@@ -1091,13 +1160,16 @@ mr = 7
 - The format and code are not specific to consumers; a shared repo such as
   common can have a manifest for its own inputs (zwanenzang, the forks).
 
-Rules shared by all commands: an MR may change `flake.lock` in two ways
+Rules shared by all commands: an MR may change `flake.lock` in three ways
 only, which `swl check` enforces per root input: a landing (the relock of
 manifest entries whose MRs merged and were promoted, made by `swl
-finalize`, with those entries removed), or a forward move (a routine bump to
-a descendant of the old rev on the declared branch). Anything else in the
-lock is refused. A branch with entries lands once they are merged: its lock
-commit comes from `swl finalize`.
+finalize`, with those entries removed), a forward move (a routine bump to
+a descendant of the old rev on the declared branch), or the retarget of an
+experiment input (`common-next`, `common-next-<label>`) to another branch
+or rev of swan-lake-common, with its `flake.nix` declaration (a labelled
+one may also be removed with it). Anything else in the lock is refused. A
+branch with entries lands once they are merged: its lock commit comes from
+`swl finalize`.
 
 ### `swl publish [--workspace NAME|TICKET|PATH] <consumer>`
 
@@ -1126,6 +1198,23 @@ From a workspace, for the consumer checkout `<consumer>`:
    existing `swl.toml` is left as it is.
 4. Push the consumer branch and find or open its MR (not a draft; the body
    lists the dependencies).
+
+A shared checkout of common on a running experiment's branch (see
+[Landing](#landing)) is pushed as in 1, and nothing else: no MR is looked
+up or opened and no entry is written, since the experiment's inputs lock
+the branch itself, not a `swl.toml` entry, and `swl land` refuses such an
+entry. Its section ends `<branch> is the running experiment <input> of
+<consumer>, which locks the branch itself, not a swl.toml entry: none is
+written for <consumer>'s <input paths>; swl experiment promote lands its
+MR`. Its HEAD must contain the rev each such input locks (its lock node's
+`locked.rev`, fetched with the branch when not known here): otherwise the
+branch would lose it, and `publish` refuses before anything is pushed,
+`HEAD does not contain <rev>, which <input> of <consumer> locks: pushing
+it would drop that rev from <branch> (merge it in first)`. To tell, it
+reads each configured consumer's base `flake.lock` (fetching their
+remotes), as `swl status` does; when that fails, `publish` fails before
+anything is pushed. An entry that already names such an MR is left as it
+is (`publish` removes no entry): remove it by hand.
 
 Everything is checked before anything is pushed. Refused: a branch that is
 not on `origin`, with commits outside the base, whose MR, looked up as
@@ -1162,7 +1251,7 @@ Exit status 1 with one line per problem.
   shallow checkout; `fetch-depth: 0` is better). Several merge bases
   (criss-cross merges) fail the check: rebase onto the base.
   - `flake.lock` at HEAD equals the one at the merge base, or changes only
-    by the two accepted kinds of change. The removed entries are those named
+    by the three accepted kinds of change. The removed entries are those named
     in `swl.toml` at the merge base or at any commit since, minus HEAD's
     entries. Each root input whose locked graph changed (its node, its
     dependencies, or for a `follows` input its path) is one of:
@@ -1172,7 +1261,7 @@ Exit status 1 with one line per problem.
       and the input moved as in (ii), or, new in the lock, is the repo its
       entry names and is in its declared branch. A removed entry whose MR is
       open, closed or unknown was dropped, not landed: a note, and its root
-      must be a forward move.
+      must be a forward move or a retarget.
     - (ii) a forward move: the input keeps its source (its `original` and
       `flake` unchanged, its `locked` unchanged but for `rev`, `narHash`,
       `lastModified` and `revCount`), and the new rev descends from the old
@@ -1182,28 +1271,58 @@ Exit status 1 with one line per problem.
       ref, `flake`, and nested `inputs.<input>.inputs.*` overrides and
       follows) must be the merge base's: a moved input whose declaration
       changes fails the check; change the declaration and the lock in
-      separate MRs. Only an input new in the lock may lack a declaration at
-      the merge base; a moved one that had none there (an implicit input)
-      counts as changed. A merge base `flake.nix` that cannot be evaluated
-      fails the check with its error.
+      separate MRs (but for (iii)). Only an input new in the lock may lack a
+      declaration at the merge base; a moved one that had none there (an
+      implicit input) counts as changed. A merge base `flake.nix` that cannot
+      be evaluated fails the check with its error.
+    - (iii) a retarget: an experiment input (`common-next` or
+      `common-next-<label>`) whose `flake.nix` declaration changed (or
+      cannot be read, which fails with the reason), or that is new in the
+      lock without a landing. Its declaration is exactly a URL (no `flake`,
+      nested overrides or follows) of swan-lake-common at any branch or rev,
+      on GitHub (`github:binarin/swan-lake-common/<branch>` or
+      `git+https://github.com/binarin/swan-lake-common`) or on Forgejo
+      (`git+https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common`),
+      as the master pin policy allows; it is a direct input; its lock node is
+      a flake whose `original` is that URL's and whose `locked` source is
+      that repo at a full rev with a NAR hash (as the pin policy wants); and
+      the locked rev is in the declared branch (the default branch without
+      one; a tag or other ref that is not a branch fails that). A declared
+      rev is not checked: it must equal the locked rev, but GitHub serves
+      any fork's commit under the repo's URL, as the master pin policy also
+      allows. Its old lock node does not matter. This is how an experiment
+      starts (the idle slot `github:binarin/swan-lake-common/swan-lake-current`
+      to the experiment branch, or a labelled input added), and ends or is
+      abandoned (back to `swan-lake-current` at any rev in it: `check` does
+      not require `common`'s rev, which an end uses), each one MR with the
+      `flake.nix` change, any other files (opt-ins) and, for an end,
+      `common`'s forward move. A `common-next-<label>` input may instead be
+      removed from the lock with its `flake.nix` declaration; `common-next`
+      may not (it stays as the idle slot). Any other input whose declaration
+      changes is still refused, `common` included.
 
-    Besides, no root input was removed, only a landing adds one, a
-    reformatted lock is not a change, nothing else in the lock changed
-    (other nodes, other inputs' graphs, shared nodes; a moved input that
-    keeps its rev keeps its graph), and the lock below the moved inputs is
-    exactly what nix locks for them at their new revisions: `check` runs
-    `nix flake lock` on HEAD's flake with the merge base's lock as the
-    reference, without the moved inputs, and each overridden
-    (`--override-input`) to its new locked source, into a scratch lock;
-    nix then takes their inputs from their own `flake.lock` at that
-    revision, with the consumer's `follows`, and the result must equal
-    HEAD's lock as a graph (every field of every node). That fetches the
-    moved inputs' sources, as CI does anyway. It needs Nix 2.34 or later
-    (the version it is tested with): `--reference-lock-file`, and an
+    Besides, no other root input was removed, only a landing or a retarget
+    adds one, a reformatted lock is not a change, nothing else in the lock
+    changed (other nodes, other inputs' graphs, shared nodes; a moved input
+    that keeps its rev keeps its graph; a removed input takes only what it
+    alone reached), and the lock below the moved inputs is exactly what nix
+    locks for them at their new revisions (for a retarget: at its new
+    source and rev): `check` runs `nix flake lock` on HEAD's flake with the
+    merge base's lock as the reference, without the moved inputs, and each
+    overridden (`--override-input`) to its new locked source, into a
+    scratch lock; nix then takes their inputs from their own `flake.lock`
+    at that revision, with the consumer's `follows`, and the result must
+    equal HEAD's lock as a graph (every field of every node). That fetches
+    the moved inputs' sources, as CI does anyway. It needs Nix 2.34 or
+    later (the version it is tested with): `--reference-lock-file`, and an
     `--override-input` that keeps `flake.nix`'s `original` in the lock.
-    HEAD's lock passes the pin policy below. A partial landing
-    (entries remain) passes; a removed entry whose input did not change is a
-    note. Entries still at HEAD are checked as below.
+    HEAD's lock passes the pin policy below (a refused retarget's reason is
+    not repeated). A partial landing (entries remain) passes; a removed
+    entry whose input did not change, or was removed with it, is a note.
+    Entries still at HEAD are checked as below.
+  - With `flake.lock` unchanged but `flake.nix` changed, HEAD still passes
+    the pin policy below, so that a declaration changed without its lock
+    (a retarget not relocked) fails on the MR, not on master.
 
     Only GitHub sources on github.com and git sources over `https://` are
     judged; their revs must be full, and owner and repo names plain. Other
@@ -1235,7 +1354,10 @@ Exit status 1 with one line per problem.
     matching its lock node. For each, an informational line says whether it
     is based on the locked `common`; offline that is "cannot determine", not
     a failure. A flake with neither `common` nor an experiment input skips
-    the policy.
+    the policy. With `SWL_ALLOW_FILE_URLS=1` (for tests) a `git+file:`
+    URL of a repo named `swan-lake-common` stands in for the GitHub and
+    Forgejo forms: for `common` at a branch, locked as it declares, and for
+    the experiment inputs; nothing else of the policy changes.
 
 `check` reads `flake.nix` with `nix eval --impure` (no input is fetched) and
 uses the real `nix` on PATH, never a swl wrapper. Its evals of the MR's
@@ -1539,6 +1661,44 @@ is, instead of saying it has nothing to land. The hint is not `swl land
 an existing checkout as it is: into this workspace it would leave the consumer
 detached. To join elsewhere, pass `--workspace <new-path>` explicitly.
 
+Common's MR of a running experiment is not landed by `land`: an MR of
+common whose head branch a configured consumer's base `flake.lock` locks as
+a `common-next…` root input (its `original` ref), other than the branch the
+consumers declare for common (`swan-lake-current`) and common's master.
+There is no marker: an MR is one while a consumer's base locks its branch
+so, or while a consumer's start branch does (`swl-experiment-start-<input>`
+on its remote, not in its base, whose `flake.lock` locks `<input>` there:
+the experiment is starting, see [Experiment](#experiment)). Merging it
+would promote it and move every consumer; `swl experiment promote` lands
+it, as a step of the promotion. `land` stops at it, open or
+merged, in step 1 (an entry of a consumer's `swl.toml`) or in step 3
+(common's own MR as the consumer), before it is rebased, marked ready,
+merged or promoted, and before its leftover CI runs are cancelled, for the
+owner, whose promotion it is (exit 3): `<repo>#<n> is the running
+experiment <input> of <consumer>: swl land does not merge or promote it;
+swl experiment promote lands it`, and for the `swl.toml` entries that name
+it `; remove its swl.toml entry (<consumer> <input path>, …): swl publish
+writes none for it`. No consumer's `swl.toml` should name it: the
+experiment's inputs lock its branch itself, not an entry, so `swl
+publish` writes none (see `swl publish` under [Manifest and
+landing](#manifest-and-landing)), and `swl experiment start` uses none
+either. So do `--direct` and `land --from` (of
+a consumer MR that names it, or of common's MR itself), the latter before
+it makes or reuses a workspace; `--dry-run` shows the stop. No option of
+`land` overrides it. `swl refresh` stops at it likewise (see
+[Refresh](#refresh)). A workspace whose consumers hold no change but that
+has a checkout on a running experiment's branch (see [Status](#status))
+stops at that row's step instead of suggesting `swl publish`:
+`<checkout>: the branch <branch> is the running experiment <input> of
+<consumer>: swl experiment promote lands it, not swl land; next: swl
+experiment promote`, for the owner (exit 3), or `next: git push origin
+<branch>`, for anyone (exit 4), while the forge lacks its work. When the
+consumers' bases cannot be read, whether an MR of common is an experiment
+is not known: its row is `unknown` (see [Status](#status)), and `land`
+stops there, waiting for nobody. A merged MR whose branch was deleted by
+hand is not seen as one (see [Status](#status)): by then master has its
+commits, and the promotion goes on through `land`, `bump` or `promote`.
+
 `--direct` is for the owner: it replaces the merges of steps 1 and 3, for
 every MR of the change, and nothing else (rebases, marking ready,
 promotion, finalize, the workspace removal stay as above). Per MR, its head
@@ -1623,7 +1783,11 @@ rebases the change's open MR branches onto their bases' current tips and
 pushes them, bottom-up: the shared MRs that the consumers' `swl.toml`
 entries name (nested input paths first), then the consumers' own MRs. It
 reads the state as `swl status` does; an MR that is not open is not a part
-of it. Per MR:
+of it. Common's MR of a running experiment (see [Landing](#landing)) is
+not rebased: the consumers' locks pin its revs. `refresh` stops at it, for
+the owner (exit 3), before anything is written: `<repo>#<n> is the running
+experiment <input> of <consumer>: swl refresh does not rebase it, the
+consumers' locks pin its revs; swl experiment promote lands it`. Per MR:
 
 1. The base branch is fetched into the repo's source
    (`+refs/heads/<b>:refs/remotes/<remote>/<b>`), and the MR's head (its
@@ -1761,8 +1925,9 @@ the override URLs) redirect them, for tests.
 ## Bump
 
 `swl bump [--dry-run] [--check] [--timeout S] [--interval S]` moves
-common's inputs forward to their declared branches, and then each
-consumer's `common` to that. It replaced `scripts/relock-chain.py`. Like
+common's inputs forward to their declared branches, keeps each running
+experiment level with that, and then moves each consumer's `common` (and
+its experiment inputs) after them. It replaced `scripts/relock-chain.py`. Like
 `land --from` it needs no workspace: it works in scratch worktrees of the
 repos' configured sources (see [Config](#config)), detached at the heads it
 fetched, and removes them. The consumers are the config's repos whose base
@@ -1793,12 +1958,71 @@ same branch.
    from common's source when the branch is an ancestor of master, never
    forced; then the declared source must have it, polled every
    `--interval` (default 10 s) for up to `--timeout` (default 300 s).
-3. Each consumer whose common is behind the promoted rev: a bump MR that
-   moves only its common inputs there, a forward move (rule (ii)) that its
-   `swl check` accepts. On the consumer's base, its common inputs are
-   relocked as above, checked as `finalize` checks a landing (nothing else
-   changes, the pin policy) and with `--check`, committed as `swl: bump
-   common to <rev>`, and pushed to the branch `swl-bump-common`. The MR is
+3. Each running experiment (a branch of common that a consumer's base
+   locks as `common-next…`, other than the promotion branch and master;
+   see [Landing](#landing)) is kept level with the promoted rev, in a
+   scratch worktree of common's source at the branch's head (a checkout is
+   never touched):
+   - The branch must still contain every rev the consumers lock it at;
+     one that does not (it was rewritten), or that is gone, waits for
+     anyone.
+   - When master has the branch (it has no commits of its own, or they
+     landed), the branch is fast-forwarded to the promoted rev, no merge
+     commit.
+   - Else, when the branch lacks the promoted rev, master is merged into
+     it: a merge commit `Merge master (<rev>) into <branch>`, never a
+     rebase (the consumers' locks pin the branch's revs). Its `flake.lock`
+     is not git's merge of it but a relock of the branch's lock, as step 1
+     relocks, deciding each root input three ways, by its declaration (its
+     lock node's `original`) and locked rev at the merge base, on master
+     and on the branch:
+     - declared alike on both sides: master's rev when the branch left the
+       input since the merge base; the branch's when master left it; when
+       both moved it, master's only if it descends from the branch's
+       (asked as in step 1), else the experiment stops;
+     - declared otherwise by one side alone: that side's (the branch's own,
+       such as a `swan-lake-next/<X>` fork branch, stays at the branch's
+       rev); declared otherwise by both, the experiment stops;
+     - added by master: master's; removed by master and left by the
+       branch: gone; removed by master and changed by the branch, the
+       experiment stops.
+     The relock must change nothing else. So a conflict in `flake.lock`
+     alone (both sides moved inputs) is resolved. A conflict in any other
+     file (as `git merge-tree` tells it, before anything is written), an
+     input that stops as above, or a merged lock that does not relock so,
+     stops that experiment for anyone, with the revs: merge it by hand,
+     push it, then rerun.
+   - Then each root input of the branch declared at a fork's
+     `swan-lake-next` or `swan-lake-next/<X>` moves forward to that
+     branch's head, judged and relocked as in step 1, committed on the
+     branch as `swl: bump <inputs>`. Only those: the inputs the branch
+     declares as master does come with the merge. One
+     that cannot move forward (its fork branch rebased, or not judged)
+     stops that experiment for anyone, before anything is written (`swl
+     fork set` fixes the fork branch).
+   - The branch is pushed to common's remote fast-forward only, `git push
+     origin HEAD:refs/heads/<branch>`; a refused push waits for the owner,
+     with the command, a branch that moved since the fetch for nobody. Then
+     the consumers' declared sources of the experiment input (the GitHub
+     mirror) must have the head, as in step 2.
+   An experiment that stops, or fails, does not stop the other experiments
+   or the consumers: its inputs stay where the consumers lock them.
+4. Each consumer whose common is behind the promoted rev, or whose
+   experiment inputs are behind their targets: a bump MR that moves its
+   common inputs to the promoted rev, each `common-next…` input of a
+   running experiment to the head of its levelled branch, and an idle
+   `common-next…` (declared at the promotion branch, `swan-lake-current`)
+   to the promoted rev, all forward moves (rule (ii)) that its `swl check`
+   accepts, in one commit. A consumer whose only change is an experiment
+   input gets one too; an input of an experiment that stopped stays (`…
+   common-next stays at <rev>: <branch> is not level`). On the consumer's
+   base, the moved inputs are relocked as above, checked as `finalize`
+   checks a landing (nothing else changes, the pin policy) and with
+   `--check`, committed as `swl: bump common to <rev>` (with `, <input>
+   to <rev>` for each experiment input it moves; the title always starts
+   so, which is how bump knows its own commit, also when only an
+   experiment input moves), and pushed to the branch `swl-bump-common`.
+   The MR's description names only the inputs that move. The MR is
    opened with Forgejo's API (`POST /repos/{owner}/{repo}/pulls`, fj's
    login), titled like the commit, and merged as `land` merges: directly
    when its checks are green, scheduled when they are pending, a refusal
@@ -1825,8 +2049,9 @@ So common's master and `swan-lake-current` must be protected against the
 agents' pushes for that boundary to hold. The exit status is `land`'s: 0
 when everything is bumped or there is nothing to bump (and for a dry run),
 3 when a step waits for the owner, 4 for anyone, 5 for nobody, 2 on errors
-(also when one consumer failed and the others went on); with several
-consumers stopping, the most urgent of those, in that order.
+(also when one consumer or experiment failed and the others went on); with
+several consumers or experiments stopping, the most urgent of those, in
+that order.
 
 It is stateless and rerunnable: each run reads common's master and
 promotion branch, the locks, the bump branches, the forge's MRs and the
@@ -1843,9 +2068,12 @@ mirror, and goes on from there.
   land`, then rerun.
   The promotion branch with commits that master lacks stops for the owner
   too.
-- Common bumped and promoted, or nothing to bump: on to the consumers. A
-  consumer at the promoted rev is done; one with an open bump MR at the
-  right head goes to its merge.
+- Common bumped and promoted, or nothing to bump: on to the experiments,
+  then the consumers. An experiment that has the promoted rev and whose
+  `swan-lake-next…` inputs are at their branches' heads is level (`has
+  master (<rev>) at <head>`), and nothing is pushed. A consumer at the
+  promoted rev, with its experiment inputs at their targets, is done; one
+  with an open bump MR at the right head goes to its merge.
 - A consumer with nothing to bump whose `swl-bump-common` is still there
   (its change landed by another MR, as nixos-config#377 duplicated #376, or
   it is in the base): when the branch is swl's own (the rules below, as for
@@ -1883,7 +2111,8 @@ mirror, and goes on from there.
   between that read and the push, or after the MR is opened: then the MR is
   rebuilt (or found obsolete and closed) by the next run.
 - Nothing new anywhere: `nothing to bump`, and nothing is written but the
-  cancels of a landed bump MR's leftover CI runs.
+  cancels of a landed bump MR's leftover CI runs. An experiment behind
+  master or behind its `swan-lake-next…` heads is something to bump.
 - Last, after the consumers (or after common, when the run stops there),
   also in a dry run: the open change MRs whose base `flake.lock` moved since
   their merge base, under `open MRs whose base flake.lock moved since their
@@ -1891,7 +2120,9 @@ mirror, and goes on from there.
   <command>`. Their green CI tested the old lock (see [Status](#status)).
   They are the open MRs of common and of the consumers, from the forge's
   list of open MRs that `swl ls` reads, into their base branch, other than
-  `swl-bump-common`; each base branch is fetched afresh, and an MR head the
+  `swl-bump-common` and common's MR of a running experiment (see
+  [Landing](#landing)), which is not rebased: the consumers' locks pin its
+  revs; each base branch is fetched afresh, and an MR head the
   source lacks by its pull ref. The test is stateless: it lists a lock moved
   by this run, by an earlier one (a bump MR whose scheduled merge happened
   since), or by anything else, such as another change's landing. The
@@ -1912,7 +2143,12 @@ would do, and writes nothing on the forge or GitHub: no worktree, commit,
 push or forge write, and no fj login is needed but for the private
 consumers' reads. It does fetch into the configured sources, as a run and
 `land --dry-run` do (their remote-tracking refs, and the bump branch's
-objects), and asks `ls-remote`, the compare API and the forge.
+objects), and asks `ls-remote`, the compare API and the forge. When it
+stops at common's bump, it says which experiments are levelled after it;
+when common has nothing to bump, each experiment's merge is tried with `git
+merge-tree` (which writes the merged objects into common's source, no ref),
+its plan printed, and each consumer's MR planned with the experiment inputs
+moving to `the levelled head of <branch>`.
 
 The branch `swl-bump-common` is swl's own. A run updates it only while it
 has nothing but swl's bump commit: one commit (one parent, only
@@ -1934,7 +2170,18 @@ branch.
 Limits:
 - Every root input of common is judged against its declared ref; there is
   no list of inputs to bump or skip. A fork moves only to what its
-  `swan-lake-current…` has: promote the fork first.
+  `swan-lake-current…` has: promote the fork first. An experiment's branch
+  moves only its `swan-lake-next…` inputs: one declared at another branch
+  that master does not declare is left.
+- The lock merge of an experiment compares each root input's declaration
+  and locked rev only. A change on master that is below an input (a
+  `follows` added to it, say) is not taken over: the relock then changes
+  that input's graph, which the check refuses, and the experiment stops
+  for anyone, to merge by hand, although nix would lock it.
+- An experiment input declared at a branch and a rev (`?ref=<branch>&rev=`
+  in `flake.nix`) still makes that branch a running experiment, which bump
+  keeps level, but bump never moves the input: that needs `flake.nix`
+  changed.
 - Common has no `swl.toml` yet: nested entries such as `common/zwanenzang`
   are not read. Bump moves inputs to their branches only.
 - `--check` evaluates each relocked flake (common and every consumer),
@@ -1982,7 +2229,429 @@ and prints the push it would do, writing nothing. Exit status as `bump`'s: 0
 when promoted and in the declared sources, also when it was already (and for
 a dry run), 3 when it waits for the owner, 5 for nobody (the mirror), 2 on
 errors. Only common is promoted: the forks' `swan-lake-current…` branches
-are not.
+are not (see [Fork](#fork)).
+
+## Fork
+
+Common's inputs point at branches of the owner's GitHub forks: `github:binarin/nixpkgs/swan-lake-current/nixos-26.05`,
+`…/swan-lake-current/nixpkgs-unstable`, `github:binarin/home-manager/swan-lake-current/release-26.05`,
+and a bare `swan-lake-current` for disko, sops-nix, flake-parts and the
+others; an experiment's at `swan-lake-next/<X>`. `swl bump` moves common to
+whatever these branches have; `swl fork` moves the branches. It needs no
+workspace. A fork is named `<owner>/<repo>` (`binarin/nixpkgs`), or by its
+repo name alone when only one of the forks that common declares has it.
+
+Rules for every command:
+- A fork branch is written with GitHub's git-refs API, never forced:
+  created with `POST /repos/{owner}/{repo}/git/refs`, moved with `PATCH
+  /repos/{owner}/{repo}/git/refs/heads/{branch}` and `force: false`, which
+  GitHub refuses for a move that is not a fast-forward. No history is
+  fetched: a fork has its parent's commits (GitHub keeps a fork network's
+  objects together), so a branch of the fork can point at any upstream
+  commit. A commit outside that network (an `upstream` from the config
+  that is not the fork's parent, say) GitHub refuses (`Object does not
+  exist`): that waits for the owner, to push it with git from a clone
+  that has it (the command is given).
+- Writing needs `SWL_GITHUB_TOKEN`, a token with contents write access to
+  the forks (a fine-grained token with "Contents: read and write", or a
+  classic one with `repo`). It is sent only to `https://api.github.com`
+  (or a loopback test server), as for the compare API. Without it, or when
+  GitHub refuses the write (401, 403, 404, or 422 for a move that is not a
+  fast-forward), the step waits for the owner, with the command: `gh api
+  -X POST repos/binarin/nixpkgs/git/refs -f ref=refs/heads/<branch> -f
+  sha=<rev>` to create, `gh api -X PATCH
+  repos/binarin/nixpkgs/git/refs/heads/<branch> -f sha=<rev> -F
+  force=false` to fast-forward; or rerun with the token set.
+- After a write, `git ls-remote` must show the branch at the new rev; when
+  it does not yet, it is read once more 2 s later, then the step fails.
+- Ancestry is asked of GitHub's compare API in the fork (`GET
+  /repos/{owner}/{repo}/compare/{head}...{rev}`, which sees the parent's
+  commits); the heads are read with `git ls-remote` of
+  `https://github.com/<owner>/<repo>.git`. The upstream is the fork's
+  GitHub parent (`GET /repos/{owner}/{repo}`), unless the config names
+  another (see [Config](#config)).
+- The API is read anonymously unless `SWL_GITHUB_TOKEN` is set, and
+  anonymous reads are limited to 60 an hour. A run asks about one request
+  per fork (its parent) and one per branch whose upstream moved (the
+  compare): a dry run of `swl fork set --auto` over common's ten forks
+  took 26 in 2026-12. So set
+  the token for reads too (any token will do for public forks) when
+  running it more than about twice an hour.
+- Each fork branch is one section of the output. One that cannot move (it
+  waits for the owner) or fails does not stop the others. The exit status
+  is 0 when everything is done or there is nothing to do (and for a dry
+  run), 3 when a step waits for the owner, 5 for nobody (a branch moved
+  since it was read: rerun), 2 on errors (also when one branch failed and
+  the others went on). `--dry-run` reads as a run does and writes nothing.
+- `SWL_GITHUB_API` (default `https://api.github.com`) and `SWL_GITHUB_GIT`
+  (default `https://github.com`, the base of the git URLs) redirect them,
+  for tests.
+
+### `swl fork set <fork> <branch> <upstream-ref>[@rev]`
+
+Creates `<branch>` of the fork at the head of `<upstream-ref>` (an upstream
+branch, else a tag, peeled to its commit), or at `<rev>` (a full
+revision), which must be in that ref; or fast-forwards it there when it
+exists. Anything else is refused: a rev outside the ref is an error, and a
+branch with commits that the new rev lacks is left for the owner, with
+both revs. `<branch>` is one that `--auto` would cover: `swan-lake-current`,
+`swan-lake-current/<X>`, `swan-lake-next` or `swan-lake-next/<X>`; others
+are an error. Used at an experiment's start:
+
+```sh
+swl fork set binarin/nixpkgs swan-lake-next/nixos-26.11 nixos-26.11
+swl fork set home-manager swan-lake-next/master master@<rev>
+```
+
+### `swl fork set --auto [<fork>...] [--apply]`
+
+Fast-forwards each fork branch that common declares to the head of what it
+follows upstream. Common declares the fork branches of its master's
+`flake.nix` and of each running experiment branch's, as their `flake.lock`
+records them (each root input's `original`: a GitHub repo at a
+`swan-lake-current…` or `swan-lake-next…` ref). A running experiment is a
+branch of common that a consumer's base locks as `common-next…` (see
+[Bump](#bump) for the consumers), other than the promotion branch
+(`swan-lake-current`) and master. By name:
+- `swan-lake-current/<X>` and `swan-lake-next/<X>` follow upstream `<X>`;
+- a bare `swan-lake-current` (or `swan-lake-next`) follows upstream's
+  default branch (its `HEAD`);
+- the config's `forks` table names exceptions: another upstream repo,
+  another ref, or the highest tag matching a glob (see [Config](#config)).
+  Tags sort by version: runs of digits compare as numbers, the
+  pre-release suffixes `-pre`, `-alpha`, `-beta`, `-rc` in that order, the
+  rest by bytes; a tag that extends another sorts after it, but for an
+  extension starting with `-` (a pre-release), which sorts before it. So
+  `26.11-pre`, `26.11-beta`, `26.11`, `26.11.1`, as `git tag
+  --sort=version:refname` sorts them with
+  `versionsort.suffix=-pre,-alpha,-beta,-rc`: `tag:26.05*` follows `26.05`
+  once nixpkgs tags it, and `26.11-beta` until then.
+
+With no fork named it is a dry run: it prints the plan and writes nothing,
+unless `--apply` is given. Naming forks (`swl fork set --auto nixpkgs
+home-manager`) covers only theirs, and writes. It moves by fast-forward
+only and never creates a branch: a declared branch missing on the fork
+waits for the owner (`swl fork set <fork> <branch> <upstream-ref>`
+creates it); one whose upstream head does not descend from it (patches on
+top) is left and reported with both revs, and waits for the owner; the
+others still move. Rebasing a fork's patches is not done. The
+routine is `swl fork set --auto --apply`, then `swl bump`.
+
+### `swl fork promote <common-rev>`
+
+The fork step of promoting an experiment: for each root input that
+`<common-rev>` (a commit of common's source after a fetch, such as
+`origin/<experiment branch>`) declares at `swan-lake-next/<X>`,
+`swan-lake-current/<X>` of that fork is created at the rev that
+`<common-rev>`'s lock pins (not the next branch's head, which may have
+moved), or fast-forwarded there when it exists and is an ancestor of it;
+one that has the rev already (`swl fork set --auto` moved it on) is left,
+done. Else (the current branch has commits that the rev lacks, and lacks
+the rev) it waits for the owner. Two inputs that lock the same next branch at different revs are an
+error. The next branches are left; `cleanup` deletes them once nothing
+references them.
+
+### `swl fork cleanup [<fork>:<branch>...] [--common-branch <branch>...]`
+
+Deletes each named branch that no base branch's lock references. The
+locks read, listed first under `references`, are common's master
+`flake.lock`, each consumer's base `flake.lock`, and common's own
+`flake.lock` at each rev that a consumer's base locks common at (`common`,
+`common-next…`), and common's own `flake.lock` at the head of each running
+experiment's branch: so a fork branch that a running experiment declares
+counts as referenced also when a consumer's lock lacks common's nested node
+for it (a `follows`), or locks an older rev of the experiment that does not
+declare it yet. A branch is referenced by any node whose `original`
+is that fork at that ref, or common at that ref. A referenced branch is
+reported with the locks (and nodes) that reference it, and left for a
+later run; that is not a wait (exit 0). The consumers are the config's
+repos (see [Bump](#bump)), so the config must list every one: a configured
+repo whose base cannot be read (it names no remote) is an error, as is a
+rev of common that a base locks and common's source lacks, and nothing is
+deleted. A repo without a `flake.lock` locks nothing and does not count.
+The locks are read once, at the start: one that lands during the run is
+not seen.
+
+Fork branches are `<owner>/<repo>:<branch>`, of `swan-lake-next/*` or
+`swan-lake-current/*` only; `--common-branch` names a branch of common (an
+experiment's), not its master or promotion branch, and not the head of an
+open MR on the forge (from the list of open MRs, as `ls` reads it; one that
+cannot be listed is an error): promote merges the experiment's MR first,
+abandon closes it. A branch is deleted with a lease on the head just read,
+from common's source, never prompting for credentials: `git -C <source>
+push --force-with-lease=refs/heads/<branch>:<head> <url> --delete
+refs/heads/<branch>`, with the fork's GitHub URL, or common's remote. A
+deletion that fails waits for the owner, with that command; one whose
+branch moved meanwhile waits for nobody: rerun. A branch that is gone
+already is reported. Common's branch is deleted on its forge only (its
+source's remote).
+
+A fork branch just set for an experiment (`swl fork set
+swan-lake-next/<X>`, before the experiment's start MR lands in a consumer)
+is referenced by no base lock yet: do not name it to `cleanup` until then.
+
+## Experiment
+
+An experiment is a branch of common that a consumer's base locks as a
+`common-next…` input (swan-lake's `common-next`), other than the promotion
+branch and master (see [Landing](#landing)), with its common MR into master;
+its own inputs may point at forks' `swan-lake-next/<X>` branches (see
+[Fork](#fork)). `swl bump` keeps it level with common (see [Bump](#bump)).
+`swl experiment start` starts it, `opt-in` and `opt-out` move machines
+onto it and off it, `promote` ends it with its promotion, `abandon` without
+one. Each is stateless and rerunnable as `land` is: each run reads the
+state afresh, does what it can and stops at the first step it cannot do,
+with `land`'s exit status (0 when done, and for a dry run; 3 when the next
+step waits for the owner, 4 for anyone, 5 for nobody: CI, a mirror, the
+forge; 2 on errors); `--dry-run` reads as a run does, prints the first
+write and writes nothing. Like `bump` they work in scratch worktrees of the
+configured sources (start also pushes from the workspace). Each change of a
+consumer is an MR from a branch that swl owns, one commit on its base:
+rebuilt on a moved base and pushed with a lease while it has nothing but
+that commit (anything else on it waits for anyone), opened, and merged as
+`bump` merges its MR, when its checks succeed. The machines' opt-ins are
+the lines `<machine> = "<set>"` of the consumer's `common-sets.toml`,
+edited with `toml_edit`, the comments kept; a machine without a line there
+is refused.
+
+### `swl experiment start <consumer> [<machine>...] [--input common-next[-<label>]] [--workspace W] [--dry-run] [--timeout S] [--interval S]`
+
+Starts the experiment of the workspace's checkout of common (the one there
+is, `swan-lake-common` or `swan-lake-common@<input>`), on its branch, in
+`<consumer>`'s slot `--input` (default `common-next`), with `<machine>...`
+opted in. Steps:
+
+1. Checks, before anything is written: the checkout on a branch (not
+   master or the promotion branch), clean, with commits master lacks, its
+   origin branch in HEAD (as `swl publish` checks); the consumer's input
+   declared at the promotion branch (the idle slot, as
+   `common-next.url = "github:binarin/swan-lake-common/swan-lake-current"`
+   is) or at this branch (a rerun). One that runs another experiment is
+   refused, naming `--input common-next-<label>`; an input `flake.nix` does
+   not declare is refused too: start adds no input, declare
+   `common-next-<label>` as the idle slot in an MR first. So is a start
+   branch of the input (not in the consumer's base) that starts another
+   experiment: abandon that one, or use a label. Each machine must have a
+   line in `common-sets.toml`.
+2. The branch pushed to origin fast-forward.
+3. The declared sources of common (the consumers' `common` URLs: the
+   GitHub mirror) waited for, to have the branch's head.
+4. The consumer's start MR, from `swl-experiment-start-<input>`, one commit
+   `swl: start experiment <branch>: <input> at <rev>, for <machine>, …`:
+   the input's URL string in `flake.nix` replaced where it stands (the one
+   on a line that names the input, when `common`'s has the same URL) by the
+   same source at the branch (`github:<owner>/<repo>/<branch>`, or the
+   `ref` query parameter; checked against what nix parses), the
+   declarations evaluated again (only that `url` may change);
+   `flake.lock` relocked with the input at the branch's head as `bump`
+   relocks, held to the pin policy; the machines' lines set to the input.
+   `swl check` accepts it: a retarget of `common-next` (rule (iii)). A
+   `flake.nix` this edit cannot change (the URL not found on the input's
+   own line, another declaration changed by the edit) waits for anyone, to
+   declare it by hand. A start branch of the input that starts another
+   experiment by now waits for anyone too.
+5. Common's MR into master found, or opened as a draft titled as `swl
+   publish` titles it (`WIP: ` and the first subject), whatever step 4
+   ended with, but only once a consumer's start branch or base locks the
+   branch: before, an MR of it would be an ordinary one, which `land`
+   would merge and promote. No `swl.toml` entry is written anywhere: the
+   consumers lock the branch itself.
+
+Until the start MR lands, no consumer's base locks the branch: its start
+branch makes common's MR a starting experiment instead (`experiment
+(common-next of swan-lake, starting in swl-experiment-start-common-next)`
+in `status`), which `land` and `refresh` refuse as a running one (see
+[Landing](#landing)), and `bump` does not suggest refreshing. A start MR
+closed by hand leaves that branch, which still guards common's MR: do not
+delete it by hand (common's draft MR would then be an ordinary one, which
+`land` merges and promotes), but `swl experiment abandon` the experiment,
+which closes common's MR first. Once it lands, a rerun is
+done (with machines not yet on it, it opts them in, as `opt-in`). HEAD must
+then keep the rev the consumer locks. A pushed head that moved on is
+pushed again, and the start MR, while open, rebuilt at it.
+
+### `swl experiment opt-in <consumer> <machine>... [--input I]`, `swl experiment opt-out <consumer> <machine>... [--input I]`
+
+Moves machines of `<consumer>`'s `common-sets.toml` onto the input
+(default `common-next`), which its base must run as an experiment (declared
+at a branch of common other than the promotion branch and master; else
+refused), or, with `opt-out`, those of them on it back to `common`. One MR
+of that file alone, from `swl-experiment-opt-in-<input>` (or `-opt-out-`),
+one commit `swl: opt in to <input> (<branch>): <machine>, …` (`opt out
+of`); nothing when every machine is so already. A machine without a line
+is refused. Deploying the machines is the owner's.
+
+### `swl experiment promote [<experiment>] [--dry-run] [--direct] [--timeout S] [--interval S]`
+
+Promotes a running experiment: it becomes common's master and
+`swan-lake-current`, and each consumer goes back to common alone.
+`<experiment>` is `swan-lake-common#<MR>` or the experiment's branch;
+without it, the one running experiment (an error when none or several run).
+Once the consumers' end MRs have landed no experiment runs any more: name it
+then, as every rerun to the end may; the messages name it in the command to
+rerun (`rerun swl experiment promote <branch>`). Like `bump` it needs no workspace and
+works in scratch worktrees of the configured sources. Stateless, as `land`:
+each run reads the state afresh and goes on from the first step not done;
+rerun it to continue. Steps:
+
+0. Checks: the branch, its MR into master (one closed without merging
+   waits for anyone; none is an error), and the consumers' inputs that lock
+   the branch. An open MR whose branch only a consumer's start branch
+   locks is a starting experiment: refused (an error), its start MR lands
+   first (`swl experiment start`), or abandon it. An open MR whose branch
+   no consumer's base or start branch locks is no running experiment:
+   refused (an error; `swl land` lands it). A merged
+   one, on a rerun, needs no consumer to lock it any more, but one must
+   have once: a commit of a consumer's base history that adds or removes
+   `"ref": "<branch>"` in `flake.lock` (`git log -S`), at which (or at its
+   parent) the lock runs the branch as a `common-next…` input. Else it was
+   never an experiment, and is refused (`swl promote` and `swl bump` finish
+   an ordinary MR). For each such consumer that has
+   a `common-sets.toml` at its base, the machines still on `common` there
+   are a warning (they have not run the experiment); promoting is the
+   owner's call.
+1. While the MR is open: when master has commits the branch lacks, master
+   is merged into it as `bump` levels an experiment (see [Bump](#bump)),
+   but its `swan-lake-next…` inputs stay at the revs the branch locks, and
+   pushed fast-forward. Then the CI of the branch's head: pending (or none
+   yet) waits for nobody, failing for anyone.
+2. For each root input the branch declares at a GitHub fork's
+   `swan-lake-next/<X>`, `swan-lake-current/<X>` is created or
+   fast-forwarded to the rev the branch locks, as `swl fork promote` does
+   (see [Fork](#fork)): without `SWL_GITHUB_TOKEN`, or refused, it waits for
+   the owner, with the `gh api` command.
+3. The URL flip: one commit on the branch, `swl: experiment <branch>: its
+   swan-lake-next inputs at swan-lake-current`, the inputs listed in its
+   body. Each such input's `url` in `flake.nix` (a string, beside which its
+   declaration may have more, such as home-manager's
+   `inputs.nixpkgs.follows`; the string found where it stands: its one
+   occurrence, else the one on a line that names the input) gets
+   `swan-lake-current…` for `swan-lake-next…`, and the declarations are
+   evaluated again: each must be the old one with only that `url` changed,
+   and nothing else may change. One that is not so waits for anyone, to
+   flip by hand. Its lock
+   node gets the new `original` (as nix parses the new URL) and, for a git
+   source, the new `locked.ref`; the rev, and everything else in the lock,
+   stays: what `nix flake lock` locks for the same rev, without fetching
+   anything. Each `swan-lake-current…` branch must have the locked rev
+   first (asked as `swl check` asks), else it waits for the owner: step 2
+   for a GitHub fork, a push by hand for any other source (the command is
+   given). Pushed fast-forward; then its CI, as in step 1. A master that
+   moves on meanwhile is merged in again by step 1. A branch without
+   `swan-lake-next…` inputs (flipped already, by hand too) skips steps 2
+   and 3.
+4. The MR is merged as `land` merges a shared MR (marked ready, merged by
+   fast-forward when green), or with `--direct` pushed to master by the
+   owner as `land --direct` pushes it, but its branch is kept
+   (`delete_branch_after_merge` false; `--direct` does not delete it
+   either): the consumers' locks pin it until their end MRs land. A
+   refused merge names `swl experiment promote --direct <branch>` for the
+   owner. `land` refuses this MR (see [Landing](#landing)); promote merges
+   it below that guard. The merge commit is then promoted to
+   `swan-lake-current` (unless that has it already) and the branch's tip
+   waited for in the declared sources, as `land` and `swl promote` do.
+5. Each consumer (see [Bump](#bump)), with the tip of `swan-lake-current`
+   as the promoted rev (the merge commit, or a later promotion that has
+   it):
+   - one whose base locks the experiment gets one end MR, from the branch
+     `swl-experiment-end-<input>`: its common inputs moved forward to the
+     promoted rev, each input that locks the experiment declared as
+     `common` is (`github:binarin/swan-lake-common/swan-lake-current`, the
+     idle slot; its URL string replaced in `flake.nix` where it stands, as
+     the flip finds it, and the declarations evaluated again) and locked at `common`'s new rev, and
+     its `common-sets.toml` lines naming that input set to `"common"`
+     (edited with `toml_edit`, comments kept); relocked as `bump` relocks,
+     held to the pin policy, one commit `swl: end experiment <branch>:
+     common, common-next at <rev>`. `swl check` accepts it: a forward move
+     of `common` and a retarget of `common-next` (rule (iii)). The branch
+     is swl's own, as `swl-bump-common` is for bump: rebuilt on a moved
+     base and pushed with a lease while it has nothing but that commit;
+     anything else on it waits for anyone. It is not the bump branch, so
+     that `bump` keeps its own rules for that one;
+   - any other gets a plain bump MR, as `bump` makes it (`swl-bump-common`),
+     unless its bump branch, not in its base, moves common past that rev
+     already (a later bump): that is left as it is, never moved back, and
+     the consumer waits for nobody until that bump MR merges.
+
+   Each is merged as `bump` merges: when its checks succeed (waiting for
+   nobody until then; failing CI waits for anyone), also with `--direct`.
+6. Cleanup, after step 5 also while its MRs wait, as `swl fork cleanup`
+   (see [Fork](#fork)), of: the experiment's branch; the
+   `swan-lake-next/<X>` fork branches that `flake.lock` declares at any
+   commit of the experiment (from where its commits begin to the merge
+   commit); and the `swan-lake-current/<X>` fork branches that master
+   declared where the experiment's commits begin and the merge commit does
+   not (`nixos-26.05`, `release-26.05`). Bare `swan-lake-next` and
+   `swan-lake-current` branches are never candidates. Where its commits
+   begin is the MR's merge base as the forge gives it (Forgejo keeps the
+   one from before a fast-forward merge), unless that is the merge commit
+   itself (as after a push to master, `--direct`), or it gives none: then
+   only the branch is a candidate, said so, and the fork branches are `swl
+   fork cleanup`'s, by name. No merge in the history is taken for it: one
+   on master's first-parent line may be another branch's. A flip done by
+   hand is cleaned up too. A branch that a base lock still references (the experiment's while
+   swan-lake's end MR is open; 26.05 while nixos-config's bump MR is) is
+   reported and left, which is no wait: a later run deletes it, and says
+   so. A fork branch that another experiment needs before any base lock
+   references it is kept, and said so, as `abandon` keeps it (see below):
+   one that the head of another open MR of common declares (also a
+   `swan-lake-current/<X>` an MR not yet rebased onto the promotion still
+   declares), or common's lock at a rev a consumer's start branch locks;
+   when those cannot all be read, no fork branch is a candidate. A later
+   run deletes it once nothing declares it. Common's branch is deleted on its forge; when a declared source
+   (the GitHub mirror) still has it afterwards, that is reported: its push
+   mirror deletes it on its next sync, else delete it there by hand.
+
+`--direct` (the owner) changes how common's MR lands only (step 4): steps
+1 and 3 still wait for CI, so what lands on master was built, and the
+consumers' MRs still merge when green. `--dry-run` reads as a run does,
+prints the plan (each step, with the fork branches, the inputs to flip, the
+consumers' MRs and the cleanup candidates) and the first write, and writes
+nothing. The exit status is `land`'s: 0 when everything is done (also with
+branches left for a later run) and for a dry run, 3 when the next step
+waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge:
+rerun later), 2 on errors. A run that exits 0 updates the views quietly,
+as `land` does.
+
+### `swl experiment abandon [<experiment>] [--dry-run] [--timeout S] [--interval S]`
+
+Gives up a running (or starting) experiment, named as for `promote`
+(without it, the one that runs; once no consumer runs it, name it). A
+merged MR is refused (it landed); an open one that no base or start branch
+locks is no experiment (close it on the forge); a closed one, on a rerun,
+must have been one, as `promote` tells it. Steps:
+
+1. Common's MR closed (its branch stays until the cleanup). The forge
+   refusing it waits for the owner, with the MR's page, and the run stops
+   there: with the consumers' MRs merged and it open, nothing would keep
+   `land` from merging it.
+2. Each consumer: a start branch that starts it has its open MR closed and
+   is deleted with a lease, so that it never merges; where its base locks
+   the experiment, an abandon MR from `swl-experiment-abandon-<input>`,
+   built as promote's end MR (step 5 there) but with `common` left where
+   it is: the inputs that run it declared as `common` is and locked at
+   `common`'s rev, their machines in `common-sets.toml` back on `common`;
+   one commit `swl: abandon experiment <branch>: common-next at <rev>`.
+   `swl check` accepts it (a retarget of `common-next`).
+3. Once common's MR is closed and no start branch starts it any more (its
+   locks are no references: one merged later would lock deleted
+   branches), the cleanup, as promote's step 6, of the experiment's
+   branch and the `swan-lake-next/<X>` fork branches `flake.lock` declares
+   at any commit of the MR's head not in master; no `swan-lake-current/<X>`
+   branch is a candidate. A fork branch that another experiment needs
+   before any base lock references it is kept, and said so: one that the
+   head of another open MR of common declares, or common's lock at a rev a
+   consumer's start branch locks (another than the experiment's own); when those cannot all be read, no fork
+   branch is a candidate (`swl fork cleanup` takes them by name). A branch
+   a base lock still references (the experiment's while the abandon MR is
+   open) is left for a later run, which is no wait. Common's branch is
+   deleted on its forge only, as promote deletes it: a declared source (the
+   GitHub mirror) that still has it afterwards is reported, and its push
+   mirror deletes it on its next sync (else delete it there by hand).
+
+`--dry-run` also prints the plan (the MR to close, the consumers' MRs, the
+cleanup candidates). The fork branches are not moved, and the machines
+not deployed: moving them back is the owner's.
 
 ## Limits
 
@@ -2058,9 +2727,11 @@ are not.
 - `status` tells a landing from a plain lock bump by the branch's history:
   commits since the merge base must touch `swl.toml`. A bump on a branch
   that once had entries for other reasons looks like a landing.
-- `status` knows a shared MR only through a consumer's `swl.toml` entry: an
-  MR opened by hand without one shows as `needs publish`. It tells an
-  obsolete MR (its change in its base already) for consumer MRs only; an
+- `status` knows a shared MR only through a consumer's `swl.toml` entry, or,
+  for a running (or starting) experiment's MR of common, by the consumers'
+  locks (their bases', their start branches'): an MR opened by hand
+  without either shows as `needs publish`. It tells an obsolete MR (its
+  change in its base already) for consumer MRs only; an
   obsolete shared MR shows as open, and `land` (or `refresh`) stops at it
   when its rebase leaves nothing: close it. A consumer's MR is
   the pull ref at its branch head, so a push that Forgejo has not recorded

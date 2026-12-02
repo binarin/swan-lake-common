@@ -547,6 +547,7 @@ mod tests {
                 draft: false,
                 base_ref: None,
                 head_repo: None,
+                merge_base: None,
             }))
         }
 

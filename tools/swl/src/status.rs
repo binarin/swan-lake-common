@@ -6,8 +6,10 @@
 //! The stages, in order: `local`, `needs publish`, `pushed`, `MR open`, `CI`
 //! (pending, failing, green), `merged`, `promoted`, `landing pushed`,
 //! `landed`; aside, an open consumer MR whose change is in its base already
-//! is `obsolete`. Facts that cannot be read make a row `unknown (<reason>)`,
-//! never an error.
+//! is `obsolete`, and common's MR of a running experiment (its branch locked
+//! as `common-next…` by a consumer's base, [`RunningExperiments`]) is
+//! `experiment`, which `swl experiment promote` lands. Facts that cannot be
+//! read make a row `unknown (<reason>)`, never an error.
 
 use std::{
     cell::OnceCell,
@@ -22,8 +24,9 @@ use serde_json::Value;
 
 use crate::{
     ancestry,
-    bump::{COMMON_REPO, promotion_target},
+    bump::{COMMON_REPO, promotion_target, running_experiments},
     config::Config,
+    experiment::{ExperimentInput, RunningExperiments},
     forge::{CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState},
     git::{behind, git, git_ok, short},
     lock::Lock,
@@ -83,6 +86,9 @@ pub enum Stage {
     /// A consumer whose open MR's change is in its base (named) already:
     /// [`change_in_base`].
     Obsolete(String),
+    /// Common's MR of a running experiment: the consumers' inputs that lock
+    /// its branch. `swl land` refuses it.
+    Experiment(Vec<ExperimentInput>),
     Unknown(String),
 }
 
@@ -107,6 +113,15 @@ impl fmt::Display for Stage {
             Stage::NoChange(why) => write!(f, "no change ({why})"),
             Stage::NotAChange(why) => write!(f, "not a change ({why})"),
             Stage::Obsolete(base) => write!(f, "obsolete: its change is in {base}"),
+            Stage::Experiment(inputs) => write!(
+                f,
+                "experiment ({})",
+                inputs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Stage::Unknown(why) => write!(f, "unknown ({why})"),
         }
     }
@@ -186,6 +201,9 @@ pub enum MrRead {
     /// Merged; the promotion is read for shared repos only.
     Merged {
         merge_commit: String,
+        /// Its head branch, as the forge says: `refs/pull/N/head` once the
+        /// branch is gone.
+        head_ref: String,
         promotion: Option<Promotion>,
     },
     Closed,
@@ -312,6 +330,41 @@ fn error_verdict(e: &str) -> Verdict {
             Waits::Nobody,
         )
     }
+}
+
+/// Common's MR of a running experiment, run by `inputs`: `swl experiment
+/// promote` lands it, when the owner promotes it; not `publish` or `land`.
+fn experiment_verdict(inputs: Vec<ExperimentInput>) -> Verdict {
+    verdict(
+        Stage::Experiment(inputs),
+        "swl experiment promote",
+        Waits::Owner,
+    )
+}
+
+/// The head branch of an open or merged MR.
+fn mr_head_ref(read: &MrRead) -> Option<&str> {
+    match read {
+        MrRead::Open { info, .. } => Some(&info.head_ref),
+        MrRead::Merged { head_ref, .. } => Some(head_ref),
+        _ => None,
+    }
+}
+
+/// What [`experiment_detail`] says after the MR or branch.
+const RUNNING_EXPERIMENT: &str = " is the running experiment ";
+
+/// The detail line of common's MR (`which`, `<repo>#<n>`) or branch
+/// (`the branch <branch>`) of a running experiment.
+fn experiment_detail(which: &str, inputs: &[ExperimentInput]) -> String {
+    format!(
+        "{which}{RUNNING_EXPERIMENT}{}: swl experiment promote lands it, not swl land",
+        inputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// The stage of an MR alone, as far as the forge says.
@@ -803,6 +856,18 @@ impl Row {
 }
 
 impl Row {
+    /// For a row at [`Stage::Experiment`], its detail line that says which
+    /// experiment it is ([`experiment_detail`]).
+    pub fn experiment_detail(&self) -> Option<&str> {
+        if !matches!(self.verdict.stage, Stage::Experiment(_)) {
+            return None;
+        }
+        self.details
+            .iter()
+            .find(|d| d.contains(RUNNING_EXPERIMENT))
+            .map(String::as_str)
+    }
+
     fn unknown(name: &str, e: anyhow::Error, details: Vec<String>) -> Self {
         Self {
             name: name.to_string(),
@@ -852,6 +917,8 @@ struct Ctx<'a> {
     reader: &'a dyn PrReader,
     fetcher: &'a Fetcher,
     nix: OnceCell<Result<Nix, String>>,
+    /// Read for the first MR of common.
+    experiments: OnceCell<Result<RunningExperiments, String>>,
 }
 
 fn rev(dir: &Path, refname: &str) -> Option<String> {
@@ -901,6 +968,37 @@ impl Ctx<'_> {
             .get_or_init(|| Nix::find().map_err(|e| format!("{e:#}")))
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// The consumers' inputs that run common's MR `read` as an experiment:
+    /// its head branch is a running experiment's ([`RunningExperiments`]).
+    /// None for another repo's MR, or one neither open nor merged. A merged
+    /// MR whose branch was deleted (by hand: the design keeps it) has
+    /// `refs/pull/N/head` as its head and is not one. An error when the
+    /// consumers' bases cannot be read: whether `swl land` may land it is
+    /// not known.
+    fn experiment(&self, repo: &str, read: &MrRead) -> Result<Vec<ExperimentInput>> {
+        match mr_head_ref(read) {
+            Some(branch) => self.experiment_branch(repo, branch),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The consumers' inputs that run `repo`'s `branch` as an experiment:
+    /// none unless `repo` is common. An error as for [`Ctx::experiment`].
+    fn experiment_branch(&self, repo: &str, branch: &str) -> Result<Vec<ExperimentInput>> {
+        if repo != COMMON_REPO {
+            return Ok(Vec::new());
+        }
+        let experiments = self
+            .experiments
+            .get_or_init(|| {
+                running_experiments(self.config, self.fetcher, "swl status")
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .as_ref()
+            .map_err(|e| anyhow!("cannot tell whether it is a running experiment: {e}"))?;
+        Ok(experiments.of_mr(repo, branch).to_vec())
     }
 
     fn declared(&self, src: &FlakeSource, input: &str) -> Result<Declared, String> {
@@ -1072,6 +1170,7 @@ impl Ctx<'_> {
                 });
                 MrRead::Merged {
                     merge_commit: merge_commit.clone(),
+                    head_ref: info.head_ref.clone(),
                     promotion,
                 }
             }
@@ -1169,6 +1268,7 @@ fn describe_mr(which: &str, read: &MrRead) -> String {
         MrRead::Merged {
             merge_commit,
             promotion,
+            ..
         } => {
             let s = format!("{which}: merged as {}", short(merge_commit));
             match promotion {
@@ -1377,6 +1477,37 @@ fn shared_row(
             }
             many => MrFacts::Conflict(many.to_vec()),
         };
+        // Its MR's head branch, else the checkout's branch: a running
+        // experiment's branch has no swl.toml entry (`swl publish` writes
+        // none): the consumers lock the branch itself. `on_experiment`: the
+        // checkout is on that branch.
+        let mut on_experiment = false;
+        let mut experiment = match &mr {
+            MrFacts::Read { number, read } => {
+                let inputs = ctx.experiment(repo, read)?;
+                if !inputs.is_empty() {
+                    details.push(experiment_detail(&format!("{repo}#{number}"), &inputs));
+                    on_experiment = branch.is_some() && mr_head_ref(read) == branch.as_deref();
+                }
+                inputs
+            }
+            _ => Vec::new(),
+        };
+        // Unknown for the branch alone: a detail line, the row as it is
+        // (`land` reads only MRs).
+        if experiment.is_empty()
+            && let Some(b) = &branch
+        {
+            match ctx.experiment_branch(repo, b) {
+                Ok(inputs) if inputs.is_empty() => {}
+                Ok(inputs) => {
+                    details.push(experiment_detail(&format!("the branch {b}"), &inputs));
+                    experiment = inputs;
+                    on_experiment = true;
+                }
+                Err(e) => details.push(format!("the branch {b}: {e:#}")),
+            }
+        }
         if let (Some(r), Some(b), Some(rh)) = (&remote, &branch, &remote_head)
             && *rh != head
         {
@@ -1386,11 +1517,41 @@ fn shared_row(
             MrFacts::Read { number, .. } => Some(format!("{repo}#{number}")),
             _ => None,
         };
+        // Work on the experiment's branch that the forge lacks: pushed
+        // first, as `swl experiment promote` works from the forge.
+        let unpushed = match (&remote, &remote_head) {
+            (Some(_), Some(rh)) => ancestor(&c.dir, &head, rh) != Ok(true),
+            _ => true,
+        };
+        let dirty = is_dirty(&c.dir)?;
+        let push = match (on_experiment, &branch) {
+            (true, Some(b)) => {
+                let r = remote.as_deref().unwrap_or("origin");
+                match (dirty, unpushed) {
+                    (true, _) => {
+                        details.push(format!(
+                            "{b} has uncommitted changes: commit and push them; swl experiment \
+                             promote works from the forge"
+                        ));
+                        Some(format!("commit, then git push {r} {b}"))
+                    }
+                    (false, true) => {
+                        details.push(format!(
+                            "{b} has commits not on {r}: push them; swl experiment promote works \
+                             from the forge"
+                        ));
+                        Some(format!("git push {r} {b}"))
+                    }
+                    (false, false) => None,
+                }
+            }
+            _ => None,
+        };
         let facts = SharedFacts {
             repo: repo.to_string(),
             base,
             branch,
-            dirty: is_dirty(&c.dir)?,
+            dirty,
             head_in_base,
             in_locked,
             remote: remote_state(&c.dir, &head, remote_head.as_deref()),
@@ -1399,7 +1560,16 @@ fn shared_row(
             mr,
             base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
         };
-        Ok((shared_verdict(&facts), follows, facts))
+        let verdict = match (experiment.is_empty(), push) {
+            (true, _) => shared_verdict(&facts),
+            (false, None) => experiment_verdict(experiment),
+            (false, Some(push)) => Verdict {
+                next: push,
+                waits: Waits::Anyone,
+                ..experiment_verdict(experiment)
+            },
+        };
+        Ok((verdict, follows, facts))
     })();
     let mut row = match result {
         Ok((verdict, follows, facts)) => Row {
@@ -1487,7 +1657,7 @@ fn entry_lines(manifest: &Manifest) -> String {
 fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Checkout) -> Row {
     let _span = tracing::debug_span!("checkout", name = %c.name).entered();
     let mut details = Vec::new();
-    let result = (|| -> Result<ConsumerFacts> {
+    let result = (|| -> Result<(Verdict, ConsumerFacts)> {
         details.push(head_line(&c.dir)?);
         let manifest = Manifest::read(&c.dir)?.unwrap_or_default();
         details.push(entry_lines(&manifest));
@@ -1530,6 +1700,19 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 || (!is_dirty(&checkout.dir)?
                     && (h.locked.as_deref() == Some(ch.as_str())
                         || ancestor(&checkout.dir, &ch, ctx.config.base_for(repo)) == Ok(true)))
+            {
+                continue;
+            }
+            // A running experiment's branch is published without an entry:
+            // its row says so (and whether it is one, when that is unknown).
+            let on = git_ok(
+                &checkout.dir,
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            );
+            if let Some(b) = &on
+                && ctx
+                    .experiment_branch(repo, b)
+                    .is_ok_and(|inputs| !inputs.is_empty())
             {
                 continue;
             }
@@ -1605,6 +1788,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             {
                 let read = MrRead::Merged {
                     merge_commit: merge_commit.clone(),
+                    head_ref: info.head_ref.clone(),
                     promotion: None,
                 };
                 let which = format!("{}#{}", c.name, info.number);
@@ -1703,6 +1887,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
         {
             let read = MrRead::Merged {
                 merge_commit: merge_commit.clone(),
+                head_ref: info.head_ref.clone(),
                 promotion: None,
             };
             details.push(describe_mr(&format!("{}#{}", c.name, info.number), &read));
@@ -1733,19 +1918,38 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             promotion: None,
         };
         ctx.read_consumer_promotion(&c.dir, &mut facts, &mut details);
-        Ok(facts)
+        let verdict = consumer_experiment_verdict(ctx, &facts, &mut details)?;
+        Ok((verdict, facts))
     })();
     match result {
-        Ok(facts) => Row {
+        Ok((verdict, facts)) => Row {
             name: c.name.clone(),
             follows: None,
             under: Vec::new(),
-            verdict: consumer_verdict(&facts),
+            verdict,
             details,
             facts: RowFacts::Consumer(facts),
         },
         Err(e) => Row::unknown(&c.name, e, details),
     }
+}
+
+/// A consumer's verdict: [`consumer_verdict`], but for common's own MR of a
+/// running experiment, with a detail line.
+fn consumer_experiment_verdict(
+    ctx: &Ctx,
+    f: &ConsumerFacts,
+    details: &mut Vec<String>,
+) -> Result<Verdict> {
+    let MrFacts::Read { number, read } = &f.mr else {
+        return Ok(consumer_verdict(f));
+    };
+    let inputs = ctx.experiment(&f.name, read)?;
+    if inputs.is_empty() {
+        return Ok(consumer_verdict(f));
+    }
+    details.push(experiment_detail(&format!("{}#{number}", f.name), &inputs));
+    Ok(experiment_verdict(inputs))
 }
 
 /// The verdicts of a manifest's entries, from the rows that follow their MRs.
@@ -1814,6 +2018,19 @@ fn mr_row(
         details.push(b.describe(ctx.config.base_for(&entry.repo)));
         if b.lock_moved {
             verdict = refresh_first(verdict);
+        }
+    }
+    match ctx.experiment(&entry.repo, &read) {
+        Ok(inputs) if inputs.is_empty() => {}
+        Ok(inputs) => {
+            details.push(experiment_detail(&which, &inputs));
+            verdict = experiment_verdict(inputs);
+        }
+        Err(e) => {
+            let mut row = Row::unknown(&which, e, details);
+            row.follows = Some(which);
+            row.under = vec![(consumer.to_string(), path.to_string())];
+            return row;
         }
     }
     Row {
@@ -1901,6 +2118,7 @@ pub fn collect(
         reader,
         fetcher,
         nix: OnceCell::new(),
+        experiments: OnceCell::new(),
     };
     let hops = hops(ws, config)?;
     let mut manifests = BTreeMap::new();
@@ -1981,6 +2199,7 @@ pub fn collect_from(
         reader,
         fetcher,
         nix: OnceCell::new(),
+        experiments: OnceCell::new(),
     };
     let (consumer, n) = parse_from(from)?;
     let (source, remote) = source_remote(config, &consumer)?;
@@ -2082,7 +2301,7 @@ pub fn collect_from(
     if obsolete {
         details.push(obsolete_detail(&which, &base));
     }
-    let row = (|| -> Result<ConsumerFacts> {
+    let row = (|| -> Result<(Verdict, ConsumerFacts)> {
         let landing_pushed = landing_at(&source, &head, &base)?;
         let mut facts = ConsumerFacts {
             name: consumer.clone(),
@@ -2110,9 +2329,9 @@ pub fn collect_from(
             promotion: None,
         };
         ctx.read_consumer_promotion(&source, &mut facts, &mut details);
-        Ok(facts)
+        let verdict = consumer_experiment_verdict(&ctx, &facts, &mut details)?;
+        Ok((verdict, facts))
     })();
-    let row = row.map(|f| (consumer_verdict(&f), f));
     // The MR head is the head of no branch: unknown, unless landed or
     // common's merged MR to promote.
     let headless = branches.is_empty()
@@ -2171,6 +2390,7 @@ mod tests {
             draft,
             base_ref: None,
             head_repo: None,
+            merge_base: None,
         }
     }
 
@@ -2204,6 +2424,7 @@ mod tests {
     fn merged(on_forge: Result<bool, String>, source: Option<Result<bool, String>>) -> MrFacts {
         read(MrRead::Merged {
             merge_commit: "m".into(),
+            head_ref: "x".into(),
             promotion: Some(Promotion {
                 branch: "swan-lake-current".into(),
                 on_forge,
@@ -2587,6 +2808,7 @@ mod tests {
             s(ConsumerFacts {
                 mr: read(MrRead::Merged {
                     merge_commit: "m".into(),
+                    head_ref: "x".into(),
                     promotion: None
                 }),
                 ..consumer()
@@ -2914,6 +3136,7 @@ mod tests {
             name: COMMON_REPO.into(),
             mr: read(MrRead::Merged {
                 merge_commit: "1c0ffee".into(),
+                head_ref: "x".into(),
                 promotion: None,
             }),
             promotion: Some(Box::new(ConsumerPromotion {

@@ -2,7 +2,10 @@
 //! (`tools/common-workflow/workflow.py`): `common` is strictly the canonical
 //! promoted `swan-lake-current`; each experiment input `common-next` or
 //! `common-next-<label>` may be at any ref or rev of swan-lake-common, and is
-//! reported as based on the locked `common` or not.
+//! reported as based on the locked `common` or not. With
+//! [`ancestry::ALLOW_FILE_URLS_ENV`] (tests only), a `file://` git source of
+//! swan-lake-common stands in for the GitHub and Forgejo forms
+//! ([`file_common`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +22,24 @@ const GITHUB_URL: &str = "https://github.com/binarin/swan-lake-common";
 
 fn canonical_original() -> Value {
     json!({"type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "swan-lake-current"})
+}
+
+/// Whether [`ancestry::ALLOW_FILE_URLS_ENV`] is `1`: the offline tests'
+/// forge serves swan-lake-common from a `file://` URL.
+fn file_urls_allowed() -> bool {
+    std::env::var(ancestry::ALLOW_FILE_URLS_ENV).is_ok_and(|v| v == "1")
+}
+
+/// A git source (`original`) of swan-lake-common at a `file://` URL, as
+/// the tests' forge serves it: it stands in for the GitHub and Forgejo
+/// forms when `file_ok`.
+fn file_common(original: &Value, file_ok: bool) -> bool {
+    let url = str_of(original, "url").unwrap_or("");
+    let base = url.strip_suffix(".git").unwrap_or(url);
+    file_ok
+        && str_of(original, "type") == Some("git")
+        && url.starts_with("file://")
+        && base.ends_with("/swan-lake-common")
 }
 
 /// `common-next` or `common-next-<label>`.
@@ -92,6 +113,17 @@ pub fn check(
     lock: &Value,
     parse: &dyn Fn(&str) -> Result<Value>,
 ) -> Result<Option<Pins>> {
+    check_with(decls, lock, parse, file_urls_allowed())
+}
+
+/// [`check`], with a `file://` swan-lake-common allowed when `file_ok`
+/// ([`file_common`]).
+fn check_with(
+    decls: &BTreeMap<String, Value>,
+    lock: &Value,
+    parse: &dyn Fn(&str) -> Result<Value>,
+    file_ok: bool,
+) -> Result<Option<Pins>> {
     let locked_names: BTreeSet<&str> = root_inputs(lock)
         .map(|i| i.keys().map(String::as_str).collect())
         .unwrap_or_default();
@@ -104,22 +136,33 @@ pub fn check(
     if !decls.contains_key("common") && !locked_names.contains("common") && next_names.is_empty() {
         return Ok(None);
     }
-    let common_rev = check_common(decls.get("common"), lock)?;
+    let common_rev = check_common(decls.get("common"), lock, parse, file_ok)?;
     let mut next = Vec::new();
     for name in next_names {
         next.push((
             name.to_string(),
-            check_next(name, decls.get(name), lock, parse)?,
+            check_next(name, decls.get(name), lock, parse, file_ok)?,
         ));
     }
     Ok(Some(Pins { common_rev, next }))
 }
 
-fn check_common(decl: Option<&Value>, lock: &Value) -> Result<String> {
+fn check_common(
+    decl: Option<&Value>,
+    lock: &Value,
+    parse: &dyn Fn(&str) -> Result<Value>,
+    file_ok: bool,
+) -> Result<String> {
     let Some(decl) = decl.filter(|d| d.is_object()) else {
         bail!("common input declaration must be an attribute set");
     };
     let url = str_of(decl, "url").unwrap_or("");
+    if file_ok && decl == &json!({ "url": url }) && url.starts_with("git+file://") {
+        let original = parse(url)?;
+        if file_common(&original, file_ok) {
+            return check_file_common(&original, lock);
+        }
+    }
     if url.starts_with(TEMP_PREFIX) {
         bail!(
             "temporary pin present; keep common at {CANONICAL} and name the MR in swl.toml instead"
@@ -172,11 +215,29 @@ fn check_common(decl: Option<&Value>, lock: &Value) -> Result<String> {
     Ok(rev.to_string())
 }
 
+/// `common` declared as a `file://` swan-lake-common at a branch
+/// ([`file_common`]): its lock node locked as that declaration says, as an
+/// experiment input's is; its rev.
+fn check_file_common(original: &Value, lock: &Value) -> Result<String> {
+    if original.get("ref").is_none() || original.get("rev").is_some() {
+        bail!("common must be declared at a branch");
+    }
+    let node = direct_node(lock, "common")?;
+    require_flake("common", node)?;
+    if node.get("original") != Some(original) {
+        bail!("common declaration/lock mismatch; run nix flake lock");
+    }
+    let locked = node.get("locked").cloned().unwrap_or(Value::Null);
+    check_next_locked("common", original, &locked)?;
+    Ok(str_of(&locked, "rev").unwrap_or("").to_string())
+}
+
 fn check_next(
     name: &str,
     decl: Option<&Value>,
     lock: &Value,
     parse: &dyn Fn(&str) -> Result<Value>,
+    file_ok: bool,
 ) -> Result<Value> {
     let in_lock = root_inputs(lock).is_some_and(|i| i.contains_key(name));
     let Some(decl) = decl.filter(|_| in_lock) else {
@@ -187,19 +248,30 @@ fn check_next(
         _ => bail!("{name} declaration must be exactly a url (no follows or options)"),
     };
     let original = parse(url)?;
-    check_next_original(name, &original)?;
-    let node = direct_node(lock, name)?;
+    check_next_original_with(name, &original, file_ok)?;
+    check_next_node(name, &original, direct_node(lock, name)?)
+}
+
+/// An experiment input's lock node is a flake locked as its declaration's
+/// `original` says (`check_next_locked`); its locked source.
+pub fn check_next_node(name: &str, original: &Value, node: &Value) -> Result<Value> {
     require_flake(name, node)?;
-    if node.get("original") != Some(&original) {
+    if node.get("original") != Some(original) {
         bail!("{name} declaration/lock mismatch; run nix flake lock");
     }
     let locked = node.get("locked").cloned().unwrap_or(Value::Null);
-    check_next_locked(name, &original, &locked)?;
+    check_next_locked(name, original, &locked)?;
     Ok(locked)
 }
 
 /// Any ref or rev of the swan-lake-common repository, nothing else.
 pub fn check_next_original(name: &str, original: &Value) -> Result<()> {
+    check_next_original_with(name, original, file_urls_allowed())
+}
+
+/// [`check_next_original`], with a `file://` swan-lake-common allowed when
+/// `file_ok` ([`file_common`]).
+fn check_next_original_with(name: &str, original: &Value, file_ok: bool) -> Result<()> {
     if !original.is_object() {
         bail!("{name} original must be an attribute set");
     }
@@ -216,7 +288,7 @@ pub fn check_next_original(name: &str, original: &Value) -> Result<()> {
         Some("git") => {
             let url = str_of(original, "url").unwrap_or("");
             let base = url.strip_suffix(".git").unwrap_or(url);
-            if base != FORGEJO_URL && base != GITHUB_URL {
+            if base != FORGEJO_URL && base != GITHUB_URL && !file_common(original, file_ok) {
                 return Err(wrong_repo());
             }
             ["type", "url", "ref", "rev"].into()
@@ -434,7 +506,7 @@ mod tests {
     }
 
     fn run(d: &BTreeMap<String, Value>, lock: &Value) -> Result<Option<Pins>> {
-        check(d, lock, &|u| Ok(parsed(u)))
+        check_with(d, lock, &|u| Ok(parsed(u)), false)
     }
 
     fn err(r: Result<Option<Pins>>) -> String {
@@ -590,7 +662,7 @@ mod tests {
     fn rejected_repositories_and_options() {
         for original in rejected() {
             assert!(
-                check_next_original("common-next", &original).is_err(),
+                check_next_original_with("common-next", &original, false).is_err(),
                 "{original}"
             );
             let l = add_next(lock(), "common-next", original.clone(), None);
@@ -689,6 +761,55 @@ mod tests {
         );
         let other = json!({"url": "github:binarin/swan-lake-common/other"});
         assert!(run(&decls(Some(other), &[next]), &l).is_err());
+    }
+
+    /// The tests' forge serves common from a `file://` URL: with
+    /// `SWL_ALLOW_FILE_URLS=1` it stands in for GitHub and Forgejo, for
+    /// `common` at a branch and for the experiment inputs; without, the
+    /// same lock fails.
+    #[test]
+    fn file_common_only_when_file_urls_are_allowed() {
+        let url = "file:///forge/binarin/swan-lake-common";
+        let at = |r: &str| json!({"type": "git", "url": url, "ref": r});
+        let locked = |r: &str, rev: &str| {
+            json!({"type": "git", "url": url, "ref": r, "rev": rev, "narHash": HASH,
+                   "lastModified": 1, "revCount": 2})
+        };
+        let mut l = lock();
+        l["nodes"]["renamed"]["original"] = at("current");
+        l["nodes"]["renamed"]["locked"] = locked("current", REV);
+        let l = add_next(
+            l,
+            "common-next",
+            at("sl-0145-x"),
+            Some(locked("sl-0145-x", NEXT_REV)),
+        );
+        let decl = |r: &str| json!({ "url": format!("git+{url}?ref={r}") });
+        let d = decls(Some(decl("current")), &[("common-next", decl("sl-0145-x"))]);
+        let parse = |u: &str| {
+            let r = u.rsplit_once("?ref=").map(|(_, r)| r).unwrap();
+            Ok(at(r))
+        };
+        let pins = check_with(&d, &l, &parse, true).unwrap().unwrap();
+        assert_eq!(pins.common_rev, REV);
+        assert_eq!(pins.next[0].1["rev"], NEXT_REV);
+        assert!(err(check_with(&d, &l, &parse, false)).contains("exactly"));
+        assert!(check_next_original_with("common-next", &at("x"), false).is_err());
+        check_next_original_with("common-next", &at("x"), true).unwrap();
+        // Another repo, or common pinned to a rev, is still refused.
+        let other = json!({"type": "git", "url": "file:///forge/binarin/swan-lake", "ref": "x"});
+        assert!(check_next_original_with("common-next", &other, true).is_err());
+        let mut pinned = l.clone();
+        pinned["nodes"]["renamed"]["original"] = json!({"type": "git", "url": url, "rev": REV});
+        let parse_rev = |u: &str| match u.contains("?rev=") {
+            true => Ok(json!({"type": "git", "url": url, "rev": REV})),
+            false => parse(u),
+        };
+        let d = decls(
+            Some(json!({ "url": format!("git+{url}?rev={REV}") })),
+            &[("common-next", decl("sl-0145-x"))],
+        );
+        assert!(err(check_with(&d, &pinned, &parse_rev, true)).contains("at a branch"));
     }
 
     #[test]

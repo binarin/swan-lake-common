@@ -10,7 +10,13 @@
 //! `land`, rebuilt when common moves first; a consumer started over when its
 //! base moves before the push; the open MRs whose base lock moved, listed
 //! with how to refresh them; the leftover CI runs of landed bump MRs
-//! cancelled.
+//! cancelled; a running experiment levelled (master merged into its branch
+//! through a flake.lock conflict, its `swan-lake-next` input moved, its
+//! consumer input moved in the bump MR, a bump of common-next alone that
+//! `swl check` accepts), one whose merge conflicts stopped alone, one whose
+//! branch moved before the push, one that master has fast-forwarded, a
+//! rewritten one stopped, an input master left behind kept at the branch's
+//! rev, and the idle slot moved with common.
 //!
 //! Ported from scripts/test-relock-chain.py: its first run (each pin
 //! relocked, committed, pushed and promoted) is `bump_runs_to_the_end_over_reruns`,
@@ -728,9 +734,14 @@ fn bump_updates_its_own_branch_and_mr() {
 }
 
 /// A consumer whose input is named `common`, so that the common pin policy
-/// applies to its relock, which a `git+file:` common cannot pass.
+/// applies to its relock, which it cannot pass: its declaration is more
+/// than a url (a `git+file:` common at a branch alone passes it with
+/// `SWL_ALLOW_FILE_URLS`).
 const CONSUMER_OF_COMMON: &str = r#"{
-  inputs.common.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  inputs.common = {
+    url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+    flake = true;
+  };
   outputs = { self, common, ... }: {
     value = builtins.readFile ./value.txt + "+" + common.value;
   };
@@ -1685,6 +1696,26 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
         "{log}"
     );
     assert!(log.contains("swl bump: nothing to bump"), "{log}");
+
+    // swan-lake-common#8 as a running experiment, its branch locked as
+    // common-next by nixos-config's base (which moves that base's lock):
+    // not to refresh, a rebase would drop the revs the lock pins. Bump
+    // would level it instead (a dry run: nixos-config's flake.nix does not
+    // declare it).
+    let away_head = t.rev(COMMON, away);
+    t.f.lock_experiment_at("nixos-config", "common-next", Some(away), Some(&away_head));
+    let log = stdout(&t.bump(&["--dry-run"]));
+    assert!(
+        log.contains(&format!(
+            "nixos-config#7 ({away}): swl start --from nixos-config#7, then swl refresh"
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("swan-lake-common#8"), "{log}");
+    assert!(
+        log.contains(&format!("swl bump: experiment {away}\n├─ master (")),
+        "{log}"
+    );
 }
 
 #[test]
@@ -1799,4 +1830,603 @@ fn bump_cancels_the_ci_runs_of_a_landed_bump_mr_when_common_has_moved_on_since()
     let second = t.rev(COMMON, "master");
     let tip = t.rev("swan-lake", BRANCH);
     assert_eq!(t.locked("swan-lake", &tip, "lib"), second);
+}
+
+/// Common's flake on an experiment's branch: zwanenzang at the experiment's
+/// fork branch `swan-lake-next/x`, as SL-108 has nixpkgs at
+/// `swan-lake-next/nixos-26.11`.
+const COMMON_ON_NEXT: &str = r#"{
+  inputs.zwanenzang.url = "git+file://@FORGE@/binarin/zwanenzang?ref=swan-lake-next/x";
+  outputs = { self, zwanenzang }: {
+    value = builtins.readFile ./value.txt;
+    zw = zwanenzang.value;
+  };
+}
+"#;
+
+/// A consumer that runs experiments as the real swan-lake does: `common`
+/// at the promotion branch, `common-next` at `@NEXT@` (an experiment's
+/// branch, or `current` for the idle slot), `common-next-x` at `@X@`;
+/// `SWL_ALLOW_FILE_URLS` lets their `git+file:` URLs pass the pin policy.
+const CONSUMER_WITH_NEXT: &str = r#"{
+  inputs.common.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  inputs.common-next.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=@NEXT@";
+  @X_INPUT@
+  outputs = { self, common, ... }: {
+    value = builtins.readFile ./value.txt + "+" + common.value;
+  };
+}
+"#;
+
+impl Bump {
+    /// `repo`'s flake.nix on the forge's master replaced by `flake`, locked.
+    fn declare(&self, repo: &str, flake: &str) {
+        let dir = self.f.clone_elsewhere(repo, &format!("declare-{repo}"));
+        let flake = flake.replace("@FORGE@", &self.f.forge.display().to_string());
+        fs::write(dir.join("flake.nix"), flake).unwrap();
+        stdout(&self.f.nix(&dir, &["flake", "lock"]));
+        self.f
+            .git(&dir, &["commit", "-qam", "declare the experiments"]);
+        self.f.git(&dir, &["push", "-q", "origin", "HEAD:master"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// swan-lake running common-next at `next` (and common-next-x at `x`).
+    fn declare_next(&self, next: &str, x: Option<&str>) {
+        let x_input = x.map_or(String::new(), |x| {
+            format!(
+                "inputs.common-next-x.url = \"git+file://@FORGE@/binarin/swan-lake-common?ref={x}\";"
+            )
+        });
+        self.declare(
+            "swan-lake",
+            &CONSUMER_WITH_NEXT
+                .replace("@NEXT@", next)
+                .replace("@X_INPUT@", &x_input),
+        );
+    }
+
+    /// An experiment's branch of common, from master: a commit of `file`
+    /// with `value`, and with `flake` (relocked) when given; its head.
+    fn experiment(&self, branch: &str, flake: Option<&str>, file: &str, value: &str) -> String {
+        let dir = self
+            .f
+            .clone_elsewhere(COMMON, &format!("experiment-{branch}"));
+        self.f.git(&dir, &["checkout", "-qb", branch]);
+        if let Some(flake) = flake {
+            let flake = flake.replace("@FORGE@", &self.f.forge.display().to_string());
+            fs::write(dir.join("flake.nix"), flake).unwrap();
+            stdout(&self.f.nix(&dir, &["flake", "lock"]));
+        }
+        fs::write(dir.join(file), value).unwrap();
+        self.f.git(&dir, &["add", "-A"]);
+        self.f
+            .git(&dir, &["commit", "-qm", &format!("{branch}: {value}")]);
+        self.f.git(&dir, &["push", "-q", "origin", branch]);
+        fs::remove_dir_all(dir).unwrap();
+        self.rev(COMMON, branch)
+    }
+
+    fn subject(&self, repo: &str, rev: &str) -> String {
+        self.f
+            .git(&self.f.forge_repo(repo), &["log", "-1", "--format=%s", rev])
+    }
+
+    /// `swl check --event mr` on `repo`'s bump branch: its log.
+    fn check_bump_mr(&self, repo: &str) -> String {
+        let mr = self.clone_at(repo, BRANCH, &format!("check-{repo}"));
+        let out = self.f.swl_env(
+            &mr,
+            &["check", "--event", "mr", "--base", "origin/master"],
+            &[("SWL_ALLOW_FILE_URLS", "1")],
+        );
+        let log = stdout(&out);
+        fs::remove_dir_all(mr).unwrap();
+        log
+    }
+}
+
+#[test]
+fn bump_levels_a_running_experiment_and_moves_its_input() {
+    let t = Bump::new("bump-experiment");
+    let branch = "sl-0145-exp";
+    let x1 = t.f.commit_on_forge("zwanenzang", "swan-lake-next/x", "x1");
+    let e1 = t.experiment(branch, Some(COMMON_ON_NEXT), "exp.txt", "e1");
+    assert_eq!(t.locked(COMMON, &e1, "zwanenzang"), x1);
+    t.declare_next(branch, None);
+    let c1 = t.rev(COMMON, "master");
+    let sl = t.rev("swan-lake", "master");
+    assert_eq!(t.locked("swan-lake", &sl, "common"), c1);
+    assert_eq!(t.locked("swan-lake", &sl, "common-next"), e1);
+    // Common's zwanenzang moves on, and so does the experiment's.
+    let z2 = t.f.commit_on_forge("zwanenzang", "master", "z2");
+    let x2 = t.f.commit_on_forge("zwanenzang", "swan-lake-next/x", "x2");
+
+    // A dry run stops at common's bump, and says the experiment follows.
+    let refs = t.forge_refs();
+    let log = stdout(&t.bump(&["--dry-run"]));
+    assert!(
+        log.contains(&format!(
+            "dry run, nothing was written; then: promote current, wait for its declared \
+             source; then level {branch} with it; then the bump MRs of nixos-config, swan-lake"
+        )),
+        "{log}"
+    );
+    assert_eq!(t.forge_refs(), refs);
+
+    // Common bumped and promoted; the experiment levelled: master merged
+    // into its branch (their locks conflict on zwanenzang, which the
+    // branch declares otherwise: the branch's stays), then its zwanenzang
+    // moved forward on its fork branch; pushed; the consumers' bump MRs.
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    let bumped = t.rev(COMMON, "master");
+    assert_eq!(t.locked(COMMON, &bumped, "zwanenzang"), z2);
+    let e2 = t.rev(COMMON, branch);
+    let merge = t.rev(COMMON, &format!("{branch}^"));
+    assert_eq!(t.rev(COMMON, &format!("{merge}^1")), e1);
+    assert_eq!(t.rev(COMMON, &format!("{merge}^2")), bumped);
+    assert_eq!(
+        t.subject(COMMON, &merge),
+        format!("Merge master ({}) into {branch}", short(&bumped))
+    );
+    assert_eq!(t.locked(COMMON, &merge, "zwanenzang"), x1);
+    assert_eq!(t.subject(COMMON, &e2), "swl: bump zwanenzang");
+    assert_eq!(t.locked(COMMON, &e2, "zwanenzang"), x2);
+    let conflicts = std::process::Command::new("git")
+        .arg("-C")
+        .arg(t.f.forge_repo(COMMON))
+        .args(["merge-tree", "--write-tree", "--name-only", "--no-messages"])
+        .args([&e1, &bumped])
+        .output()
+        .unwrap();
+    assert_eq!(conflicts.status.code(), Some(1), "a conflict");
+    assert!(String::from_utf8_lossy(&conflicts.stdout).ends_with("\nflake.lock\n"));
+    for want in [
+        format!(
+            "swl bump: experiment {branch}\n├─ master ({}) is not in it at {}: merge it\n",
+            short(&bumped),
+            short(&e1)
+        ),
+        format!(
+            "├─ zwanenzang {} -> {} (swan-lake-next/x)\n",
+            short(&x1),
+            short(&x2)
+        ),
+        format!("├─ pushed {} to {branch}\n", short(&e2)),
+        format!(
+            "└─ level with master at {}, at {}\n",
+            short(&bumped),
+            short(&e2)
+        ),
+    ] {
+        assert!(
+            out_text(&out).contains(&want),
+            "{want:?} in\n{}",
+            text(&out)
+        );
+    }
+    // swan-lake's bump MR moves common and common-next; nixos-config's lib.
+    let tip = t.rev("swan-lake", BRANCH);
+    assert_eq!(t.locked("swan-lake", &tip, "common"), bumped);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next"), e2);
+    let title = format!(
+        "swl: bump common to {}, common-next to {}",
+        short(&bumped),
+        short(&e2)
+    );
+    assert_eq!(t.subject("swan-lake", &tip), title);
+    let post =
+        t.f.api
+            .writes()
+            .into_iter()
+            .find(|w| w.starts_with("POST /api/v1/repos/binarin/swan-lake/pulls "))
+            .unwrap();
+    assert!(post.contains(&title), "{post}");
+    assert!(
+        post.contains(&format!(
+            "Moves common-next to {}, the head of the running experiment {branch}, level with \
+             it.",
+            short(&e2)
+        )),
+        "{post}"
+    );
+    assert_eq!(t.locked("nixos-config", BRANCH, "lib"), bumped);
+    let log = t.check_bump_mr("swan-lake");
+    assert!(log.contains("common-next: forward move"), "{log}");
+    assert!(log.contains("MR checks passed"), "{log}");
+    t.no_worktrees_left();
+
+    // A rerun finds the experiment level, and writes nothing.
+    let refs = t.forge_refs();
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    assert!(
+        out_text(&out).contains(&format!(
+            "swl bump: experiment {branch}\n├─ up to date: zwanenzang\n└─ level with master at \
+             {}, at {}\n",
+            short(&bumped),
+            short(&e2)
+        )),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(t.forge_refs(), refs);
+
+    // The bump MRs merge; then nothing is left to bump.
+    for c in CONSUMERS {
+        t.f.api.set_status(c, &t.rev(c, BRANCH), "success");
+    }
+    let log = stdout(&t.bump(&[]));
+    assert!(
+        log.contains(&format!(
+            "swl bump: swan-lake\n└─ common is at {} already, common-next at {}\n",
+            short(&bumped),
+            short(&e2)
+        )),
+        "{log}"
+    );
+    assert!(log.contains("swl bump: nothing to bump"), "{log}");
+    assert_eq!(t.rev(COMMON, branch), e2);
+    t.no_worktrees_left();
+
+    // The experiment's fork branch moves again: that alone is a bump, of
+    // the branch and of swan-lake's common-next.
+    let x3 = t.f.commit_on_forge("zwanenzang", "swan-lake-next/x", "x3");
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#2 waits for CI");
+    let e3 = t.rev(COMMON, branch);
+    assert_eq!(t.rev(COMMON, &format!("{e3}^")), e2);
+    assert_eq!(t.locked(COMMON, &e3, "zwanenzang"), x3);
+    let tip = t.rev("swan-lake", BRANCH);
+    assert_eq!(t.locked("swan-lake", &tip, "common"), bumped);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next"), e3);
+    assert!(
+        out_text(&out).contains(&format!(
+            "swl bump: swan-lake\n├─ push swan-lake's bump of common-next to {} as origin's \
+             swl-bump-common\n",
+            short(&e3)
+        )),
+        "{}",
+        text(&out)
+    );
+    assert!(out_text(&out).contains("swl bump: nixos-config\n└─ common is at"));
+    // Its description names only common-next, and swl check accepts it.
+    let post =
+        t.f.api
+            .writes()
+            .into_iter()
+            .rfind(|w| w.starts_with("POST /api/v1/repos/binarin/swan-lake/pulls "))
+            .unwrap();
+    assert!(
+        post.contains(&format!(
+            "swl: bump common to {}, common-next to {}",
+            short(&bumped),
+            short(&e3)
+        )),
+        "{post}"
+    );
+    assert!(
+        post.contains(&format!("\"body\":\"Moves common-next to {}, ", short(&e3))),
+        "{post}"
+    );
+    assert!(!post.contains("Moves common to"), "{post}");
+    let log = t.check_bump_mr("swan-lake");
+    assert!(log.contains("common-next: forward move"), "{log}");
+    assert!(!log.contains("common: forward move"), "{log}");
+    assert!(log.contains("MR checks passed"), "{log}");
+}
+
+#[test]
+fn bump_stops_a_conflicting_experiment_and_goes_on_with_the_rest() {
+    let t = Bump::new("bump-experiment-conflict");
+    let (clash, calm) = ("sl-0145-clash", "sl-0145-calm");
+    let clash1 = t.experiment(clash, None, "value.txt", "clash");
+    let calm1 = t.experiment(calm, None, "calm.txt", "calm");
+    t.declare_next(clash, Some(calm));
+    // A landing changes value.txt too, and is promoted.
+    let c2 = t.f.commit_on_forge(COMMON, "master", "c2");
+    t.f.git(
+        &t.f.forge_repo(COMMON),
+        &["update-ref", "refs/heads/current", &c2],
+    );
+    let stopped = format!(
+        "waits for anyone: {clash}: merging master ({}) into it at {} conflicts in value.txt; \
+         swl bump resolves a conflict in flake.lock alone: merge {} into {clash} by hand, push \
+         it, then rerun swl bump",
+        short(&c2),
+        short(&clash1),
+        short(&c2)
+    );
+
+    // A dry run tells it all, and writes nothing.
+    let refs = t.forge_refs();
+    let log = stdout(&t.bump(&["--dry-run"]));
+    for want in [
+        format!("swl bump: experiment {clash}\n└─ {stopped}"),
+        format!(
+            "swl bump: experiment {calm}\n├─ master ({}) is not in it at {}: merge it\n├─ would \
+             merge master ({}) into {calm} at {}, its flake.lock relocked, and push it to \
+             origin's {calm} (fast-forward)\n└─ dry run, nothing was written; then: the bump \
+             MRs move common-next-x of swan-lake to its new head",
+            short(&c2),
+            short(&calm1),
+            short(&c2),
+            short(&calm1)
+        ),
+        format!(
+            "├─ common-next stays at {}: {clash} is not level\n├─ would push swan-lake's bump \
+             of common to {}, common-next-x to the levelled head of {calm} as origin's \
+             swl-bump-common",
+            short(&clash1),
+            short(&c2)
+        ),
+    ] {
+        assert!(log.contains(&want), "{want:?} in\n{log}");
+    }
+    assert_eq!(t.forge_refs(), refs);
+
+    // zwanenzang moves on: common's bump takes it, and so does the calm
+    // experiment, which declares it as master does, through its merge.
+    // The run: the clashing experiment waits for anyone, untouched; the
+    // other is levelled, and the consumers bumped.
+    let z2 = t.f.commit_on_forge("zwanenzang", "master", "z2");
+    let out = t.bump(&[]);
+    let bumped = t.rev(COMMON, "master");
+    assert_eq!(t.rev(COMMON, &format!("{bumped}^")), c2);
+    let stopped = stopped.replace(short(&c2), short(&bumped));
+    failed(&out, 4, &stopped);
+    failed(&out, 4, "swan-lake#1 waits for CI");
+    failed(
+        &out,
+        4,
+        &format!(
+            "├─ master ({}) is not in it at {}: merge it, with master's zwanenzang\n",
+            short(&bumped),
+            short(&calm1)
+        ),
+    );
+    assert_eq!(t.rev(COMMON, clash), clash1);
+    let calm2 = t.rev(COMMON, calm);
+    assert_eq!(t.rev(COMMON, &format!("{calm2}^1")), calm1);
+    assert_eq!(t.rev(COMMON, &format!("{calm2}^2")), bumped);
+    assert_eq!(t.locked(COMMON, &calm2, "zwanenzang"), z2);
+    let body = t.f.git(
+        &t.f.forge_repo(COMMON),
+        &["log", "-1", "--format=%b", &calm2],
+    );
+    assert!(body.contains("zwanenzang: "), "{body}");
+    let tip = t.rev("swan-lake", BRANCH);
+    assert_eq!(t.locked("swan-lake", &tip, "common"), bumped);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next"), clash1);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next-x"), calm2);
+    assert_eq!(
+        t.subject("swan-lake", &tip),
+        format!(
+            "swl: bump common to {}, common-next-x to {}",
+            short(&bumped),
+            short(&calm2)
+        )
+    );
+    assert_eq!(t.locked("nixos-config", BRANCH, "lib"), bumped);
+    t.no_worktrees_left();
+}
+
+#[test]
+fn bump_moves_the_idle_slot_with_common() {
+    let t = Bump::new("bump-idle");
+    // swan-lake's common-next is idle: declared at the promotion branch.
+    t.declare_next("current", None);
+    let z2 = t.f.commit_on_forge("zwanenzang", "master", "z2");
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    let bumped = t.rev(COMMON, "master");
+    assert_eq!(t.locked(COMMON, &bumped, "zwanenzang"), z2);
+    assert!(!out_text(&out).contains("experiment"), "{}", text(&out));
+    let tip = t.rev("swan-lake", BRANCH);
+    assert_eq!(t.locked("swan-lake", &tip, "common"), bumped);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next"), bumped);
+    assert_eq!(
+        t.subject("swan-lake", &tip),
+        format!(
+            "swl: bump common to {}, common-next to {}",
+            short(&bumped),
+            short(&bumped)
+        )
+    );
+    let log = t.check_bump_mr("swan-lake");
+    assert!(log.contains("common-next: forward move"), "{log}");
+    assert!(log.contains("MR checks passed"), "{log}");
+}
+
+#[test]
+fn bump_waits_for_nobody_when_the_experiment_branch_moves_before_its_push() {
+    let t = Bump::new("bump-experiment-race");
+    let branch = "sl-0145-race";
+    let e1 = t.experiment(branch, None, "exp.txt", "e1");
+    t.declare_next(branch, None);
+    let c2 = t.f.commit_on_forge(COMMON, "master", "c2");
+    let common = t.f.forge_repo(COMMON);
+    t.f.git(&common, &["update-ref", "refs/heads/current", &c2]);
+    // Someone pushes to the branch while bump relocks its merge.
+    let other = t.f.git(
+        &common,
+        &[
+            "commit-tree",
+            "-p",
+            &e1,
+            "-m",
+            "elsewhere",
+            &format!("{e1}^{{tree}}"),
+        ],
+    );
+    let out = t.bump_racing(
+        COMMON,
+        &format!(
+            "git -C {} update-ref refs/heads/{branch} {other}",
+            common.display()
+        ),
+    );
+    failed(
+        &out,
+        5,
+        &format!(
+            "waits for nobody: {branch}: origin's {branch} moved since it was fetched; rerun swl \
+             bump"
+        ),
+    );
+    assert_eq!(t.rev(COMMON, branch), other);
+    // The consumers go on without it: common-next stays.
+    let tip = t.rev("swan-lake", BRANCH);
+    assert_eq!(t.locked("swan-lake", &tip, "common"), c2);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next"), e1);
+    t.no_worktrees_left();
+    // A rerun merges into the moved branch.
+    failed(&t.bump(&[]), 5, "swan-lake#1 waits for CI");
+    let e2 = t.rev(COMMON, branch);
+    assert_eq!(t.rev(COMMON, &format!("{e2}^1")), other);
+    assert_eq!(t.rev(COMMON, &format!("{e2}^2")), c2);
+    assert_eq!(t.locked("swan-lake", BRANCH, "common-next"), e2);
+}
+
+#[test]
+fn bump_fast_forwards_an_experiment_that_master_has_and_stops_a_rewritten_one() {
+    let t = Bump::new("bump-experiment-ff");
+    let branch = "sl-0145-ff";
+    let common = t.f.forge_repo(COMMON);
+    let c1 = t.rev(COMMON, "master");
+    // A branch with no commits of its own: master has it.
+    t.f.git(
+        &common,
+        &["update-ref", &format!("refs/heads/{branch}"), &c1],
+    );
+    t.declare_next(branch, None);
+    let c2 = t.f.commit_on_forge(COMMON, "master", "c2");
+    t.f.git(&common, &["update-ref", "refs/heads/current", &c2]);
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    assert_eq!(t.rev(COMMON, branch), c2, "fast-forwarded, no merge commit");
+    for want in [
+        format!(
+            "swl bump: experiment {branch}\n├─ master ({}) has it at {}: fast-forward it\n",
+            short(&c2),
+            short(&c1)
+        ),
+        format!(
+            "├─ fast-forward {branch} from {} to master ({}), and push it to origin's {branch} \
+             (fast-forward)\n",
+            short(&c1),
+            short(&c2)
+        ),
+    ] {
+        assert!(
+            out_text(&out).contains(&want),
+            "{want:?} in\n{}",
+            text(&out)
+        );
+    }
+    let tip = t.rev("swan-lake", BRANCH);
+    assert_eq!(t.locked("swan-lake", &tip, "common"), c2);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next"), c2);
+    for c in CONSUMERS {
+        t.f.api.set_status(c, &t.rev(c, BRANCH), "success");
+    }
+    assert!(stdout(&t.bump(&[])).contains("swl bump: nothing to bump"));
+
+    // The branch is rewritten: it no longer has c2, which swan-lake locks.
+    // Bump does not merge into it: that waits for anyone.
+    let rewritten = t.f.git(
+        &common,
+        &[
+            "commit-tree",
+            "-p",
+            &c1,
+            "-m",
+            "rewritten",
+            &format!("{c1}^{{tree}}"),
+        ],
+    );
+    t.f.git(
+        &common,
+        &["update-ref", &format!("refs/heads/{branch}"), &rewritten],
+    );
+    let refs = t.forge_refs();
+    let out = t.bump(&[]);
+    failed(
+        &out,
+        4,
+        &format!(
+            "waits for anyone: {branch} at {} does not contain {}, which common-next of \
+             swan-lake locks: swl bump levels an experiment by merging only; push the branch so \
+             that it contains {}, then rerun swl bump",
+            short(&rewritten),
+            short(&c2),
+            short(&c2)
+        ),
+    );
+    failed(
+        &out,
+        4,
+        &format!(
+            "swl bump: swan-lake\n├─ common-next stays at {}: {branch} is not level\n└─ common \
+             is at {} already\n",
+            short(&c2),
+            short(&c2)
+        ),
+    );
+    assert_eq!(t.forge_refs(), refs);
+}
+
+#[test]
+fn bump_keeps_an_experiments_input_that_master_left_behind() {
+    let t = Bump::new("bump-experiment-ahead");
+    let branch = "sl-0145-ahead";
+    let c1 = t.rev(COMMON, "master");
+    let z1 = t.locked(COMMON, &c1, "zwanenzang");
+    let z2 = t.f.commit_on_forge("zwanenzang", "master", "z2");
+    // The experiment moves zwanenzang, declared as master declares it,
+    // ahead of master.
+    let dir = t.f.clone_elsewhere(COMMON, "experiment-ahead");
+    t.f.git(&dir, &["checkout", "-qb", branch]);
+    stdout(&t.f.nix(&dir, &["flake", "update", "zwanenzang"]));
+    fs::write(dir.join("ahead.txt"), "ahead").unwrap();
+    t.f.git(&dir, &["add", "-A"]);
+    t.f.git(&dir, &["commit", "-qm", "ahead"]);
+    t.f.git(&dir, &["push", "-q", "origin", branch]);
+    let e1 = t.rev(COMMON, branch);
+    assert_eq!(t.locked(COMMON, &e1, "zwanenzang"), z2);
+    t.declare_next(branch, None);
+    // zwanenzang's master is rewritten, so master's bump leaves it at z1;
+    // a promoted landing needs merging into the experiment.
+    let zw = t.f.forge_repo("zwanenzang");
+    let orphan = t.f.git(
+        &zw,
+        &["commit-tree", "-m", "orphan", &format!("{z1}^{{tree}}")],
+    );
+    t.f.git(&zw, &["update-ref", "refs/heads/master", &orphan]);
+    let c2 = t.f.commit_on_forge(COMMON, "master", "c2");
+    t.f.git(
+        &t.f.forge_repo(COMMON),
+        &["update-ref", "refs/heads/current", &c2],
+    );
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#1 waits for CI");
+    assert_eq!(t.rev(COMMON, "master"), c2);
+    assert_eq!(t.locked(COMMON, &c2, "zwanenzang"), z1);
+    // Master left zwanenzang since the merge base: the branch's z2 stays,
+    // not back to master's z1.
+    let e2 = t.rev(COMMON, branch);
+    assert_eq!(t.rev(COMMON, &format!("{e2}^1")), e1);
+    assert_eq!(t.rev(COMMON, &format!("{e2}^2")), c2);
+    assert_eq!(t.locked(COMMON, &e2, "zwanenzang"), z2);
+    failed(
+        &out,
+        5,
+        &format!(
+            "├─ master ({}) is not in it at {}: merge it\n",
+            short(&c2),
+            short(&e1)
+        ),
+    );
+    assert_eq!(t.locked("swan-lake", BRANCH, "common-next"), e2);
 }

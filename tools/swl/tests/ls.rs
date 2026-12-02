@@ -414,3 +414,51 @@ fn ls_lines_of_published_workspaces_online_and_offline() {
         "{status}"
     );
 }
+
+#[test]
+fn ls_shows_a_running_experiments_common_mr_as_an_experiment() {
+    let f = Forge::new("ls-experiment");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    // A workspace of common alone holds common#1; common#3 and the plain
+    // common#4 are in none.
+    stdout(&f.swl(&work, &["start", "SL-0108-exp", "swan-lake-common"]));
+    let common = work.join("SL-0108-exp/swan-lake-common");
+    fs::write(common.join("value.txt"), "c2").unwrap();
+    f.git(&common, &["commit", "-qam", "c2"]);
+    f.git(&common, &["push", "-q", "origin", "sl-0108-exp"]);
+    let c2 = f.git(&common, &["rev-parse", "HEAD"]);
+    f.git(
+        &f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/pull/1/head", &c2],
+    );
+    f.api
+        .set_pr("swan-lake-common", 1, "open", "sl-0108-exp", &c2, None);
+    f.api
+        .set_pr("swan-lake-common", 3, "open", "sl-0109-y", SHA, None);
+    f.api
+        .set_pr("swan-lake-common", 4, "open", "plain-x", SHA, None);
+    f.lock_experiment("swan-lake", "common-next", Some("sl-0108-exp"));
+    f.lock_experiment("swan-lake", "common-next-y", Some("sl-0109-y"));
+
+    let out = stdout(&f.swl_env(&f.root, &["ls"], &[("SWL_FJ_KEYS", &keys)]));
+    assert_eq!(
+        ws_line(&out, "SL-0108-exp"),
+        "SL-0108-exp  experiment (common-next of swan-lake)  waits: owner  next: swl experiment \
+         promote",
+        "{out}"
+    );
+    let lines = forge_lines(&out);
+    assert!(
+        lines.contains(
+            &"swan-lake-common#3 (experiment common-next-y of swan-lake)  open  sl-0109-y  t"
+                .to_string()
+        ),
+        "{out}"
+    );
+    assert!(
+        lines.contains(&"swan-lake-common#4  open  plain-x  t".to_string()),
+        "{out}"
+    );
+}

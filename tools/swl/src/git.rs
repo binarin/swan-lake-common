@@ -21,7 +21,19 @@ pub const STATUS_PORCELAIN: [&str; 4] = [
 /// Runs git in `dir`; stdout without the trailing newline, or an error with
 /// git's stderr.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = crate::logging::output(Command::new(GIT).arg("-C").arg(dir).args(args))
+    run_git(Command::new(GIT), dir, args)
+}
+
+/// [`git`] that never prompts for credentials (`GIT_TERMINAL_PROMPT=0`):
+/// a push that needs some fails instead, for the owner to run.
+pub fn git_no_prompt(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(GIT);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    run_git(cmd, dir, args)
+}
+
+fn run_git(mut cmd: Command, dir: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::logging::output(cmd.arg("-C").arg(dir).args(args))
         .with_context(|| format!("running {GIT}"))?;
     if !out.status.success() {
         bail!(

@@ -1172,3 +1172,254 @@ fn status_shows_a_branch_behind_its_base_and_refresh_once_the_base_lock_moved() 
         "{out}"
     );
 }
+
+#[test]
+fn status_shows_a_running_experiments_common_mr_as_an_experiment() {
+    let f = Forge::new("status-experiment");
+    f.api.make_private("swan-lake");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0108-exp", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let ws = work.join("SL-0108-exp");
+    let t = Change {
+        consumer: ws.join("swan-lake"),
+        common: ws.join("swan-lake-common@lib"),
+        ws,
+        f,
+        keys,
+    };
+    let branch = "sl-0108-exp";
+    // common#1, its CI green, and swan-lake#2 naming it.
+    let c2 = t.commit(&t.common, "c2");
+    t.f.git(&t.common, &["push", "-q", "origin", branch]);
+    t.f.git(
+        &t.f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/pull/1/head", &c2],
+    );
+    t.f.api
+        .set_pr("swan-lake-common", 1, "open", branch, &c2, None);
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    fs::write(
+        t.consumer.join("swl.toml"),
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+    )
+    .unwrap();
+    t.f.git(&t.consumer, &["add", "swl.toml"]);
+    t.f.git(&t.consumer, &["commit", "-qm", "swl: manifest"]);
+    t.f.git(&t.consumer, &["push", "-q", "origin", branch]);
+    let head = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
+    t.f.git(
+        &t.f.forge_repo("swan-lake"),
+        &["update-ref", "refs/pull/2/head", &head],
+    );
+    t.f.api.set_pr("swan-lake", 2, "open", branch, &head, None);
+    let (common, consumer) = ("swan-lake-common@lib", "swan-lake");
+
+    // A plain common MR: merged by the owner, then landed.
+    let out = t.status(true);
+    assert_row(
+        &out,
+        common,
+        "CI green",
+        "merge swan-lake-common#1",
+        "owner",
+    );
+
+    // swan-lake's master locks its branch as common-next: a running
+    // experiment, which swl experiment promote lands, not publish or land.
+    t.f.lock_experiment("swan-lake", "common-next", Some(branch));
+    let experiment = "experiment (common-next of swan-lake)";
+    let out = t.status(true);
+    assert_row(&out, common, experiment, "swl experiment promote", "owner");
+    assert!(
+        detail(&out, "swan-lake-common#1 is the running experiment")
+            .ends_with("common-next of swan-lake: swl experiment promote lands it, not swl land"),
+        "{out}"
+    );
+    assert_row(
+        &out,
+        consumer,
+        "CI pending (no status yet)",
+        "wait for swan-lake-common#1 (swl experiment promote)",
+        "owner",
+    );
+    assert!(!row(&out, common).contains("publish"), "{out}");
+    assert!(!row(&out, consumer).contains("land"), "{out}");
+    // Without a workspace: the consumer MR's entry, and common's MR as the
+    // consumer.
+    let out = t.status_from("swan-lake#2");
+    assert_row(
+        &out,
+        "swan-lake-common#1",
+        experiment,
+        "swl experiment promote",
+        "owner",
+    );
+    let out = t.status_from("swan-lake-common#1");
+    assert_row(
+        &out,
+        "swan-lake-common",
+        experiment,
+        "swl experiment promote",
+        "owner",
+    );
+
+    // The experiment input dropped: a plain MR again.
+    t.f.lock_experiment("swan-lake", "common-next", None);
+    let out = t.status(true);
+    assert_row(
+        &out,
+        common,
+        "CI green",
+        "merge swan-lake-common#1",
+        "owner",
+    );
+}
+
+#[test]
+fn a_checkout_on_a_running_experiments_branch_is_an_experiment_and_published_without_an_entry() {
+    let f = Forge::new("status-experiment-branch");
+    f.api.make_private("swan-lake");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0108-exp", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let ws = work.join("SL-0108-exp");
+    let t = Change {
+        consumer: ws.join("swan-lake"),
+        common: ws.join("swan-lake-common@lib"),
+        ws,
+        f,
+        keys,
+    };
+    let branch = "sl-0108-exp";
+    let (common, consumer) = ("swan-lake-common@lib", "swan-lake");
+    let ws_arg = t.ws.display().to_string();
+    let swl = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["--workspace", &ws_arg]);
+        t.f.swl_env(&t.f.root, &all, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    let ls_line = || {
+        let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &[("SWL_FJ_KEYS", &t.keys)]));
+        ls.lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|l| l.starts_with("SL-0108-exp "))
+            .unwrap_or_else(|| panic!("no workspace line in\n{ls}"))
+    };
+    // A commit of its own on the experiment branch that swan-lake's master
+    // locks as common-next: no MR, no swl.toml entry, not on the forge yet.
+    t.f.lock_experiment("swan-lake", "common-next", Some(branch));
+    let c2 = t.commit(&t.common, "c2");
+    let experiment = "experiment (common-next of swan-lake)";
+    let push = "git push origin sl-0108-exp";
+    let out = t.status(true);
+    assert_row(&out, common, experiment, push, "anyone");
+    let running = "the branch sl-0108-exp is the running experiment common-next of swan-lake: swl \
+                   experiment promote lands it, not swl land";
+    assert_eq!(detail(&out, "the branch sl-0108-exp"), running);
+    assert_eq!(
+        detail(&out, "sl-0108-exp has"),
+        "sl-0108-exp has commits not on origin: push them; swl experiment promote works from \
+         the forge"
+    );
+    // The consumer does not hold it as a change to publish.
+    assert_row(
+        &out,
+        consumer,
+        "no change (HEAD is in origin/master)",
+        "-",
+        "nobody",
+    );
+    assert!(!out.contains("publish"), "{out}");
+    // swl ls shows the workspace as the experiment, and land stops at its
+    // step rather than suggest publishing the consumer.
+    assert_eq!(
+        ls_line(),
+        format!("SL-0108-exp {experiment} waits: anyone next: {push}")
+    );
+    support::failed(
+        &swl(&["land", "--timeout", "0"]),
+        4,
+        &format!("waits for anyone: {common}: {running}; next: {push}\n"),
+    );
+    // Uncommitted changes: committed first.
+    fs::write(t.common.join("value.txt"), "c3").unwrap();
+    let out = t.status(true);
+    assert_row(
+        &out,
+        common,
+        experiment,
+        &format!("commit, then {push}"),
+        "anyone",
+    );
+    t.f.git(&t.common, &["checkout", "--", "value.txt"]);
+
+    // swl publish does not push a branch that lacks the rev a consumer
+    // locks the experiment at: the branch would lose it.
+    let elsewhere =
+        t.f.commit_on_forge("swan-lake-common", "sl-0108-elsewhere", "e");
+    t.f.lock_experiment_at("swan-lake", "common-next", Some(branch), Some(&elsewhere));
+    t.f.git(&t.common, &["fetch", "-q", "origin"]);
+    let out = swl(&["publish", "swan-lake"]);
+    support::failed(
+        &out,
+        2,
+        &format!(
+            "swan-lake-common@lib: HEAD does not contain {}, which common-next of swan-lake \
+             locks: pushing it would drop that rev from sl-0108-exp (merge it in first)",
+            &elsewhere[..12]
+        ),
+    );
+    assert!(
+        support::git_in(
+            &t.f.forge_repo("swan-lake-common"),
+            &["rev-parse", "--verify", "--quiet", branch]
+        )
+        .is_none(),
+        "{}",
+        support::text(&out)
+    );
+
+    // Locked at a rev HEAD has: it pushes the branch, fast-forward, and
+    // writes no entry and no MR for it: swan-lake locks the branch itself.
+    t.f.lock_experiment("swan-lake", "common-next", Some(branch));
+    let log = stdout(&swl(&["publish", "swan-lake"]));
+    assert!(
+        log.contains(
+            "sl-0108-exp is the running experiment common-next of swan-lake, which locks the \
+             branch itself, not a swl.toml entry: none is written for swan-lake's lib; swl \
+             experiment promote lands its MR"
+        ),
+        "{log}"
+    );
+    assert_eq!(
+        t.f.git(&t.f.forge_repo("swan-lake-common"), &["rev-parse", branch]),
+        c2
+    );
+    assert!(!t.consumer.join("swl.toml").exists(), "{log}");
+    assert!(
+        !t.f.api.writes().iter().any(|w| w.starts_with("POST")),
+        "{:?}",
+        t.f.api.writes()
+    );
+    // Pushed: the owner's promotion is the next step.
+    let out = t.status(true);
+    assert_row(&out, common, experiment, "swl experiment promote", "owner");
+    assert_eq!(
+        ls_line(),
+        format!("SL-0108-exp {experiment} waits: owner next: swl experiment promote")
+    );
+    support::failed(
+        &swl(&["land", "--timeout", "0"]),
+        3,
+        &format!("waits for the owner: {common}: {running}; next: swl experiment promote\n"),
+    );
+}
