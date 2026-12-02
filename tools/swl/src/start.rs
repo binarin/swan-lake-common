@@ -4,6 +4,7 @@
 //! checkouts are kept, missing ones are added.
 
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -18,6 +19,7 @@ use crate::{
         checkout_record, force_pushed, force_pushed_message, git, git_ok, record, refresh_record,
         short, unpushed,
     },
+    lock::{InputRef, Lock, Node},
     manifest::{MANIFEST_FILE, Manifest},
     mr_ref::MrRef,
     report::{self, Report},
@@ -32,7 +34,11 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Branch(String),
+    /// Detached at a merged MR's merge commit.
     Detached(String),
+    /// Detached at the rev the consumer's lock pins for an input that a
+    /// nested entry's override passes through ([`through_items`]).
+    Locked(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,11 +136,13 @@ pub fn source_remote(config: &Config, repo: &str) -> Result<(PathBuf, String)> {
     Ok((rc.source.clone(), remote))
 }
 
-/// A published consumer MR: its branch, head and manifest at that head.
+/// A published consumer MR: its branch, head, and manifest and lock at
+/// that head.
 pub struct ConsumerMr {
     pub branch: String,
     pub head: String,
     pub manifest: Manifest,
+    pub lock: Option<Lock>,
 }
 
 /// Reads `consumer#n` with git (consumer repos are private, the anonymous
@@ -173,10 +181,14 @@ pub fn read_consumer_mr(
     } else {
         Manifest::default()
     };
+    let lock = git_ok(&source, &["show", &format!("{head}:flake.lock")])
+        .map(|text| Lock::parse(&text).with_context(|| format!("{which}: parsing flake.lock")))
+        .transpose()?;
     Ok(ConsumerMr {
         branch,
         head,
         manifest,
+        lock,
     })
 }
 
@@ -210,16 +222,112 @@ pub fn from_items(consumer: &str, mr: &ConsumerMr, reader: &dyn PrReader) -> Res
             PrState::ClosedUnmerged => bail!("{which}: the MR was closed without merging"),
         };
         let name = entry_checkout(&entry.repo, path);
-        match items.iter().find(|i| i.name == name) {
-            Some(i) if i.target == target => continue,
-            Some(i) => bail!(
-                "{which}: the checkout {name} is wanted at {:?} and at {target:?}",
-                i.target
-            ),
-            None => items.push(Item { name, target, note }),
-        }
+        push_item(&mut items, Item { name, target, note }, &which)?;
     }
     Ok(items)
+}
+
+/// Adds `item` to `items`, unless a checkout of its name is there at its
+/// target already; one at another target is refused (`which` says what
+/// wants it).
+fn push_item(items: &mut Vec<Item>, item: Item, which: &str) -> Result<()> {
+    match items.iter().find(|i| i.name == item.name) {
+        Some(i) if i.target == item.target => Ok(()),
+        Some(i) => bail!(
+            "{which}: the checkout {} is wanted at {:?} and at {:?}",
+            item.name,
+            i.target,
+            item.target
+        ),
+        None => {
+            items.push(item);
+            Ok(())
+        }
+    }
+}
+
+/// The node of `lock` at the input path `path` (`lib/zwanenzang`) through
+/// inputs of its own: `None` when the path is missing or a `follows` on
+/// the way, which no override passes through.
+fn own_node<'a>(lock: &'a Lock, path: &str) -> Option<&'a Node> {
+    let mut node = lock.node(&lock.root)?;
+    for name in path.split('/') {
+        let InputRef::Node(key) = node.inputs.get(name)? else {
+            return None;
+        };
+        node = lock.node(key)?;
+    }
+    Some(node)
+}
+
+/// The checkouts a nested entry's override passes through that the MR's
+/// swl.toml names no MR for: for each input path above an entry's (`lib`
+/// above `lib/zwanenzang`, and so on up), without an entry of its own, a
+/// checkout `<repo>@<input>` of the repo the consumer's lock has there,
+/// detached at the rev it locks ([`Target::Locked`]), as CI, which
+/// overrides only the entries, leaves it; hop derivation passes the nested
+/// override through it. Those it cannot add (the lock has no node of its
+/// own or no rev there, or its URLs name no configured repo) come back as
+/// what the workspace needs, to say with the refusal of the layout.
+pub fn through_items(
+    config: &Config,
+    consumer: &str,
+    n: u64,
+    mr: &ConsumerMr,
+) -> (Vec<Item>, Vec<String>) {
+    let which = MrRef::new(consumer, n).link();
+    let mut through: BTreeMap<String, &str> = BTreeMap::new();
+    for path in mr.manifest.inputs.keys() {
+        let mut above = path.as_str();
+        while let Some((parent, _)) = above.rsplit_once('/') {
+            if !mr.manifest.inputs.contains_key(parent) {
+                through.entry(parent.to_string()).or_insert(path);
+            }
+            above = parent;
+        }
+    }
+    let mut items = Vec::new();
+    let mut needed = Vec::new();
+    for (parent, entry) in through {
+        let input = parent.rsplit('/').next().unwrap_or(&parent);
+        let why = format!(
+            "the override of {entry} passes through {parent}, for which {which} names no MR"
+        );
+        let node = mr.lock.as_ref().and_then(|l| own_node(l, &parent));
+        let rev = node
+            .and_then(|n| n.locked.as_ref()?.get("rev")?.as_str())
+            .map(str::to_string);
+        let urls = node.map(Node::urls).unwrap_or_default();
+        let repo = urls.iter().find_map(|u| config.repo_of_url(u));
+        let Some(rev) = rev else {
+            needed.push(format!(
+                "{why}: the workspace needs the checkout <repo>@{input} of the repo {consumer} \
+                 locks as {parent}, but its flake.lock at {} locks no {parent} of its own with a \
+                 rev",
+                short(&mr.head)
+            ));
+            continue;
+        };
+        let at = format!("detached at {}, the rev {consumer} locks", short(&rev));
+        match repo {
+            Some(repo) if config.repo(&repo).is_ok() => items.push(Item {
+                name: format!("{repo}@{input}"),
+                target: Target::Locked(rev),
+                note: Some(format!("added, as {why}: {at}, as in CI")),
+            }),
+            Some(repo) => needed.push(format!(
+                "{why}: the workspace needs the checkout {repo}@{input}, {at}, which swl start \
+                 adds once {repo} is in the swl config (a [repos.{repo}] table)"
+            )),
+            None => needed.push(format!(
+                "{why}: the workspace needs the checkout <repo>@{input}, {at}, <repo> the repo \
+                 of {}, which swl start adds once the swl config names that repo (a \
+                 [repos.<repo>] table, with that URL in its urls)",
+                urls.first().map_or("its lock node", String::as_str)
+            )),
+        }
+    }
+    (items, needed)
 }
 
 /// The checkouts of `swl start <name> <checkout>...`, all on `branch`.
@@ -324,6 +432,7 @@ fn keep(
                 let mr = MrHead {
                     tracking: Some(&tracking),
                     head: &theirs,
+                    locked: false,
                 };
                 move_to_mr_head(dest, source, remote, Some(b), &head, &mr)?
             }
@@ -333,20 +442,23 @@ fn keep(
         (Target::Branch(b), Some(cur)) => format!("kept, on {cur}, not {b}; not changed"),
         (Target::Branch(b), None) if joining => return elsewhere(format!("detached at {at}"), b),
         (Target::Branch(b), None) => format!("kept, detached at {at}, not on {b}; not changed"),
-        (Target::Detached(rev), _) if *rev == head => format!("kept, detached at {at}"),
-        (Target::Detached(rev), None)
+        (Target::Detached(rev) | Target::Locked(rev), _) if *rev == head => {
+            format!("kept, detached at {at}")
+        }
+        (Target::Detached(rev) | Target::Locked(rev), None)
             if joining && git_ok(dest, &["merge-base", "--is-ancestor", rev, &head]).is_some() =>
         {
             format!("kept, detached at {at}")
         }
-        (Target::Detached(rev), None) if joining => {
+        (Target::Detached(rev) | Target::Locked(rev), None) if joining => {
             let mr = MrHead {
                 tracking: None,
                 head: rev,
+                locked: matches!(target, Target::Locked(_)),
             };
             move_to_mr_head(dest, source, remote, None, &head, &mr)?
         }
-        (Target::Detached(rev), branch) => format!(
+        (Target::Detached(rev) | Target::Locked(rev), branch) => format!(
             "kept, at {} {at}, not {}; not changed",
             branch.as_deref().unwrap_or("detached"),
             short(rev)
@@ -356,17 +468,19 @@ fn keep(
 
 /// The head of the MR that a joined checkout should be at: of a branch,
 /// `<remote>/<branch>` (`tracking`) at `head`; for a detached checkout, the
-/// revision alone.
+/// revision alone, `locked` for the rev the consumer locks
+/// ([`Target::Locked`]) rather than a merge commit.
 struct MrHead<'a> {
     tracking: Option<&'a str>,
     head: &'a str,
+    locked: bool,
 }
 
 /// Moves the joined checkout at `dest`, on `branch` (`None`: detached) at
-/// `head`, to the MR head `mr`, when it has no uncommitted or untracked
-/// files and its commits all came from the remote ([`unpushed`] against
-/// the base `remote`, the MR branch and the recorded remote commit it came
-/// from): a fast-forward when `head` is in the MR head, else a reset (for a
+/// `head`, to the MR head `mr` (or the rev the consumer locks), when it has
+/// no uncommitted or untracked files and its commits all came from the
+/// remote ([`unpushed`] against the base `remote`, the MR branch and the
+/// recorded remote commit it came from): a fast-forward when `head` is in the MR head, else a reset (for a
 /// branch, the MR was force-pushed); the MR head is recorded for it then.
 /// Says `moved from <old> to <new>…`. Otherwise it stops, naming the files and the
 /// commits of its own, with how to keep or drop them (for a branch whose
@@ -401,6 +515,7 @@ fn move_to_mr_head(
         let how = match (behind, mr.tracking) {
             (true, _) => ", a fast-forward",
             (false, Some(_)) => ": the MR was force-pushed",
+            (false, None) if mr.locked => ", the rev the consumer locks",
             (false, None) => ", the MR's merge commit",
         };
         return Ok(format!("moved from {from} to {to}{how}"));
@@ -417,7 +532,12 @@ fn move_to_mr_head(
             changed.join(", ")
         )
     };
-    let not_moved = format!("not moved to the MR head {to}; nothing was changed");
+    let target = if mr.locked {
+        "the rev the consumer locks"
+    } else {
+        "the MR head"
+    };
+    let not_moved = format!("not moved to {target} {to}; nothing was changed");
     match (branch, mr.tracking, &recorded) {
         (Some(b), Some(t), Some(r)) if !commits.is_empty() && force_pushed(dest, r, mr.head) => {
             bail!(
@@ -426,11 +546,11 @@ fn move_to_mr_head(
             )
         }
         _ if commits.is_empty() => bail!(
-            "{what} is not at the MR head {to}{files}\nstash or remove them, then rerun to \
+            "{what} is not at {target} {to}{files}\nstash or remove them, then rerun to \
              move it; {not_moved}"
         ),
         (Some(b), Some(t), _) => bail!(
-            "{what} is not at the MR head {to}, and has commits on no remote branch:\n  {}{files}\n\
+            "{what} is not at {target} {to}, and has commits on no remote branch:\n  {}{files}\n\
              to keep them: git -C {} rebase {t}, then swl publish; to drop them: swl ws remove \
              --force, then git -C {} branch -D {b}; {not_moved}",
             commits.join("\n  "),
@@ -438,7 +558,7 @@ fn move_to_mr_head(
             source.display()
         ),
         _ => bail!(
-            "{what} is not at the MR head {to}, and has commits on no remote branch:\n  {}{files}\n\
+            "{what} is not at {target} {to}, and has commits on no remote branch:\n  {}{files}\n\
              to keep them: git -C {} switch -c <branch>; to drop them: swl ws remove --force, \
              then git -C {} branch -D {}; {not_moved}",
             commits.join("\n  "),
@@ -502,18 +622,20 @@ pub struct Started {
 fn start_of(target: &Target) -> Start<'_> {
     match target {
         Target::Branch(b) => Start::Branch(b),
-        Target::Detached(rev) => Start::Detached(rev),
+        Target::Detached(rev) | Target::Locked(rev) => Start::Detached(rev),
     }
 }
 
 /// Adds the missing checkouts, keeps the existing ones ([`keep`]; `joining`
 /// for `--from`), then `swl env` and `direnv allow`. First, a layout with a
 /// checkout that would override nothing it is meant to is refused, before
-/// anything is added.
+/// anything is added, its refusal followed by `needed`, the checkouts it
+/// could not add ([`through_items`]).
 pub fn execute(
     config: &Config,
     root: &Path,
     items: &[Item],
+    needed: &[String],
     fetcher: &Fetcher,
     swl: &Path,
     joining: bool,
@@ -522,7 +644,12 @@ pub fn execute(
         .iter()
         .map(|i| (i.name.as_str(), start_of(&i.target)))
         .collect();
-    ws_add::check_layout(config, root, &adding, fetcher, None)?;
+    if let Err(e) = ws_add::check_layout(config, root, &adding, fetcher, None) {
+        if needed.is_empty() {
+            return Err(e);
+        }
+        bail!("{e:#}\n{}", needed.join("\n"));
+    }
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let root = root.canonicalize()?;
     let report = Report::new("swl start");
@@ -596,7 +723,7 @@ pub fn run_new(
     let branch = branch.map_or_else(|| name.to_lowercase(), str::to_string);
     let items = new_items(config, checkouts, &branch)?;
     let root = crate::workspace_location::for_start(config, cwd, name, workspace)?;
-    execute(config, &root, &items, fetcher, swl, false)
+    execute(config, &root, &items, &[], fetcher, swl, false)
 }
 
 /// `swl start --from <consumer>#<MR>`.
@@ -617,12 +744,17 @@ pub fn run_from(
         mr.branch,
         short(&mr.head)
     );
-    let items = from_items(&consumer, &mr, reader)?;
+    let mut items = from_items(&consumer, &mr, reader)?;
     for item in &items[1..] {
         config.repo(&ws_add::checkout_repo(&item.name)?)?;
     }
+    let (through, needed) = through_items(config, &consumer, n, &mr);
+    for item in through {
+        let which = MrRef::new(&consumer, n).mention();
+        push_item(&mut items, item, &which)?;
+    }
     let root = crate::workspace_location::for_start(config, cwd, &mr.branch, workspace)?;
-    execute(config, &root, &items, fetcher, swl, true)
+    execute(config, &root, &items, &needed, fetcher, swl, true)
 }
 
 #[cfg(test)]
@@ -751,6 +883,136 @@ mod tests {
             branch: "sl-1-x".into(),
             head: "h".into(),
             manifest: Manifest::parse(manifest).unwrap(),
+            lock: None,
+        }
+    }
+
+    /// Swan-lake's lock: common (with deep, with zwanenzang), other from a
+    /// repo no pattern names, and nixpkgs following common's.
+    fn through_lock() -> Lock {
+        let gh = |owner: &str, repo: &str, rev: &str| {
+            format!(
+                r#"{{ "type": "github", "owner": "{owner}", "repo": "{repo}", "rev": "{rev}" }}"#
+            )
+        };
+        Lock::parse(&format!(
+            r#"{{ "root": "root", "version": 7, "nodes": {{
+              "root": {{ "inputs": {{ "common": "common", "other": "other", "nixpkgs": ["common", "nixpkgs"] }} }},
+              "common": {{ "inputs": {{ "deep": "deep", "nixpkgs": "nixpkgs" }}, "locked": {}, "original": {} }},
+              "deep": {{ "inputs": {{ "zwanenzang": "zwanenzang" }}, "locked": {}, "original": {} }},
+              "zwanenzang": {{ "locked": {} }},
+              "nixpkgs": {{ "locked": {} }},
+              "other": {{ "inputs": {{ "x": "zwanenzang" }}, "locked": {} }}
+            }} }}"#,
+            gh("binarin", "swan-lake-common", "c0ffee"),
+            gh("binarin", "swan-lake-common", "c0ffee"),
+            gh("binarin", "deep-repo", "d00d"),
+            gh("binarin", "deep-repo", "d00d"),
+            gh("binarin", "zwanenzang", "beef"),
+            gh("nixos", "nixpkgs", "aaaa"),
+            gh("elsewhere", "other", "0123"),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn through_items_add_the_parents_a_nested_entry_passes_through() {
+        let config = |repos: &[&str]| {
+            let text: String = repos
+                .iter()
+                .map(|r| format!("[repos.{r}]\nsource = \"/{r}\"\n"))
+                .collect();
+            Config::parse(&text).unwrap()
+        };
+        let all = config(&["swan-lake", "swan-lake-common", "deep-repo", "zwanenzang"]);
+        let mr = |manifest: &str| ConsumerMr {
+            lock: Some(through_lock()),
+            ..consumer_mr(manifest)
+        };
+        let got = |config: &Config, manifest: &str| {
+            let (items, needed) = through_items(config, "swan-lake", 5, &mr(manifest));
+            let items: Vec<(String, Target)> =
+                items.into_iter().map(|i| (i.name, i.target)).collect();
+            (items, needed)
+        };
+        let leaf = "[inputs.\"common/deep/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n";
+
+        // Both parents, each at the rev swan-lake locks, outermost first.
+        let (items, needed) = got(&all, leaf);
+        assert_eq!(
+            items,
+            [
+                (
+                    "swan-lake-common@common".to_string(),
+                    Target::Locked("c0ffee".into())
+                ),
+                ("deep-repo@deep".to_string(), Target::Locked("d00d".into())),
+            ]
+        );
+        assert_eq!(needed, Vec::<String>::new());
+        let (items, _) = through_items(&all, "swan-lake", 5, &mr(leaf));
+        assert_eq!(
+            items[0].note.as_deref(),
+            Some(
+                "added, as the override of common/deep/zwanenzang passes through common, for \
+                 which swan-lake#5 names no MR: detached at c0ffee, the rev swan-lake locks, as \
+                 in CI"
+            )
+        );
+
+        // A parent with an entry of its own is not added.
+        let named = format!("{leaf}[inputs.common]\nrepo = \"swan-lake-common\"\nmr = 1\n");
+        let (items, _) = got(&all, &named);
+        assert_eq!(
+            items,
+            [("deep-repo@deep".to_string(), Target::Locked("d00d".into()))]
+        );
+        assert_eq!(got(&all, "[inputs.common]\nrepo = \"x\"\nmr = 1\n").0, []);
+
+        // Its repo not configured: what to add, and what to configure.
+        let (items, needed) = got(&config(&["swan-lake-common"]), leaf);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            needed,
+            [
+                "the override of common/deep/zwanenzang passes through common/deep, for which \
+              swan-lake#5 names no MR: the workspace needs the checkout deep-repo@deep, \
+              detached at d00d, the rev swan-lake locks, which swl start adds once deep-repo is \
+              in the swl config (a [repos.deep-repo] table)"
+            ]
+        );
+
+        // A URL no pattern names: the repo is not known.
+        let (items, needed) = got(
+            &all,
+            "[inputs.\"other/x\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
+        );
+        assert_eq!(items, []);
+        assert_eq!(
+            needed,
+            [
+                "the override of other/x passes through other, for which swan-lake#5 names no MR: \
+              the workspace needs the checkout <repo>@other, detached at 0123, the rev \
+              swan-lake locks, <repo> the repo of github:elsewhere/other, which swl start adds \
+              once the swl config names that repo (a [repos.<repo>] table, with that URL in \
+              its urls)"
+            ]
+        );
+
+        // Not locked as an input of its own: a follows, or none.
+        for parent in ["nixpkgs", "nope"] {
+            let manifest = format!("[inputs.\"{parent}/x\"]\nrepo = \"zwanenzang\"\nmr = 2\n");
+            let (items, needed) = got(&all, &manifest);
+            assert_eq!(items, []);
+            assert_eq!(
+                needed,
+                [format!(
+                    "the override of {parent}/x passes through {parent}, for which swan-lake#5 \
+                     names no MR: the workspace needs the checkout <repo>@{parent} of the repo \
+                     swan-lake locks as {parent}, but its flake.lock at h locks no {parent} of \
+                     its own with a rev"
+                )]
+            );
         }
     }
 

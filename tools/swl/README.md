@@ -201,7 +201,28 @@ plainly.
   `<repo>@<last segment of path>` (`common/zwanenzang` gives
   `zwanenzang@zwanenzang`): on an open MR's head branch, or detached at a
   merged MR's merge commit. A closed or unknown MR is an error, before
-  anything is added. Then `env`, `direnv allow`, the `cd` hint and
+  anything is added. A nested entry's override passes through its parent's
+  checkout ([hop derivation](#overrides-hop-derivation)): for each input
+  path above an entry (`common` above `common/zwanenzang`, and so on up)
+  that has no entry of its own, it also adds `<repo>@<input>`, detached at
+  the rev that the consumer's `flake.lock` at the MR head locks there, as
+  CI (`swl ci env`), which overrides only the entries, leaves it; `<repo>`
+  is the configured repo that the lock node's URLs name. It says so under
+  the checkout's line: `added, as the override of common/zwanenzang passes
+  through common, for which swan-lake#12 names no MR: detached at <rev>,
+  the rev swan-lake locks, as in CI`. When it cannot (the repo is not
+  configured, no URL pattern names one, or the lock has no rev there of
+  its own), the layout's refusal (`zwanenzang@zwanenzang would override
+  nothing: …`) is followed by the checkout the workspace needs: `the
+  override of common/zwanenzang passes through common, for which
+  swan-lake#12 names no MR: the workspace needs the checkout
+  swan-lake-common@common, detached at <rev>, the rev swan-lake locks,
+  which swl start adds once swan-lake-common is in the swl config (a
+  [repos.swan-lake-common] table)`. Such a checkout, with no MR, is in the
+  rev the consumer locks: `status` shows `no MR needed`, `land` leaves it
+  alone, and `ws remove` and `ws prune` drop it like any detached
+  checkout, its rev recorded ([Where a checkout came
+  from](#where-a-checkout-came-from)). Then `env`, `direnv allow`, the `cd` hint and
   `$SWL_CD_FILE` as above; rerunnable likewise, but an existing checkout
   is kept only when it is at the MR head (or ahead of it), and else moved
   there or refused:
@@ -214,8 +235,9 @@ plainly.
     came from](#where-a-checkout-came-from)), is moved to it and said so:
     a fast-forward when it is only behind (`<checkout>: moved from <old> to
     <new>, a fast-forward`), else a reset (`moved from <old> to <new>: the
-    MR was force-pushed`; for a detached one, `…, the MR's merge commit`);
-    the MR head is recorded for it.
+    MR was force-pushed`; for a detached one, `…, the MR's merge commit`,
+    or `…, the rev the consumer locks` for a parent's checkout added as
+    above); the MR head is recorded for it.
   - One that is dirty, or holds commits of its own, stops the run, nothing
     changed, naming them with how to keep or drop them. When its MR was
     force-pushed from elsewhere (the recorded commit is not in
@@ -1321,7 +1343,9 @@ becomes `common/zwanenzang` for swan-lake. Root inputs that follow an
 overridden input, such as swan-lake's `zwanenzang` (follows
 `common/zwanenzang`), are covered by the follows. So are inputs made to
 follow by the outer flake. The walk goes only through checkouts in the
-workspace: to work on zwanenzang for a consumer, check out common too. Other
+workspace: to work on zwanenzang for a consumer, check out common too
+(`start --from` adds it, detached at the rev the consumer locks, for an MR
+whose `swl.toml` names only the nested entry). Other
 inputs of the same repo, such as `common-next`, are left alone unless a
 `swan-lake-common@common-next` checkout exists.
 

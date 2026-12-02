@@ -215,13 +215,39 @@ impl Config {
             .unwrap_or(DEFAULT_BASE)
     }
 
+    fn url_patterns(&self) -> Vec<&str> {
+        match &self.url_patterns {
+            Some(p) => p.iter().map(String::as_str).collect(),
+            None => DEFAULT_URL_PATTERNS.to_vec(),
+        }
+    }
+
+    /// The repo that `url` (as [`Config::url_names_repo`] takes it) names:
+    /// the one configured repo it names ([`RepoConfig::urls`] included),
+    /// else its last path segment when a URL pattern makes that name it, a
+    /// repo that may not be configured. `None` when it names none, or
+    /// several configured ones.
+    pub fn repo_of_url(&self, url: &str) -> Option<String> {
+        let configured: Vec<&str> = self
+            .repos
+            .keys()
+            .map(String::as_str)
+            .filter(|repo| self.url_names_repo(url, repo))
+            .collect();
+        match configured.as_slice() {
+            [repo] => return Some(repo.to_string()),
+            [] => {}
+            _ => return None,
+        }
+        let url = normalize_url(url);
+        let last = url.rsplit(['/', ':']).next()?;
+        (!last.is_empty() && self.url_names_repo(&url, last)).then(|| last.to_string())
+    }
+
     /// Whether `url` (a flake URL, as built by [`crate::lock::Node::urls`]) names `repo`.
     pub fn url_names_repo(&self, url: &str, repo: &str) -> bool {
         let url = normalize_url(url);
-        let patterns: Vec<&str> = match &self.url_patterns {
-            Some(p) => p.iter().map(String::as_str).collect(),
-            None => DEFAULT_URL_PATTERNS.to_vec(),
-        };
+        let patterns = self.url_patterns();
         let extra = self
             .repos
             .get(repo)
@@ -306,6 +332,35 @@ view = "/u/zw"
         assert_eq!(c.repo("zw").unwrap().base(), "origin/master");
         assert_eq!(c.repo("zw").unwrap().view, Some(PathBuf::from("/u/zw")));
         assert!(c.repo("other").is_err());
+    }
+
+    #[test]
+    fn repo_of_url_prefers_a_configured_repo_then_a_pattern() {
+        let c = Config::parse(
+            r#"
+url_patterns = ["git+file:///srv/{repo}"]
+[repos.zw]
+source = "/srv/zw"
+urls = ["git+https://example.org/zw-mirror"]
+"#,
+        )
+        .unwrap();
+        let of = |url: &str| c.repo_of_url(url);
+        assert_eq!(of("git+file:///srv/zw").as_deref(), Some("zw"));
+        assert_eq!(
+            of("git+https://example.org/zw-mirror").as_deref(),
+            Some("zw")
+        );
+        // Not configured, named by the pattern.
+        assert_eq!(of("git+file:///srv/other.git").as_deref(), Some("other"));
+        assert_eq!(of("github:binarin/other"), None);
+        assert_eq!(of("git+file:///elsewhere/other"), None);
+        assert_eq!(
+            Config::default()
+                .repo_of_url("github:binarin/swan-lake-common")
+                .as_deref(),
+            Some("swan-lake-common")
+        );
     }
 
     #[test]

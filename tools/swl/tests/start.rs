@@ -519,3 +519,185 @@ fn start_from_rejoins_a_workspace_removed_by_hand() {
     );
     assert!(!support::text(&out).contains("pruned"));
 }
+
+/// The rev that swan-lake's flake.lock at `rev` locks the root input
+/// `input` at.
+fn locked_rev(f: &Forge, rev: &str, input: &str) -> String {
+    let lock = f.git(
+        &f.forge_repo("swan-lake"),
+        &["show", &format!("{rev}:flake.lock")],
+    );
+    let lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
+    let key = lock["nodes"]["root"]["inputs"][input].as_str().unwrap();
+    lock["nodes"][key]["locked"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Zwanenzang's MR 2, merged, and swan-lake's MR 5 on `branch`, whose
+/// swl.toml names it as lib/zwanenzang and nothing for lib; the merge
+/// commit.
+fn publish_nested_only(f: &Forge, branch: &str) -> String {
+    let merged = f.commit_on_forge("zwanenzang", "master", "z2");
+    f.api.set_pr(
+        "zwanenzang",
+        2,
+        "merged",
+        "refs/pull/2/head",
+        &merged,
+        Some(&merged),
+    );
+    publish_consumer(
+        f,
+        branch,
+        "[inputs.\"lib/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
+        5,
+    );
+    merged
+}
+
+#[test]
+fn start_from_adds_the_parent_checkout_a_nested_entry_passes_through() {
+    let f = Forge::new("start-from-through");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let merged = publish_nested_only(&f, "sl-0008-through");
+    let consumer_head = f.git(
+        &f.forge_repo("swan-lake"),
+        &["rev-parse", "sl-0008-through"],
+    );
+    let locked = locked_rev(&f, &consumer_head, "lib");
+    // Common's current moves on past the rev swan-lake locks.
+    let current = f.commit_on_forge("swan-lake-common", "current", "c2");
+    assert_ne!(locked, current);
+
+    let from = ["start", "--from", "swan-lake#5"];
+    let out = stdout(&f.swl(&work, &from));
+    let ws = work.join("sl-0008-through");
+    let consumer = ws.join("swan-lake");
+    let common = ws.join("swan-lake-common@lib");
+    let zw = ws.join("zwanenzang@zwanenzang");
+    assert_eq!(f.git(&common, &["rev-parse", "HEAD"]), locked);
+    assert!(support::git_in(&common, &["symbolic-ref", "-q", "HEAD"]).is_none());
+    assert_eq!(f.git(&zw, &["rev-parse", "HEAD"]), merged);
+    let short = &locked[..12];
+    assert!(
+        out.contains(&format!(
+            "{}: detached at {short} ({})\n  added, as the override of lib/zwanenzang passes \
+             through lib, for which swan-lake#5 names no MR: detached at {short}, the rev \
+             swan-lake locks, as in CI\n",
+            common.display(),
+            &locked[..7]
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\nswan-lake: lib←swan-lake-common@lib lib/zwanenzang←zwanenzang@zwanenzang\n"
+        ),
+        "{out}"
+    );
+    let envrc = fs::read_to_string(consumer.join(".envrc.local")).unwrap();
+    assert!(
+        envrc.contains("--override-input lib/zwanenzang "),
+        "{envrc}"
+    );
+    // Recorded as the remote commit it came from, as any detached checkout
+    // start adds.
+    let git_dir = f.git(&common, &["rev-parse", "--absolute-git-dir"]);
+    assert_eq!(
+        fs::read_to_string(std::path::Path::new(&git_dir).join("swl-remote")).unwrap(),
+        format!("{locked}\n")
+    );
+
+    // Status: in the rev swan-lake locks, no MR needed, nothing to publish.
+    let status = stdout(&f.swl(&consumer, &["status", "--no-fetch"]));
+    assert!(
+        status.contains(
+            "└─ lib: swan-lake-common@lib                 no MR needed (in the rev swan-lake \
+             locks)  waits: nobody  next: -\n"
+        ),
+        "{status}"
+    );
+    assert!(!status.contains("publish"), "{status}");
+    // ls goes by the consumer; land leaves it alone.
+    let ls = stdout(&f.swl(&work, &["ls"]));
+    assert!(
+        ls.contains("sl-0008-through  pushed  waits: owner  next: swl land\n"),
+        "{ls}"
+    );
+    let land = stdout(&f.swl(&consumer, &["land", "--dry-run"]));
+    assert!(!land.contains("swan-lake-common"), "{land}");
+    assert!(land.contains("swan-lake: pushed; next: swl land"), "{land}");
+
+    // The consumer's MR moves its lock of lib on: a rerun follows it.
+    let elsewhere = f.root.join("consumer-sl-0008-through");
+    stdout(&f.nix(&elsewhere, &["flake", "update", "lib"]));
+    f.git(&elsewhere, &["commit", "-qam", "lib: bump"]);
+    f.git(&elsewhere, &["push", "-q", "origin", "sl-0008-through"]);
+    let bumped = f.git(&elsewhere, &["rev-parse", "HEAD"]);
+    f.git(
+        &f.forge_repo("swan-lake"),
+        &["update-ref", "refs/pull/5/head", &bumped],
+    );
+    assert_eq!(locked_rev(&f, &bumped, "lib"), current);
+    let out = stdout(&f.swl(&work, &from));
+    assert!(
+        out.contains(&format!(
+            "{}: moved from {short} to {}, a fast-forward\n",
+            common.display(),
+            &current[..12]
+        )),
+        "{out}"
+    );
+    assert_eq!(f.git(&common, &["rev-parse", "HEAD"]), current);
+    assert!(!out.contains("added, as"), "{out}");
+
+    // ws remove takes it without --force: nothing of its own to keep.
+    let out = stdout(&f.swl(
+        &work,
+        &["ws", "remove", "--workspace", ws.to_str().unwrap()],
+    ));
+    assert!(
+        out.contains(&format!("removed {}\n", common.display())),
+        "{out}"
+    );
+    assert!(!ws.exists());
+}
+
+#[test]
+fn start_from_refuses_a_nested_entry_whose_parent_repo_is_not_configured() {
+    let f = Forge::new("start-from-through-unknown");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    publish_nested_only(&f, "sl-0009-unknown");
+    let head = f.git(
+        &f.forge_repo("swan-lake"),
+        &["rev-parse", "sl-0009-unknown"],
+    );
+    let locked = locked_rev(&f, &head, "lib");
+    let config = f.root.join("repos.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let common = format!(
+        "[repos.swan-lake-common]\nsource = \"{}\"\n",
+        f.source("swan-lake-common").display()
+    );
+    assert!(text.contains(&common));
+    fs::write(&config, text.replace(&common, "")).unwrap();
+
+    let out = f.swl(&work, &["start", "--from", "swan-lake#5"]);
+    failed(
+        &out,
+        2,
+        &format!(
+            "swl: zwanenzang@zwanenzang would override nothing: no checkout locks zwanenzang as \
+             zwanenzang\nthe override of lib/zwanenzang passes through lib, for which \
+             swan-lake#5 names no MR: the workspace needs the checkout swan-lake-common@lib, \
+             detached at {}, the rev swan-lake locks, which swl start adds once \
+             swan-lake-common is in the swl config (a [repos.swan-lake-common] table)\n",
+            &locked[..12]
+        ),
+    );
+    assert!(!work.join("sl-0009-unknown").exists());
+}
