@@ -1736,9 +1736,10 @@ impl Lander<'_> {
             if !self.act(&format!("push {}", c.name), &what)? {
                 return self.dry_stop(&format!("then request the merge of {which}"));
             }
-            let refspec = format!("HEAD:refs/heads/{branch}");
+            let head = git(&c.dir, &["rev-parse", "HEAD"])?;
+            let refspec = format!("{head}:refs/heads/{branch}");
             git(&c.dir, &["push", "--quiet", &remote, &refspec])?;
-            record_push(&c.dir, branch, "HEAD")?;
+            record_push(&c.dir, branch, &head)?;
             return self.await_pull_head(&c.dir, &remote, &which, number);
         }
         self.merge(&which, &c.name, info, &self.rebase_step(&c.name, info))

@@ -3,8 +3,8 @@
 //! the remote, as the record of the remote commit it came from tells, so
 //! `ws remove`, `ws add`, `start --from`, `ws prune` and `status` treat it as
 //! stale rather than as work pushed nowhere. Each with both shapes of a
-//! rebase that `git cherry` does not match: a version bump redone with
-//! another version, and a commit whose patch changed. A commit of its own on
+//! rebase that `git cherry` does not match: a commit redone with other
+//! content (as a version bump was), and a commit whose patch changed. A commit of its own on
 //! top is still held.
 
 mod support;
@@ -17,7 +17,7 @@ use std::{
 use support::{Forge, failed, stdout, text};
 
 const COMMON: &str = "swan-lake-common";
-const CONSUMER_BRANCH: &str = "sl-0133-x";
+const CONSUMER_BRANCH: &str = "sl-0001-x";
 
 /// How the MR's commits change when it is rebased elsewhere.
 #[derive(Debug, Clone, Copy)]
@@ -88,7 +88,7 @@ struct Joined {
 
 /// Common's MR 1 from its branch `feature`, with the commits of `shape`,
 /// and swan-lake's MR 5, which names it, joined with `swl start --from
-/// swan-lake#5` in `<work>/sl-0133-x`.
+/// swan-lake#5` in `<work>/sl-0001-x`.
 fn joined(name: &str, shape: Shape) -> Joined {
     let f = Forge::new(&format!("{name}-{}", shape.name()));
     let work = f.root.join("work");
@@ -663,4 +663,217 @@ fn a_detached_shared_checkout_whose_rev_was_force_pushed_away_goes_without_a_kep
         assert!(!out.contains("swl-kept"), "{shape:?}: {out}");
         assert!(kept_branches(&f).is_empty(), "{shape:?}");
     }
+}
+
+/// The consumer's branch lands on the forge's master, and the forge deletes
+/// it.
+fn land_consumer(f: &Forge, consumer: &Path) {
+    let forge = f.forge_repo("swan-lake");
+    let head = f.git(consumer, &["rev-parse", "HEAD"]);
+    f.git(&forge, &["update-ref", "refs/heads/master", &head]);
+    f.git(
+        &forge,
+        &["update-ref", "-d", &format!("refs/heads/{CONSUMER_BRANCH}")],
+    );
+}
+
+#[test]
+fn ws_prune_removes_a_detached_shared_checkout_whose_rev_was_force_pushed_away() {
+    for shape in SHAPES {
+        let (f, ws, zw, _) = detached("fp-detached-prune", shape);
+        land_consumer(&f, &ws.join("swan-lake"));
+        let out = stdout(&f.swl(&f.root, &["ws", "prune"]));
+        assert!(
+            out.contains(&format!("removed {}\n", zw.display())),
+            "{shape:?}: {out}"
+        );
+        assert!(out.ends_with("removed 1 workspace, kept 0"), "{out}");
+        assert!(!ws.exists());
+        assert!(kept_branches(&f).is_empty(), "{shape:?}");
+    }
+}
+
+/// A commit of its own in the checkout at `dir`; its full sha.
+fn commit_own(f: &Forge, dir: &Path) -> String {
+    fs::write(dir.join("local.txt"), "mine").unwrap();
+    f.git(dir, &["add", "local.txt"]);
+    f.git(dir, &["commit", "-qm", "local work"]);
+    f.git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_commit_of_its_own_on_a_recorded_detached_checkout_is_kept_on_a_branch() {
+    let kept = format!("swl-kept/{CONSUMER_BRANCH}-zwanenzang@zwanenzang");
+    for shape in SHAPES {
+        // ws remove --force keeps it on swl-kept/…, alone.
+        let (f, ws, zw, _) = detached("fp-detached-own", shape);
+        let local = commit_own(&f, &zw);
+        let out = stdout(&f.swl(
+            &f.root,
+            &[
+                "ws",
+                "remove",
+                "--force",
+                "--workspace",
+                &ws.display().to_string(),
+            ],
+        ));
+        assert!(
+            out.contains(&format!(
+                "kept the commits of zwanenzang@zwanenzang, detached at {local}, on the branch \
+                 {kept} of zwanenzang:"
+            )),
+            "{shape:?}: {out}"
+        );
+        assert!(out.contains("local work"), "{out}");
+        assert!(!out.contains(shape.unmatched()), "{shape:?}: {out}");
+        assert_eq!(f.git(&f.source("zwanenzang"), &["rev-parse", &kept]), local);
+
+        // Removed by hand: ws add keeps it on swl-kept/… too.
+        let (f, ws, zw, _) = detached("fp-detached-own-gone", shape);
+        let local = commit_own(&f, &zw);
+        fs::remove_dir_all(&zw).unwrap();
+        let out = stdout(&f.swl(
+            &f.root,
+            &[
+                "ws",
+                "add",
+                "zwanenzang@zwanenzang",
+                "--workspace",
+                &ws.display().to_string(),
+                "--no-env",
+            ],
+        ));
+        assert!(
+            out.contains(&format!(
+                "its commits on no remote branch are kept on the branch {kept}:\n"
+            )),
+            "{shape:?}: {out}"
+        );
+        assert!(!out.contains(shape.unmatched()), "{shape:?}: {out}");
+        assert_eq!(f.git(&f.source("zwanenzang"), &["rev-parse", &kept]), local);
+    }
+}
+
+#[test]
+fn start_from_moves_a_detached_checkout_to_a_new_merge_commit_but_not_back() {
+    let (f, _, zw, merged) = detached("fp-detached-move", Shape::PatchChanged);
+    let source = f.source("zwanenzang");
+    let master = f.git(&source, &["rev-parse", "origin/master"]);
+    f.api.set_pr(
+        "zwanenzang",
+        2,
+        "merged",
+        "refs/pull/2/head",
+        &master,
+        Some(&master),
+    );
+    let from = ["start", "--from", "swan-lake#5"];
+    let out = stdout(&f.swl(&f.root, &from));
+    assert!(
+        out.contains(&format!(
+            "{}: moved from {} to {}, the MR's merge commit",
+            zw.display(),
+            short(&merged),
+            short(&master)
+        )),
+        "{out}"
+    );
+    assert_eq!(f.git(&zw, &["rev-parse", "HEAD"]), master);
+    // A commit of its own, the merge commit elsewhere: stopped, with how
+    // to keep or drop it.
+    let newer = f.commit_on_forge("zwanenzang", "master", "z-newer");
+    f.git(&source, &["fetch", "-q", "origin"]);
+    commit_own(&f, &zw);
+    f.api.set_pr(
+        "zwanenzang",
+        2,
+        "merged",
+        "refs/pull/2/head",
+        &newer,
+        Some(&newer),
+    );
+    failed(
+        &f.swl(&f.root, &from),
+        2,
+        &format!(
+            "to keep them: git -C {0} switch -c <branch>; to drop them: swl ws remove --force, \
+             then git -C {1} branch -D swl-kept/{CONSUMER_BRANCH}-zwanenzang@zwanenzang; not \
+             moved to the MR head {2}",
+            zw.display(),
+            source.display(),
+            short(&newer)
+        ),
+    );
+    // Ahead of the merge commit: kept as it is.
+    f.api.set_pr(
+        "zwanenzang",
+        2,
+        "merged",
+        "refs/pull/2/head",
+        &master,
+        Some(&master),
+    );
+    f.git(&zw, &["switch", "-q", "--detach", &newer]);
+    let out = stdout(&f.swl(&f.root, &from));
+    assert!(
+        out.contains(&format!(
+            "{}: kept, detached at {}",
+            zw.display(),
+            short(&newer)
+        )),
+        "{out}"
+    );
+    assert_eq!(f.git(&zw, &["rev-parse", "HEAD"]), newer);
+}
+
+#[test]
+fn start_from_stops_at_a_dirty_joined_checkout_and_at_own_commits_behind_the_mr() {
+    // Dirty, its MR force-pushed: stopped, nothing changed.
+    let j = joined("fp-dirty", Shape::PatchChanged);
+    j.force_push();
+    fs::write(j.common.join("scratch.txt"), "x").unwrap();
+    let out = j.f.swl(&j.work, &["start", "--from", "swan-lake#5"]);
+    failed(
+        &out,
+        2,
+        &format!(
+            "{} (on feature at {}) is not at the MR head ",
+            j.common.display(),
+            short(&j.old)
+        ),
+    );
+    let all = text(&out);
+    assert!(
+        all.contains(
+            "it has uncommitted or untracked files, which stay as they are: ?? scratch.txt"
+        ),
+        "{all}"
+    );
+    assert!(
+        all.contains("stash or remove them, then rerun to move it"),
+        "{all}"
+    );
+    assert_eq!(j.f.git(&j.common, &["rev-parse", "HEAD"]), j.old);
+
+    // A commit of its own, the MR moved on without a force-push: stopped,
+    // with a plain rebase onto it.
+    let j = joined("fp-own-behind", Shape::PatchChanged);
+    let local = j.commit_local();
+    let ahead =
+        j.f.commit_file_on_forge(COMMON, "feature", "more.txt", "more");
+    set_mr_head(&j.f, COMMON, 1, &ahead);
+    let out = j.f.swl(&j.work, &["start", "--from", "swan-lake#5"]);
+    failed(
+        &out,
+        2,
+        &format!(
+            "is not at the MR head {}, and has commits on no remote branch:\n  {local}\nto keep \
+             them: git -C {} rebase origin/feature, then swl publish; to drop them: swl ws \
+             remove --force, then git -C {} branch -D feature",
+            short(&ahead),
+            j.common.display(),
+            j.f.source(COMMON).display()
+        ),
+    );
 }

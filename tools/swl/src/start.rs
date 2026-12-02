@@ -259,9 +259,9 @@ pub fn common_dir(dir: &Path) -> Option<PathBuf> {
 /// be a worktree of the repo's configured `source`. One on its branch that
 /// the head of `<remote>/<branch>` contains gets that head recorded
 /// ([`refresh_record`]). When joining an MR (`--from`), one on the
-/// target's branch, or detached for a detached target, that is not at the
-/// MR head is moved there when it is clean and all its commits came from
-/// the remote ([`move_to_mr_head`]); a joined checkout on another branch,
+/// target's branch, or detached for a detached target, whose HEAD does not
+/// contain the MR head is moved there when it is clean and all its commits
+/// came from the remote ([`move_to_mr_head`]); a joined checkout on another branch,
 /// or detached for a branch, stops it.
 fn keep(
     dest: &Path,
@@ -331,6 +331,11 @@ fn keep(
         (Target::Branch(b), None) if joining => return elsewhere(format!("detached at {at}"), b),
         (Target::Branch(b), None) => format!("kept, detached at {at}, not on {b}; not changed"),
         (Target::Detached(rev), _) if *rev == head => format!("kept, detached at {at}"),
+        (Target::Detached(rev), None)
+            if joining && git_ok(dest, &["merge-base", "--is-ancestor", rev, &head]).is_some() =>
+        {
+            format!("kept, detached at {at}")
+        }
         (Target::Detached(rev), None) if joining => {
             let mr = MrHead {
                 tracking: None,
@@ -358,9 +363,9 @@ struct MrHead<'a> {
 /// `head`, to the MR head `mr`, when it has no uncommitted or untracked
 /// files and its commits all came from the remote ([`unpushed`] against
 /// the base `remote`, the MR branch and the recorded remote commit it came
-/// from): a fast-forward when `head` is in the MR head, else a reset (the
-/// MR was force-pushed); the MR head is recorded for it then. Says `moved
-/// from <old> to <new>: …`. Otherwise it stops, naming the files and the
+/// from): a fast-forward when `head` is in the MR head, else a reset (for a
+/// branch, the MR was force-pushed); the MR head is recorded for it then.
+/// Says `moved from <old> to <new>…`. Otherwise it stops, naming the files and the
 /// commits of its own, with how to keep or drop them (for a branch whose
 /// MR was force-pushed, [`force_pushed_message`]); nothing is changed.
 fn move_to_mr_head(
@@ -390,10 +395,10 @@ fn move_to_mr_head(
             git(dest, &["reset", "--quiet", "--keep", mr.head])?;
         }
         record(dest, mr.head)?;
-        let how = if behind {
-            ", a fast-forward"
-        } else {
-            ": the MR was force-pushed"
+        let how = match (behind, mr.tracking) {
+            (true, _) => ", a fast-forward",
+            (false, Some(_)) => ": the MR was force-pushed",
+            (false, None) => ", the MR's merge commit",
         };
         return Ok(format!("moved from {from} to {to}{how}"));
     }
@@ -431,10 +436,12 @@ fn move_to_mr_head(
         ),
         _ => bail!(
             "{what} is not at the MR head {to}, and has commits on no remote branch:\n  {}{files}\n\
-             to keep them: git -C {} switch -c <branch>; to drop them: swl ws remove --force; \
-             {not_moved}",
+             to keep them: git -C {} switch -c <branch>; to drop them: swl ws remove --force, \
+             then git -C {} branch -D {}; {not_moved}",
             commits.join("\n  "),
-            dest.display()
+            dest.display(),
+            source.display(),
+            ws_add::kept_branch_name(dest)
         ),
     }
 }

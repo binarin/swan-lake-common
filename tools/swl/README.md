@@ -146,15 +146,17 @@ terminal.
   `$SWL_CD_FILE` as above; rerunnable likewise, but an existing checkout
   is kept only when it is at the MR head (or ahead of it), and else moved
   there or refused:
-  - One on the MR's branch, or detached for a merged MR, that is not at
-    the MR head (`<remote>/<branch>` after the fetch, or the merge commit),
+  - One on the MR's branch, or detached for a merged MR, whose HEAD does
+    not contain the MR head (`<remote>/<branch>` after the fetch, or the
+    merge commit),
     with no uncommitted or untracked files and no commits of its own (each
     on a branch of the base remote, the same patch as one on its remote
     branch, or in the remote commit it came from, see [Where a checkout
     came from](#where-a-checkout-came-from)), is moved to it and said so:
     a fast-forward when it is only behind (`<checkout>: moved from <old> to
     <new>, a fast-forward`), else a reset (`moved from <old> to <new>: the
-    MR was force-pushed`); the MR head is recorded for it.
+    MR was force-pushed`; for a detached one, `…, the MR's merge commit`);
+    the MR head is recorded for it.
   - One that is dirty, or holds commits of its own, stops the run, nothing
     changed, naming them with how to keep or drop them. When its MR was
     force-pushed from elsewhere (the recorded commit is not in
@@ -385,7 +387,11 @@ terminal.
       it was rebased and force-pushed. A forge that cannot be asked
       (also with `--no-fetch`) keeps it, said so; so does an MR open or
       closed without merging, and so do commits without an equivalent
-      (`MR <repo>#<n> merged but <k> local commits not in <base>`).
+      (`MR <repo>#<n> merged but <k> local commits not in <base>`);
+    - or, detached, its HEAD not in its base but in the remote commit
+      recorded for it (a merged MR's merge commit that a force-push of the
+      base dropped): its commits all came from the remote, and there is no
+      branch to delete.
   - Then per checkout, when it is still as it was judged (its HEAD, branch
     and files; else it is kept, said so, for a rerun): a branch merged in
     its base is deleted first with `git branch -d`, the checkout detached at
@@ -522,9 +528,9 @@ git -C <source> branch -D <branch>                     # drop the stale branch, 
 swl records in the source which remote commit a checkout came from, so
 that a branch or a detached checkout that it put on commits of the forge is
 not taken for work pushed nowhere once the MR is rebased and force-pushed
-from somewhere else. Such a rebase can redo a commit with other content (a
-version bump redone with the next version) or change its patch, and then
-`git cherry` matches neither with the new MR head.
+from somewhere else. Such a rebase can redo a commit with other content,
+or change its patch, and then `git cherry` matches neither with the new MR
+head.
 
 - For a branch: the config key `branch.<branch>.swlRemote` of the source,
   a full sha. `git branch -D` drops it with the branch, and `git branch -m`
@@ -544,8 +550,9 @@ the landing commit, `refresh`'s push of a rebased branch, `experiment
 start`, `experiment promote`), for the local branch when it is at the
 pushed head; and by `start`, `land`, `ws remove` and `ws prune` after their
 fetch (not with `--dry-run`, nor `--no-fetch` for the last two), for each
-checkout on a branch whose remote-tracking branch contains its HEAD: that
-branch's head. `status` and `ls` only read it. A record whose commit is not
+checkout on a branch whose remote-tracking branch contains its HEAD: its
+HEAD, which the local branch keeps from garbage collection once the remote
+branch is gone (a record that contains HEAD already stays). `status` and `ls` only read it. A record whose commit is not
 in the repository (garbage-collected) is no record.
 
 The rule: a commit is pushed when it is on a branch of the base remote that

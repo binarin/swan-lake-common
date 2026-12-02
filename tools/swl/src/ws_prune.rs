@@ -41,6 +41,11 @@ pub(crate) enum Merged {
     /// was rebased before it landed): its branch goes as `git branch -D`
     /// would delete it, but only from the HEAD that was judged.
     Rebased(u64),
+    /// Detached, its HEAD not in its base but in the remote commit recorded
+    /// for the checkout ([`checkout_record`]): its commits all came from the
+    /// remote (a merged MR's merge commit that a force-push of the base
+    /// dropped, say). It has no branch to delete.
+    Recorded,
 }
 
 /// A checkout that [`judge_checkout`] lets go, as it was judged: removing
@@ -230,7 +235,8 @@ fn ignored_repository(dir: &Path) -> Result<Option<String>> {
 /// HEAD is in the base (also detached at the base), its branch is gone on
 /// the remote or in the base, and `git branch -d` would delete its branch
 /// (merged into its upstream, when that is known here). Or its HEAD is not
-/// in the base, but see [`merged_rebased`].
+/// in the base, but see [`merged_rebased`], or, detached, in the remote
+/// commit recorded for it ([`Merged::Recorded`]).
 pub(crate) fn judge_checkout(
     c: &Checkout,
     repo: &str,
@@ -303,12 +309,19 @@ pub(crate) fn judge_checkout(
         Merged::InBase
     } else {
         let not_in = format!("HEAD {} is not in {base}", short(&head));
-        let (Some(b), Some(_), None) = (&branch, &remote, &tracking) else {
-            return keep(not_in);
+        let recorded = || {
+            checkout_record(dir)
+                .is_some_and(|r| git_ok(dir, &["merge-base", "--is-ancestor", &head, &r]).is_some())
         };
-        match merged_rebased(dir, repo, base, b, &not_in, reader)? {
-            Ok(n) => Merged::Rebased(n),
-            Err(why) => return keep(why),
+        if branch.is_none() && recorded() {
+            Merged::Recorded
+        } else if let (Some(b), Some(_), None) = (&branch, &remote, &tracking) {
+            match merged_rebased(dir, repo, base, b, &not_in, reader)? {
+                Ok(n) => Merged::Rebased(n),
+                Err(why) => return keep(why),
+            }
+        } else {
+            return keep(not_in);
         }
     };
     if let Some(path) = ignored_repository(dir)? {
@@ -474,7 +487,7 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
     let ignored = ignored_files(dir)?;
     if dry_run {
         let branch = match (&j.branch, j.merged) {
-            (None, _) => String::new(),
+            (None, _) | (Some(_), Merged::Recorded) => String::new(),
             (Some(b), Merged::InBase) => format!(" and its branch {b}"),
             (Some(b), Merged::Rebased(n)) => {
                 format!(

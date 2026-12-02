@@ -223,11 +223,13 @@ pub fn gone_worktree_record(source: &Path, path: &Path) -> Option<String> {
         .and_then(|d| worktree_record(source, &d))
 }
 
-/// Records the head of `refs/remotes/<remote>/<branch>` for the checkout at
-/// `dir`, on `branch`, when that head contains HEAD: the command found the
-/// checkout's commits on the remote, so they count as pushed should the
-/// branch be force-pushed elsewhere later. Nothing for a detached checkout
-/// or one ahead of, or diverged from, the remote's branch.
+/// Records HEAD for the checkout at `dir`, on `branch`, when the head of
+/// `refs/remotes/<remote>/<branch>` contains it and the record does not
+/// already: the command found the checkout's commits on the remote, so
+/// they count as pushed should the branch be force-pushed elsewhere later.
+/// HEAD, not the remote's head, so that the local branch keeps the recorded
+/// commit from garbage collection once the remote's is gone. Nothing for a
+/// detached checkout or one ahead of, or diverged from, the remote's branch.
 pub fn refresh_record(dir: &Path, remote: &str) -> Result<()> {
     let Some(branch) = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
         return Ok(());
@@ -236,10 +238,10 @@ pub fn refresh_record(dir: &Path, remote: &str) -> Result<()> {
     let Some(theirs) = git_ok(dir, &["rev-parse", "--verify", "--quiet", &tracking]) else {
         return Ok(());
     };
-    if git_ok(dir, &["merge-base", "--is-ancestor", "HEAD", &theirs]).is_some()
-        && branch_record(dir, &branch).as_deref() != Some(theirs.as_str())
-    {
-        record_branch(dir, &branch, &theirs)?;
+    let contains_head =
+        |rev: &str| git_ok(dir, &["merge-base", "--is-ancestor", "HEAD", rev]).is_some();
+    if contains_head(&theirs) && !branch_record(dir, &branch).is_some_and(|r| contains_head(&r)) {
+        record_branch(dir, &branch, &git(dir, &["rev-parse", "HEAD"])?)?;
     }
     Ok(())
 }
@@ -586,8 +588,12 @@ mod tests {
         let one = commit(dir, "a", "1", "one");
         let two = commit(dir, "a", "2", "two");
         g(dir, &["reset", "-q", "--hard", &one]);
-        // Behind the remote's branch: its head is recorded.
+        // Behind the remote's branch: HEAD is recorded, which the local
+        // branch keeps; a record that contains HEAD already stays.
         g(dir, &["update-ref", "refs/remotes/origin/feature", &two]);
+        refresh_record(dir, "origin").unwrap();
+        assert_eq!(branch_record(dir, "feature").as_deref(), Some(&*one));
+        record_branch(dir, "feature", &two).unwrap();
         refresh_record(dir, "origin").unwrap();
         assert_eq!(branch_record(dir, "feature").as_deref(), Some(&*two));
         // Ahead of it, or without it: not.

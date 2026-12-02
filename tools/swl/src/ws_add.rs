@@ -389,7 +389,7 @@ pub(crate) fn prune_stale_worktrees(
 
 /// `swl-kept/<workspace>-<checkout>` for the worktree at `path`
 /// (`<workspace>/<checkout>`).
-fn kept_branch_name(path: &Path) -> String {
+pub(crate) fn kept_branch_name(path: &Path) -> String {
     let name = |p: Option<&Path>| {
         p.and_then(Path::file_name)
             .map_or(String::new(), |n| n.to_string_lossy().into_owned())
