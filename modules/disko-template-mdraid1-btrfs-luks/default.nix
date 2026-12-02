@@ -1,0 +1,586 @@
+{ self, inputs, ... }:
+{
+  # Two disks mirrored by md RAID1, under one btrfs with the subvolumes of
+  # disko-template-single-btrfs. Each disk holds an ESP and a LUKS partition;
+  # the two LUKS devices are the members of the md array `root`:
+  #
+  #   disk0: 1G ESP on /boot  (partition label disk-disk0-ESP),
+  #          LUKS `cryptroot0` (partition label disk-disk0-luks)
+  #   disk1: 1G ESP on /boot1 (partition label disk-disk1-ESP),
+  #          LUKS `cryptroot1` (partition label disk-disk1-luks)
+  #   md RAID1 /dev/md/root over /dev/mapper/cryptroot0 and cryptroot1, with
+  #   a write-intent bitmap; btrfs on /dev/md/root.
+  #
+  # UEFI only, no BIOS boot partition. The LUKS devices share the passphrase
+  # and the JWE and are unlocked as common's encrypted-root module describes:
+  # by the TPM 2.0 through clevis, or by the passphrase typed over SSH in the
+  # initrd as a fallback, where the agent asks once for each device.
+  #
+  # A machine imports this module, enables systemd-boot and sets
+  # `disko.devices.disk.disk0.device`, `disko.devices.disk.disk1.device` and
+  # `swanLake.encryptedRoot.initrdSsh.authorizedKeys`; it adds the drivers of
+  # its network cards to `boot.initrd.availableKernelModules`.
+  #
+  # systemd-boot is installed on disk0's ESP. After every bootloader install
+  # (switch-to-configuration, so every nixos-rebuild) the ESP on /boot is
+  # copied to the one on /boot1, files that /boot no longer has removed, so
+  # that disk1 boots the same entries, through the firmware's fallback
+  # EFI/BOOT/BOOTX64.EFI as well. With `boot.loader.efi.canTouchEfiVariables`
+  # the install also adds a UEFI boot entry "Linux Boot Manager (disk1)" for
+  # systemd-boot on disk1's ESP when there is none, right after disk0's entry
+  # in the boot order (or last); it never removes or reorders other entries.
+  # When /boot1 is not mounted the install warns and leaves it; without /boot
+  # the install fails.
+  #
+  # Either disk may be missing at boot. Both LUKS devices are `nofail` in the
+  # initrd's crypttab, so the boot waits for neither. udev assembles the array
+  # as its members appear and holds it back while one is missing; mdadm's
+  # last-resort timer starts it degraded 30 seconds after the first member
+  # appeared. The root's device waits without a timeout, for a passphrase
+  # typed over SSH as late as it comes. /boot and /boot1 are `nofail` with a
+  # 10 second device timeout. A member that appears only after the array
+  # started degraded, such as a second passphrase typed more than 30 seconds
+  # after the first, stays out of the array until it is added back:
+  #   mdadm /dev/md/root --re-add /dev/mapper/cryptroot1
+  #
+  # mdadm --monitor (mdmonitor.service) watches the array and logs each md
+  # event to the journal, failures and degraded arrays at priority err:
+  #   journalctl -t md-event
+  # The array's state: cat /proc/mdstat, mdadm --detail /dev/md/root.
+  #
+  # To replace a dead disk, here disk1 (for disk0 swap the names), with one
+  # at least as large:
+  #   1. Copy the partition table of the surviving disk OTHER to it, give it
+  #      its own GUIDs and labels, and make its ESP:
+  #        sgdisk --replicate=/dev/NEW /dev/OTHER
+  #        sgdisk --randomize-guids /dev/NEW
+  #        sgdisk --change-name=1:disk-disk1-ESP --change-name=2:disk-disk1-luks /dev/NEW
+  #        mkfs.vfat /dev/disk/by-partlabel/disk-disk1-ESP
+  #   2. Format its LUKS partition with the machine's passphrase, open it and
+  #      add it to the array, which then rebuilds (see /proc/mdstat):
+  #        cryptsetup luksFormat /dev/disk/by-partlabel/disk-disk1-luks
+  #        cryptsetup open --allow-discards /dev/disk/by-partlabel/disk-disk1-luks cryptroot1
+  #        mdadm /dev/md/root --add /dev/mapper/cryptroot1
+  #   3. Mount its ESP (boot.mount for disk0) and reinstall the bootloader,
+  #      which copies the ESP again (and, for disk0, puts systemd-boot back on
+  #      it):
+  #        systemctl start boot1.mount
+  #        NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot
+  #   The JWE stays valid, as the passphrase is the same. A UEFI boot entry
+  #   left for the dead disk goes by hand (efibootmgr --bootnum NUM
+  #   --delete-bootnum). The machine's disko.devices.disk.disk1.device names
+  #   the new disk for any later formatting.
+  flake.nixosModules.disko-template-mdraid1-btrfs-luks =
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
+    let
+      passwordFile = config.swanLake.encryptedRoot.installPassphraseFile;
+      espMountOptions = [
+        "umask=0077"
+        "nofail"
+        "x-systemd.device-timeout=10s"
+      ];
+      disk = luksName: espMountpoint: {
+        type = "disk";
+        content = {
+          type = "gpt";
+          partitions = {
+            ESP = {
+              size = "1G";
+              type = "EF00";
+              content = {
+                type = "filesystem";
+                format = "vfat";
+                mountpoint = espMountpoint;
+                mountOptions = espMountOptions;
+              };
+            };
+            luks = {
+              size = "100%";
+              content = {
+                type = "luks";
+                name = luksName;
+                inherit passwordFile;
+                settings.allowDiscards = true;
+                content = {
+                  type = "mdraid";
+                  name = "root";
+                };
+              };
+            };
+          };
+        };
+      };
+
+      # mdadm --monitor runs it with the event, the md device and, for some
+      # events, the member device.
+      logMdEvent = pkgs.writeShellApplication {
+        name = "log-md-event";
+        runtimeInputs = [ pkgs.util-linux ];
+        text = ''
+          case "$1" in
+            Fail | FailSpare | DegradedArray | DeviceDisappeared | SparesMissing) priority=err ;;
+            *) priority=notice ;;
+          esac
+          logger --tag md-event --priority "daemon.$priority" -- "$*"
+        '';
+      };
+
+      # Run after every bootloader install: see the comment above.
+      copyEspToBoot1 = pkgs.writeShellApplication {
+        name = "copy-esp-to-boot1";
+        runtimeInputs = [
+          pkgs.coreutils
+          pkgs.util-linux
+          pkgs.rsync
+          pkgs.gnugrep
+          pkgs.gnused
+          pkgs.gawk
+          pkgs.efibootmgr
+        ];
+        text = ''
+          if ! mountpoint -q /boot1; then
+            echo "warning: /boot1 is not mounted: the ESP on /boot is not copied to disk1" >&2
+            exit 0
+          fi
+          esp_partition=$(findmnt -n -o SOURCE /boot)
+          copy_partition=$(findmnt -n -o SOURCE /boot1)
+          if [ "$esp_partition" = "$copy_partition" ]; then
+            echo "error: /boot and /boot1 are both $esp_partition" >&2
+            exit 1
+          fi
+          rsync --recursive --times --modify-window=1 --checksum --delete /boot/ /boot1/
+          sync --file-system /boot1
+        ''
+        + lib.optionalString config.boot.loader.efi.canTouchEfiVariables ''
+
+          if ! mountpoint -q /sys/firmware/efi/efivars; then
+            echo "No EFI variables (not booted with EFI): no UEFI boot entry for /boot1." >&2
+            exit 0
+          fi
+          # The number of the boot entry for systemd-boot on the partition with
+          # this PARTUUID, if any.
+          entry_for() {
+            grep -i -F -e "$1" <<<"$entries" \
+              | grep -i -F -e 'systemd-bootx64.efi' \
+              | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' \
+              | head -n 1 || true
+          }
+          entries=$(efibootmgr --verbose)
+          copy_partuuid=$(lsblk -n -d -o PARTUUID "$copy_partition")
+          copy_entry=$(entry_for "$copy_partuuid")
+          if [ -z "$copy_entry" ]; then
+            partition_name=$(basename "$(realpath "$copy_partition")")
+            efibootmgr --create-only \
+              --disk "/dev/$(lsblk -n -d -o PKNAME "$copy_partition")" \
+              --part "$(cat "/sys/class/block/$partition_name/partition")" \
+              --label 'Linux Boot Manager (disk1)' \
+              --loader '\EFI\systemd\systemd-bootx64.efi' >/dev/null
+            entries=$(efibootmgr --verbose)
+            copy_entry=$(entry_for "$copy_partuuid")
+            if [ -z "$copy_entry" ]; then
+              echo "error: efibootmgr made no boot entry for /boot1" >&2
+              exit 1
+            fi
+          fi
+          boot_order=$(sed -n 's/^BootOrder: *//p' <<<"$entries" | tr '[:lower:]' '[:upper:]')
+          copy_entry=''${copy_entry^^}
+          if [[ ",$boot_order," != *",$copy_entry,"* ]]; then
+            esp_entry=$(entry_for "$(lsblk -n -d -o PARTUUID "$esp_partition")")
+            new_order=$(
+              tr , '\n' <<<"$boot_order" \
+                | awk -v after="''${esp_entry^^}" -v entry="$copy_entry" '
+                    $0 != "" { print }
+                    after != "" && $0 == after { print entry; added = 1 }
+                    END { if (!added) print entry }
+                  ' \
+                | paste -s -d ,
+            )
+            efibootmgr --bootorder "$new_order" >/dev/null
+          fi
+        '';
+      };
+    in
+    {
+      key = "swan-lake-common.modules.nixos.disko-template-mdraid1-btrfs-luks";
+      imports = [ self.nixosModules.encrypted-root ];
+
+      assertions = [
+        {
+          assertion = config.boot.loader.systemd-boot.enable;
+          message = "disko-template-mdraid1-btrfs-luks copies the ESP to /boot1 on systemd-boot installs only: enable boot.loader.systemd-boot";
+        }
+      ];
+
+      swanLake.encryptedRoot.luksDevices = [
+        "cryptroot0"
+        "cryptroot1"
+      ];
+
+      disko.devices.disk.disk0 = disk "cryptroot0" "/boot";
+      disko.devices.disk.disk1 = disk "cryptroot1" "/boot1";
+
+      disko.devices.mdadm.root = {
+        type = "mdadm";
+        level = 1;
+        # mdadm --create asks whether to add one otherwise.
+        extraArgs = [ "--bitmap=internal" ];
+        content = {
+          type = "btrfs";
+          # The subvolumes of disko-template-single-btrfs.
+          subvolumes = {
+            "/root" = {
+              mountpoint = "/";
+              # The initrd's default device timeout would give up on the
+              # array while the passphrase is still being typed.
+              mountOptions = [
+                "compress=zstd"
+                "x-systemd.device-timeout=0"
+              ];
+            };
+            "/nix" = {
+              mountpoint = "/nix";
+              mountOptions = [
+                "compress=zstd"
+                "noatime"
+              ];
+            };
+            "/var/lib/docker" = {
+              mountpoint = "/var/lib/docker";
+              mountOptions = [ "compress=zstd" ];
+            };
+          };
+        };
+      };
+
+      boot.initrd.luks.devices = lib.genAttrs config.swanLake.encryptedRoot.luksDevices (_: {
+        crypttabExtraOpts = [ "nofail" ];
+      });
+
+      boot.swraid.mdadmConf = "PROGRAM ${lib.getExe logMdEvent}";
+
+      boot.loader.systemd-boot.extraInstallCommands = lib.getExe copyEspToBoot1;
+      # To copy the ESP again by hand.
+      environment.systemPackages = [ copyEspToBoot1 ];
+    };
+
+  perSystem =
+    { pkgs, lib, ... }:
+    let
+      disk0Device = "/dev/disk/by-id/test-disk0";
+      disk1Device = "/dev/disk/by-id/test-disk1";
+      jwe = ../disko-template-single-btrfs-luks/_test.jwe;
+      storeJwe = "${jwe}";
+      evalWith =
+        extraModules:
+        (inputs.nixpkgs.lib.nixosSystem {
+          modules = [
+            self.nixosModules.disko-template-mdraid1-btrfs-luks
+            {
+              nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+              system.stateVersion = "26.05";
+              disko.devices.disk.disk0.device = disk0Device;
+              disko.devices.disk.disk1.device = disk1Device;
+              swanLake.encryptedRoot.initrdSsh.authorizedKeys = [ "ssh-ed25519 AAAA test" ];
+              boot.loader.systemd-boot.enable = true;
+            }
+          ]
+          ++ extraModules;
+        }).config;
+
+      storePathOf = name: "${builtins.storeDir}/[0-9a-z]{32}-${name}/bin/${name}";
+
+      summarize = config: {
+        fileSystems =
+          lib.mapAttrs
+            (_: fs: {
+              inherit (fs) device fsType options;
+            })
+            (
+              lib.filterAttrs (
+                n: _:
+                lib.elem n [
+                  "/"
+                  "/nix"
+                  "/var/lib/docker"
+                  "/boot"
+                  "/boot1"
+                ]
+              ) config.fileSystems
+            );
+        mountpoints = lib.sort lib.lessThan (lib.attrNames config.fileSystems);
+        luksDevices = lib.mapAttrs (_: d: {
+          inherit (d)
+            device
+            allowDiscards
+            keyFile
+            crypttabExtraOpts
+            ;
+        }) config.boot.initrd.luks.devices;
+        clevis = {
+          inherit (config.boot.initrd.clevis) enable;
+          devices = lib.mapAttrs (_: d: toString d.secretFile) config.boot.initrd.clevis.devices;
+        };
+        grubDevices = config.boot.loader.grub.devices;
+        partitions = lib.mapAttrs (
+          _: d:
+          lib.mapAttrs (_: p: {
+            inherit (p) size type label;
+          }) d.content.partitions
+        ) config.disko.devices.disk;
+        mdMembers = lib.mapAttrs (
+          _: d: d.content.partitions.luks.content.content.name
+        ) config.disko.devices.disk;
+        mdArray = {
+          inherit (config.disko.devices.mdadm.root)
+            level
+            metadata
+            extraArgs
+            ;
+          contentType = config.disko.devices.mdadm.root.content.type;
+        };
+        swraid = config.boot.swraid.enable;
+        # The PROGRAM is a store path: matched, not compared.
+        mdadmConf =
+          builtins.match "PROGRAM ${storePathOf "log-md-event"}\n*" config.environment.etc."mdadm.conf".text
+          != null;
+        initrdMdadmConf =
+          config.boot.initrd.systemd.contents."/etc/mdadm.conf".text
+          == config.environment.etc."mdadm.conf".text;
+        extraInstallCommands =
+          builtins.match (storePathOf "copy-esp-to-boot1") config.boot.loader.systemd-boot.extraInstallCommands
+          != null;
+        passwordFiles = lib.mapAttrs (
+          _: d: d.content.partitions.luks.content.passwordFile
+        ) config.disko.devices.disk;
+        bootEntryEditor = config.boot.loader.systemd-boot.editor;
+      };
+
+      expectedWith =
+        clevis:
+        let
+          btrfs = "/dev/md/root";
+          luks = name: partLabel: {
+            device = "/dev/disk/by-partlabel/${partLabel}";
+            allowDiscards = true;
+            keyFile = if clevis then "/clevis-${name}/decrypted" else null;
+            crypttabExtraOpts = [
+              "nofail"
+              "tries=0"
+            ];
+          };
+          esp = partLabel: {
+            device = "/dev/disk/by-partlabel/${partLabel}";
+            fsType = "vfat";
+            options = [
+              "umask=0077"
+              "nofail"
+              "x-systemd.device-timeout=10s"
+            ];
+          };
+          partitions = disk: {
+            ESP = {
+              size = "1G";
+              type = "EF00";
+              label = "disk-${disk}-ESP";
+            };
+            luks = {
+              size = "100%";
+              type = "8300";
+              label = "disk-${disk}-luks";
+            };
+          };
+        in
+        {
+          fileSystems = {
+            "/" = {
+              device = btrfs;
+              fsType = "btrfs";
+              options = [
+                "x-initrd.mount"
+                "compress=zstd"
+                "x-systemd.device-timeout=0"
+                "subvol=/root"
+              ];
+            };
+            "/nix" = {
+              device = btrfs;
+              fsType = "btrfs";
+              options = [
+                "x-initrd.mount"
+                "compress=zstd"
+                "noatime"
+                "subvol=/nix"
+              ];
+            };
+            "/var/lib/docker" = {
+              device = btrfs;
+              fsType = "btrfs";
+              options = [
+                "compress=zstd"
+                "subvol=/var/lib/docker"
+              ];
+            };
+            "/boot" = esp "disk-disk0-ESP";
+            "/boot1" = esp "disk-disk1-ESP";
+          };
+          mountpoints = [
+            "/"
+            "/boot"
+            "/boot1"
+            "/nix"
+            "/var/lib/docker"
+          ];
+          luksDevices = {
+            cryptroot0 = luks "cryptroot0" "disk-disk0-luks";
+            cryptroot1 = luks "cryptroot1" "disk-disk1-luks";
+          };
+          clevis = {
+            enable = clevis;
+            devices = lib.optionalAttrs clevis {
+              cryptroot0 = storeJwe;
+              cryptroot1 = storeJwe;
+            };
+          };
+          grubDevices = [ ];
+          partitions = {
+            disk0 = partitions "disk0";
+            disk1 = partitions "disk1";
+          };
+          mdMembers = {
+            disk0 = "root";
+            disk1 = "root";
+          };
+          mdArray = {
+            level = 1;
+            metadata = "default";
+            extraArgs = [ "--bitmap=internal" ];
+            contentType = "btrfs";
+          };
+          swraid = true;
+          mdadmConf = true;
+          initrdMdadmConf = true;
+          extraInstallCommands = true;
+          passwordFiles = {
+            disk0 = "/tmp/disk-main-luks.key";
+            disk1 = "/tmp/disk-main-luks.key";
+          };
+          bootEntryEditor = false;
+        };
+
+      cases = {
+        template-only = {
+          actual = summarize (evalWith [ ]);
+          expected = expectedWith false;
+        };
+        with-clevis = {
+          actual = summarize (evalWith [ { swanLake.encryptedRoot.clevisSecretFile = jwe; } ]);
+          expected = expectedWith true;
+        };
+      };
+
+      failures = lib.filterAttrs (_: c: c.actual != c.expected) cases;
+      failedAssertions = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
+      baseConfig = evalWith [ { boot.loader.efi.canTouchEfiVariables = true; } ];
+      baseFailedAssertions = failedAssertions baseConfig;
+
+      # The numbers of the boot entries for systemd-boot on disk0's and
+      # disk1's ESP (empty for a disk that is missing).
+      bootEntries = ''
+        PATH=${lib.makeBinPath [ pkgs.efibootmgr ]}:$PATH
+        entry_for() {
+          partuuid=$(blkid -s PARTUUID -o value "/dev/disk/by-partlabel/disk-$1-ESP" || true)
+          test -z "$partuuid" || efibootmgr --verbose | grep -i -F "$partuuid" \
+            | grep -i -F 'systemd-bootx64.efi' | sed -n 's/^Boot\([0-9A-F]\{4\}\).*/\1/p'
+        }
+        entry0=$(entry_for disk0)
+        entry1=$(entry_for disk1)
+        test "$(echo "$entry1" | wc -w)" -le 1
+      '';
+      waitForMdEvent =
+        priority: event:
+        "timeout 60 sh -c 'until journalctl -b -t md-event -p ${priority} | grep -F \"${event}\"; do sleep 1; done'";
+      withoutSystemdBootRejected = lib.any (lib.hasInfix "enable boot.loader.systemd-boot") (
+        failedAssertions (evalWith [ { boot.loader.systemd-boot.enable = lib.mkForce false; } ])
+      );
+    in
+    {
+      checks.disko-template-mdraid1-btrfs-luks =
+        assert lib.assertMsg (failures == { }) ''
+          disko-template-mdraid1-btrfs-luks: unexpected evaluation result
+          ${builtins.toJSON failures}
+        '';
+        assert lib.assertMsg (
+          baseFailedAssertions == [ ]
+        ) "disko-template-mdraid1-btrfs-luks: failing assertions: ${builtins.toJSON baseFailedAssertions}";
+        assert lib.assertMsg (
+          baseConfig.warnings == [ ]
+        ) "disko-template-mdraid1-btrfs-luks: warnings: ${builtins.toJSON baseConfig.warnings}";
+        assert lib.assertMsg withoutSystemdBootRejected
+          "disko-template-mdraid1-btrfs-luks: a machine without systemd-boot is not rejected";
+        pkgs.writeText "disko-template-mdraid1-btrfs-luks-check.json" (
+          builtins.toJSON (lib.mapAttrs (_: c: c.actual) cases)
+        );
+
+      # Not a flake check (CI runners lack kvm); run it with
+      # `nix build -L .#legacyPackages.x86_64-linux.disko-template-mdraid1-btrfs-luks-vm-test`.
+      legacyPackages.disko-template-mdraid1-btrfs-luks-vm-test = import ../encrypted-root/_vm-test.nix {
+        inherit pkgs inputs;
+        name = "disko-template-mdraid1-btrfs-luks";
+        module = self.nixosModules.disko-template-mdraid1-btrfs-luks;
+        disks = [
+          "disk0"
+          "disk1"
+        ];
+        rootChecks = [
+          "findmnt -n -o FSTYPE / | grep -Fx btrfs"
+          "test \"$(findmnt -n -o SOURCE /)\" = \"$(realpath /dev/md/root)[/root]\""
+          # The initial resync over, before any boot without a disk.
+          "mdadm --wait /dev/md/root || true"
+          "mdadm --detail /dev/md/root | grep -F 'Raid Level : raid1'"
+          "mdadm --detail /dev/md/root | grep -F 'Active Devices : 2'"
+          "mdadm --detail /dev/md/root | grep -E '^ *State : (clean|active) *$'"
+          "findmnt /boot && findmnt /boot1"
+          "systemctl is-active mdmonitor.service"
+          "mdadm --monitor --scan --oneshot --test && ${waitForMdEvent "notice" "TestMessage /dev/md"}"
+        ];
+        installedModule.boot.loader.efi.canTouchEfiVariables = true;
+        installChecks = [
+          "diff -r /boot /boot1"
+          # One entry for systemd-boot on each ESP, disk1's right after disk0's
+          # in the boot order.
+          ''
+            set -e
+            ${bootEntries}
+            test -n "$entry0" && test -n "$entry1"
+            efibootmgr | grep -F "Boot$entry1* Linux Boot Manager (disk1)"
+            order=$(efibootmgr | sed -n 's/^BootOrder: //p')
+            case ",$order," in *",$entry0,$entry1,"*) ;; *) echo "BootOrder $order" >&2; false ;; esac
+          ''
+        ];
+        degradedChecks = [
+          "test \"$(findmnt -n -o SOURCE /)\" = \"$(realpath /dev/md/root)[/root]\""
+          "mdadm --detail /dev/md/root | grep -F 'Raid Level : raid1'"
+          "mdadm --detail /dev/md/root | grep -E '^ *State : .*degraded'"
+          "mdadm --detail /dev/md/root | grep -F 'Active Devices : 1'"
+          (waitForMdEvent "err" "DegradedArray /dev/md")
+          # The remaining disk's ESP only.
+          "test \"$(mountpoint -q /boot && echo boot)$(mountpoint -q /boot1 && echo boot1)\" != bootboot1"
+          "test -n \"$(mountpoint -q /boot && echo boot)$(mountpoint -q /boot1 && echo boot1)\""
+          # The firmware started the boot entry for the remaining ESP.
+          ''
+            set -e
+            ${bootEntries}
+            current=$(efibootmgr | sed -n 's/^BootCurrent: //p')
+            if mountpoint -q /boot1; then test "$current" = "$entry1"; else test "$current" = "$entry0"; fi
+          ''
+          # Without disk1, a bootloader install leaves /boot1 with a warning.
+          "if mountpoint -q /boot; then copy-esp-to-boot1 2>&1 | grep -F 'warning: /boot1 is not mounted'; fi"
+        ];
+      };
+    };
+}

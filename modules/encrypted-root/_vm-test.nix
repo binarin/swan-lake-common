@@ -7,8 +7,13 @@
 #      to the passphrase, which the test types over the initrd's SSH, for
 #      every LUKS device;
 #   2. on the running system the passphrase is sealed to PCR 7 with
-#      `clevis encrypt tpm2`, the bootloader is reinstalled, and the next boot
-#      unlocks every device without anyone typing.
+#      `clevis encrypt tpm2`, the bootloader is reinstalled with
+#      `switch-to-configuration boot`, and the next boot unlocks every
+#      device without anyone typing;
+#   3. with `degradedChecks`, the system then boots once without each disk in
+#      turn, again unattended, from the remaining disks' ESPs. These boots run
+#      on throwaway overlays of the disks and a copy of the firmware
+#      variables, so the disks never diverge.
 # `disks` are the template's disko disks, in the order the VM attaches them;
 # each has its LUKS partition named `luks`.
 # The JWE is a path on the machine here, so that one system covers both boots;
@@ -20,9 +25,17 @@
   name,
   module,
   disks,
-  # Shell commands that must succeed on the booted system after each boot,
-  # checking its root filesystem.
+  # Shell commands that must succeed on the booted system after each boot
+  # with all disks, checking its root filesystem.
   rootChecks,
+  # A module added to the installed system.
+  installedModule ? { },
+  # Shell commands that must succeed after the enrolment step's bootloader
+  # reinstall (switch-to-configuration boot, as an install, then an update).
+  installChecks ? [ ],
+  # Shell commands that must succeed on each degraded boot; when empty, there
+  # are no degraded boots.
+  degradedChecks ? [ ],
 }:
 let
   inherit (pkgs) lib;
@@ -38,6 +51,7 @@ let
     (inputs.nixpkgs.lib.nixosSystem {
       modules = [
         module
+        installedModule
         (
           { modulesPath, ... }:
           {
@@ -88,6 +102,9 @@ let
   letters = lib.stringToCharacters "abcdefghijklmnopqrstuvwxyz";
   luksDevices = installed.swanLake.encryptedRoot.luksDevices;
   partLabels = map (disk: "/dev/disk/by-partlabel/disk-${disk}-luks") disks;
+  diskLuksDevices = map (
+    disk: installed.disko.devices.disk.${disk}.content.partitions.luks.content.name
+  ) disks;
 
   qemu = qemu-common.qemuBinary pkgs.qemu_test;
 in
@@ -100,6 +117,11 @@ pkgs.testers.runNixOSTest {
     documentation.enable = false;
     nix.settings.substituters = lib.mkForce [ ];
     system.stateVersion = "26.05";
+    # udev names an md array of the template (/dev/md/NAME) for disko.
+    boot.swraid = lib.mkIf installed.boot.swraid.enable {
+      enable = true;
+      mdadmConf = "PROGRAM ${pkgs.coreutils}/bin/true";
+    };
   };
 
   testScript = ''
@@ -114,6 +136,10 @@ pkgs.testers.runNixOSTest {
     luks_devices = ${builtins.toJSON luksDevices}
     part_labels = ${builtins.toJSON partLabels}
     root_checks = ${builtins.toJSON rootChecks}
+    install_checks = ${builtins.toJSON installChecks}
+    degraded_checks = ${builtins.toJSON degradedChecks}
+    disks = ${builtins.toJSON disks}
+    disk_luks_devices = ${builtins.toJSON diskLuksDevices}
 
     installer.start()
     installer.wait_for_unit("multi-user.target")
@@ -169,33 +195,39 @@ pkgs.testers.runNixOSTest {
 
     tpm = Tpm()
 
-    drive_args = []
-    for i in range(len(part_labels)):
-        drive_args += [
-            f"-drive file={installer.state_dir}/empty{i}.qcow2,id=drive{i},if=none,werror=report",
-            f"-device virtio-blk-pci,drive=drive{i}",
-        ]
+    # The installed system on the disks with these indices; `snapshot`
+    # keeps its writes in throwaway overlays.
+    def make_machine(name, disk_indices, vars_file, snapshot=False):
+        drive_args = []
+        for i in disk_indices:
+            drive_args += [
+                f"-drive file={installer.state_dir}/empty{i}.qcow2,id=drive{i},if=none,werror=report"
+                + (",snapshot=on" if snapshot else ""),
+                f"-device virtio-blk-pci,drive=drive{i}",
+            ]
+        new_machine = create_machine(
+            start_command=" ".join([
+                "${qemu}",
+                "-m 2048",
+                "-virtfs local,path=/nix/store,security_model=none,mount_tag=nix-store",
+                *drive_args,
+                # OVMFFull has the TPM measurements; it needs SMM, so q35.
+                "-machine q35,smm=on",
+                "-global driver=cfi.pflash01,property=secure,value=on",
+                "-drive if=pflash,format=raw,unit=0,readonly=on,file=${pkgs.OVMFFull.firmware}",
+                f"-drive if=pflash,format=raw,unit=1,file={vars_file}",
+                f"-chardev socket,id=chrtpm,path={tmp}/swtpm-sock",
+                "-tpmdev emulator,id=tpm0,chardev=chrtpm",
+                "-device tpm-tis,tpmdev=tpm0",
+                f"-netdev user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:${toString installed.swanLake.encryptedRoot.initrdSsh.port}",
+                "-device virtio-net-pci,netdev=net0",
+            ]),
+            name=name,
+        )
+        driver.machines_qemu.append(new_machine)
+        return new_machine
 
-    machine = create_machine(
-        start_command=" ".join([
-            "${qemu}",
-            "-m 2048",
-            "-virtfs local,path=/nix/store,security_model=none,mount_tag=nix-store",
-            *drive_args,
-            # OVMFFull has the TPM measurements; it needs SMM, so q35.
-            "-machine q35,smm=on",
-            "-global driver=cfi.pflash01,property=secure,value=on",
-            "-drive if=pflash,format=raw,unit=0,readonly=on,file=${pkgs.OVMFFull.firmware}",
-            f"-drive if=pflash,format=raw,unit=1,file={vars_file}",
-            f"-chardev socket,id=chrtpm,path={tmp}/swtpm-sock",
-            "-tpmdev emulator,id=tpm0,chardev=chrtpm",
-            "-device tpm-tis,tpmdev=tpm0",
-            f"-netdev user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:${toString installed.swanLake.encryptedRoot.initrdSsh.port}",
-            "-device virtio-net-pci,netdev=net0",
-        ]),
-        name="encrypted",
-    )
-    driver.machines_qemu.append(machine)
+    machine = make_machine("encrypted", range(len(disks)), vars_file)
 
     client_key = f"{tmp}/id_ecdsa"
     shutil.copy("${sshKeys.snakeOilPrivateKey}", client_key)
@@ -264,17 +296,28 @@ pkgs.testers.runNixOSTest {
                 "clevis decrypt < ${jwe}"
                 f" | cryptsetup open --test-passphrase --key-file - {part_label}"
             )
-        # What `switch-to-configuration boot` does for the initrd, which this
-        # VM cannot run whole (nix-env cannot open the 9p store): a fresh copy
-        # of the initrd on the ESP, with the secrets appended from the root.
+        # The bootloader install of `switch-to-configuration boot`, which
+        # rewrites the initrd on the ESP with the secrets appended from the
+        # root and then runs the bootloader's extraInstallCommands. nix-env,
+        # which lists the generations, cannot open the 9p store as a local
+        # store; the dummy store is enough for reading the profile links.
+        # First as a fresh install (NIXOS_INSTALL_BOOTLOADER=1), which, unlike
+        # the installer's, here runs with UEFI variables, as provision's does;
+        # then as an update, which must change nothing.
         # The one boot entry, whatever systemd-boot's installer calls it.
-        entry = machine.succeed("ls /boot/loader/entries/*.conf").split()
-        assert len(entry) == 1, f"expected one boot entry: {entry!r}"
-        machine.succeed(
-            f"initrd=/boot$(awk '$1 == \"initrd\" {{ print $2 }}' {entry[0]})"
-            " && cp ${toplevel}/initrd \"$initrd\""
-            " && ${toplevel}/append-initrd-secrets \"$initrd\""
-        )
+        def initrd_sum():
+            entry = machine.succeed("ls /boot/loader/entries/*.conf").split()
+            assert len(entry) == 1, f"expected one boot entry: {entry!r}"
+            return machine.succeed(f"sha256sum /boot$(awk '$1 == \"initrd\" {{ print $2 }}' {entry[0]}) | cut -d ' ' -f 1")
+        old_initrd = initrd_sum()
+        for install_bootloader in ["1", ""]:
+            machine.succeed(
+                f"NIXOS_INSTALL_BOOTLOADER={install_bootloader} NIX_REMOTE=dummy://"
+                " ${toplevel}/bin/switch-to-configuration boot"
+            )
+        assert initrd_sum() != old_initrd, "the initrd on the ESP is not rewritten with the new JWE"
+        for command in install_checks:
+            machine.succeed(command)
         machine.succeed("sync")
         machine.shutdown()
 
@@ -287,5 +330,38 @@ pkgs.testers.runNixOSTest {
         for device in luks_devices:
             machine.succeed(f"journalctl -b -u cryptsetup-clevis-{device}.service | grep -F 'Finished'")
         machine.fail("journalctl -b | grep -F 'Failed to activate with key file'")
+        machine.shutdown()
+
+    # The last disk missing first, so that the first disk's ESP boots it.
+    for missing in reversed(range(len(disks)) if degraded_checks else []):
+        missing_device = disk_luks_devices[missing]
+        present = [i for i in range(len(disks)) if i != missing]
+        with subtest(f"boot without {disks[missing]}: the TPM unlocks the rest, from their ESP"):
+            degraded_vars = f"{tmp}/OVMF_VARS-without-{disks[missing]}.fd"
+            shutil.copy(vars_file, degraded_vars)
+            degraded = make_machine(f"without-{disks[missing]}", present, degraded_vars, snapshot=True)
+            tpm.start()
+            degraded.start()
+            degraded.wait_for_unit("multi-user.target")
+            for i in present:
+                degraded.succeed(
+                    f"test -b /dev/mapper/{disk_luks_devices[i]}",
+                    f"journalctl -b -u cryptsetup-clevis-{disk_luks_devices[i]}.service | grep -F 'Finished'",
+                )
+            degraded.fail(f"test -e /dev/mapper/{missing_device}")
+            degraded.fail("journalctl -b | grep -F 'Failed to activate with key file'")
+            # systemd-boot's LoaderDevicePartUUID: the ESP it was started from.
+            loader_partuuid = degraded.succeed(
+                "tail -c +5 /sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+                " | tr -d '\\0' | tr '[:upper:]' '[:lower:]'"
+            ).strip()
+            present_esps = [
+                degraded.succeed(f"blkid -s PARTUUID -o value /dev/disk/by-partlabel/disk-{disks[i]}-ESP").strip()
+                for i in present
+            ]
+            assert loader_partuuid in present_esps, f"booted from {loader_partuuid!r}, not from {present_esps!r}"
+            for command in degraded_checks:
+                degraded.succeed(command)
+            degraded.shutdown()
   '';
 }

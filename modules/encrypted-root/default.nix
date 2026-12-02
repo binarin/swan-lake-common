@@ -3,7 +3,7 @@
   # Unlocking the LUKS devices of an encrypted root in a systemd initrd: by
   # the TPM 2.0 through clevis, or by the passphrase typed over SSH in the
   # initrd as a fallback. The disk templates disko-template-single-btrfs-luks
-  # and disko-template-raid0-btrfs-luks import it, and set `luksDevices` to
+  # and disko-template-mdraid1-btrfs-luks import it, and set `luksDevices` to
   # the LUKS devices of their layout, all formatted with the one passphrase.
   # A machine imports a template, not this module.
   #
