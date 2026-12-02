@@ -218,11 +218,19 @@ plainly.
   swan-lake#12 names no MR: the workspace needs the checkout
   swan-lake-common@common, detached at <rev>, the rev swan-lake locks,
   which swl start adds once swan-lake-common is in the swl config (a
-  [repos.swan-lake-common] table)`. Such a checkout, with no MR, is in the
+  [repos.swan-lake-common] table)`. When the layout passes all the same
+  (the nested entry's checkout overrides another input too), the run goes
+  on with that as a warning, `swl start: warning: the override of …`: the
+  workspace is not as in CI. Such a checkout, with no MR, is in the
   rev the consumer locks: `status` shows `no MR needed`, `land` leaves it
   alone, and `ws remove` and `ws prune` drop it like any detached
   checkout, its rev recorded ([Where a checkout came
-  from](#where-a-checkout-came-from)). Then `env`, `direnv allow`, the `cd` hint and
+  from](#where-a-checkout-came-from)). A merge commit or locked rev that
+  the repo's source does not have after the fetch stops the run before
+  anything is added: `<checkout>: the rev <rev> that swan-lake locks is not
+  in <source> yet; rerun without --no-fetch` with `--no-fetch`, else `…,
+  nor on a branch of <remote>: fetch it there, then rerun` (for a merged
+  MR, `the merge commit <rev>`). Then `env`, `direnv allow`, the `cd` hint and
   `$SWL_CD_FILE` as above; rerunnable likewise, but an existing checkout
   is kept only when it is at the MR head (or ahead of it), and else moved
   there or refused:
@@ -246,11 +254,16 @@ plainly.
     <remote>/<branch> <recorded> <branch>`, then `swl publish`; drop them
     with `swl ws remove --force`, then `git -C <source> branch -D
     <branch>`. A bare `swl publish` would push the superseded commits back.
-  - One on another branch than the MR's, or detached for an open MR, stops
-    it too (`<checkout> is on <other>, not on <branch>, the branch of the
+  - One on another branch than the MR's, or detached for an open MR (a
+    parent's checkout added as above, once the MR names an MR for it),
+    stops it too (`<checkout> is on <other>, not on <branch>, the branch of the
     MR: git -C <checkout> switch <branch>, or swl ws remove the workspace,
     then rerun`). One on a branch while its MR merged (the target is the
     merge commit) is kept as it is.
+  - A parent's checkout added as above that is ahead of the rev the
+    consumer locks is kept too, but said so, as CI uses that rev: `kept,
+    detached at <head>, ahead of <rev>, the rev the consumer locks, which
+    CI uses; not changed`.
 
   `land --from` reuses the workspace through `start --from`, so the same
   applies to it. Plain `start` keeps existing checkouts as they are.

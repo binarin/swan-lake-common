@@ -41,6 +41,20 @@ pub enum Target {
     Locked(String),
 }
 
+impl Target {
+    /// Where the checkout should be, as said to the user: `on branch <b>`,
+    /// `detached at <rev>` (`…, the rev the consumer locks`).
+    fn describe(&self) -> String {
+        match self {
+            Target::Branch(b) => format!("on branch {b}"),
+            Target::Detached(rev) => format!("detached at {}", short(rev)),
+            Target::Locked(rev) => {
+                format!("detached at {}, the rev the consumer locks", short(rev))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     /// The checkout directory name.
@@ -234,10 +248,10 @@ fn push_item(items: &mut Vec<Item>, item: Item, which: &str) -> Result<()> {
     match items.iter().find(|i| i.name == item.name) {
         Some(i) if i.target == item.target => Ok(()),
         Some(i) => bail!(
-            "{which}: the checkout {} is wanted at {:?} and at {:?}",
+            "{which}: the checkout {} is wanted {} and {}",
             item.name,
-            i.target,
-            item.target
+            i.target.describe(),
+            item.target.describe()
         ),
         None => {
             items.push(item);
@@ -373,7 +387,8 @@ pub fn common_dir(dir: &Path) -> Option<PathBuf> {
 /// target's branch, or detached for a detached target, whose HEAD does not
 /// contain the MR head is moved there when it is clean and all its commits
 /// came from the remote ([`move_to_mr_head`]); a joined checkout on another branch,
-/// or detached for a branch, stops it.
+/// or detached for a branch, stops it. One ahead of the rev the consumer
+/// locks ([`Target::Locked`]) is kept, said to be ahead of it.
 fn keep(
     dest: &Path,
     source: &Path,
@@ -445,10 +460,21 @@ fn keep(
         (Target::Detached(rev) | Target::Locked(rev), _) if *rev == head => {
             format!("kept, detached at {at}")
         }
-        (Target::Detached(rev) | Target::Locked(rev), None)
+        (Target::Detached(rev), None)
             if joining && git_ok(dest, &["merge-base", "--is-ancestor", rev, &head]).is_some() =>
         {
             format!("kept, detached at {at}")
+        }
+        // Ahead of the rev the consumer locks, unlike CI: kept, as the user
+        // moved it there, but said so.
+        (Target::Locked(rev), None)
+            if joining && git_ok(dest, &["merge-base", "--is-ancestor", rev, &head]).is_some() =>
+        {
+            format!(
+                "kept, detached at {at}, ahead of {}, the rev the consumer locks, which CI \
+                 uses; not changed",
+                short(rev)
+            )
         }
         (Target::Detached(rev) | Target::Locked(rev), None) if joining => {
             let mr = MrHead {
@@ -630,7 +656,8 @@ fn start_of(target: &Target) -> Start<'_> {
 /// for `--from`), then `swl env` and `direnv allow`. First, a layout with a
 /// checkout that would override nothing it is meant to is refused, before
 /// anything is added, its refusal followed by `needed`, the checkouts it
-/// could not add ([`through_items`]).
+/// could not add ([`through_items`]); a layout that passes all the same
+/// gets each of `needed` as a warning, the workspace not as in CI.
 pub fn execute(
     config: &Config,
     root: &Path,
@@ -653,6 +680,9 @@ pub fn execute(
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let root = root.canonicalize()?;
     let report = Report::new("swl start");
+    for hint in needed {
+        report.say(Tone::Warn, format!("warning: {hint}"));
+    }
     let mut summary = Vec::new();
     for item in items {
         let dest = root.join(&item.name);
@@ -726,6 +756,53 @@ pub fn run_new(
     execute(config, &root, &items, &[], fetcher, swl, false)
 }
 
+/// Refuses, before anything is added, a checkout of `items` to detach at a
+/// rev ([`Target::Detached`], [`Target::Locked`]) that its repo's source
+/// does not have after fetching the base's remote (or, with `--no-fetch`,
+/// without), which `git worktree add` and the layout check could not use.
+fn check_detached_revs(
+    config: &Config,
+    consumer: &str,
+    items: &[Item],
+    fetcher: &Fetcher,
+) -> Result<()> {
+    for item in items {
+        let (rev, what) = match &item.target {
+            Target::Branch(_) => continue,
+            Target::Detached(rev) => (rev, format!("the merge commit {}", short(rev))),
+            Target::Locked(rev) => (rev, format!("the rev {} that {consumer} locks", short(rev))),
+        };
+        let rc = config.repo(&ws_add::checkout_repo(&item.name)?)?;
+        let remote = ws_add::base_remote(&rc.source, rc.base())?;
+        if let Some(r) = &remote {
+            fetcher.fetch(&rc.source, r)?;
+        }
+        if git_ok(
+            &rc.source,
+            &["cat-file", "-e", &format!("{rev}^{{commit}}")],
+        )
+        .is_some()
+        {
+            continue;
+        }
+        let (name, source) = (&item.name, rc.source.display());
+        match remote {
+            _ if !fetcher.enabled() => {
+                bail!("{name}: {what} is not in {source} yet; rerun without --no-fetch")
+            }
+            Some(r) => bail!(
+                "{name}: {what} is not in {source}, nor on a branch of {r}: fetch it there, then \
+                 rerun; nothing was changed"
+            ),
+            None => bail!(
+                "{name}: {what} is not in {source}: fetch it there, then rerun; nothing was \
+                 changed"
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// `swl start --from <consumer>#<MR>`.
 pub fn run_from(
     config: &Config,
@@ -753,6 +830,7 @@ pub fn run_from(
         let which = MrRef::new(&consumer, n).mention();
         push_item(&mut items, item, &which)?;
     }
+    check_detached_revs(config, &consumer, &items, fetcher)?;
     let root = crate::workspace_location::for_start(config, cwd, &mr.branch, workspace)?;
     execute(config, &root, &items, &needed, fetcher, swl, true)
 }
@@ -1014,6 +1092,35 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn push_item_refuses_a_checkout_wanted_at_two_targets_saying_them_plainly() {
+        let item = |target: Target| Item {
+            name: "swan-lake-common@lib".into(),
+            target,
+            note: None,
+        };
+        let mut items = vec![item(Target::Branch("feature".into()))];
+        push_item(&mut items, item(Target::Branch("feature".into())), "x").unwrap();
+        assert_eq!(items.len(), 1);
+        let e = push_item(
+            &mut items,
+            item(Target::Locked("c0ffee0123456789".into())),
+            "swan-lake#5",
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "swan-lake#5: the checkout swan-lake-common@lib is wanted on branch feature and \
+             detached at c0ffee012345, the rev the consumer locks"
+        );
+        let mut items = vec![item(Target::Detached("m2".into()))];
+        let e = push_item(&mut items, item(Target::Branch("b".into())), "w").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "w: the checkout swan-lake-common@lib is wanted detached at m2 and on branch b"
+        );
     }
 
     #[test]
