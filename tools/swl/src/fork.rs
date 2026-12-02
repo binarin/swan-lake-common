@@ -483,9 +483,9 @@ impl<'a> Forks<'a> {
                                 .is_none_or(|r| r.eq_ignore_ascii_case(&own))
                     }) {
                         self.fail(format!(
-                            "{branch} is the head of the open MR {COMMON_REPO}#{}: swl deletes the \
-                             branch of a merged or closed MR only",
-                            pr.number
+                            "{branch} is the head of the open MR {}: swl deletes the branch of a \
+                             merged or closed MR only",
+                            crate::mr_ref::MrRef::new(COMMON_REPO, pr.number).mention()
                         ));
                         continue;
                     }

@@ -46,10 +46,11 @@ use crate::{
     check,
     config::{Config, RepoConfig},
     experiment::{ExperimentInput, RunningExperiments, START_BRANCH_PREFIX},
-    forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, pr_url, slug},
+    forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, slug},
     git::{base_lock_moved, git, git_ok, is_rev, short, valid_branch},
     land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
     lock_change, lock_rules, ls,
+    mr_ref::MrRef,
     nix::Nix,
     open_mrs::{self, Held, OpenMr},
     pin_policy,
@@ -1302,9 +1303,10 @@ impl Bumper<'_> {
             matches!(i.state, PrState::Merged { .. })
                 && i.base_ref.as_deref() == Some(c.branch.as_str())
         }) {
-            let which = format!("{}#{}", c.name, info.number);
+            let mr = MrRef::new(&c.name, info.number);
+            self.report().introduce(&mr);
             self.lander
-                .cancel_landed_runs(&which, &c.name, info.number, Some(&info.head_sha));
+                .cancel_landed_runs(&mr.link(), &c.name, info.number, Some(&info.head_sha));
         }
     }
 
@@ -1587,13 +1589,15 @@ impl Bumper<'_> {
             if let (true, None, Some(newest)) = (up_to_date, &mr, mrs.first())
                 && newest.state == PrState::ClosedUnmerged
             {
+                let mr = MrRef::new(name, newest.number);
+                self.report().introduce(&mr);
                 return stop(
                     Waits::Owner,
                     format!(
-                        "{name}#{}, the bump MR of {BUMP_BRANCH} at {}, was closed without \
-                         merging: reopen it, or delete {BUMP_BRANCH} on the forge for a new one; \
-                         then rerun {cmd}",
-                        newest.number,
+                        "{}, the bump MR of {BUMP_BRANCH} at {}, was closed without merging: \
+                         reopen it, or delete {BUMP_BRANCH} on the forge for a new one; then \
+                         rerun {cmd}",
+                        mr.link(),
                         short(tip)
                     ),
                 );
@@ -1663,7 +1667,9 @@ impl Bumper<'_> {
                 };
             }
             if let Some(info) = &mr {
-                let which = format!("{name}#{}", info.number);
+                let mr = MrRef::new(name, info.number);
+                self.report().introduce(&mr);
+                let which = mr.link();
                 match self
                     .lander
                     .await_pull_head(&scratch.dir, &c.remote, &which, info.number)?
@@ -1682,8 +1688,8 @@ impl Bumper<'_> {
             Some(info) => match self.reader.pr(name, info.number)? {
                 Some(fresh) => fresh,
                 None => bail!(
-                    "{name}#{}: the forge does not show it any more",
-                    info.number
+                    "{}: the forge does not show it any more",
+                    MrRef::new(name, info.number).mention()
                 ),
             },
             None => {
@@ -1699,7 +1705,9 @@ impl Bumper<'_> {
                     .create_pr(name, &c.branch, BUMP_BRANCH, &title, &body)?
             }
         };
-        let which = format!("{name}#{}", info.number);
+        let mr = MrRef::new(name, info.number);
+        self.report().introduce(&mr);
+        let which = mr.link();
         if info.head_sha != head {
             return stop(
                 Waits::Nobody,
@@ -1794,7 +1802,9 @@ impl Bumper<'_> {
         }
         let delete = format!("delete {BUMP_BRANCH} on {}", c.remote);
         if let Some(info) = &open {
-            let which = format!("{name}#{}", info.number);
+            let mr = MrRef::new(name, info.number);
+            self.report().introduce(&mr);
+            let which = mr.link();
             if info.head_sha != tip {
                 return stop(
                     Waits::Nobody,
@@ -1834,9 +1844,9 @@ impl Bumper<'_> {
                     return stop(
                         Waits::Owner,
                         format!(
-                            "close {which} on the forge, {} (the forge refused: {why}); then \
-                             rerun {cmd}, which deletes {BUMP_BRANCH}",
-                            pr_url(name, info.number)
+                            "close {} on the forge (the forge refused: {why}); then rerun \
+                             {cmd}, which deletes {BUMP_BRANCH}",
+                            mr.mention()
                         ),
                     );
                 }
@@ -2061,7 +2071,7 @@ impl Bumper<'_> {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(e) => {
-                    unchecked.push(format!("{}: not checked ({e:#})", mr.which()));
+                    unchecked.push(format!("{}: not checked ({e:#})", mr.mr_ref().mention()));
                     continue;
                 }
             }
@@ -2072,11 +2082,19 @@ impl Bumper<'_> {
                         .iter()
                         .find(|g| g.mrs.contains(mr))
                         .and_then(|g| g.start_from(&names))
-                        .map_or_else(|| mr.which(), |(from, _)| from.which());
+                        .map_or_else(|| mr.mr_ref(), |(from, _)| from.mr_ref());
+                    let from = match from == mr.mr_ref() {
+                        true => from.link(),
+                        false => from.mention(),
+                    };
                     format!("swl start --from {from}, then swl refresh")
                 }
             };
-            stale.push(format!("{} ({}): {how}", mr.which(), mr.info.head_ref));
+            stale.push(format!(
+                "{} ({}): {how}",
+                mr.mr_ref().mention(),
+                mr.info.head_ref
+            ));
         }
         (stale, unchecked)
     }

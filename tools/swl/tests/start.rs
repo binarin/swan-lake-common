@@ -5,7 +5,7 @@ mod support;
 
 use std::fs;
 
-use support::{Forge, failed, stdout};
+use support::{Forge, failed, mention, stdout};
 
 #[test]
 fn start_creates_a_workspace_and_is_rerunnable() {
@@ -324,7 +324,10 @@ fn start_from_joins_an_open_and_a_merged_mr() {
     let login = [("SWL_FJ_KEYS", keys.to_str().unwrap())];
     let out = stdout(&f.swl_env(&unrelated, &from, &login));
     assert!(!unrelated.join("sl-0003-join").exists());
-    assert!(out.contains("swan-lake#5: branch sl-0003-join"), "{out}");
+    assert!(
+        out.contains(&format!("{}: branch sl-0003-join", mention("swan-lake", 5))),
+        "{out}"
+    );
     let consumer = ws.join("swan-lake");
     let common = ws.join("swan-lake-common@lib");
     let zw = ws.join("zwanenzang@zwanenzang");

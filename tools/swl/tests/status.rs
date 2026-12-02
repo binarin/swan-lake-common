@@ -7,7 +7,7 @@ mod support;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-use support::{Forge, stdout};
+use support::{Forge, mention, mr_url, stdout};
 
 /// A line of the status without its tree glyphs.
 fn unglyphed(line: &str) -> &str {
@@ -363,17 +363,53 @@ fn status_follows_a_change_from_local_to_landed() {
     assert_row(&out, common, "merged", "promote current", "owner");
     assert!(out.contains("not in current yet"), "{out}");
 
-    // Promoted; the declared source (here the forge itself) has it.
+    // Promoted; the declared source (here the forge itself) has it. Only
+    // the owner lands.
     t.f.git(&forge_common, &["update-ref", "refs/heads/current", &c2]);
     let out = t.status(true);
-    assert_row(&out, common, "promoted", "swl land", "anyone");
+    assert_row(&out, common, "promoted", "swl land", "owner");
     assert!(out.contains(", in current; file://"), "{out}");
     assert!(out.contains("has it"), "{out}");
-    assert_row(&out, consumer, "CI green", "swl land", "anyone");
+    assert_row(&out, consumer, "CI green", "swl land", "owner");
+    // The MRs' detail lines end with their URLs, without colour.
+    assert!(
+        out.contains(&format!(
+            "swan-lake#2: open, sl-0010-x at {}, CI green  {}\n",
+            &t.f.git(&t.consumer, &["rev-parse", "HEAD"])[..12],
+            mr_url("swan-lake", 2)
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("has it  {}\n", mr_url("swan-lake-common", 1))),
+        "{out}"
+    );
+    // So does ls, whose workspace line waits for the owner too: under it,
+    // the open consumer MR, marked so (the merged common MR is not open).
+    let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &[("SWL_FJ_KEYS", &t.keys)]));
+    let mut lines = ls.lines().skip_while(|l| !l.starts_with("  SL-0010-x"));
+    let collapse = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        collapse(lines.next().unwrap_or_default()),
+        "SL-0010-x CI green waits: owner next: swl land",
+        "{ls}"
+    );
+    assert_eq!(
+        collapse(lines.next().unwrap_or_default()),
+        format!(
+            "swan-lake#2 open sl-0010-x t waits: owner {}",
+            mr_url("swan-lake", 2)
+        ),
+        "{ls}"
+    );
+    assert!(
+        !lines.next().unwrap_or_default().starts_with("    "),
+        "{ls}"
+    );
     // The same, from the published MR alone.
     let out = t.status_from("swan-lake#2");
-    assert_row(&out, "swan-lake-common#1", "promoted", "swl land", "anyone");
-    assert_row(&out, consumer, "CI green", "swl land", "anyone");
+    assert_row(&out, "swan-lake-common#1", "promoted", "swl land", "owner");
+    assert_row(&out, consumer, "CI green", "swl land", "owner");
     assert!(out.contains("the head of sl-0010-x"), "{out}");
     // A consumer MR merged with its entry still in swl.toml (merged by
     // hand): the entry needs nothing more.
@@ -398,7 +434,7 @@ fn status_follows_a_change_from_local_to_landed() {
     // The landing commit, local, then pushed to the branch.
     stdout(&t.f.swl(&t.consumer, &["finalize"]));
     let out = t.status(true);
-    assert_row(&out, consumer, "needs publish", "swl land", "anyone");
+    assert_row(&out, consumer, "needs publish", "swl land", "owner");
     assert_row(
         &out,
         common,
@@ -891,7 +927,11 @@ fn status_says_a_detached_consumer_is_not_a_change() {
         "anyone",
     );
     assert!(
-        detail(&out, "nixos-config#7 is open on sl-0030-held").contains(
+        detail(
+            &out,
+            &format!("{} is open on sl-0030-held", mention("nixos-config", 7))
+        )
+        .contains(
             "the workspace's branch; or swl land --from nixos-config#7 --workspace <new-path>, \
              which makes a workspace of its own and needs the branches of its shared MRs not \
              checked out here"
@@ -1119,14 +1159,14 @@ fn status_shows_a_branch_behind_its_base_and_refresh_once_the_base_lock_moved() 
     t.f.api.set_pr("swan-lake", 2, "open", branch, &head, None);
     t.f.api.set_status("swan-lake", &head, "success");
     let out = t.status(true);
-    assert_row(&out, consumer, "CI green", "swl land", "anyone");
+    assert_row(&out, consumer, "CI green", "swl land", "owner");
     assert!(!out.contains("behind origin/master"), "{out}");
 
     // The consumer's master moves on, without its lock: behind, but land
     // rebases it anyway.
     t.f.commit_file_on_forge("swan-lake", "master", "other.txt", "o");
     let out = t.status(true);
-    assert_row(&out, consumer, "CI green", "swl land", "anyone");
+    assert_row(&out, consumer, "CI green", "swl land", "owner");
     assert_eq!(
         detail(&out, "behind origin/master"),
         "behind origin/master by 1"

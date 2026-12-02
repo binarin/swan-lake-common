@@ -29,7 +29,7 @@ mod support;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 
-use support::{Forge, MergeReply, failed, mr_run, stdout, text};
+use support::{Forge, MergeReply, failed, mention, mr_run, stdout, text};
 
 /// A pre-receive hook that refuses pushes to `@BRANCH@`, as a protected
 /// branch does for an agent.
@@ -638,8 +638,8 @@ fn bump_updates_its_own_branch_and_mr() {
         &t.bump(&[]),
         3,
         &format!(
-            "waits for the owner: swan-lake#1, the bump MR of {BRANCH} at {}, was closed without \
-             merging",
+            "waits for the owner: {}, the bump MR of {BRANCH} at {}, was closed without merging",
+            mention("swan-lake", 1),
             short(&old_tip)
         ),
     );
@@ -1063,10 +1063,11 @@ fn bump_closes_and_deletes_its_branch_once_it_is_not_needed() {
     let log = stdout(&t.bump(&["--dry-run"]));
     let want = format!(
         "swl bump: nixos-config\n├─ common is at {} already\n├─ {BRANCH} (at {}) is not needed \
-         any more\n├─ would close nixos-config#1, the bump MR of {BRANCH}\n└─ dry run, nothing \
-         was written; then: delete {BRANCH} on origin\n",
+         any more\n├─ would close {}, the bump MR of {BRANCH}\n└─ dry run, nothing was written; \
+         then: delete {BRANCH} on origin\n",
         short(&bumped),
-        short(&tips[0])
+        short(&tips[0]),
+        mention("nixos-config", 1)
     );
     assert!(log.contains(&want), "{want:?} in\n{log}");
     assert_eq!(t.forge_refs(), refs);
@@ -1079,10 +1080,9 @@ fn bump_closes_and_deletes_its_branch_once_it_is_not_needed() {
         &out,
         3,
         &format!(
-            "waits for the owner: close swan-lake#1 on the forge, \
-             https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/1 (the forge refused: \
-             HTTP 403: user should have permission to edit pull request); then rerun swl bump, \
-             which deletes {BRANCH}"
+            "waits for the owner: close {} on the forge (the forge refused: HTTP 403: user should \
+             have permission to edit pull request); then rerun swl bump, which deletes {BRANCH}",
+            mention("swan-lake", 1)
         ),
     );
     let log = out_text(&out);
@@ -1395,9 +1395,10 @@ fn bump_leaves_a_bump_branch_that_moves_common_past_its_target() {
         &t.bump(&[]),
         4,
         &format!(
-            "waits for anyone: swan-lake#1, open at {BRANCH}'s head {}, is not swan-lake's bump \
-             MR into master (it is from binarin/swan-lake into release): check it on the forge; \
-             {BRANCH} is left",
+            "waits for anyone: {}, open at {BRANCH}'s head {}, is not swan-lake's bump MR into \
+             master (it is from binarin/swan-lake into release): check it on the forge; {BRANCH} \
+             is left",
+            mention("swan-lake", 1),
             short(&tip)
         ),
     );
@@ -1597,8 +1598,11 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     // owner's: the run stops at common, and lists common's open MRs.
     t.f.commit_on_forge("zwanenzang", "master", "z2");
     let common_stale = format!(
-        "{section}├─ swan-lake-common#6 ({held}): swl refresh --workspace SL-0040-held\n└─ \
-         swan-lake-common#8 ({away}): swl start --from nixos-config#7, then swl refresh\n"
+        "{section}├─ {} ({held}): swl refresh --workspace SL-0040-held\n└─ {} ({away}): swl \
+         start --from {}, then swl refresh\n",
+        mention(COMMON, 6),
+        mention(COMMON, 8),
+        mention("nixos-config", 7)
     );
     t.protect(COMMON, Some("current"));
     let out = t.bump(&[]);
@@ -1656,11 +1660,15 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     let log = stdout(&t.bump(&[]));
     assert!(
         log.contains(&format!(
-            "{section}├─ nixos-config#7 ({away}): swl start --from nixos-config#7, then swl \
-             refresh\n├─ swan-lake#5 ({held}): swl refresh --workspace SL-0040-held\n├─ \
-             swan-lake-common#6 ({held}): swl refresh --workspace SL-0040-held\n└─ \
-             swan-lake-common#8 ({away}): swl start --from nixos-config#7, then swl refresh\n\
-             swl bump: nothing to bump"
+            "{section}├─ {} ({away}): swl start --from nixos-config#7, then swl refresh\n├─ {} \
+             ({held}): swl refresh --workspace SL-0040-held\n├─ {} ({held}): swl refresh \
+             --workspace SL-0040-held\n└─ {} ({away}): swl start --from {}, then swl refresh\n\
+             swl bump: nothing to bump",
+            mention("nixos-config", 7),
+            mention("swan-lake", 5),
+            mention(COMMON, 6),
+            mention(COMMON, 8),
+            mention("nixos-config", 7)
         )),
         "{log}"
     );
@@ -1680,7 +1688,10 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     stdout(&out);
     let log = stdout(&t.bump(&[]));
     assert!(!log.contains("SL-0040-held"), "{log}");
-    assert!(log.contains("nixos-config#7 (sl-0041-away)"), "{log}");
+    assert!(
+        log.contains(&format!("{} (sl-0041-away)", mention("nixos-config", 7))),
+        "{log}"
+    );
 
     // An MR whose head cannot be fetched is a warning there; the run's
     // outcome stays.
@@ -1689,10 +1700,10 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
         .set_pr(COMMON, 9, "open", "sl-0042-gone", &gone, None);
     let log = stdout(&t.bump(&[]));
     assert!(
-        log.contains(
-            "├─ swan-lake-common#9: not checked (its head 111111111111 cannot be fetched from \
-             origin)\n"
-        ),
+        log.contains(&format!(
+            "├─ {}: not checked (its head 111111111111 cannot be fetched from origin)\n",
+            mention(COMMON, 9)
+        )),
         "{log}"
     );
     assert!(log.contains("swl bump: nothing to bump"), "{log}");
@@ -1707,7 +1718,8 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     let log = stdout(&t.bump(&["--dry-run"]));
     assert!(
         log.contains(&format!(
-            "nixos-config#7 ({away}): swl start --from nixos-config#7, then swl refresh"
+            "{} ({away}): swl start --from nixos-config#7, then swl refresh",
+            mention("nixos-config", 7)
         )),
         "{log}"
     );
@@ -1751,10 +1763,10 @@ fn bump_cancels_the_ci_runs_of_its_bump_mrs_once_they_have_landed() {
     let writes = t.f.api.writes().len();
     let log = stdout(&t.bump(&["--dry-run"]));
     assert!(
-        log.contains(
-            "swl bump: swan-lake\n├─ would cancel CI run 51 (fork-pr.yaml) of swan-lake#1\n└─ \
-             common is at"
-        ),
+        log.contains(&format!(
+            "swl bump: swan-lake\n├─ would cancel CI run 51 (fork-pr.yaml) of {}\n└─ common is at",
+            mention("swan-lake", 1)
+        )),
         "{log}"
     );
     assert_eq!(t.f.api.writes().len(), writes, "{:?}", t.f.api.writes());
@@ -1764,10 +1776,10 @@ fn bump_cancels_the_ci_runs_of_its_bump_mrs_once_they_have_landed() {
     let out = t.bump(&[]);
     failed(&out, 5, "nixos-config#1 waits for CI, then it merges");
     assert!(
-        out_text(&out).contains(
-            "swl bump: swan-lake\n├─ cancel CI run 51 (fork-pr.yaml) of swan-lake#1\n└─ common \
-             is at"
-        ),
+        out_text(&out).contains(&format!(
+            "swl bump: swan-lake\n├─ cancel CI run 51 (fork-pr.yaml) of {}\n└─ common is at",
+            mention("swan-lake", 1)
+        )),
         "{}",
         text(&out)
     );
@@ -1821,8 +1833,10 @@ fn bump_cancels_the_ci_runs_of_a_landed_bump_mr_when_common_has_moved_on_since()
     t.f.commit_on_forge("zwanenzang", "master", "z3");
     let out = t.bump(&[]);
     assert!(
-        out_text(&out)
-            .contains("swl bump: swan-lake\n├─ cancel CI run 81 (fork-pr.yaml) of swan-lake#1\n"),
+        out_text(&out).contains(&format!(
+            "swl bump: swan-lake\n├─ cancel CI run 81 (fork-pr.yaml) of {}\n",
+            mention("swan-lake", 1)
+        )),
         "{}",
         text(&out)
     );

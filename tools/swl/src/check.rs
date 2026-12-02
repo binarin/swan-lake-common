@@ -17,6 +17,7 @@ use crate::{
     lock::{Lock, attrs_url},
     lock_rules,
     manifest::{Entry, MANIFEST_FILE, Manifest},
+    mr_ref::MrRef,
     nix::Nix,
     pin_policy,
     style::{self, Tone},
@@ -306,7 +307,7 @@ pub fn usable_mr(
     entry: &Entry,
     lookup: Result<Option<crate::forge::PrInfo>>,
 ) -> Result<(crate::forge::PrInfo, Option<String>), String> {
-    let which = format!("{path}: {}#{}", entry.repo, entry.mr);
+    let which = format!("{path}: {}", MrRef::new(&entry.repo, entry.mr).mention());
     match lookup {
         Err(e) => Err(format!("{which}: cannot read the MR state: {e:#}")),
         Ok(None) => Err(format!("{which}: {}", crate::forge::NOT_FOUND)),
@@ -436,12 +437,13 @@ pub fn check_mr(
         }
         match usable_mr(path, entry, api.pr(&entry.repo, entry.mr)) {
             Ok((pr, note)) => {
+                let mr = MrRef::new(&entry.repo, entry.mr);
                 out.notes.push(format!(
-                    "{path}: {}#{} {} at {}",
-                    entry.repo,
-                    entry.mr,
+                    "{path}: {} {} at {}{}",
+                    mr.link(),
                     pr.state.describe(),
-                    short(&pr.head_sha)
+                    short(&pr.head_sha),
+                    mr.line_end()
                 ));
                 out.notes.extend(note);
             }

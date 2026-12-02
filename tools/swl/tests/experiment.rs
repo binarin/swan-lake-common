@@ -20,7 +20,7 @@ mod support;
 use std::{fs, path::PathBuf, process::Output};
 
 use serde_json::{Value, json};
-use support::{Forge, TOKEN, failed, git_in, github::FakeGitHub, stdout, text};
+use support::{Forge, TOKEN, failed, git_in, github::FakeGitHub, mention, stdout, text};
 
 const COMMON: &str = "swan-lake-common";
 const NIXPKGS: &str = "binarin/nixpkgs";
@@ -415,7 +415,10 @@ fn promote_runs_to_the_end_over_reruns() {
     let refs = t.refs();
     let log = stdout(&t.promote(&["--dry-run"], false));
     for want in [
-        format!("swl experiment promote: experiment {branch}\n├─ its MR: swan-lake-common#1\n"),
+        format!(
+            "swl experiment promote: experiment {branch}\n├─ its MR: {}\n",
+            mention(COMMON, 1)
+        ),
         format!("├─ locked by common-next of swan-lake at {}\n", short(&e1)),
         "swan-lake: alpha on common in common-sets.toml, not on the experiment".to_string(),
         format!(
@@ -684,7 +687,10 @@ fn promote_runs_to_the_end_over_reruns() {
     failed(
         &out,
         4,
-        &format!("nixos-config#1: CI failing (failure); fix it, then {rerun}"),
+        &format!(
+            "{}: CI failing (failure); fix it, then {rerun}",
+            mention("nixos-config", 1)
+        ),
     );
     failed(
         &out,
@@ -764,7 +770,10 @@ fn promote_direct_lands_common_alone_and_finishes_a_landing_done_by_hand() {
         failed(
             &t.promote(&[arg], false),
             2,
-            &format!("swan-lake-common#2 ({plain}) is not a running experiment"),
+            &format!(
+                "{} ({plain}) is not a running experiment",
+                mention(COMMON, 2)
+            ),
         );
     }
     // Merged, it is no experiment either: no consumer's base ever ran it.
@@ -774,7 +783,10 @@ fn promote_direct_lands_common_alone_and_finishes_a_landing_done_by_hand() {
     failed(
         &t.promote(&[plain], false),
         2,
-        &format!("swan-lake-common#2 ({plain}) was never a running experiment"),
+        &format!(
+            "{} ({plain}) was never a running experiment",
+            mention(COMMON, 2)
+        ),
     );
     assert_eq!(t.refs(), refs);
 
@@ -797,7 +809,10 @@ fn promote_direct_lands_common_alone_and_finishes_a_landing_done_by_hand() {
     failed(
         &out,
         5,
-        "swl experiment promote: swan-lake-common#1\n├─ mark swan-lake-common#1 ready",
+        &format!(
+            "swl experiment promote: {}\n├─ mark swan-lake-common#1 ready",
+            mention(COMMON, 1)
+        ),
     );
     failed(&out, 5, "swan-lake-common#1 is merged (master has its head");
     failed(&out, 5, "swan-lake#1 waits for CI");
@@ -1044,7 +1059,7 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
     failed(
         &out,
         5,
-        &format!("opened swan-lake-common#1: WIP: {branch}: e1"),
+        &format!("opened {}: WIP: {branch}: e1", mention(COMMON, 1)),
     );
     assert_eq!(t.rev(COMMON, branch), e2);
     let opened =
@@ -1228,10 +1243,11 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
     let log = stdout(&t.experiment(&["abandon", "--dry-run"], false));
     for want in [
         format!(
-            "swl experiment abandon: experiment {branch}\n├─ its MR: swan-lake-common#1 (open)\n"
+            "swl experiment abandon: experiment {branch}\n├─ its MR: {} (open)\n",
+            mention(COMMON, 1)
         ),
         format!("├─ locked by common-next of swan-lake at {}\n", short(&e2)),
-        "├─ 1. close swan-lake-common#1\n".to_string(),
+        format!("├─ 1. close {}\n", mention(COMMON, 1)),
         "├─ 2. abandon MRs, each merged when green: swan-lake (common-next)\n".to_string(),
         format!(
             "└─ 3. delete, once no base lock references them: {branch}, binarin/nixpkgs {next}\n"
@@ -1251,7 +1267,10 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
     failed(
         &out,
         3,
-        "waits for the owner: close swan-lake-common#1 on the forge",
+        &format!(
+            "waits for the owner: close {} on the forge",
+            mention(COMMON, 1)
+        ),
     );
     assert!(!text(&out).contains("swan-lake#4"), "{}", text(&out));
     assert_eq!(t.refs(), refs);
@@ -1370,8 +1389,9 @@ fn abandon_closes_an_open_start_mr_and_its_branch() {
         &t.promote(&[branch], false),
         2,
         &format!(
-            "swan-lake-common#1 ({branch}) is a starting experiment (common-next of swan-lake, \
-             starting in {START}): no consumer's base locks it yet; its start MR lands first"
+            "{} ({branch}) is a starting experiment (common-next of swan-lake, starting in \
+             {START}): no consumer's base locks it yet; its start MR lands first",
+            mention(COMMON, 1)
         ),
     );
     // Its own start branch does not keep its fork branch.
@@ -1392,7 +1412,10 @@ fn abandon_closes_an_open_start_mr_and_its_branch() {
     for want in [
         "2. abandon MRs, each merged when green: swan-lake's start MR of common-next closed"
             .to_string(),
-        format!("binarin/nixpkgs {next} is kept: swan-lake-common#2 declares it"),
+        format!(
+            "binarin/nixpkgs {next} is kept: {} declares it",
+            mention(COMMON, 2)
+        ),
         format!("3. delete, once no base lock references them: {branch}\n"),
     ] {
         assert!(log.contains(&want), "{want:?} in\n{log}");
@@ -1406,7 +1429,10 @@ fn abandon_closes_an_open_start_mr_and_its_branch() {
     failed(
         &out,
         3,
-        "waits for the owner: close swan-lake-common#1 on the forge",
+        &format!(
+            "waits for the owner: close {} on the forge",
+            mention(COMMON, 1)
+        ),
     );
     assert!(!text(&out).contains("swan-lake#1"), "{}", text(&out));
     assert_eq!(t.refs(), refs);
@@ -1420,7 +1446,10 @@ fn abandon_closes_an_open_start_mr_and_its_branch() {
     failed(
         &out,
         3,
-        "waits for the owner: close swan-lake#1 on the forge",
+        &format!(
+            "waits for the owner: close {} on the forge",
+            mention("swan-lake", 1)
+        ),
     );
     failed(
         &out,
@@ -1437,7 +1466,10 @@ fn abandon_closes_an_open_start_mr_and_its_branch() {
     for want in [
         "closed swan-lake#1".to_string(),
         format!("├─ deleted {START}"),
-        format!("binarin/nixpkgs {next} is kept: swan-lake-common#2 declares it"),
+        format!(
+            "binarin/nixpkgs {next} is kept: {} declares it",
+            mention(COMMON, 2)
+        ),
         format!("└─ deleted {branch}"),
         format!("swl experiment abandon: done: {branch} abandoned"),
     ] {

@@ -1,12 +1,13 @@
 //! `swl ls` on a disposable forge: a line per workspace with its stage and
-//! whether `swl ws prune` would remove it, and the forge's open MRs that no
-//! workspace holds, grouped by ticket ID or branch.
+//! whether `swl ws prune` would remove it, its open MRs below it, and the
+//! forge's open MRs that no workspace holds, grouped by ticket ID or branch.
+//! Without colour each MR line ends with the MR's URL.
 
 mod support;
 
 use std::fs;
 
-use support::{Forge, stdout};
+use support::{Forge, mr_url, stdout};
 
 /// The line of workspace `name`, its columns' padding collapsed to two
 /// spaces.
@@ -22,6 +23,28 @@ fn ws_line(out: &str, name: &str) -> String {
         })
         .find(|l| l.starts_with(&want))
         .unwrap_or_else(|| panic!("no line of {name:?} in\n{out}"))
+}
+
+/// The MR lines below the line of workspace `name`, trimmed, the padding
+/// collapsed.
+fn ws_mr_lines(out: &str, name: &str) -> Vec<String> {
+    out.lines()
+        .skip_while(|l| !l.starts_with(&format!("  {name}  ")))
+        .skip(1)
+        .take_while(|l| l.starts_with("    "))
+        .map(|l| {
+            let mut l = l.trim().to_string();
+            while l.contains("   ") {
+                l = l.replace("   ", "  ");
+            }
+            l
+        })
+        .collect()
+}
+
+/// `<repo>#<n>  <rest>  <url>`: an MR line of `swl ls` without colour.
+fn mr_line(repo: &str, n: u64, rest: &str) -> String {
+    format!("{repo}#{n}  {rest}  {}", mr_url(repo, n))
 }
 
 /// The forge section: what follows `open on the forge, in no workspace:`.
@@ -185,26 +208,37 @@ fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
     let ls = f.swl_env(&f.root, &["ls"], &[("SWL_FJ_KEYS", &keys)]);
     assert!(!support::text(&ls).contains(support::TOKEN));
     let out = stdout(&ls);
+    // The workspace's own: its entry's MR.
+    assert_eq!(
+        ws_mr_lines(&out, "SL-0010-x"),
+        [mr_line("swan-lake-common", 11, "open  other-x  t")],
+        "{out}"
+    );
     assert_eq!(
         forge_lines(&out),
         [
-            "SL-0042",
-            "swan-lake#5  open (draft)  sl-0042-a  WIP: t",
-            "swan-lake-common#7  open  SL-42-b  t",
-            "swl start --from swan-lake#5",
-            "common-only",
-            "swan-lake-common#9  open  common-only  t",
-            "swl start --from swan-lake-common#9 (only shared-repo MRs: common alone, as the consumer)",
-            "feature-x",
-            "swan-lake#6  open  feature-x  t",
-            "zwanenzang#2  open  feature-x  t",
-            "swl start --from swan-lake#6",
-            "swl-bump-common",
-            "swan-lake#8 (bump)  open  swl-bump-common  t",
-            "swl start --from swan-lake#8",
-            "zw-only",
-            "zwanenzang#3  open  zw-only  t",
-            "only shared-repo MRs: no consumer MR to swl start --from",
+            "SL-0042".to_string(),
+            mr_line("swan-lake", 5, "open (draft)  sl-0042-a  WIP: t"),
+            mr_line("swan-lake-common", 7, "open  SL-42-b  t"),
+            "swl start --from swan-lake#5".to_string(),
+            "common-only".to_string(),
+            mr_line("swan-lake-common", 9, "open  common-only  t"),
+            "swl start --from swan-lake-common#9 (only shared-repo MRs: common alone, as the \
+             consumer)"
+                .to_string(),
+            "feature-x".to_string(),
+            mr_line("swan-lake", 6, "open  feature-x  t"),
+            mr_line("zwanenzang", 2, "open  feature-x  t"),
+            "swl start --from swan-lake#6".to_string(),
+            "swl-bump-common".to_string(),
+            format!(
+                "swan-lake#8 (bump)  open  swl-bump-common  t  {}",
+                mr_url("swan-lake", 8)
+            ),
+            "swl start --from swan-lake#8".to_string(),
+            "zw-only".to_string(),
+            mr_line("zwanenzang", 3, "open  zw-only  t"),
+            "only shared-repo MRs: no consumer MR to swl start --from".to_string(),
         ],
         "{out}"
     );
@@ -238,7 +272,7 @@ fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
     );
     assert!(!lines.iter().any(|l| l.starts_with("zwanenzang#")), "{out}");
     assert!(
-        lines.contains(&"swan-lake#6  open  feature-x  t".to_string()),
+        lines.contains(&mr_line("swan-lake", 6, "open  feature-x  t")),
         "{out}"
     );
 
@@ -353,6 +387,23 @@ fn ls_lines_of_published_workspaces_online_and_offline() {
         "SL-0021-ci  CI green  waits: owner  next: merge swan-lake#2",
         "{out}"
     );
+    // Below each workspace, its open MRs; those that wait for the owner
+    // marked so. Not one that is merged.
+    assert!(ws_mr_lines(&out, "SL-0020-pushed").is_empty(), "{out}");
+    assert_eq!(
+        ws_mr_lines(&out, "SL-0021-ci"),
+        [mr_line("swan-lake", 2, "open  sl-0021-ci  t  waits: owner")],
+        "{out}"
+    );
+    assert_eq!(
+        ws_mr_lines(&out, "SL-0022-two"),
+        [mr_line(
+            "swan-lake",
+            3,
+            "open  sl-0022-two  t  waits: owner"
+        )],
+        "{out}"
+    );
     assert_eq!(
         ws_line(&out, "SL-0022-two"),
         "SL-0022-two  CI green  waits: owner  next: merge swan-lake#3 (+ nixos-config: merged)",
@@ -449,16 +500,26 @@ fn ls_shows_a_running_experiments_common_mr_as_an_experiment() {
          promote",
         "{out}"
     );
+    // Its MR waits for the owner: marked so without colour.
+    assert_eq!(
+        ws_mr_lines(&out, "SL-0108-exp"),
+        [mr_line(
+            "swan-lake-common",
+            1,
+            "open  sl-0108-exp  t  waits: owner"
+        )],
+        "{out}"
+    );
     let lines = forge_lines(&out);
     assert!(
-        lines.contains(
-            &"swan-lake-common#3 (experiment common-next-y of swan-lake)  open  sl-0109-y  t"
-                .to_string()
-        ),
+        lines.contains(&format!(
+            "swan-lake-common#3 (experiment common-next-y of swan-lake)  open  sl-0109-y  t  {}",
+            mr_url("swan-lake-common", 3)
+        )),
         "{out}"
     );
     assert!(
-        lines.contains(&"swan-lake-common#4  open  plain-x  t".to_string()),
+        lines.contains(&mr_line("swan-lake-common", 4, "open  plain-x  t")),
         "{out}"
     );
 }

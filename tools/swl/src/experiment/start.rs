@@ -32,6 +32,7 @@ use crate::{
     forge::{ForgeWriter, PrExists, PrReader},
     git::{git, git_ok, record_push, short, valid_branch},
     land::{self, Rejection, Repeated, Step, push_rejection},
+    mr_ref::MrRef,
     pin_policy, publish,
     status::Waits,
     style::Tone,
@@ -255,7 +256,10 @@ pub fn run_start(
     report.section(&checkout.name);
     let lookup = || reader.open_pr_from(COMMON_REPO, master, branch);
     match lookup()? {
-        Some(info) => report.step(format!("its MR is {COMMON_REPO}#{}", info.number)),
+        Some(info) => report.step(format!(
+            "its MR is {}",
+            MrRef::new(COMMON_REPO, info.number).mention()
+        )),
         None => {
             let guarded = !bump::running_experiments(config, &Fetcher::new(true), START)?
                 .of_mr(COMMON_REPO, branch)
@@ -278,12 +282,16 @@ pub fn run_start(
                 match writer.create_pr(COMMON_REPO, master, branch, &title, &body) {
                     Ok(info) => report.outcome(
                         Tone::Good,
-                        format!("opened {COMMON_REPO}#{}: {title}", info.number),
+                        format!(
+                            "opened {}: {title}",
+                            MrRef::new(COMMON_REPO, info.number).mention()
+                        ),
                     ),
                     Err(e) if e.is::<PrExists>() => match lookup()? {
-                        Some(info) => {
-                            report.step(format!("its MR is {COMMON_REPO}#{}", info.number))
-                        }
+                        Some(info) => report.step(format!(
+                            "its MR is {}",
+                            MrRef::new(COMMON_REPO, info.number).mention()
+                        )),
                         None => return Err(e),
                     },
                     Err(e) => return Err(e),

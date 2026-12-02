@@ -26,6 +26,7 @@ use crate::{
         push_rejection, say_waits, stop, waits_code,
     },
     manifest::MANIFEST_FILE,
+    mr_ref::MrRef,
     report::Report,
     status::{self, MrFacts, MrRead, Row, RowFacts, Waits},
     style::Tone,
@@ -45,7 +46,7 @@ pub(crate) enum Place<'a> {
 
 /// One MR branch of the change.
 pub(crate) struct Part<'a> {
-    /// `repo#n`.
+    /// `repo#n`, as [`MrRef::link`] says it.
     pub(crate) which: String,
     pub(crate) repo: &'a str,
     /// The open MR, as the forge has it.
@@ -629,7 +630,7 @@ fn parts<'a>(ws: &'a Workspace, rows: &'a [Row]) -> Vec<(&'a Row, Part<'a>)> {
             RowFacts::Shared(f) => {
                 if let (Some((n, info)), Some(c)) = (open(&f.mr), checkout) {
                     let part = Part {
-                        which: format!("{}#{n}", f.repo),
+                        which: MrRef::new(&f.repo, n).link(),
                         repo: &f.repo,
                         info,
                         place: Place::Checkout {
@@ -646,7 +647,7 @@ fn parts<'a>(ws: &'a Workspace, rows: &'a [Row]) -> Vec<(&'a Row, Part<'a>)> {
                 read: MrRead::Open { info, .. },
             } => {
                 let part = Part {
-                    which: format!("{repo}#{}", info.number),
+                    which: MrRef::new(repo, info.number).link(),
                     repo,
                     info,
                     place: Place::Scratch,
@@ -659,7 +660,7 @@ fn parts<'a>(ws: &'a Workspace, rows: &'a [Row]) -> Vec<(&'a Row, Part<'a>)> {
                     consumers.push((
                         row,
                         Part {
-                            which: format!("{}#{n}", c.name),
+                            which: MrRef::new(&c.name, n).link(),
                             repo: &c.name,
                             info,
                             place: Place::Checkout {
@@ -702,10 +703,11 @@ pub fn run(
         );
         return Ok(ExitCode::SUCCESS);
     }
-    let mut pushed: Vec<&str> = Vec::new();
+    let mut pushed: Vec<String> = Vec::new();
     for (row, part) in &parts {
+        let mr = MrRef::new(part.repo, part.info.number);
         let _span = tracing::debug_span!("refresh", which = %part.which).entered();
-        report.section(&part.which);
+        report.section_mr(&mr, &[]);
         // The consumers' locks pin a running experiment's revs: a rebase
         // would drop them.
         let refused = experiment_refusal(
@@ -724,7 +726,7 @@ pub fn run(
                     config.base_for(part.repo)
                 ),
             ),
-            Step::Progress => pushed.push(&part.which),
+            Step::Progress => pushed.push(mr.mention()),
             Step::Planned(_) => {}
             Step::Stop(waits, msg) => {
                 say_waits(report, waits, &msg);

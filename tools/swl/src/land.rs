@@ -54,6 +54,7 @@ use crate::{
     },
     git::{git, git_ok, record_push, refresh_record, short, valid_branch},
     manifest::{Entry, MANIFEST_FILE, Manifest},
+    mr_ref::MrRef,
     refresh::{self, Part, Place},
     report::Report,
     start,
@@ -190,12 +191,13 @@ fn refuse_experiment(which: &str, row: &Row, ws: Option<&Workspace>) -> Option<S
     )
 }
 
-/// A row's own verdict as the reason to stop.
+/// A row's own verdict as the reason to stop, said in the section of the
+/// row's MR, whose heading mentions it first.
 fn stop_at(row: &Row) -> Result<Step> {
     let v = &row.verdict;
     stop(
         v.waits,
-        format!("{}: {}; next: {}", row.name, v.stage, v.next),
+        format!("{}: {}; next: {}", row.label(), v.stage, v.next),
     )
 }
 
@@ -554,9 +556,9 @@ impl Lander<'_> {
                 _ => None,
             };
             let Some(repo) = repo else { continue };
-            let which = format!("{repo}#{number}");
-            self.report.section(&which);
-            self.cancel_landed_runs(&which, &repo, number, None);
+            let mr = MrRef::new(&repo, number);
+            self.report.section_mr(&mr, &[]);
+            self.cancel_landed_runs(&mr.link(), &repo, number, None);
         }
     }
 
@@ -595,12 +597,14 @@ impl Lander<'_> {
         (_, path, e): &SharedMr,
     ) -> Result<Step> {
         let cmd = self.rerun();
-        let which = format!("{}#{}", e.repo, e.mr);
-        let _span = tracing::debug_span!("shared", %which, %path).entered();
-        self.report.section(&which);
+        let key = format!("{}#{}", e.repo, e.mr);
+        let _span = tracing::debug_span!("shared", which = %key, %path).entered();
+        let mr = MrRef::new(&e.repo, e.mr);
+        let which = mr.link();
+        self.report.section_mr(&mr, &[]);
         let Some(row) = rows
             .iter()
-            .find(|r| r.follows.as_deref() == Some(which.as_str()))
+            .find(|r| r.follows.as_deref() == Some(key.as_str()))
         else {
             return stop(Waits::Nobody, format!("{which}: no status; rerun {cmd}"));
         };
@@ -659,7 +663,7 @@ impl Lander<'_> {
                 let direct = match self.opts.direct {
                     true => Some(
                         self.fetch_base(&e.repo, info)
-                            .with_context(|| format!("{which}: reading its base"))?,
+                            .with_context(|| format!("{}: reading its base", mr.mention()))?,
                     ),
                     false => None,
                 };
@@ -779,9 +783,9 @@ impl Lander<'_> {
             known(&tracking).with_context(|| format!("{tracking} is not in {}", src.display()))?;
         known(&info.head_sha).with_context(|| {
             format!(
-                "the head {} of {repo}#{} is not in {}",
+                "the head {} of {} is not in {}",
                 short(&info.head_sha),
-                info.number,
+                MrRef::new(repo, info.number).mention(),
                 src.display()
             )
         })?;
@@ -807,7 +811,10 @@ impl Lander<'_> {
         };
         match self.base_missing(repo, info) {
             Some(missing) => Ok(MergeOutcome::NotFastForward(format!("{why}; {missing}"))),
-            None => bail!("merge request of {repo}#{}: {why}", info.number),
+            None => bail!(
+                "merge request of {}: {why}",
+                MrRef::new(repo, info.number).mention()
+            ),
         }
     }
 
@@ -1069,7 +1076,10 @@ impl Lander<'_> {
                 Waits::Nobody,
                 format!("{which}: the forge is not ready ({why}); rerun {cmd}"),
             ),
-            MergeOutcome::ServerError(why) => bail!("{which}: merge request: {why}"),
+            MergeOutcome::ServerError(why) => bail!(
+                "{}: merge request: {why}",
+                MrRef::new(repo, info.number).mention()
+            ),
         }
     }
 
@@ -1213,7 +1223,10 @@ impl Lander<'_> {
         let refspec = format!("{head}:refs/heads/{branch}");
         if let Err(e) = git(src, &["push", remote, &refspec]) {
             return match push_rejection(&format!("{e:#}")) {
-                None => Err(e.context(format!("pushing {which} to {branch}"))),
+                None => Err(e.context(format!(
+                    "pushing {} to {branch}",
+                    MrRef::new(repo, info.number).mention()
+                ))),
                 Some(Rejection::Moved) => stop(
                     Waits::Nobody,
                     format!("{which}: {remote}'s {branch} moved since it was fetched; rerun {cmd}"),
@@ -1327,7 +1340,7 @@ impl Lander<'_> {
         let users: Vec<String> = others
             .iter()
             .filter(|p| p.number != info.number && uses_branch(p, repo, branch))
-            .map(|p| format!("{repo}#{}", p.number))
+            .map(|p| MrRef::new(repo, p.number).mention())
             .collect();
         if !users.is_empty() {
             self.report.detail(format!(
@@ -1525,8 +1538,9 @@ impl Lander<'_> {
             ..
         }) = &row.facts
         {
-            let which = format!("{}#{number}", c.name);
-            self.report.section_also(which.clone(), &[&c.name]);
+            let mr = MrRef::new(&c.name, *number);
+            let which = mr.link();
+            self.report.section_mr(&mr, &[&c.name]);
             // Before anything is written for it, its CI runs' cancels too.
             if let Some(step) = refuse_experiment(&which, row, None) {
                 return Ok(step);
@@ -1549,7 +1563,6 @@ impl Lander<'_> {
             let Some((n, branch)) = &f.workspace_mr else {
                 return Ok(Step::Done);
             };
-            let which = format!("{}#{n}", c.name);
             return stop(
                 Waits::Anyone,
                 format!(
@@ -1557,7 +1570,7 @@ impl Lander<'_> {
                     c.name,
                     row.verdict.stage,
                     status::switch_step(&c.dir.display().to_string(), branch),
-                    status::land_from_note(&which, branch)
+                    status::land_from_note(&MrRef::new(&c.name, *n), branch)
                 ),
             );
         }
@@ -1578,14 +1591,14 @@ impl Lander<'_> {
             return stop(
                 Waits::Anyone,
                 format!(
-                    "{}#{number}: obsolete: its change is in {base}; close it",
-                    c.name
+                    "{}: obsolete: its change is in {base}; close it",
+                    MrRef::new(&c.name, *number).link()
                 ),
             );
         }
         if let Some(p) = &f.promotion {
             let which = match &f.mr {
-                MrFacts::Read { number, .. } => format!("{}#{number}", c.name),
+                MrFacts::Read { number, .. } => MrRef::new(&c.name, *number).link(),
                 _ => c.name.clone(),
             };
             return self.promote_consumer(&which, p);
@@ -1643,7 +1656,7 @@ impl Lander<'_> {
             }
             _ => return stop_at(row),
         };
-        let which = format!("{}#{number}", c.name);
+        let which = MrRef::new(&c.name, number).link();
         let info = match read {
             MrRead::Merged { .. } => return Ok(Step::Done),
             MrRead::Open { info, .. } => info,
@@ -1784,8 +1797,9 @@ impl Lander<'_> {
                 .map(Some);
             }
         };
-        let which = format!("{}#{}", c.name, info.number);
-        self.report.section_also(which.clone(), &[&c.name]);
+        let mr = MrRef::new(&c.name, info.number);
+        let which = mr.link();
+        self.report.section_mr(&mr, &[&c.name]);
         if info.head_sha != remote_head {
             return stop(
                 Waits::Anyone,
@@ -2138,7 +2152,11 @@ pub fn run(
                 .find_map(|r| r.experiment_detail().map(|d| (r, d)))
         {
             let v = &row.verdict;
-            let msg = format!("{}: {detail}; next: {}", row.name, v.next);
+            let msg = format!("{}: {detail}; next: {}", row.label(), v.next);
+            let msg = match row.mr() {
+                Some(mr) => mr.mention_in(&msg),
+                None => msg,
+            };
             report.leave();
             return Ok(exit(report, v.waits, &msg, opts.dry_run));
         }
@@ -2207,15 +2225,16 @@ pub fn run_from(
     opts: &Options,
 ) -> Result<ExitCode> {
     let (consumer, n) = start::parse_from(from)?;
+    let from_mr = MrRef::new(&consumer, n);
     let fetcher = Fetcher::new(true);
     let rows = status::collect_from(config, from, reader, &fetcher)?;
     // Common's MR of a running experiment, the consumer MR's entry or
     // common's own: refused before a workspace is made for it.
     for row in &rows {
-        let which = row.follows.clone().unwrap_or_else(|| from.to_string());
-        if let Some(Step::Stop(waits, msg)) = refuse_experiment(&which, row, None) {
+        let mr = row.mr().unwrap_or_else(|| from_mr.clone());
+        if let Some(Step::Stop(waits, msg)) = refuse_experiment(&mr.link(), row, None) {
             let report = Report::new(CMD);
-            report.section(&which);
+            report.section_mr(&mr, &[]);
             return Ok(exit(&report, waits, &msg, opts.dry_run));
         }
     }
@@ -2258,9 +2277,10 @@ pub fn run_from(
             None => {
                 let lander = Lander::new(CMD, config, reader, writer, opts);
                 lander.cancel_merged_rows(&rows);
-                lander
-                    .report
-                    .say(Tone::Good, format!("{from} has landed: nothing left to do"));
+                lander.report.say(
+                    Tone::Good,
+                    format!("{} has landed: nothing left to do", from_mr.mention()),
+                );
                 Ok(ExitCode::SUCCESS)
             }
         };
@@ -2276,7 +2296,8 @@ pub fn run_from(
         report.say(
             Tone::Plain,
             format!(
-                "would run swl start --from {from} (the workspace {})",
+                "would run swl start --from {} (the workspace {})",
+                from_mr.mention(),
                 dir.display()
             ),
         );
@@ -2290,7 +2311,10 @@ pub fn run_from(
         }
         report.say(
             Tone::Plain,
-            format!("then, in the workspace, finalize, push and merge {from}"),
+            format!(
+                "then, in the workspace, finalize, push and merge {}",
+                from_mr.mention()
+            ),
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -2313,8 +2337,9 @@ fn promote_from(
     let lander = Lander::new(CMD, config, reader, writer, opts);
     let report = &lander.report;
     lander.cancel_merged_rows(&rows);
-    report.section(from);
-    let (consumer, _) = start::parse_from(from)?;
+    let (consumer, n) = start::parse_from(from)?;
+    let from_mr = MrRef::new(&consumer, n);
+    report.section_mr(&from_mr, &[]);
     for pass in 0..MAX_STEPS {
         let _span = tracing::debug_span!("land", pass).entered();
         if pass > 0 {
@@ -2324,13 +2349,13 @@ fn promote_from(
             .iter()
             .find(|r| r.name == consumer && r.follows.is_none())
         else {
-            bail!("{from}: no status");
+            bail!("{}: no status", from_mr.mention());
         };
         let step = match &row.facts {
             _ if row.verdict.stage == Stage::Landed => Step::Done,
             RowFacts::Consumer(ConsumerFacts {
                 promotion: Some(p), ..
-            }) => match lander.promote_consumer(from, p) {
+            }) => match lander.promote_consumer(&from_mr.link(), p) {
                 Err(e) => match e.downcast_ref::<Repeated>() {
                     Some(r) => Step::Stop(Waits::Nobody, r.0.clone()),
                     None => return Err(e),
@@ -2344,7 +2369,10 @@ fn promote_from(
             Step::Planned(then) => return Ok(planned(report, &then)),
             Step::Stop(waits, msg) => return Ok(exit(report, waits, &msg, opts.dry_run)),
             Step::Done => {
-                report.end(Tone::Good, format!("{from} has landed: nothing left to do"));
+                report.end(
+                    Tone::Good,
+                    format!("{} has landed: nothing left to do", from_mr.link()),
+                );
                 return Ok(ExitCode::SUCCESS);
             }
         }

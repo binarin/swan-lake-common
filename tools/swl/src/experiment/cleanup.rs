@@ -50,7 +50,7 @@ pub(super) fn without_kept_forks(
     match p.reader.open_prs(COMMON_REPO) {
         Ok(Some(prs)) => {
             for pr in prs.iter().filter(|pr| pr.number != number) {
-                let which = format!("{COMMON_REPO}#{}", pr.number);
+                let which = crate::mr_ref::MrRef::new(COMMON_REPO, pr.number).mention();
                 let refspec = format!("refs/pull/{}/head", pr.number);
                 match known(&pr.head_sha, Some(&refspec))
                     .map(|h| check::lock_at(&p.src, &h))

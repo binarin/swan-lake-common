@@ -6,7 +6,7 @@ mod support;
 
 use std::{fs, os::unix::fs::symlink, path::PathBuf};
 
-use support::{Forge, failed, stdout, text};
+use support::{Forge, failed, mention, stdout, text};
 
 struct Ws {
     f: Forge,
@@ -76,10 +76,11 @@ impl Ws {
     /// What `ws remove` says of common's branch that merged rebased.
     fn deleted_rebased(&self, head: &str) -> String {
         format!(
-            "├─ removed {}\n├─ deleted the branch sl-0005-rm of swan-lake-common (was {}): \
-             swan-lake-common#3 merged it rebased\n",
+            "├─ removed {}\n├─ deleted the branch sl-0005-rm of swan-lake-common (was {}): {} \
+             merged it rebased\n",
             self.common.display(),
-            &head[..12]
+            &head[..12],
+            mention("swan-lake-common", 3)
         )
     }
 }
@@ -494,7 +495,8 @@ fn ws_remove_keeps_a_branch_merged_rebased_with_a_local_commit_more() {
         2,
         &format!(
             "├─ keeping swan-lake-common@lib: commits on no remote branch:\n│  {c3} c3\n│  {c2} \
-             c2\n│  MR swan-lake-common#3 merged but 1 local commit not in origin/master\n"
+             c2\n│  MR {} merged but 1 local commit not in origin/master\n",
+            mention("swan-lake-common", 3)
         ),
     );
     assert!(t.consumer.exists() && t.common.exists());

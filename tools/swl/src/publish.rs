@@ -23,6 +23,7 @@ use crate::{
     git::{git, git_ok, record_push, short},
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
+    mr_ref::MrRef,
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace},
@@ -148,7 +149,7 @@ pub(crate) fn refuse_merged(
     let PrState::Merged { merge_commit } = &info.state else {
         return Ok(());
     };
-    let which = format!("{repo}#{}", info.number);
+    let which = MrRef::new(repo, info.number).mention();
     if git_ok(
         &c.dir,
         &["cat-file", "-e", &format!("{merge_commit}^{{commit}}")],
@@ -289,8 +290,10 @@ fn find_or_open(
     let lookup = || reader.open_pr_from(repo, &b.base_branch, &b.name);
     let found = |info: PrInfo| {
         let msg = format!(
-            "{}: MR {repo}#{} is open for {}",
-            c.name, info.number, b.name
+            "{}: MR {} is open for {}",
+            c.name,
+            MrRef::new(repo, info.number).mention(),
+            b.name
         );
         match last {
             true => report.end(Tone::Plain, msg),
@@ -309,7 +312,11 @@ fn find_or_open(
     };
     match writer.create_pr(repo, &b.base_branch, &b.name, &title, &body) {
         Ok(info) => {
-            let msg = format!("{}: opened MR {repo}#{}: {title}", c.name, info.number);
+            let msg = format!(
+                "{}: opened MR {}: {title}",
+                c.name,
+                MrRef::new(repo, info.number).mention()
+            );
             match last {
                 true => report.end(Tone::Good, msg),
                 false => report.outcome(Tone::Good, msg),
@@ -485,12 +492,28 @@ pub fn run(
                 MANIFEST_FILE,
             ],
         )?;
+        let mut seen = Vec::new();
+        let mentions: Vec<String> = manifest
+            .inputs
+            .values()
+            .map(|e| {
+                let mr = MrRef::new(&e.repo, e.mr);
+                match seen.contains(&mr) {
+                    true => mr.link(),
+                    false => {
+                        let mention = mr.mention();
+                        seen.push(mr);
+                        mention
+                    }
+                }
+            })
+            .collect();
         report.section(consumer);
         report.outcome(
             Tone::Good,
             format!(
                 "{consumer}: committed {MANIFEST_FILE}: {}",
-                names.join(", ")
+                mentions.join(", ")
             ),
         );
     } else if !manifest.is_empty() {

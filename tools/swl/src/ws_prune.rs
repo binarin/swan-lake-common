@@ -22,6 +22,7 @@ use crate::{
         STATUS_PORCELAIN, changes_something, checkout_record, forget_branch_record, git, git_ok,
         refresh_record, short,
     },
+    mr_ref::MrRef,
     report::Report,
     start::common_dir,
     style::Tone,
@@ -371,7 +372,7 @@ pub(crate) fn merged_rebased(
             )));
         }
     };
-    let mr = format!("{repo}#{}", info.number);
+    let mr = MrRef::new(repo, info.number).mention();
     if !matches!(info.state, PrState::Merged { .. }) {
         return Ok(Err(format!(
             "{not_in}, and its MR {mr} is {}",
@@ -413,7 +414,7 @@ pub(crate) fn merged_rebased(
 
 /// Why the branch of MR `n` of `repo` goes, which merged it rebased.
 fn rebased(repo: &str, n: u64) -> String {
-    format!("{repo}#{n} merged it rebased")
+    format!("{} merged it rebased", MrRef::new(repo, n).mention())
 }
 
 /// Deletes the branch `branch` of `repo` in `source`, which its MR `n`
@@ -1100,7 +1101,10 @@ mod tests {
         g(&c.dir, &["commit", "-q", "--allow-empty", "-m", "mine"]);
         assert_eq!(
             judge(),
-            Judgement::Keep("MR swan-lake#7 merged but 1 local commit not in origin/master".into())
+            Judgement::Keep(format!(
+                "MR swan-lake#7 ({}) merged but 1 local commit not in origin/master",
+                crate::forge::pr_url("swan-lake", 7)
+            ))
         );
         g(&c.dir, &["reset", "-q", "--hard", "HEAD~1"]);
         // A merge commit is not compared by git cherry: kept.
@@ -1110,9 +1114,10 @@ mod tests {
         );
         assert_eq!(
             judge(),
-            Judgement::Keep(
-                "MR swan-lake#7 merged but HEAD has merge commits not in origin/master".into()
-            )
+            Judgement::Keep(format!(
+                "MR swan-lake#7 ({}) merged but HEAD has merge commits not in origin/master",
+                crate::forge::pr_url("swan-lake", 7)
+            ))
         );
     }
 

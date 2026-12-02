@@ -466,11 +466,11 @@ fn listed_pr(repo: &str, pr: &Value) -> Option<PrInfo> {
 
 /// The warning for an MR of a list of open MRs that cannot be read.
 fn skipped_warning(repo: &str, pr: &Value, e: &anyhow::Error) -> String {
-    let number = pr
-        .get("number")
-        .and_then(Value::as_u64)
-        .map_or_else(|| "?".to_string(), |n| n.to_string());
-    format!("warning: skipping {repo}#{number}, an open MR that swl cannot read: {e:#}")
+    let which = pr.get("number").and_then(Value::as_u64).map_or_else(
+        || format!("{repo}#?"),
+        |n| crate::mr_ref::MrRef::new(repo, n).mention(),
+    );
+    format!("warning: skipping {which}, an open MR that swl cannot read: {e:#}")
 }
 
 /// The open MR from `branch` into `base` on a page of open MRs, by its head
@@ -1405,7 +1405,11 @@ mod tests {
         let e = PrInfo::from_api(&page[1]).unwrap_err();
         assert_eq!(
             skipped_warning("swan-lake", &page[1], &e),
-            "warning: skipping swan-lake#53, an open MR that swl cannot read: MR 53 has no head sha"
+            format!(
+                "warning: skipping swan-lake#53 ({}), an open MR that swl cannot read: MR 53 has \
+                 no head sha",
+                pr_url("swan-lake", 53)
+            )
         );
         let e = PrInfo::from_api(&page[2]).unwrap_err();
         assert_eq!(

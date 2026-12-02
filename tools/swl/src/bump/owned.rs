@@ -11,6 +11,7 @@ use super::{Bumper, Consumer, Scratch, is_ancestor, rev_parse};
 use crate::{
     git::{git, git_ok, short},
     land::{Rejection, Step, push_rejection, stop},
+    mr_ref::MrRef,
     status::Waits,
     style::Tone,
 };
@@ -141,7 +142,9 @@ impl Bumper<'_> {
                 format!("{name}: pushed {} to {branch}: {}", short(&head), mr.title),
             );
             if let Some(info) = &open {
-                let which = format!("{name}#{}", info.number);
+                let mr = MrRef::new(name, info.number);
+                self.report().introduce(&mr);
+                let which = mr.link();
                 match self
                     .lander
                     .await_pull_head(&scratch.dir, &c.remote, &which, info.number)?
@@ -156,8 +159,8 @@ impl Bumper<'_> {
             Some(info) => match self.reader.pr(name, info.number)? {
                 Some(fresh) => fresh,
                 None => bail!(
-                    "{name}#{}: the forge does not show it any more",
-                    info.number
+                    "{}: the forge does not show it any more",
+                    MrRef::new(name, info.number).mention()
                 ),
             },
             None => {
@@ -173,7 +176,9 @@ impl Bumper<'_> {
                     .create_pr(name, &c.branch, branch, &mr.title, &mr.body)?
             }
         };
-        let which = format!("{name}#{}", info.number);
+        let which = MrRef::new(name, info.number);
+        self.report().introduce(&which);
+        let which = which.link();
         if info.head_sha != head {
             return stop(
                 Waits::Nobody,

@@ -52,6 +52,7 @@ use crate::{
     github::GitHub,
     land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
     lock_change,
+    mr_ref::MrRef,
     nix::Nix,
     status::Waits,
     style::{self, Tone},
@@ -224,8 +225,13 @@ struct Experiment {
 }
 
 impl Experiment {
+    fn mr(&self) -> MrRef {
+        MrRef::new(COMMON_REPO, self.number)
+    }
+
+    /// Its MR, as [`MrRef::link`] says it.
     fn which(&self) -> String {
-        format!("{COMMON_REPO}#{}", self.number)
+        self.mr().link()
     }
 }
 
@@ -386,8 +392,8 @@ impl<'a> Promoter<'a> {
         };
         if info.base_ref.as_deref() != Some(self.master.as_str()) {
             bail!(
-                "{COMMON_REPO}#{} merges into {}, not {}",
-                info.number,
+                "{} merges into {}, not {}",
+                MrRef::new(COMMON_REPO, info.number).mention(),
                 info.base_ref
                     .as_deref()
                     .unwrap_or("a branch the forge does not name"),
@@ -416,27 +422,26 @@ impl<'a> Promoter<'a> {
         if info.state == PrState::Open && inputs.is_empty() && !starts.is_empty() {
             let starts: Vec<String> = starts.iter().map(ToString::to_string).collect();
             bail!(
-                "{COMMON_REPO}#{} ({branch}) is a starting experiment ({}): no consumer's base \
-                 locks it yet; its start MR lands first (swl experiment start), or abandon it \
-                 (swl experiment abandon {branch})",
-                info.number,
+                "{} ({branch}) is a starting experiment ({}): no consumer's base locks it yet; \
+                 its start MR lands first (swl experiment start), or abandon it (swl experiment \
+                 abandon {branch})",
+                MrRef::new(COMMON_REPO, info.number).mention(),
                 starts.join(", ")
             );
         }
         if info.state == PrState::Open && inputs.is_empty() {
             bail!(
-                "{COMMON_REPO}#{} ({branch}) is not a running experiment: no consumer's base \
-                 locks {branch} as common-next…; {CMD} lands only that (swl land lands an \
-                 ordinary MR)",
-                info.number
+                "{} ({branch}) is not a running experiment: no consumer's base locks {branch} \
+                 as common-next…; {CMD} lands only that (swl land lands an ordinary MR)",
+                MrRef::new(COMMON_REPO, info.number).mention()
             );
         }
         if inputs.is_empty() && !self.was_experiment(&branch, consumers, promoted)? {
             bail!(
-                "{COMMON_REPO}#{} ({branch}) was never a running experiment: no consumer's base \
-                 ever locked {branch} as common-next…; {CMD} finishes only an experiment's \
-                 promotion (swl promote and swl bump finish an ordinary MR's)",
-                info.number
+                "{} ({branch}) was never a running experiment: no consumer's base ever locked \
+                 {branch} as common-next…; {CMD} finishes only an experiment's promotion (swl \
+                 promote and swl bump finish an ordinary MR's)",
+                MrRef::new(COMMON_REPO, info.number).mention()
             );
         }
         Ok(Experiment {
@@ -483,6 +488,7 @@ impl<'a> Promoter<'a> {
     fn checks(&self, exp: &Experiment, consumers: &[bump::Consumer]) -> Result<()> {
         let report = &self.lander().report;
         report.section(format!("experiment {}", exp.branch));
+        report.introduce(&exp.mr());
         report.step(format!("its MR: {}", exp.which()));
         if exp.inputs.is_empty() {
             report.step("no consumer's base locks it any more");
@@ -549,12 +555,12 @@ impl<'a> Promoter<'a> {
         let branch = exp.branch.as_str();
         let cmd = self.lander().rerun();
         let report = &self.lander().report;
-        report.section(&which);
+        report.section_mr(&exp.mr(), &[]);
         self.fetch()?;
         let info = self
             .reader
             .pr(COMMON_REPO, exp.number)?
-            .ok_or_else(|| anyhow!("{which}: {}", self.reader.not_found()))?;
+            .ok_or_else(|| anyhow!("{}: {}", exp.mr().mention(), self.reader.not_found()))?;
         match &info.state {
             PrState::ClosedUnmerged => {
                 return Ok(Pass::Step(stop(
@@ -600,7 +606,7 @@ impl<'a> Promoter<'a> {
             let level =
                 self.bumper
                     .level(branch, &exp.inputs, &master_tip, &BTreeSet::new(), false)?;
-            report.section(&which);
+            report.section_mr(&exp.mr(), &[]);
             return match level {
                 Ok(new_head) if new_head != head => {
                     let step = self.lander().await_pull_at(
@@ -636,7 +642,7 @@ impl<'a> Promoter<'a> {
                 ForksOutcome::Failed(errors) => bail!("{}", errors.join("; ")),
                 ForksOutcome::Stopped(waits) => return Ok(Pass::Said(waits)),
                 ForksOutcome::Planned => {
-                    report.section(&which);
+                    report.section_mr(&exp.mr(), &[]);
                     return Ok(Pass::Step(Step::Planned(format!(
                         "flip {branch} to the swan-lake-current fork branches, then land {which}"
                     ))));
@@ -644,7 +650,7 @@ impl<'a> Promoter<'a> {
                 ForksOutcome::Done => {}
             }
             // 3. The flip.
-            report.section(&which);
+            report.section_mr(&exp.mr(), &[]);
             return Ok(Pass::Step(self.flip(exp, &head, &lock, &flips)?));
         }
         // 4. The merge, keeping the branch.
@@ -964,6 +970,7 @@ impl<'a> Promoter<'a> {
     fn plan(&self, exp: &Experiment, consumers: &[bump::Consumer], promoted: &str) -> Result<()> {
         let report = &self.lander().report;
         report.section("plan");
+        report.introduce(&exp.mr());
         let which = exp.which();
         let branch = exp.branch.as_str();
         let head = self.tracking(branch);

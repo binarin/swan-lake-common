@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use support::{Forge, failed, stdout, text};
+use support::{Forge, failed, mention, stdout, text};
 
 const COMMON: &str = "swan-lake-common";
 const CONSUMER_BRANCH: &str = "sl-0001-x";
@@ -395,9 +395,10 @@ fn ws_prune_removes_a_joined_checkout_once_its_force_pushed_mr_merged() {
         assert!(
             out.contains(&format!(
                 "├─ removed {}\n├─ deleted the branch feature of {COMMON} (was {}): \
-                 {COMMON}#1 merged it rebased\n",
+                 {} merged it rebased\n",
                 j.common.display(),
-                short(&j.old)
+                short(&j.old),
+                mention(COMMON, 1)
             )),
             "{shape:?}: {out}"
         );

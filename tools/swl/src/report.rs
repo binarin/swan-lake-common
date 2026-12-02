@@ -31,7 +31,10 @@ use std::{cell::RefCell, fmt::Display, io::Write};
 
 use anstyle::Style;
 
-use crate::style::{BOLD, DIM, PREFIX, Tone, WARN, paint, width};
+use crate::{
+    mr_ref::MrRef,
+    style::{BOLD, DIM, PREFIX, Tone, WARN, paint, width},
+};
 
 /// A child that more lines follow at its level.
 pub const BRANCH: &str = "├─ ";
@@ -51,6 +54,8 @@ const LIST_WIDTH: usize = 100;
 #[derive(Debug, Clone)]
 struct Section {
     title: String,
+    /// What the heading says: the title, or an MR's first mention.
+    heading: String,
     /// Other names of the subject, dropped as the title is.
     also: Vec<String>,
 }
@@ -71,6 +76,21 @@ struct State {
     current: Option<Section>,
     /// The section whose heading is printed and that is not closed yet.
     open: Option<Section>,
+    /// The MRs of [`Report::introduce`] that no line of the current section
+    /// has mentioned yet.
+    unmentioned: Vec<MrRef>,
+}
+
+impl State {
+    /// The lines that follow are about `section`; an MR introduced for
+    /// another section is forgotten.
+    fn enter(&mut self, section: Option<Section>) {
+        let title = |s: &Option<Section>| s.as_ref().map(|s| s.title.clone());
+        if title(&self.current) != title(&section) {
+            self.unmentioned.clear();
+        }
+        self.current = section;
+    }
 }
 
 #[derive(Debug)]
@@ -144,15 +164,50 @@ impl Report {
 
     /// The lines that follow are about `title`, also called `also` in them.
     pub fn section_also(&self, title: impl Into<String>, also: &[&str]) {
-        self.state.borrow_mut().current = Some(Section {
-            title: title.into(),
+        let title = title.into();
+        self.state.borrow_mut().enter(Some(Section {
+            heading: title.clone(),
+            title,
             also: also.iter().map(|a| a.to_string()).collect(),
+        }));
+    }
+
+    /// The lines that follow are about the MR `mr`, also called `also` in
+    /// them. The heading is its first mention (with its URL where there is
+    /// no colour, see [`crate::mr_ref`]); the lines say [`MrRef::link`].
+    pub fn section_mr(&self, mr: &MrRef, also: &[&str]) {
+        self.state.borrow_mut().enter(Some(Section {
+            title: mr.link(),
+            heading: mr.mention(),
+            also: also.iter().map(|a| a.to_string()).collect(),
+        }));
+    }
+
+    /// The next line of the current section that mentions `mr` (as
+    /// [`MrRef::link`] says it) says it as [`MrRef::mention`]: the first
+    /// mention of an MR in a section that is not about it.
+    pub fn introduce(&self, mr: &MrRef) {
+        let mut st = self.state.borrow_mut();
+        if !st.unmentioned.contains(mr) {
+            st.unmentioned.push(mr.clone());
+        }
+    }
+
+    /// `msg` with the first mention of each MR that [`Report::introduce`]
+    /// named and `msg` mentions as [`MrRef::mention`].
+    fn mention_introduced(&self, msg: &str) -> String {
+        let mut st = self.state.borrow_mut();
+        let mut out = msg.to_string();
+        st.unmentioned.retain(|mr| {
+            out = mr.mention_in(&out);
+            !out.contains(&mr.mention())
         });
+        out
     }
 
     /// The lines that follow are about the whole run.
     pub fn leave(&self) {
-        self.state.borrow_mut().current = None;
+        self.state.borrow_mut().enter(None);
     }
 
     /// Closes the open section, if any.
@@ -166,6 +221,7 @@ impl Report {
     /// `<cmd>: <msg>`, outside any section.
     fn top(&self, style: Style, msg: &str) {
         self.close();
+        let msg = self.mention_introduced(msg);
         self.write(format!(
             "{}: {}",
             paint(PREFIX, self.cmd),
@@ -190,11 +246,11 @@ impl Report {
             self.write(format!(
                 "{}: {}",
                 paint(PREFIX, self.cmd),
-                paint(BOLD, &section.title)
+                paint(BOLD, &section.heading)
             ));
             self.state.borrow_mut().open = Some(section.clone());
         }
-        let msg = section.strip(msg);
+        let msg = self.mention_introduced(section.strip(msg));
         let (glyph, lead, rest) = match kind {
             Kind::Step => (BRANCH, RAIL, DIM),
             Kind::List => (BRANCH, RAIL, Style::new()),

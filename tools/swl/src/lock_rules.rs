@@ -34,6 +34,7 @@ use crate::{
     git::{git, git_ok, is_rev, short},
     lock_change,
     manifest::{Entry, MANIFEST_FILE, Manifest},
+    mr_ref::MrRef,
     pin_policy,
 };
 
@@ -398,18 +399,17 @@ impl Rules<'_> {
     ) -> BTreeMap<String, String> {
         let mut landed = BTreeMap::new();
         for (path, e) in self.removed {
-            let which = format!("{path}: {}#{}", e.repo, e.mr);
+            let mr = MrRef::new(&e.repo, e.mr).mention();
+            let which = format!("{path}: {mr}");
             if gone.iter().any(|r| r == root_of(path)) {
                 out.notes.push(format!(
-                    "{path}: the {MANIFEST_FILE} entry {}#{} was removed with its input",
-                    e.repo, e.mr
+                    "{path}: the {MANIFEST_FILE} entry {mr} was removed with its input"
                 ));
                 continue;
             }
             if !moved.iter().any(|r| r == root_of(path)) {
                 out.notes.push(format!(
-                    "{path}: the {MANIFEST_FILE} entry {}#{} was removed; the input is unchanged",
-                    e.repo, e.mr
+                    "{path}: the {MANIFEST_FILE} entry {mr} was removed; the input is unchanged"
                 ));
                 continue;
             }
@@ -596,7 +596,7 @@ impl Rules<'_> {
     fn merged_in(&self, root: &str, landed: &BTreeMap<String, String>, out: &mut Judgement) {
         for (path, merge_commit) in landed.iter().filter(|(p, _)| root_of(p) == root) {
             let e = &self.removed[path];
-            let which = format!("{path}: {}#{}", e.repo, e.mr);
+            let which = format!("{path}: {}", MrRef::new(&e.repo, e.mr).mention());
             let (source, rev) = match locked_at(self.new, path) {
                 Ok(x) => x,
                 Err(err) => {
@@ -984,6 +984,11 @@ mod tests {
         assert!(j.errors.is_empty(), "{:?}", j.errors);
     }
 
+    /// The page of common's MR `n`, which messages give without colour.
+    fn url(n: u64) -> String {
+        crate::forge::pr_url("swan-lake-common", n)
+    }
+
     fn fails(j: &Judgement, needle: &str) {
         assert!(
             j.errors.iter().any(|e| e.contains(needle)),
@@ -1004,7 +1009,7 @@ mod tests {
         assert!(
             j.notes
                 .iter()
-                .any(|n| n.contains("swan-lake-common#24 lands")),
+                .any(|n| n.contains(&format!("swan-lake-common#24 ({}) lands", url(24)))),
             "{:?}",
             j.notes
         );
@@ -1089,7 +1094,13 @@ mod tests {
             h.asked.borrow()
         );
         let j = judge(&old, &new, &removed, &[(7, merged('3'))], &h);
-        fails(&j, "common/zwanenzang: zwanenzang#7: its merge commit");
+        fails(
+            &j,
+            &format!(
+                "common/zwanenzang: zwanenzang#7 ({}): its merge commit",
+                crate::forge::pr_url("zwanenzang", 7)
+            ),
+        );
     }
 
     #[test]
@@ -1814,14 +1825,17 @@ mod tests {
         assert!(
             j.notes
                 .iter()
-                .any(|n| n.contains("swan-lake-common#24 lands")),
+                .any(|n| n.contains(&format!("swan-lake-common#24 ({}) lands", url(24)))),
             "{:?}",
             j.notes
         );
         fails(
             &run_declared(landing('3'), &h, &declared).0,
-            "common-next: swan-lake-common#24: its merge commit 333333333333 is not in \
-             ffffffffffff",
+            &format!(
+                "common-next: swan-lake-common#24 ({}): its merge commit 333333333333 is not in \
+                 ffffffffffff",
+                url(24)
+            ),
         );
     }
 
@@ -1868,9 +1882,12 @@ mod tests {
         let (j, _) = run_declared(entry_gone, &h, &undeclared_next);
         ok(&j);
         assert!(
-            j.notes.iter().any(|n| n
-                == "common-next-x: the swl.toml entry swan-lake-common#24 was removed with its \
-                    input"),
+            j.notes.iter().any(|n| *n
+                == format!(
+                    "common-next-x: the swl.toml entry swan-lake-common#24 ({}) was removed with \
+                     its input",
+                    url(24)
+                )),
             "{:?}",
             j.notes
         );

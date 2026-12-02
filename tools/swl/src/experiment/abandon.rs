@@ -35,11 +35,12 @@ use crate::{
     ancestry::History,
     bump::{self, COMMON_REPO, rev_parse},
     config::Config,
-    forge::{CloseOutcome, ForgeWriter, PrReader, PrState, pr_url},
+    forge::{CloseOutcome, ForgeWriter, PrReader, PrState},
     fork::{Candidate, CommonState, Forks, ForksOutcome},
     git::{git, short},
     github::GitHub,
     land::{self, Repeated, Step},
+    mr_ref::MrRef,
     status::Waits,
     style::{self, Tone},
     ws_add::Fetcher,
@@ -71,24 +72,28 @@ pub fn run(
         &mut running,
     )?;
     let (branch, info) = p.resolve(experiment, &running)?;
-    let which = format!("{COMMON_REPO}#{}", info.number);
+    let mr = MrRef::new(COMMON_REPO, info.number);
+    let which = mr.link();
     let inputs = running.of_mr(COMMON_REPO, &branch).to_vec();
     match &info.state {
         PrState::Merged { merge_commit } => bail!(
-            "{which} ({branch}) is merged as {}: it landed, there is nothing to abandon",
+            "{} ({branch}) is merged as {}: it landed, there is nothing to abandon",
+            mr.mention(),
             short(merge_commit)
         ),
         PrState::Open if inputs.is_empty() => bail!(
-            "{which} ({branch}) is not a running experiment: no consumer's base or start branch \
+            "{} ({branch}) is not a running experiment: no consumer's base or start branch \
              locks {branch} as common-next…; {CMD} abandons only that (close an ordinary MR on \
-             the forge)"
+             the forge)",
+            mr.mention()
         ),
         PrState::ClosedUnmerged
             if inputs.is_empty() && !p.was_experiment(&branch, &consumers, &target.branch)? =>
         {
             bail!(
-                "{which} ({branch}) was never a running experiment: no consumer's base ever \
-                 locked {branch} as common-next…; {CMD} cleans up only after an experiment"
+                "{} ({branch}) was never a running experiment: no consumer's base ever locked \
+                 {branch} as common-next…; {CMD} cleans up only after an experiment",
+                mr.mention()
             )
         }
         _ => {}
@@ -97,6 +102,7 @@ pub fn run(
     p.lander().set_rerun(rerun.clone());
     let report = &p.lander().report;
     report.section(format!("experiment {branch}"));
+    report.introduce(&mr);
     report.step(format!("its MR: {which} ({})", info.state.describe()));
     if inputs.is_empty() {
         report.step("no consumer's base or start branch locks it any more");
@@ -128,6 +134,7 @@ pub fn run(
     }
     if dry_run {
         report.section("plan");
+        report.introduce(&mr);
         report.step(format!("1. close {which}"));
         let mut mrs = Vec::new();
         for c in &consumers {
@@ -166,7 +173,7 @@ pub fn run(
     let mut planned = false;
     let mut errors = Vec::new();
     // 1. Common's MR.
-    report.section(&which);
+    report.section_mr(&mr, &[]);
     let closed = match info.state {
         PrState::Open => {
             let what = format!("close {which} without merging it ({branch} stays until cleanup)");
@@ -185,9 +192,9 @@ pub fn run(
                         // and this one open, nothing would guard it from
                         // `swl land` any more.
                         let msg = format!(
-                            "close {which} on the forge, {} (the forge refused: {why}); then \
-                             rerun {rerun}, which then abandons it in the consumers",
-                            pr_url(COMMON_REPO, info.number)
+                            "close {} on the forge (the forge refused: {why}); then rerun \
+                             {rerun}, which then abandons it in the consumers",
+                            mr.mention()
                         );
                         return Ok(land::exit(report, Waits::Owner, &msg, dry_run));
                     }
@@ -248,6 +255,7 @@ pub fn run(
     // 3. Cleanup, once common's MR is closed (an open MR's branch stays)
     // and no start branch starts it.
     report.section("cleanup");
+    report.introduce(&mr);
     let mut left = 0;
     if !closed {
         report.end(

@@ -21,7 +21,7 @@ use anstyle::Style;
 use crate::{
     report::{BRANCH, GAP, LAST, RAIL},
     status::{Row, Stage, Verdict, Waits},
-    style::{BAD, BOLD, DIM, GOOD, NOBODY, OWNER, WARN, paint},
+    style::{BAD, BOLD, DIM, GOOD, NOBODY, OWNER, WARN, paint, width},
 };
 
 /// The name column grows to fit up to this width; longer names push their
@@ -201,12 +201,8 @@ fn one_line(text: impl std::fmt::Display) -> String {
         .join("; ")
 }
 
-fn width(s: &str) -> usize {
-    s.chars().count()
-}
-
 fn label(node: &Node) -> (String, String) {
-    let name = &node.row.name;
+    let name = &node.row.label();
     match node.path {
         Some(p) => (
             format!("{p}: {name}"),

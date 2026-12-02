@@ -14,7 +14,7 @@ use std::{
     process::Output,
 };
 
-use support::{Forge, MergeReply, failed, stdout, text};
+use support::{Forge, MergeReply, failed, mention, stdout, text};
 
 const COMMON: &str = "swan-lake-common";
 
@@ -374,7 +374,10 @@ fn land_promotes_a_common_only_change_and_waits_for_the_mirror() {
     assert!(!ws.exists(), "{log}");
     let log = stdout(&t.swl(&work, &from));
     assert!(
-        log.contains("swl land: swan-lake-common#1 has landed: nothing left to do"),
+        log.contains(&format!(
+            "swl land: {} has landed: nothing left to do",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
 }

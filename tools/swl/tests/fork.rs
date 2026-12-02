@@ -18,7 +18,7 @@ mod support;
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Output};
 
 use serde_json::{Value, json};
-use support::{Forge, TOKEN, failed, git_in, github::FakeGitHub, stdout, text};
+use support::{Forge, TOKEN, failed, git_in, github::FakeGitHub, mention, stdout, text};
 
 const COMMON: &str = "swan-lake-common";
 const NIXPKGS: &str = "binarin/nixpkgs";
@@ -801,8 +801,11 @@ fn promote_and_cleanup() {
     failed(
         &out,
         2,
-        "sl-0098-open is the head of the open MR swan-lake-common#7: swl deletes the branch of a \
-         merged or closed MR only",
+        &format!(
+            "sl-0098-open is the head of the open MR {}: swl deletes the branch of a merged or \
+             closed MR only",
+            mention("swan-lake-common", 7)
+        ),
     );
     assert!(!branches("sl-0098-open").is_empty());
 

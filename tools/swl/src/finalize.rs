@@ -20,6 +20,7 @@ use crate::{
     git::{git, git_ok, short},
     lock_change,
     manifest::{Entry, MANIFEST_FILE, Manifest},
+    mr_ref::MrRef,
     nix::Nix,
     pin_policy,
     report::Report,
@@ -220,6 +221,19 @@ fn describe(status: &Status) -> String {
     }
 }
 
+/// An entry's line of a listing of the manifest: `<path> (<repo>#<n>):
+/// <status>`, ending with the MR's URL where there is no colour
+/// ([`MrRef::line_end`]).
+fn entry_line(path: &str, e: &Entry, status: &Status) -> String {
+    let mr = MrRef::new(&e.repo, e.mr);
+    format!(
+        "{path} ({}): {}{}",
+        mr.link(),
+        describe(status),
+        mr.line_end()
+    )
+}
+
 fn locked_rev(lock: &Value, input: &str) -> Option<String> {
     let key = lock_change::resolve_path(lock, input).ok()?;
     lock.pointer(&format!("/nodes/{key}/locked/rev"))?
@@ -366,10 +380,7 @@ pub fn land_exactly(
         let lines: Vec<String> = probe
             .statuses
             .iter()
-            .map(|(path, status)| {
-                let e = &p.manifest.inputs[path];
-                format!("{path} ({}#{}): {}", e.repo, e.mr, describe(status))
-            })
+            .map(|(path, status)| entry_line(path, &p.manifest.inputs[path], status))
             .collect();
         let list = |s: &BTreeSet<String>| match s.is_empty() {
             true => "none".to_string(),
@@ -495,10 +506,7 @@ pub fn land_all(dir: &Path, api: &dyn PrReader, dry_run: bool) -> Result<Landing
     let lines: Vec<String> = probe
         .statuses
         .iter()
-        .map(|(path, status)| {
-            let e = &p.manifest.inputs[path];
-            format!("{path} ({}#{}): {}", e.repo, e.mr, describe(status))
-        })
+        .map(|(path, status)| entry_line(path, &p.manifest.inputs[path], status))
         .collect();
     if !probe
         .statuses
@@ -559,13 +567,7 @@ pub fn run(dir: &Path, wait: Option<Wait>, api: &dyn PrReader) -> Result<ExitCod
         }
     };
     for (path, status) in &probe.statuses {
-        let e = &p.manifest.inputs[path];
-        report.step(format!(
-            "{path} ({}#{}): {}",
-            e.repo,
-            e.mr,
-            describe(status)
-        ));
+        report.step(entry_line(path, &p.manifest.inputs[path], status));
     }
     if probe.new_lock.is_none() {
         report.end(Tone::Warn, "nothing has landed; no commit made");

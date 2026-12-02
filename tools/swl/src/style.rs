@@ -1,7 +1,8 @@
 //! Coloured human output, through `anstream`: colour only when the stream
 //! is a terminal (or `--color always`, `CLICOLOR_FORCE`), never with
 //! `NO_COLOR` or `--color never`. Without colour the escape codes are
-//! stripped, so the text is the same as without styling.
+//! stripped, so the text is the same as without styling. MR references are
+//! links with colour on both stdout and stderr ([`crate::mr_ref`]).
 
 use std::{fmt::Display, io::Write};
 
@@ -17,7 +18,9 @@ pub enum ColorWhen {
     Never,
 }
 
-/// Sets the colour choice for every stream of the process.
+/// Sets the colour choice for every stream of the process, and whether MR
+/// references are links: with colour on stdout and stderr both, so that a
+/// message prints its plain URL wherever one of them has no colour.
 pub fn init(when: ColorWhen) {
     match when {
         ColorWhen::Auto => ColorChoice::Auto,
@@ -25,6 +28,12 @@ pub fn init(when: ColorWhen) {
         ColorWhen::Never => ColorChoice::Never,
     }
     .write_global();
+    crate::mr_ref::set_links(stdout_colored() && stderr_colored());
+}
+
+/// Whether stdout gets colour, as the choice and the stream decide.
+pub fn stdout_colored() -> bool {
+    anstream::AutoStream::choice(&std::io::stdout()) != ColorChoice::Never
 }
 
 /// Whether stderr gets colour, as the choice and the stream decide.
@@ -80,9 +89,12 @@ pub fn paint(style: Style, text: impl Display) -> String {
     format!("{}{text}{}", style.render(), style.render_reset())
 }
 
-/// The width of `s` in a column: its characters.
+/// The width of `s` in a column: its visible characters, without escape
+/// codes (colours, links).
 pub fn width(s: &str) -> usize {
-    s.chars().count()
+    anstream::adapter::strip_str(s)
+        .map(|p| p.chars().count())
+        .sum()
 }
 
 /// The spaces that pad a cell `used` wide to `w`.

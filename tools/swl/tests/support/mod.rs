@@ -1078,6 +1078,18 @@ pub fn failed(out: &Output, code: i32, needle: &str) {
     );
 }
 
+/// The page of `repo`'s MR `n` on the default forge (the tests do not set
+/// `SWL_FORGE_GIT`), which output without colour gives near the reference.
+pub fn mr_url(repo: &str, n: u64) -> String {
+    format!("https://forgejo.lynx-lizard.ts.net/binarin/{repo}/pulls/{n}")
+}
+
+/// The first mention of `repo`'s MR `n` in a message without colour:
+/// `repo#n (<url>)`.
+pub fn mention(repo: &str, n: u64) -> String {
+    format!("{repo}#{n} ({})", mr_url(repo, n))
+}
+
 /// The line of `out` that starts with `prefix`.
 pub fn line<'a>(out: &'a str, prefix: &str) -> &'a str {
     out.lines()

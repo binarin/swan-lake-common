@@ -22,9 +22,10 @@ use crate::{
     check,
     experiment::START_BRANCH_PREFIX,
     flake_text,
-    forge::{CloseOutcome, pr_url},
+    forge::CloseOutcome,
     git::{git, git_ok, short},
     land::{Rejection, Step, push_rejection, stop},
+    mr_ref::MrRef,
     pin_policy,
     status::Waits,
     style::Tone,
@@ -169,7 +170,9 @@ impl Bumper<'_> {
         let cmd = self.lander.rerun();
         let start_branch = format!("{START_BRANCH_PREFIX}{input}");
         if let Some(info) = self.reader.open_pr_from(name, &c.branch, &start_branch)? {
-            let which = format!("{name}#{}", info.number);
+            let mr = MrRef::new(name, info.number);
+            self.report().introduce(&mr);
+            let which = mr.link();
             let what = format!("close {which}, the start MR of {branch} in {input}");
             if !self.lander.act(&format!("close {which}"), &what)? {
                 return Ok(Step::Planned(format!("delete {name}'s {start_branch}")));
@@ -182,9 +185,9 @@ impl Bumper<'_> {
                     return stop(
                         Waits::Owner,
                         format!(
-                            "close {which} on the forge, {} (the forge refused: {why}); then \
-                             rerun {cmd}, which deletes {start_branch}",
-                            pr_url(name, info.number)
+                            "close {} on the forge (the forge refused: {why}); then rerun \
+                             {cmd}, which deletes {start_branch}",
+                            mr.mention()
                         ),
                     );
                 }

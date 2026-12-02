@@ -12,7 +12,7 @@ use std::{
     process::Output,
 };
 
-use support::{Forge, MergeReply, failed, mr_run, mr_sync_run, stdout, text};
+use support::{Forge, MergeReply, failed, mention, mr_run, mr_sync_run, mr_url, stdout, text};
 
 /// A pre-receive hook that refuses pushes to `master`, as a protected branch
 /// does for anyone but the owner.
@@ -229,7 +229,8 @@ fn land_runs_to_the_end_over_reruns() {
     let log = stdout(&t.land_from(&["--dry-run", "--workspace", default_ws.to_str().unwrap()]));
     assert!(
         log.contains(&format!(
-            "would run swl start --from swan-lake#2 (the workspace {})",
+            "would run swl start --from {} (the workspace {})",
+            mention("swan-lake", 2),
             default_ws.display()
         )),
         "{log}"
@@ -349,7 +350,13 @@ fn land_runs_to_the_end_over_reruns() {
     let before = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
     let log = stdout(&t.land(&["--dry-run"]));
     assert!(log.contains("would finalize swan-lake:"), "{log}");
-    assert!(log.contains("lib (swan-lake-common#1): lands"), "{log}");
+    assert!(
+        log.lines().any(
+            |l| l.starts_with("│  lib (swan-lake-common#1): lands: merged as ")
+                && l.ends_with(&format!("  {}", mr_url("swan-lake-common", 1)))
+        ),
+        "{log}"
+    );
     assert_eq!(t.f.git(&t.consumer, &["rev-parse", "HEAD"]), before);
     t.f.api.on_merge("swan-lake", 2, &[MergeReply::Schedule]);
     let out = t.land(&[]);
@@ -400,7 +407,10 @@ fn land_runs_to_the_end_over_reruns() {
     // Landed: nothing left to do, and no workspace is made for it.
     let log = stdout(&t.land_from(&[]));
     assert!(
-        log.contains("swl land: swan-lake#2 has landed: nothing left to do"),
+        log.contains(&format!(
+            "swl land: {} has landed: nothing left to do",
+            mention("swan-lake", 2)
+        )),
         "{log}"
     );
     assert!(!t.ws.exists());
@@ -650,12 +660,12 @@ fn land_refuses_a_workspace_whose_consumer_is_detached_at_the_base() {
         4,
         &format!(
             "swl land: nixos-config\n└─ waits for anyone: nixos-config: not a change (detached at \
-             origin/master); next: git -C {} switch sl-0022-held, then swl land\n   nixos-config#9 \
-             is open on \
-             sl-0022-held, the workspace's branch; or swl land --from nixos-config#9 --workspace \
-             <new-path>, which makes a workspace of its own and needs the branches of its shared \
-             MRs not checked out here",
-            consumer.display()
+             origin/master); next: git -C {} switch sl-0022-held, then swl land\n   {} is open \
+             on sl-0022-held, the workspace's branch; or swl land --from nixos-config#9 \
+             --workspace <new-path>, which makes a workspace of its own and needs the branches of \
+             its shared MRs not checked out here",
+            consumer.display(),
+            mention("nixos-config", 9)
         ),
     );
     assert!(f.api.writes().is_empty(), "{:?}", f.api.writes());
@@ -1145,7 +1155,10 @@ fn land_reads_a_500_to_a_fast_forward_merge_by_ancestry() {
     failed(
         &t.land(&[]),
         2,
-        "merge request of swan-lake-common#1: HTTP 500",
+        &format!(
+            "merge request of {}: HTTP 500",
+            mention("swan-lake-common", 1)
+        ),
     );
 
     // The base moves as the merge is requested: Forgejo's 500 is told as
@@ -1331,9 +1344,10 @@ fn land_rebases_a_shared_mr_behind_its_base_and_schedules_its_merge() {
     );
     let log = stdout(&t.refresh(&[]));
     assert!(
-        log.contains(
-            "swl refresh: swan-lake-common#1\n└─ sl-0020-land contains origin/master already"
-        ),
+        log.contains(&format!(
+            "swl refresh: {}\n└─ sl-0020-land contains origin/master already",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
 }
@@ -1344,13 +1358,17 @@ fn refresh_is_a_no_op_when_every_branch_contains_its_base() {
     let refs = t.forge_refs();
     let log = stdout(&t.refresh(&[]));
     assert!(
-        log.contains(
-            "swl refresh: swan-lake-common#1\n└─ sl-0020-land contains origin/master already"
-        ),
+        log.contains(&format!(
+            "swl refresh: {}\n└─ sl-0020-land contains origin/master already",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
     assert!(
-        log.contains("swl refresh: swan-lake#2\n└─ sl-0020-land contains origin/master already"),
+        log.contains(&format!(
+            "swl refresh: {}\n└─ sl-0020-land contains origin/master already",
+            mention("swan-lake", 2)
+        )),
         "{log}"
     );
     assert_eq!(t.forge_refs(), refs);
@@ -1767,9 +1785,10 @@ fn refresh_rebases_only_the_changes_own_mr_branches_into_the_base() {
     });
     let log = stdout(&t.refresh(&[]));
     assert!(
-        log.contains(
-            "swl refresh: swan-lake-common#1\n└─ sl-0020-land contains origin/master already"
-        ),
+        log.contains(&format!(
+            "swl refresh: {}\n└─ sl-0020-land contains origin/master already",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
 
@@ -2057,11 +2076,12 @@ fn refresh_warns_when_swl_env_fails_after_a_rebase_moved_a_lock() {
     let out = t.refresh(&[]);
     let log = stdout(&out);
     assert!(
-        log.contains(
-            "swl refresh: swan-lake-common#1\n├─ origin/master moved flake.lock since the merge \
-             base (a bump or a landing): rebasing it (CI reruns once pushed)\n├─ rebase \
-             sl-0020-land of swan-lake-common#1"
-        ) && log.contains("├─ pushed sl-0020-land at"),
+        log.contains(&format!(
+            "swl refresh: {}\n├─ origin/master moved flake.lock since the merge base (a bump or \
+             a landing): rebasing it (CI reruns once pushed)\n├─ rebase sl-0020-land of \
+             swan-lake-common#1",
+            mention("swan-lake-common", 1)
+        )) && log.contains("├─ pushed sl-0020-land at"),
         "{log}"
     );
     assert!(
@@ -2128,8 +2148,10 @@ fn land_direct_pushes_each_mr_to_its_base_and_marks_it_merged() {
     let refs = t.forge_refs();
     let log = stdout(&t.land(&["--direct", "--dry-run"]));
     for want in [
-        "swl land: swan-lake-common#1\n├─ not waiting for CI (no CI status yet): --direct merges \
-         it now\n",
+        &format!(
+            "swl land: {}\n├─ not waiting for CI (no CI status yet): --direct merges it now\n",
+            mention("swan-lake-common", 1)
+        ),
         "would mark swan-lake-common#1 ready: \"t\"",
         "would cancel the scheduled merge of swan-lake-common#1, if any",
         &format!(
@@ -2166,7 +2188,9 @@ fn land_direct_pushes_each_mr_to_its_base_and_marks_it_merged() {
     // From the published MR, in its workspace: to the end in one run.
     let out = t.land_from(&["--direct"]);
     let log = stdout(&out);
-    let (common_log, consumer_log) = log.split_once("swl land: swan-lake#2\n").unwrap();
+    let (common_log, consumer_log) = log
+        .split_once(&format!("swl land: {}\n", mention("swan-lake", 2)))
+        .unwrap();
     assert!(
         common_log.contains("│  its scheduled merge is cancelled\n"),
         "{log}"
@@ -2412,8 +2436,9 @@ fn land_direct_keeps_a_branch_that_another_open_mr_uses() {
     assert!(
         log.contains(&format!(
             "swan-lake-common#1 is merged (master has its head {})\n│  its branch sl-0020-land \
-             is kept: deleting it would close swan-lake-common#3, open with it as head or base\n",
-            &c2[..12]
+             is kept: deleting it would close {}, open with it as head or base\n",
+            &c2[..12],
+            mention("swan-lake-common", 3)
         )),
         "{log}"
     );
@@ -2461,9 +2486,10 @@ fn land_direct_refuses_a_failing_check_unless_forced() {
     // Forced: merged anyway, and said so.
     let log = stdout(&t.land(&["--direct", "--force"]));
     assert!(
-        log.contains(
-            "swl land: swan-lake-common#1\n├─ CI failing (failure); merging it anyway (--force)\n"
-        ),
+        log.contains(&format!(
+            "swl land: {}\n├─ CI failing (failure); merging it anyway (--force)\n",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
     assert!(log.contains("every MR of the change is merged"), "{log}");
@@ -2550,10 +2576,11 @@ fn land_cancels_the_unfinished_ci_runs_of_the_configured_workflows_of_a_landed_m
     t.f.api.set_status("swan-lake", &landing, "success");
     let log = stdout(&t.land_from(&[]));
     assert!(
-        log.contains(
-            "swl land: swan-lake#2\n├─ cancel CI run 21 (fork-pr.yaml) of swan-lake#2\n╵\nswl \
-             land: swan-lake#2 has landed: nothing left to do"
-        ),
+        log.contains(&format!(
+            "swl land: {0}\n├─ cancel CI run 21 (fork-pr.yaml) of swan-lake#2\n╵\nswl land: {0} \
+             has landed: nothing left to do",
+            mention("swan-lake", 2)
+        )),
         "{log}"
     );
     assert_eq!(t.f.api.run_status("swan-lake", 21), "cancelled");
@@ -2566,7 +2593,10 @@ fn land_cancels_the_unfinished_ci_runs_of_the_configured_workflows_of_a_landed_m
     );
     let log = stdout(&t.land(&[]));
     assert!(
-        log.contains("swl land: swan-lake#2\n├─ cancel CI run 22 (fork-pr.yaml) of swan-lake#2\n"),
+        log.contains(&format!(
+            "swl land: {}\n├─ cancel CI run 22 (fork-pr.yaml) of swan-lake#2\n",
+            mention("swan-lake", 2)
+        )),
         "{log}"
     );
     assert!(!log.contains("swl land: swan-lake-common#1"), "{log}");
@@ -2599,10 +2629,10 @@ fn land_cancels_the_ci_runs_of_an_mr_merged_on_its_schedule_since_and_only_warns
     let writes = t.f.api.writes().len();
     let log = stdout(&t.land(&["--dry-run"]));
     assert!(
-        log.contains(
-            "swl land: swan-lake-common#1\n├─ would cancel CI run 31 (fork-pr.yaml) of \
-             swan-lake-common#1\n"
-        ),
+        log.contains(&format!(
+            "swl land: {}\n├─ would cancel CI run 31 (fork-pr.yaml) of swan-lake-common#1\n",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
     assert_eq!(t.f.api.writes().len(), writes, "{:?}", t.f.api.writes());
@@ -2615,12 +2645,13 @@ fn land_cancels_the_ci_runs_of_an_mr_merged_on_its_schedule_since_and_only_warns
     failed(&out, 5, "swan-lake#2 waits for CI, then it merges");
     let log = out_text(&out);
     assert!(
-        log.contains(
-            "swl land: swan-lake-common#1\n├─ cancel CI run 31 (fork-pr.yaml) of \
-             swan-lake-common#1\n├─ CI run 31 (fork-pr.yaml) is not cancelled: POST \
+        log.contains(&format!(
+            "swl land: {}\n├─ cancel CI run 31 (fork-pr.yaml) of swan-lake-common#1\n├─ CI run 31 \
+             (fork-pr.yaml) is not cancelled: POST \
              repos/binarin/swan-lake-common/actions/runs/31/cancel: HTTP 403: user does not have \
-             permission to cancel the run\n"
-        ),
+             permission to cancel the run\n",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
     assert_eq!(t.f.api.run_status(COMMON, 31), "running");
@@ -2638,11 +2669,12 @@ fn land_cancels_the_ci_runs_of_an_mr_merged_on_its_schedule_since_and_only_warns
     let out = t.land(&[]);
     let log = stdout(&out);
     assert!(
-        log.contains(
-            "swl land: swan-lake#2\n├─ cancel CI run 32 (fork-pr.yaml) of swan-lake#2\n├─ CI run \
-             32 (fork-pr.yaml) is not cancelled: POST \
-             repos/binarin/swan-lake/actions/runs/32/cancel: HTTP 403"
-        ),
+        log.contains(&format!(
+            "swl land: {}\n├─ cancel CI run 32 (fork-pr.yaml) of swan-lake#2\n├─ CI run 32 \
+             (fork-pr.yaml) is not cancelled: POST repos/binarin/swan-lake/actions/runs/32/cancel: \
+             HTTP 403",
+            mention("swan-lake", 2)
+        )),
         "{log}"
     );
     assert!(log.contains("every MR of the change is merged"), "{log}");
@@ -2694,10 +2726,11 @@ fn land_direct_cancels_an_mrs_ci_runs_after_the_push_also_when_the_marking_is_re
     t.f.api.refuse_manual_merge(COMMON, false);
     let log = stdout(&t.land(&["--direct"]));
     assert!(
-        log.contains(
-            "swl land: swan-lake-common#1\n├─ cancel CI run 42 (fork-pr.yaml) of \
-             swan-lake-common#1\n├─ mark swan-lake-common#1 merged at"
-        ),
+        log.contains(&format!(
+            "swl land: {}\n├─ cancel CI run 42 (fork-pr.yaml) of swan-lake-common#1\n├─ mark \
+             swan-lake-common#1 merged at",
+            mention("swan-lake-common", 1)
+        )),
         "{log}"
     );
     assert!(log.contains("every MR of the change is merged"), "{log}");
@@ -2761,10 +2794,11 @@ fn land_cancels_every_page_of_an_mrs_ci_runs_and_warns_when_they_cannot_be_liste
     t.f.api.set_status("swan-lake", &landing, "success");
     let log = stdout(&t.land(&[]));
     assert!(
-        log.contains(
-            "swl land: swan-lake#2\n├─ its CI runs of fork-pr.yaml are not cancelled: they \
-             cannot be listed: GET repos/binarin/swan-lake/actions/runs?"
-        ),
+        log.contains(&format!(
+            "swl land: {}\n├─ its CI runs of fork-pr.yaml are not cancelled: they cannot be \
+             listed: GET repos/binarin/swan-lake/actions/runs?",
+            mention("swan-lake", 2)
+        )),
         "{log}"
     );
     assert!(log.contains("every MR of the change is merged"), "{log}");
@@ -2803,8 +2837,10 @@ fn land_cancels_the_ci_runs_of_a_consumer_mr_in_its_base_but_open_before_it_stop
         "waits for the owner: swan-lake#2 is in origin/master, but open",
     );
     assert!(
-        out_text(&out)
-            .contains("swl land: swan-lake#2\n├─ cancel CI run 71 (fork-pr.yaml) of swan-lake#2\n"),
+        out_text(&out).contains(&format!(
+            "swl land: {}\n├─ cancel CI run 71 (fork-pr.yaml) of swan-lake#2\n",
+            mention("swan-lake", 2)
+        )),
         "{}",
         text(&out)
     );

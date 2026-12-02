@@ -20,6 +20,7 @@ mod lock_rules;
 mod logging;
 mod ls;
 mod manifest;
+mod mr_ref;
 mod nix;
 mod nix_args;
 mod open_mrs;

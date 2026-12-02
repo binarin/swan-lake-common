@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use support::{Forge, stdout};
+use support::{Forge, mention, stdout};
 
 const COMMON: &str = "swan-lake-common";
 
@@ -280,9 +280,10 @@ fn ws_prune_removes_a_workspace_whose_branch_merged_rebased() {
         t.f.api.set_pr(COMMON, n, state, &branch, &head, None);
         unmerged.push(format!(
             "swl ws prune: keeping {}: swan-lake-common@lib: HEAD {} is not in origin/master, \
-             and its MR swan-lake-common#{n} is {}",
+             and its MR {} is {}",
             ws.file_name().unwrap().to_string_lossy(),
             short(&head),
+            mention(COMMON, n),
             if state == "open" {
                 "open"
             } else {
@@ -325,9 +326,10 @@ fn ws_prune_removes_a_workspace_whose_branch_merged_rebased() {
     assert!(
         out.contains(&format!(
             "├─ removed {}\n├─ deleted the branch sl-0010-rebased of swan-lake-common (was {}): \
-             swan-lake-common#3 merged it rebased\n",
+             {} merged it rebased\n",
             common(&rebased).display(),
-            short(&heads[0])
+            short(&heads[0]),
+            mention(COMMON, 3)
         )),
         "{out}"
     );
@@ -338,10 +340,11 @@ fn ws_prune_removes_a_workspace_whose_branch_merged_rebased() {
     assert!(!rebased.exists());
     assert!(t.branches(COMMON, "sl-0010-rebased").is_empty());
     assert!(
-        out.contains(
-            "swl ws prune: keeping SL-0011-extra: swan-lake-common@lib: MR swan-lake-common#4 \
-             merged but 1 local commit not in origin/master"
-        ),
+        out.contains(&format!(
+            "swl ws prune: keeping SL-0011-extra: swan-lake-common@lib: MR {} merged but 1 local \
+             commit not in origin/master",
+            mention(COMMON, 4)
+        )),
         "{out}"
     );
     assert!(common(&extra).exists());

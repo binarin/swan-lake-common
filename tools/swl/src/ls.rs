@@ -1,6 +1,8 @@
 //! `swl ls`: all work in progress. One line per workspace below the repos
 //! config's `workspaces` directory, with where its change stands (from
-//! `swl status`'s rows) and whether `swl ws prune` would remove it; then the
+//! `swl status`'s rows) and whether `swl ws prune` would remove it, and
+//! below it the workspace's open MRs, those that wait for the owner marked;
+//! then the
 //! consumers whose base locks an experiment of common (`common-next…`)
 //! behind their locked common; then the forge's open MRs that no workspace
 //! holds, grouped by change, each group with the `swl start --from` that
@@ -17,10 +19,10 @@ use crate::{
     forge::{CiState, ForgeReader, PrInfo, PrReader},
     git::git_ok,
     manifest::Manifest,
-    open_mrs::{self, Held},
-    status::{self, Row, Stage, Verdict, Waits},
+    open_mrs::{self, Held, MrLine, OpenMr},
+    status::{self, MrRead, Row, Stage, Verdict, Waits},
     status_tree::verdict_style,
-    style::{BOLD, DIM, OWNER, pad, paint, width},
+    style::{self, BOLD, DIM, OWNER, pad, paint, width},
     workspace::Workspace,
     workspace_location::directories,
     ws_add::Fetcher,
@@ -53,6 +55,9 @@ struct WorkspaceLine {
     name: String,
     verdict: Verdict,
     removable: bool,
+    /// Its open MRs, by repo and number, and whether each waits for the
+    /// owner.
+    mrs: Vec<(OpenMr, bool)>,
 }
 
 fn unknown(e: &anyhow::Error) -> Verdict {
@@ -122,7 +127,7 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
         .iter()
         .enumerate()
         .filter(|(i, r)| *i != chosen && r.verdict.next != "-" && r.verdict.stage != verdict.stage)
-        .map(|(_, r)| format!("{}: {}", r.name, r.verdict.stage))
+        .map(|(_, r)| format!("{}: {}", r.label(), r.verdict.stage))
         .collect();
     if !others.is_empty() {
         verdict.next = format!("{} (+ {})", verdict.next, others.join(", "));
@@ -169,6 +174,31 @@ pub(crate) fn hold(ws: &Workspace, held: &mut Held) {
     }
 }
 
+/// The open MRs that `rows` follow or are (a consumer's own), by repo and
+/// number, each with whether its row waits for the owner (as `status`
+/// colours it).
+fn open_mrs(rows: &[Row]) -> Vec<(OpenMr, bool)> {
+    let mut out: Vec<(OpenMr, bool)> = Vec::new();
+    for row in rows {
+        let (Some((_, MrRead::Open { info, .. })), Some(which)) = (row.mr_read(), row.mr()) else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|(m, _)| m.repo == which.repo && m.info.number == info.number)
+        {
+            continue;
+        }
+        let mr = OpenMr {
+            repo: which.repo,
+            info: info.clone(),
+        };
+        out.push((mr, verdict_style(&row.verdict).1));
+    }
+    out.sort_by(|(a, _), (b, _)| (&a.repo, a.info.number).cmp(&(&b.repo, b.info.number)));
+    out
+}
+
 fn workspace_line(
     dir: &Path,
     config: &Config,
@@ -188,13 +218,14 @@ fn workspace_line(
                 name,
                 verdict: unknown(&e),
                 removable: false,
+                mrs: Vec::new(),
             };
         }
     };
     hold(&ws, held);
-    let verdict = match status::collect(&ws, config, reader, fetcher) {
-        Ok(rows) => summary(&ws, &rows),
-        Err(e) => unknown(&e),
+    let (verdict, mrs) = match status::collect(&ws, config, reader, fetcher) {
+        Ok(rows) => (summary(&ws, &rows), open_mrs(&rows)),
+        Err(e) => (unknown(&e), Vec::new()),
     };
     let removable = match ws_prune::keep_reason(dir, &ws, config, reader) {
         Ok(None) => true,
@@ -211,12 +242,24 @@ fn workspace_line(
         name,
         verdict,
         removable,
+        mrs,
     }
 }
 
 /// `<name>  [removable]  <stage>  waits: <who>  next: <step>`, the columns
-/// aligned and coloured as `status` colours a row.
-fn local_lines(lines: &[WorkspaceLine]) -> Vec<String> {
+/// aligned and coloured as `status` colours a row; below each, its open MRs'
+/// lines ([`open_mrs::mr_lines`], aligned across the workspaces).
+fn local_lines(lines: &[WorkspaceLine], colour: bool) -> Vec<String> {
+    let items: Vec<MrLine> = lines
+        .iter()
+        .flat_map(|l| &l.mrs)
+        .map(|(mr, owner)| MrLine {
+            mr,
+            note: None,
+            owner: *owner,
+        })
+        .collect();
+    let mut mr_lines = open_mrs::mr_lines(&items, colour).into_iter();
     let name_w = lines.iter().map(|l| width(&l.name)).max().unwrap_or(0);
     let any_removable = lines.iter().any(|l| l.removable);
     let stage_w = lines
@@ -254,6 +297,7 @@ fn local_lines(lines: &[WorkspaceLine]) -> Vec<String> {
                 v.next.clone()
             },
         ));
+        out.extend(mr_lines.by_ref().take(l.mrs.len()));
     }
     out
 }
@@ -325,7 +369,7 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
         let _ = writeln!(stdout, "no workspaces in {}", root.display());
     } else {
         let _ = writeln!(stdout, "workspaces in {}:", root.display());
-        for l in local_lines(&lines) {
+        for l in local_lines(&lines, style::stdout_colored()) {
             let _ = writeln!(stdout, "{l}");
         }
     }

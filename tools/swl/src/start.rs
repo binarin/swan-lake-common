@@ -19,6 +19,7 @@ use crate::{
         short, unpushed,
     },
     manifest::{MANIFEST_FILE, Manifest},
+    mr_ref::MrRef,
     report::{self, Report},
     shim::find_real_tool,
     style::{self, BOLD, Tone, pad, paint, width},
@@ -73,8 +74,9 @@ pub fn mr_branch(
     base_branch: &str,
 ) -> Result<(String, String)> {
     let pull = format!("refs/pull/{n}/head");
+    let which = MrRef::new(repo, n).mention();
     let Some((head, _)) = refs.iter().find(|(_, r)| *r == pull) else {
-        bail!("{repo}#{n}: no {pull} on the forge: no such MR");
+        bail!("{which}: no {pull} on the forge: no such MR");
     };
     let branches: Vec<&str> = refs
         .iter()
@@ -89,16 +91,16 @@ pub fn mr_branch(
     match topics.as_slice() {
         [b] => Ok((head.clone(), b.to_string())),
         [] if branches.contains(&base_branch) => bail!(
-            "{repo}#{n}: its head {} is the head of {base_branch}: the MR is merged; nothing to join",
+            "{which}: its head {} is the head of {base_branch}: the MR is merged; nothing to join",
             short(head)
         ),
         [] => bail!(
-            "{repo}#{n}: its head {} is not the head of any branch: the MR was merged and its \
+            "{which}: its head {} is not the head of any branch: the MR was merged and its \
              branch deleted, or the branch moved on; nothing to join",
             short(head)
         ),
         many => bail!(
-            "{repo}#{n}: its head {} is the head of several branches ({}); use swl start with \
+            "{which}: its head {} is the head of several branches ({}); use swl start with \
              --branch instead",
             short(head),
             many.join(", ")
@@ -145,9 +147,10 @@ pub fn read_consumer_mr(
     fetcher: &Fetcher,
 ) -> Result<ConsumerMr> {
     let (source, remote) = source_remote(config, consumer)?;
+    let which = MrRef::new(consumer, n).mention();
     let pull = format!("refs/pull/{n}/head");
     let refs = git(&source, &["ls-remote", &remote, &pull, "refs/heads/*"])
-        .with_context(|| format!("reading {consumer}#{n} from {remote}"))?;
+        .with_context(|| format!("reading {which} from {remote}"))?;
     let base = config.base_for(consumer);
     let base_branch = base.split_once('/').map_or(base, |(_, b)| b);
     let (head, branch) = mr_branch(&parse_ls_remote(&refs), consumer, n, base_branch)?;
@@ -158,7 +161,7 @@ pub fn read_consumer_mr(
         git(&source, &["fetch", "--quiet", &remote, &pull])?;
     } else if !present(&head) {
         bail!(
-            "{consumer}#{n}: its head {} is not in {} yet; rerun without --no-fetch",
+            "{which}: its head {} is not in {} yet; rerun without --no-fetch",
             &head[..12.min(head.len())],
             source.display()
         );
@@ -166,7 +169,7 @@ pub fn read_consumer_mr(
     let file = format!("{head}:{MANIFEST_FILE}");
     let manifest = if git_ok(&source, &["cat-file", "-e", &file]).is_some() {
         Manifest::parse(&git(&source, &["show", &file])?)
-            .with_context(|| format!("{consumer}#{n}: parsing {MANIFEST_FILE}"))?
+            .with_context(|| format!("{which}: parsing {MANIFEST_FILE}"))?
     } else {
         Manifest::default()
     };
@@ -187,7 +190,7 @@ pub fn from_items(consumer: &str, mr: &ConsumerMr, reader: &dyn PrReader) -> Res
         note: None,
     }];
     for (path, entry) in &mr.manifest.inputs {
-        let which = format!("{path}: {}#{}", entry.repo, entry.mr);
+        let which = format!("{path}: {}", MrRef::new(&entry.repo, entry.mr).mention());
         let pr = reader
             .pr(&entry.repo, entry.mr)
             .with_context(|| format!("{which}: reading the MR"))?
@@ -609,7 +612,8 @@ pub fn run_from(
     let (consumer, n) = parse_from(from)?;
     let mr = read_consumer_mr(config, &consumer, n, fetcher)?;
     println!(
-        "{consumer}#{n}: branch {} at {}",
+        "{}: branch {} at {}",
+        MrRef::new(&consumer, n).mention(),
         mr.branch,
         short(&mr.head)
     );

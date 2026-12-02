@@ -9,7 +9,8 @@ use crate::{
     config::Config,
     experiment::RunningExperiments,
     forge::{PrInfo, PrReader},
-    style::{BOLD, DIM, pad, paint, width},
+    mr_ref::MrRef,
+    style::{BOLD, DIM, OWNER, pad, paint, width},
     workspace_location::{ticket_in, ticket_spelling},
 };
 
@@ -21,9 +22,13 @@ pub struct OpenMr {
 }
 
 impl OpenMr {
-    /// `repo#n`.
+    /// `repo#n`, for keys and comparisons.
     pub fn which(&self) -> String {
         format!("{}#{}", self.repo, self.info.number)
+    }
+
+    pub fn mr_ref(&self) -> MrRef {
+        MrRef::new(&self.repo, self.info.number)
     }
 
     /// The branch of `swl bump`'s MRs.
@@ -191,18 +196,18 @@ pub fn start_line(group: &Group, consumers: &Result<Vec<String>, String>) -> Str
         Some((from, _)) if from.repo == COMMON_REPO && !consumers.contains(&from.repo) => {
             format!(
                 "swl start --from {} (only shared-repo MRs: common alone, as the consumer)",
-                from.which()
+                from.mr_ref().link()
             )
         }
         Some((from, others)) if others.is_empty() => {
-            format!("swl start --from {}", from.which())
+            format!("swl start --from {}", from.mr_ref().link())
         }
         Some((from, others)) => format!(
             "swl start --from {} (also {})",
-            from.which(),
+            from.mr_ref().link(),
             others
                 .iter()
-                .map(|m| m.which())
+                .map(|m| m.mr_ref().link())
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -210,53 +215,92 @@ pub fn start_line(group: &Group, consumers: &Result<Vec<String>, String>) -> Str
     }
 }
 
-/// The groups' lines: the group, then per MR `<repo>#<n>[ (bump)| (experiment
-/// <input> of <consumer>)]  open [(draft)]  <branch>  <title>`, then the
-/// `swl start --from` line.
+/// An open MR's line in a listing.
+pub(crate) struct MrLine<'a> {
+    pub mr: &'a OpenMr,
+    /// After the reference: `(bump)`, `(experiment …)`.
+    pub note: Option<String>,
+    /// Its next step waits for the owner.
+    pub owner: bool,
+}
+
+/// One line per MR, aligned: `    <repo>#<n>[ <note>]  open [(draft)]  <branch>
+/// <title>`, ending with its URL where there is no colour
+/// ([`MrRef::line_end`]). One that waits for the owner is in the owner's
+/// colour with `colour`, else ends with `waits: owner` before the URL.
+pub(crate) fn mr_lines(items: &[MrLine], colour: bool) -> Vec<String> {
+    let which = |l: &MrLine| match &l.note {
+        Some(note) => format!("{} {note}", l.mr.mr_ref().link()),
+        None => l.mr.mr_ref().link(),
+    };
+    let state = |m: &OpenMr| if m.info.draft { "open (draft)" } else { "open" };
+    let which_w = items.iter().map(|l| width(&which(l))).max().unwrap_or(0);
+    let state_w = items.iter().map(|l| width(state(l.mr))).max().unwrap_or(0);
+    let branch_w = items
+        .iter()
+        .map(|l| width(&l.mr.info.head_ref))
+        .max()
+        .unwrap_or(0);
+    items
+        .iter()
+        .map(|l| {
+            let w = which(l);
+            let s = state(l.mr);
+            let b = &l.mr.info.head_ref;
+            let mut line = format!(
+                "    {w}{}  {s}{}  {b}{}  {}",
+                pad(which_w, width(&w)),
+                pad(state_w, width(s)),
+                pad(branch_w, width(b)),
+                l.mr.info.title
+            )
+            .trim_end()
+            .to_string();
+            if l.owner && !colour {
+                line.push_str("  waits: owner");
+            }
+            line.push_str(&l.mr.mr_ref().line_end());
+            match l.owner {
+                true => paint(OWNER, line),
+                false => line,
+            }
+        })
+        .collect()
+}
+
+/// The groups' lines: the group, then per MR its [`mr_lines`] line, marked
+/// `(bump)` or `(experiment <input> of <consumer>)`, then the `swl start
+/// --from` line.
 pub(crate) fn lines(
     groups: &[Group],
     consumers: &Result<Vec<String>, String>,
     experiments: &RunningExperiments,
 ) -> Vec<String> {
-    let mrs: Vec<&OpenMr> = groups.iter().flat_map(|g| &g.mrs).collect();
-    let which = |m: &OpenMr| {
-        let inputs = experiments.of_mr(&m.repo, &m.info.head_ref);
-        if m.is_bump() {
-            format!("{} (bump)", m.which())
-        } else if !inputs.is_empty() {
-            let inputs: Vec<String> = inputs.iter().map(ToString::to_string).collect();
-            format!("{} (experiment {})", m.which(), inputs.join(", "))
-        } else {
-            m.which()
-        }
-    };
-    let state = |m: &OpenMr| if m.info.draft { "open (draft)" } else { "open" };
-    let which_w = mrs.iter().map(|m| width(&which(m))).max().unwrap_or(0);
-    let state_w = mrs.iter().map(|m| width(state(m))).max().unwrap_or(0);
-    let branch_w = mrs
+    let items: Vec<MrLine> = groups
         .iter()
-        .map(|m| width(&m.info.head_ref))
-        .max()
-        .unwrap_or(0);
+        .flat_map(|g| &g.mrs)
+        .map(|m| {
+            let inputs = experiments.of_mr(&m.repo, &m.info.head_ref);
+            let note = if m.is_bump() {
+                Some("(bump)".to_string())
+            } else if !inputs.is_empty() {
+                let inputs: Vec<String> = inputs.iter().map(ToString::to_string).collect();
+                Some(format!("(experiment {})", inputs.join(", ")))
+            } else {
+                None
+            };
+            MrLine {
+                mr: m,
+                note,
+                owner: false,
+            }
+        })
+        .collect();
+    let mut mr_lines = mr_lines(&items, false).into_iter();
     let mut out = Vec::new();
     for g in groups {
         out.push(format!("  {}", paint(BOLD, g.label())));
-        for m in &g.mrs {
-            let w = which(m);
-            let s = state(m);
-            let b = &m.info.head_ref;
-            out.push(
-                format!(
-                    "    {w}{}  {s}{}  {b}{}  {}",
-                    pad(which_w, width(&w)),
-                    pad(state_w, width(s)),
-                    pad(branch_w, width(b)),
-                    m.info.title
-                )
-                .trim_end()
-                .to_string(),
-            );
-        }
+        out.extend(mr_lines.by_ref().take(g.mrs.len()));
         out.push(paint(DIM, format!("    {}", start_line(g, consumers))));
     }
     out

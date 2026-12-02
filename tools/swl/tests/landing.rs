@@ -242,6 +242,15 @@ impl World {
         self.forge.join("binarin").join(repo)
     }
 
+    /// The first mention of `repo`'s MR `n` in a message without colour,
+    /// `repo#n (<url>)`: the page under `SWL_FORGE_GIT`, this forge.
+    fn mention(&self, repo: &str, n: u64) -> String {
+        format!(
+            "{repo}#{n} (file://{}/pulls/{n})",
+            self.forge_repo(repo).display()
+        )
+    }
+
     fn env(&self, c: &mut Command, path: &str) {
         let home = self.root.join("home");
         for var in [
@@ -456,15 +465,19 @@ fn publish_is_rerunnable_and_fast_forward_only() {
     assert_eq!(w.git(&w.consumer, &["rev-parse", "HEAD"]), consumer_head);
     assert_eq!(
         log,
-        "\
+        format!(
+            "\
 swl publish: swan-lake-common@lib
 ├─ feature is pushed
-├─ MR swan-lake-common#1 is open for feature
+├─ MR {} is open for feature
 ╵
 swl publish: swan-lake
 ├─ swl.toml is current
 ├─ feat is pushed
-└─ MR swan-lake#1 is open for feat"
+└─ MR {} is open for feat",
+            w.mention("swan-lake-common", 1),
+            w.mention("swan-lake", 1)
+        )
     );
 
     // A new local commit on top publishes fast-forward; the MR stays.
@@ -577,8 +590,14 @@ fn publish_finds_and_opens_its_mrs_beside_an_open_mr_it_cannot_read() {
     }
     let log = stdout(&w.swl(&w.root, &publish, &[]));
     for line in [
-        "├─ opened MR swan-lake-common#2: WIP: common: c2",
-        "└─ opened MR swan-lake#2: consumer: use c2",
+        format!(
+            "├─ opened MR {}: WIP: common: c2",
+            w.mention("swan-lake-common", 2)
+        ),
+        format!(
+            "└─ opened MR {}: consumer: use c2",
+            w.mention("swan-lake", 2)
+        ),
     ] {
         assert!(log.lines().any(|l| l == line), "missing {line:?} in\n{log}");
     }
@@ -586,8 +605,11 @@ fn publish_finds_and_opens_its_mrs_beside_an_open_mr_it_cannot_read() {
     assert_eq!(w.mr("swan-lake", 2)["head"]["ref"], "feat");
     let log = stdout(&w.swl(&w.root, &publish, &[]));
     for line in [
-        "├─ MR swan-lake-common#2 is open for feature",
-        "└─ MR swan-lake#2 is open for feat",
+        format!(
+            "├─ MR {} is open for feature",
+            w.mention("swan-lake-common", 2)
+        ),
+        format!("└─ MR {} is open for feat", w.mention("swan-lake", 2)),
     ] {
         assert!(log.lines().any(|l| l == line), "missing {line:?} in\n{log}");
     }
@@ -605,8 +627,11 @@ fn publish_finds_and_opens_its_mrs_beside_an_open_mr_it_cannot_read() {
     );
     let log = stdout(&w.swl(&w.root, &publish, &[]));
     assert!(
-        log.lines()
-            .any(|l| l == "└─ opened MR swan-lake#4: consumer: use c2"),
+        log.lines().any(|l| l
+            == format!(
+                "└─ opened MR {}: consumer: use c2",
+                w.mention("swan-lake", 4)
+            )),
         "{log}"
     );
     assert_eq!(w.mr("swan-lake", 4)["base"]["ref"], "master");
@@ -636,17 +661,18 @@ fn publish_takes_the_open_mr_the_forge_has_when_it_refuses_to_open_one() {
     );
     let log = text(&out);
     assert!(
-        log.contains(
-            "swl publish: swan-lake-common@lib\n├─ feature is pushed\n├─ MR swan-lake-common#7 is \
-             open for feature\n"
-        ),
+        log.contains(&format!(
+            "swl publish: swan-lake-common@lib\n├─ feature is pushed\n├─ MR {} is open for \
+             feature\n",
+            w.mention("swan-lake-common", 7)
+        )),
         "{log}"
     );
     assert!(
-        log.contains(
-            "swl: warning: skipping swan-lake#5, an open MR that swl cannot read: MR 5 has no \
-             head sha"
-        ),
+        log.contains(&format!(
+            "swl: warning: skipping {}, an open MR that swl cannot read: MR 5 has no head sha",
+            w.mention("swan-lake", 5)
+        )),
         "{log}"
     );
     assert!(log.contains("HTTP 409"), "{log}");
@@ -1008,7 +1034,10 @@ fn finalize_relocks_landed_entries_in_one_commit() {
     let check = ["check", "--event", "mr", "--base", "origin/master"];
     let out_check = stdout(&w.swl(&w.consumer, &check, &[]));
     assert!(
-        out_check.contains("lib: swan-lake-common#1 lands: merged as"),
+        out_check.contains(&format!(
+            "lib: {} lands: merged as",
+            w.mention("swan-lake-common", 1)
+        )),
         "{out_check}"
     );
     assert!(out_check.contains("MR checks passed"), "{out_check}");
@@ -1051,16 +1080,20 @@ fn finalize_relocks_landed_entries_in_one_commit() {
     assert!(!w.consumer.join("swl.toml").exists());
     let out_check = stdout(&w.swl(&w.consumer, &check, &[]));
     assert!(
-        out_check.contains("extra: swan-lake-common#2 lands"),
+        out_check.contains(&format!(
+            "extra: {} lands",
+            w.mention("swan-lake-common", 2)
+        )),
         "{out_check}"
     );
     // An entry dropped unmerged leaves its input to a forward move.
     w.api.set("swan-lake-common", 2, "open", &head, None);
     let out_check = stdout(&w.swl(&w.consumer, &check, &[]));
     assert!(
-        out_check.contains(
-            "extra: swan-lake-common#2 was removed from swl.toml but is open: not a landing"
-        ),
+        out_check.contains(&format!(
+            "extra: {} was removed from swl.toml but is open: not a landing",
+            w.mention("swan-lake-common", 2)
+        )),
         "{out_check}"
     );
     // Merged as a commit the new rev does not have: not landed.
@@ -1070,7 +1103,10 @@ fn finalize_relocks_landed_entries_in_one_commit() {
     failed(
         &w.swl(&w.consumer, &check, &[]),
         1,
-        "extra: swan-lake-common#2: its merge commit ffffffffffff is not in",
+        &format!(
+            "extra: {}: its merge commit ffffffffffff is not in",
+            w.mention("swan-lake-common", 2)
+        ),
     );
     w.api
         .set("swan-lake-common", 2, "merged", &head, Some(&head));
@@ -1576,10 +1612,11 @@ fn publish_refuses_a_branch_whose_mr_merged_without_its_commits() {
         &out,
         2,
         &format!(
-            "swan-lake-common@lib: swan-lake-common#4, the MR of feature, is merged (as {}), and \
-             feature is not on origin any more; HEAD has commits outside origin/master that the \
-             merge does not have (as they were before a rebase), so publishing would open a new \
-             MR for landed work: remove the workspace, or put new work on a new branch",
+            "swan-lake-common@lib: {}, the MR of feature, is merged (as {}), and feature is not \
+             on origin any more; HEAD has commits outside origin/master that the merge does not \
+             have (as they were before a rebase), so publishing would open a new MR for landed \
+             work: remove the workspace, or put new work on a new branch",
+            w.mention("swan-lake-common", 4),
             &rebased[..12]
         ),
     );
@@ -1610,8 +1647,8 @@ fn publish_refuses_a_branch_whose_mr_merged_without_its_commits() {
         &w.swl(&w.root, &publish, &[]),
         2,
         &format!(
-            "swan-lake: swan-lake#5, the MR of feat, is merged (as {}), and feat is not on \
-             origin any more",
+            "swan-lake: {}, the MR of feat, is merged (as {}), and feat is not on origin any more",
+            w.mention("swan-lake", 5),
             &later[..12]
         ),
     );
@@ -1659,10 +1696,11 @@ fn publish_refuses_a_branch_whose_mr_merged_without_its_commits() {
     let out = w.swl(&w.root, &publish, &[]);
     stdout(&out);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(
-            "warning: swan-lake: swan-lake#7, the MR of unknown#merge, is merged as \
-             111111111111, which is not known here: whether HEAD has it is unknown"
-        ),
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "warning: swan-lake: {}, the MR of unknown#merge, is merged as 111111111111, which is \
+             not known here: whether HEAD has it is unknown",
+            w.mention("swan-lake", 7)
+        )),
         "{}",
         text(&out)
     );
@@ -1690,7 +1728,10 @@ fn publish_closes_its_section_before_an_error() {
     // The open section is closed on stdout; the error is on stderr only.
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.ends_with("swl publish: swan-lake\n├─ committed swl.toml: swan-lake-common#1\n╵\n"),
+        stdout.ends_with(&format!(
+            "swl publish: swan-lake\n├─ committed swl.toml: {}\n╵\n",
+            w.mention("swan-lake-common", 1)
+        )),
         "{}",
         text(&out)
     );
