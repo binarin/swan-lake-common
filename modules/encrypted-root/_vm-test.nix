@@ -1,20 +1,28 @@
-# Installs a system built on disko-template-single-btrfs-luks onto an empty
-# disk the way swan-lake's provision does through nixos-anywhere (disko with
-# the passphrase file, then the initrd host key as an extra file, then
+# Installs a system built on one of common's encrypted disk templates onto
+# empty disks the way swan-lake's provision does through nixos-anywhere (disko
+# with the passphrase file, then the initrd host key as an extra file, then
 # nixos-install's bootloader step), and boots it under OVMF with a software
 # TPM:
 #   1. clevis is enabled with a JWE that no TPM opens, so the initrd falls back
-#      to the passphrase, which the test types over the initrd's SSH;
+#      to the passphrase, which the test types over the initrd's SSH, for
+#      every LUKS device;
 #   2. on the running system the passphrase is sealed to PCR 7 with
 #      `clevis encrypt tpm2`, the bootloader is reinstalled, and the next boot
-#      unlocks without anyone typing.
+#      unlocks every device without anyone typing.
+# `disks` are the template's disko disks, in the order the VM attaches them;
+# each has its LUKS partition named `luks`.
 # The JWE is a path on the machine here, so that one system covers both boots;
 # a machine that commits its JWE gives a path in its flake instead, which
 # reaches the initrd through the same boot.initrd.secrets.
 {
   pkgs,
   inputs,
+  name,
   module,
+  disks,
+  # Shell commands that must succeed on the booted system after each boot,
+  # checking its root filesystem.
+  rootChecks,
 }:
 let
   inherit (pkgs) lib;
@@ -42,11 +50,18 @@ let
             documentation.enable = false;
             networking.hostName = "encrypted";
 
-            # The installer's empty disk; the installed system finds its
-            # partitions by label, so it boots from whatever the disk is called.
-            disko.devices.disk.main.device = "/dev/vdb";
-            # Quick key derivation, for the test only.
-            disko.devices.disk.main.content.partitions.luks.content.extraFormatArgs = [ "--iter-time=1" ];
+            # The installer's empty disks; the installed system finds its
+            # partitions by label, so it boots from whatever the disks are called.
+            disko.devices.disk = lib.listToAttrs (
+              lib.imap0 (
+                i: disk:
+                lib.nameValuePair disk {
+                  device = "/dev/vd${lib.elemAt letters (i + 1)}";
+                  # Quick key derivation, for the test only.
+                  content.partitions.luks.content.extraFormatArgs = [ "--iter-time=1" ];
+                }
+              ) disks
+            );
             swanLake.encryptedRoot = {
               initrdSsh.authorizedKeys = [ sshKeys.snakeOilPublicKey ];
               clevisSecretFile = jwe;
@@ -70,13 +85,17 @@ let
     }).config;
   inherit (installed.system.build) toplevel diskoScript;
   closure = pkgs.closureInfo { rootPaths = [ toplevel ]; };
+  letters = lib.stringToCharacters "abcdefghijklmnopqrstuvwxyz";
+  luksDevices = installed.swanLake.encryptedRoot.luksDevices;
+  partLabels = map (disk: "/dev/disk/by-partlabel/disk-${disk}-luks") disks;
+
   qemu = qemu-common.qemuBinary pkgs.qemu_test;
 in
 pkgs.testers.runNixOSTest {
-  name = "disko-template-single-btrfs-luks";
+  inherit name;
 
   nodes.installer = {
-    virtualisation.emptyDiskImages = [ 4096 ];
+    virtualisation.emptyDiskImages = map (_: 4096) disks;
     virtualisation.memorySize = 2048;
     documentation.enable = false;
     nix.settings.substituters = lib.mkForce [ ];
@@ -92,6 +111,9 @@ pkgs.testers.runNixOSTest {
 
     tmp = os.environ.get("NIX_BUILD_TOP", "/tmp")
     passphrase = ${builtins.toJSON passphrase}
+    luks_devices = ${builtins.toJSON luksDevices}
+    part_labels = ${builtins.toJSON partLabels}
+    root_checks = ${builtins.toJSON rootChecks}
 
     installer.start()
     installer.wait_for_unit("multi-user.target")
@@ -100,7 +122,8 @@ pkgs.testers.runNixOSTest {
     with subtest("format with the template, the passphrase in its install file"):
         installer.succeed(f"printf %s {shlex.quote(passphrase)} > ${installed.swanLake.encryptedRoot.installPassphraseFile}")
         installer.succeed("${diskoScript}")
-        installer.succeed("test -b /dev/mapper/cryptroot")
+        for device in luks_devices:
+            installer.succeed(f"test -b /dev/mapper/{device}")
         installer.succeed("findmnt /mnt/boot")
 
     with subtest("install with the initrd host key and a JWE that no TPM opens"):
@@ -146,13 +169,19 @@ pkgs.testers.runNixOSTest {
 
     tpm = Tpm()
 
+    drive_args = []
+    for i in range(len(part_labels)):
+        drive_args += [
+            f"-drive file={installer.state_dir}/empty{i}.qcow2,id=drive{i},if=none,werror=report",
+            f"-device virtio-blk-pci,drive=drive{i}",
+        ]
+
     machine = create_machine(
         start_command=" ".join([
             "${qemu}",
             "-m 2048",
             "-virtfs local,path=/nix/store,security_model=none,mount_tag=nix-store",
-            f"-drive file={installer.state_dir}/empty0.qcow2,id=drive1,if=none,index=1,werror=report",
-            "-device virtio-blk-pci,drive=drive1",
+            *drive_args,
             # OVMFFull has the TPM measurements; it needs SMM, so q35.
             "-machine q35,smm=on",
             "-global driver=cfi.pflash01,property=secure,value=on",
@@ -198,38 +227,51 @@ pkgs.testers.runNixOSTest {
             result = initrd_ssh("for f in /run/systemd/ask-password/ask.*; do test -e \"$f\" && echo \"$f\"; done; true")
             return set(result.stdout.split()) if result.returncode == 0 else set()
 
+        # The agent asks once for each device waiting, and may meet the ask
+        # of a device that a wrong answer just made ask again: one line more
+        # than there are devices. It reads them one by one from the terminal
+        # and leaves the rest unread when no ask is left.
         def answer(text):
-            result = initrd_ssh("systemd-tty-ask-password-agent --query", stdin=text + "\n", tty=True)
+            lines = (text + "\n") * (len(luks_devices) + 1)
+            result = initrd_ssh("systemd-tty-ask-password-agent --query", stdin=lines, tty=True)
             print(result.stdout, result.stderr)
 
-        retry(lambda _: pending_asks() != set(), timeout_seconds=120)
-        result = initrd_ssh("systemctl is-failed cryptsetup-clevis-cryptroot.service")
-        assert result.stdout.strip() == "failed", f"clevis did not fail: {result.stdout!r} {result.stderr!r}"
+        retry(lambda _: len(pending_asks()) == len(luks_devices), timeout_seconds=120)
+        for device in luks_devices:
+            result = initrd_ssh(f"systemctl is-failed cryptsetup-clevis-{device}.service")
+            assert result.stdout.strip() == "failed", f"clevis did not fail for {device}: {result.stdout!r} {result.stderr!r}"
         result = initrd_ssh("cat /etc/crypttab")
-        assert "tries=0" in result.stdout, f"crypttab without tries=0: {result.stdout!r}"
+        for device in luks_devices:
+            line = next((l for l in result.stdout.splitlines() if l.split()[:1] == [device]), "")
+            assert "tries=0" in line, f"crypttab without tries=0 for {device}: {result.stdout!r}"
         # The clevis key file and two typos would use up the default 3 tries.
         for attempt in range(2):
             asks = pending_asks()
             answer(f"wrong {attempt} " + passphrase)
-            retry(lambda _: (pending_asks() - asks) != set(), timeout_seconds=120)
+            retry(lambda _: len(pending_asks() - asks) == len(luks_devices), timeout_seconds=120)
         answer(passphrase)
         machine.wait_for_unit("multi-user.target")
-        machine.succeed("findmnt -n -o SOURCE / | grep -F '/dev/mapper/cryptroot[/root]'")
+        for command in root_checks:
+            machine.succeed(command)
 
     with subtest("enrol the TPM on PCR 7 and reinstall the bootloader"):
         machine.succeed(
             f"printf %s {shlex.quote(passphrase)}"
             " | clevis encrypt tpm2 '{\"pcr_bank\":\"sha256\",\"pcr_ids\":\"7\"}' > ${jwe}"
         )
-        machine.succeed(
-            "clevis decrypt < ${jwe}"
-            " | cryptsetup open --test-passphrase --key-file - /dev/disk/by-partlabel/disk-main-luks"
-        )
+        for part_label in part_labels:
+            machine.succeed(
+                "clevis decrypt < ${jwe}"
+                f" | cryptsetup open --test-passphrase --key-file - {part_label}"
+            )
         # What `switch-to-configuration boot` does for the initrd, which this
         # VM cannot run whole (nix-env cannot open the 9p store): a fresh copy
         # of the initrd on the ESP, with the secrets appended from the root.
+        # The one boot entry, whatever systemd-boot's installer calls it.
+        entry = machine.succeed("ls /boot/loader/entries/*.conf").split()
+        assert len(entry) == 1, f"expected one boot entry: {entry!r}"
         machine.succeed(
-            "initrd=/boot$(awk '$1 == \"initrd\" { print $2 }' /boot/loader/entries/nixos-generation-1.conf)"
+            f"initrd=/boot$(awk '$1 == \"initrd\" {{ print $2 }}' {entry[0]})"
             " && cp ${toplevel}/initrd \"$initrd\""
             " && ${toplevel}/append-initrd-secrets \"$initrd\""
         )
@@ -240,8 +282,10 @@ pkgs.testers.runNixOSTest {
         tpm.start()
         machine.start()
         machine.wait_for_unit("multi-user.target")
-        machine.succeed("findmnt -n -o SOURCE / | grep -F '/dev/mapper/cryptroot[/root]'")
-        machine.succeed("journalctl -b -u cryptsetup-clevis-cryptroot.service | grep -F 'Finished'")
+        for command in root_checks:
+            machine.succeed(command)
+        for device in luks_devices:
+            machine.succeed(f"journalctl -b -u cryptsetup-clevis-{device}.service | grep -F 'Finished'")
         machine.fail("journalctl -b | grep -F 'Failed to activate with key file'")
   '';
 }
