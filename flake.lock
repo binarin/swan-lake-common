@@ -144,7 +144,7 @@
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-next/release-26.11",
+        "ref": "swan-lake-current/release-26.11",
         "repo": "home-manager",
         "type": "github"
       }
@@ -202,7 +202,7 @@
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-next/nixos-26.11",
+        "ref": "swan-lake-current/nixos-26.11",
         "repo": "nixpkgs",
         "type": "github"
       }
@@ -218,7 +218,7 @@
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-next/nixpkgs-unstable",
+        "ref": "swan-lake-current/nixpkgs-unstable",
         "repo": "nixpkgs",
         "type": "github"
       }
