@@ -626,7 +626,7 @@ fn status_shows_the_wrappers_swl_version_and_warns_when_it_differs() {
     let old_dir = f.root.join("old swl's");
     fs::create_dir_all(&old_dir).unwrap();
     let old = old_dir.join("swl");
-    fs::write(&old, "#!/bin/sh\necho 'swl 0.1.0'\n").unwrap();
+    fs::write(&old, "#!/bin/sh\necho 'swl 2026-11-20 08:00 (0123abc)'\n").unwrap();
     fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
     let quoted = format!("'{}'", old.display().to_string().replace('\'', r"'\''"));
     let nix = ws.join(".swl/bin/nix");
@@ -641,12 +641,15 @@ fn status_shows_the_wrappers_swl_version_and_warns_when_it_differs() {
     let (out, err) = status();
     assert_eq!(
         support::line(&out, "wrappers' swl: "),
-        format!("wrappers' swl: swl 0.1.0 at {}", old.display()),
+        format!(
+            "wrappers' swl: swl 2026-11-20 08:00 (0123abc) at {}",
+            old.display()
+        ),
         "{out}"
     );
     assert!(
         err.contains(&format!(
-            "swl status: warning: the wrappers exec swl 0.1.0, not the running {version}; rerun swl env"
+            "swl status: warning: the wrappers exec swl 2026-11-20 08:00 (0123abc), not the running {version}; rerun swl env"
         )),
         "{err}"
     );
@@ -709,7 +712,7 @@ fn the_wrappers_exec_the_package_wrapper_that_swl_self_names() {
     fs::write(
         &pkg,
         format!(
-            "#!/bin/sh\nexport SWL_COMMIT=abc1234 SWL_COMMIT_DATE=2026-11-26 SWL_SELF={}\nexec {} \"$@\"\n",
+            "#!/bin/sh\nexport SWL_COMMIT=abc1234 SWL_COMMIT_DATE='2026-11-26 10:05' SWL_SELF={}\nexec {} \"$@\"\n",
             q(&pkg),
             q(Path::new(env!("CARGO_BIN_EXE_swl")))
         ),
@@ -757,7 +760,7 @@ fn the_wrappers_exec_the_package_wrapper_that_swl_self_names() {
         "{wrapper}"
     );
 
-    let version = format!("swl {} (abc1234 2026-11-26)", env!("CARGO_PKG_VERSION"));
+    let version = "swl 2026-11-26 10:05 (abc1234)";
     let out = run(
         &pkg,
         &f.root,

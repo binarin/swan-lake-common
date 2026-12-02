@@ -1,8 +1,9 @@
 //! What the package tells the binary at runtime. `packages.swl` in
 //! modules/swl.nix is a wrapper around the binary (`swl-unwrapped`) that
-//! sets `SWL_COMMIT` and `SWL_COMMIT_DATE`, the short rev and commit date of
-//! common, for `swl --version`, and `SWL_SELF`, the wrapper's own path, for
-//! what `swl env` pins. Without the wrapper (a cargo build) they are unset.
+//! sets `SWL_COMMIT` and `SWL_COMMIT_DATE`, the short rev and commit time
+//! (`YYYY-MM-DD HH:MM`, UTC) of common, for `swl --version`, and
+//! `SWL_SELF`, the wrapper's own path, for what `swl env` pins. Without the
+//! wrapper (a cargo build) they are unset.
 
 use std::{path::PathBuf, sync::OnceLock};
 

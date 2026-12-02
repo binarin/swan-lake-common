@@ -795,8 +795,8 @@ package's wrapper that `SWL_SELF` names, when set) and the one the wrappers
 exec (see [Version](#version)):
 
 ```
-running swl: swl 0.2.0 (abc1234 2026-11-26) at /nix/store/…-swl-0.2.0/bin/swl
-wrappers' swl: swl 0.2.0 (abc1234 2026-11-26) at /nix/store/…-swl-0.2.0/bin/swl
+running swl: swl 2026-11-26 10:05 (abc1234) at /nix/store/…-swl-0.0.0/bin/swl
+wrappers' swl: swl 2026-11-26 10:05 (abc1234) at /nix/store/…-swl-0.0.0/bin/swl
 ```
 
 The wrappers' swl is the one `<ws>/.swl/bin/nix` execs, and its version is
@@ -929,9 +929,6 @@ From a checkout of swan-lake-common:
 
 - `nix build -L .#checks.x86_64-linux.swl`: `cargo fmt --check`, `cargo
   clippy --all-targets -- -D warnings` and every test, as CI runs them.
-- `python3 scripts/check-swl-version-bump.py origin/master`: whether the
-  branch bumps swl's version as it must (see [Version](#version));
-  `nix build .#checks.x86_64-linux.swl-version-bump` tests that script.
 - `nix flake check` runs all of common's checks.
 
 The default dev shell has no Rust toolchain (no `cargo`), and its `swl`
@@ -955,62 +952,28 @@ shim`) log nothing unless `SWL_LOG` is set; `SWL_SHIM_LOG` is separate.
 
 ## Version
 
-`swl --version` prints one line: `swl 0.2.0 (abc1234 2026-11-26)`. First
-the version in `tools/swl/Cargo.toml`, the only place it is written (the
-package reads it from there). Then the short rev and the commit date (UTC)
-of the swan-lake-common commit the package is from: the flake's `shortRev`
-and `lastModifiedDate`, which swl reads at runtime from `SWL_COMMIT` and
-`SWL_COMMIT_DATE`.
+`swl --version` prints one line: `swl 2026-11-26 10:05 (abc1234)`, the
+commit time (UTC, to the minute) and the short rev of the swan-lake-common
+commit the package is from: the flake's `lastModifiedDate` and `shortRev`,
+which swl reads at runtime from `SWL_COMMIT_DATE` and `SWL_COMMIT`. The
+version in `tools/swl/Cargo.toml` stays `0.0.0` and is not shown: no MR
+bumps it.
 
 `modules/swl.nix` builds the binary as `packages.swl-unwrapped`, from swl's
-sources only (see below), so that it is rebuilt only when they change.
-`packages.swl`, which the dev shell, `homeModules.swl` and `nix run .#swl`
-use, is a wrapper around it, remade on every commit of common, that sets
-`SWL_COMMIT`, `SWL_COMMIT_DATE` and `SWL_SELF`, the wrapper's own path. A
-dirty tree shows the rev with `-dirty` (`abc1234-dirty`); without a rev, or
-without the wrapper (`swl-unwrapped`, a plain `cargo build`), it is
-`swl 0.2.0 (unknown)`. `swl env` pins `SWL_SELF` when it is set, else the
-running executable, so that the workspace's wrappers, its GC root and the
-version in `swl status` go through the package's wrapper. swl removes the
-three variables from its environment when it starts, so that what it runs
-does not inherit them.
-
-Every MR that changes swl bumps its version in `Cargo.toml` (and the swl
-entry of `Cargo.lock`). Before 1.0: the minor version for a breaking change
-or a new feature, the patch version for a fix. swl's sources are the paths
-below `tools/swl` that `tools/swl/src-fileset.json` lists, which is also the
-source fileset of `swl-unwrapped`, and that list itself. The `swl version`
-workflow (`.forgejo/workflows/swl-version.yaml`) enforces the rule on MRs
-with `scripts/check-swl-version-bump.py`: when the MR changes a source
-since its merge base with the target branch, the version at its head must
-be greater, by semver precedence, than at the merge base and at the target
-branch; otherwise the job fails. It runs when the MR is opened, pushed to,
-reopened or edited, so retargeting it checks it again. Every push to
-`master` runs the same check of the pushed master against master before the
-push: two MRs that made the same bump each pass against the old master, and
-the second to merge fails `master`, to be fixed with a further bump. The push
-that creates `master` is not checked.
-
-So an open MR's bump conflicts with every other bump that lands first.
-`swl refresh` aborts at the conflict and `swl publish` never force-pushes:
-rebase it by hand, in its checkout, then push with a lease on the head that
-was published and let `swl publish` confirm the MR:
-
-```sh
-git fetch origin
-git rebase origin/master   # on the conflict: the base's version, bumped once more
-                           # (in Cargo.toml and swl's entry of Cargo.lock);
-                           # the bump commit's subject says the new version
-nix build -L .#checks.x86_64-linux.swl
-python3 scripts/check-swl-version-bump.py origin/master
-git push --force-with-lease=refs/heads/<branch>:<published head> origin HEAD:refs/heads/<branch>
-swl publish swan-lake-common
-```
-
-A checkout of the branch elsewhere (one that `swl land --from` made on
-another machine) is left at the old head: it diverged, and swl does not
-move it; there, `git reset --hard origin/<branch>` once its own
-commits are only the old ones.
+sources only (the paths below `tools/swl` that `tools/swl/src-fileset.json`
+lists), so that it is rebuilt only when they change. `packages.swl`, which
+the dev shell, `homeModules.swl` and `nix run .#swl` use, is a wrapper
+around it, remade on every commit of common, that sets `SWL_COMMIT`,
+`SWL_COMMIT_DATE` and `SWL_SELF`, the wrapper's own path. A dirty tree
+shows its HEAD's time and the rev with `-dirty`
+(`swl 2026-11-26 10:05 (abc1234-dirty)`); without a rev, or without the
+wrapper (`swl-unwrapped`, a plain `cargo build`), it is `swl (unknown)`.
+`swl env` pins `SWL_SELF` when it is set, else the running executable, so
+that the workspace's wrappers, its GC root and the version in `swl status`
+go through the package's wrapper; `swl status` compares the whole lines,
+so two builds of different commits differ even at the same minute. swl
+removes the three variables from its environment when it starts, so that
+what it runs does not inherit them.
 
 ## Config
 
@@ -1155,7 +1118,7 @@ that `SWL_SELF` names, else the running executable; see
 ```sh
 #!/bin/sh
 # Generated by `swl env`; rerun it rather than editing.
-exec /nix/store/…-swl-0.1.0/bin/swl shim nix --workspace /ws -- "$@"
+exec /nix/store/…-swl-0.0.0/bin/swl shim nix --workspace /ws -- "$@"
 ```
 
 When that `swl` is in the Nix store (`$NIX_STORE_DIR`, default

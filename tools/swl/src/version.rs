@@ -10,30 +10,24 @@ use std::{
 
 use crate::{env::wrapper_target, shim::Tool, workspace::WRAPPER_DIR};
 
-/// What `swl --version` prints after `swl `: the Cargo version, then the
-/// short rev and commit date of common that the package's wrapper sets at
-/// runtime (`SWL_COMMIT`, `SWL_COMMIT_DATE`): `0.2.0 (abc1234 2026-11-26)`.
+/// What `swl --version` prints after `swl `: the commit time (UTC, to the
+/// minute) and short rev of common that the package's wrapper sets at
+/// runtime (`SWL_COMMIT_DATE`, `SWL_COMMIT`): `2026-11-26 10:05 (abc1234)`.
 pub static VERSION: LazyLock<String> = LazyLock::new(|| {
     let package = crate::package::get();
-    describe(
-        env!("CARGO_PKG_VERSION"),
-        package.commit.as_deref(),
-        package.commit_date.as_deref(),
-    )
+    describe(package.commit.as_deref(), package.commit_date.as_deref())
 });
 
-/// `<version> (<commit> <date>)`, without what is unset or empty; without a
-/// commit (a cargo build, run without the package's wrapper) it is
-/// `<version> (unknown)`.
-fn describe(version: &str, commit: Option<&str>, date: Option<&str>) -> String {
-    let known: Vec<&str> = [commit, date]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect();
-    match commit.filter(|c| !c.is_empty()) {
-        Some(_) => format!("{version} ({})", known.join(" ")),
-        None => format!("{version} (unknown)"),
+/// `<date> (<commit>)`, or `(<commit>)` without a date; without a commit (a
+/// cargo build, run without the package's wrapper) it is `(unknown)`.
+fn describe(commit: Option<&str>, date: Option<&str>) -> String {
+    match (
+        commit.filter(|c| !c.is_empty()),
+        date.filter(|d| !d.is_empty()),
+    ) {
+        (Some(commit), Some(date)) => format!("{date} ({commit})"),
+        (Some(commit), None) => format!("({commit})"),
+        (None, _) => "(unknown)".to_string(),
     }
 }
 
@@ -137,23 +131,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn describe_names_the_commit_when_the_build_has_one() {
+    fn describe_names_the_commit_time_and_rev_when_the_build_has_them() {
         assert_eq!(
-            describe("0.2.0", Some("abc1234"), Some("2026-11-26")),
-            "0.2.0 (abc1234 2026-11-26)"
+            describe(Some("abc1234"), Some("2026-11-26 10:05")),
+            "2026-11-26 10:05 (abc1234)"
         );
         assert_eq!(
-            describe("0.2.0", Some("abc1234-dirty"), Some("2026-11-26")),
-            "0.2.0 (abc1234-dirty 2026-11-26)"
+            describe(Some("abc1234-dirty"), Some("2026-11-26 10:05")),
+            "2026-11-26 10:05 (abc1234-dirty)"
         );
-        assert_eq!(describe("0.2.0", Some("abc1234"), None), "0.2.0 (abc1234)");
-        assert_eq!(describe("0.2.0", None, None), "0.2.0 (unknown)");
-        assert_eq!(describe("0.2.0", Some(""), Some("")), "0.2.0 (unknown)");
-        assert_eq!(
-            describe("0.2.0", None, Some("2026-11-26")),
-            "0.2.0 (unknown)"
-        );
-        assert!(line().starts_with(&format!("swl {} (", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(describe(Some("abc1234"), None), "(abc1234)");
+        assert_eq!(describe(None, None), "(unknown)");
+        assert_eq!(describe(Some(""), Some("")), "(unknown)");
+        assert_eq!(describe(None, Some("2026-11-26 10:05")), "(unknown)");
+        assert!(line().starts_with("swl "));
     }
 
     #[test]
@@ -187,7 +178,7 @@ mod tests {
 
     #[test]
     fn status_warns_only_when_the_wrappers_swl_differs_or_does_not_run() {
-        let running = "swl 0.2.0 (abc1234 2026-11-26)";
+        let running = "swl 2026-11-26 10:05 (abc1234)";
         let exe = Path::new("/bin/swl");
         let runs = |version: &str| Wrapped::Runs {
             exe: PathBuf::from("/s/swl"),
@@ -197,18 +188,21 @@ mod tests {
             status_lines(running, exe, &runs(running)),
             (
                 vec![
-                    "running swl: swl 0.2.0 (abc1234 2026-11-26) at /bin/swl".to_string(),
-                    "wrappers' swl: swl 0.2.0 (abc1234 2026-11-26) at /s/swl".to_string(),
+                    "running swl: swl 2026-11-26 10:05 (abc1234) at /bin/swl".to_string(),
+                    "wrappers' swl: swl 2026-11-26 10:05 (abc1234) at /s/swl".to_string(),
                 ],
                 None
             )
         );
-        let (lines, warning) = status_lines(running, exe, &runs("swl 0.1.0"));
-        assert_eq!(lines[1], "wrappers' swl: swl 0.1.0 at /s/swl");
+        let (lines, warning) = status_lines(running, exe, &runs("swl 2026-11-20 08:00 (0123abc)"));
+        assert_eq!(
+            lines[1],
+            "wrappers' swl: swl 2026-11-20 08:00 (0123abc) at /s/swl"
+        );
         assert_eq!(
             warning.as_deref(),
             Some(
-                "warning: the wrappers exec swl 0.1.0, not the running swl 0.2.0 (abc1234 2026-11-26); rerun swl env"
+                "warning: the wrappers exec swl 2026-11-20 08:00 (0123abc), not the running swl 2026-11-26 10:05 (abc1234); rerun swl env"
             )
         );
         let (lines, warning) = status_lines(

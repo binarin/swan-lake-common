@@ -13,19 +13,19 @@ in
     let
       inherit (pkgs) lib;
       src = ../tools/swl;
-      # The paths below tools/swl that swl is built from. A change to any of
-      # them must bump the version in Cargo.toml: the CI job
-      # .forgejo/workflows/swl-version.yaml checks it with
-      # scripts/check-swl-version-bump.py, which reads this same list.
+      # The paths below tools/swl that swl is built from.
       srcPaths = lib.importJSON (src + "/src-fileset.json");
-      # lastModifiedDate is YYYYMMDDHHMMSS, in UTC.
-      commitDate =
-        d: "${builtins.substring 0 4 d}-${builtins.substring 4 2 d}-${builtins.substring 6 2 d}";
+      # lastModifiedDate is YYYYMMDDHHMMSS, in UTC; swl shows it to the minute.
+      commitTime =
+        d:
+        "${builtins.substring 0 4 d}-${builtins.substring 4 2 d}-${builtins.substring 6 2 d} ${builtins.substring 8 2 d}:${builtins.substring 10 2 d}";
+      # Cargo.toml's version stays 0.0.0: `swl --version` names the commit
+      # by its time and rev instead.
       version = (builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"))).package.version;
       # What packages.swl sets as SWL_COMMIT and SWL_COMMIT_DATE; empty when
-      # common has no rev or date.
+      # common has no rev or time. A dirty tree gives HEAD's time.
       commit = commonSelf.shortRev or commonSelf.dirtyShortRev or "";
-      date = lib.optionalString (commonSelf ? lastModifiedDate) (commitDate commonSelf.lastModifiedDate);
+      date = lib.optionalString (commonSelf ? lastModifiedDate) (commitTime commonSelf.lastModifiedDate);
       meta = {
         description = "Swan Lake cross-repo workspaces: checkouts, input overrides, nix/nh/deploy shims, manifests and CI checks";
         mainProgram = "swl";
@@ -72,8 +72,9 @@ in
         };
       };
       # swl as it is used: a wrapper around swl-unwrapped, rebuilt cheaply on
-      # every commit of common. `swl --version` names that commit: a dirty
-      # tree gives the `-dirty` rev; a tree without a rev, `(unknown)`.
+      # every commit of common. `swl --version` names that commit by its time
+      # and rev: a dirty tree gives the `-dirty` rev; a tree without a rev,
+      # `(unknown)`.
       # SWL_SELF is the wrapper itself, which `swl env` pins, so that the
       # workspace's wrappers and `swl status` see the rev too.
       packages.swl =
@@ -90,14 +91,14 @@ in
               --set SWL_SELF $out/bin/swl
           '';
       apps.swl = mkApp self'.packages.swl;
-      # That the wrapper's `swl --version` names common's rev and date.
+      # That the wrapper's `swl --version` names common's commit time and rev.
       checks.swl-wrapper =
         let
           expected =
             if commit == "" then
-              "swl ${version} (unknown)"
+              "swl (unknown)"
             else
-              "swl ${version} (${commit}${lib.optionalString (date != "") " ${date}"})";
+              "swl ${lib.optionalString (date != "") "${date} "}(${commit})";
         in
         pkgs.runCommand "swl-wrapper-test" { } ''
           actual=$(${lib.getExe self'.packages.swl} --version)
@@ -107,28 +108,6 @@ in
           fi
           touch $out
         '';
-      # The CI check that an MR changing swl bumps its version, on scratch git
-      # repos.
-      checks.swl-version-bump =
-        pkgs.runCommand "swl-version-bump-test"
-          {
-            nativeBuildInputs = [
-              pkgs.python3
-              pkgs.git
-            ];
-            src = lib.fileset.toSource {
-              root = ../scripts;
-              fileset = lib.fileset.unions [
-                ../scripts/check-swl-version-bump.py
-                ../scripts/test_check_swl_version_bump.py
-              ];
-            };
-          }
-          ''
-            cd $src
-            PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_check_swl_version_bump
-            touch $out
-          '';
       checks.swl = self'.packages.swl-unwrapped.overrideAttrs (old: {
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
