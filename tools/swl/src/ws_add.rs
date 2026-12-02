@@ -17,9 +17,10 @@ use crate::{
         behind, branch_record, force_pushed, force_pushed_message, git, git_ok,
         gone_worktree_record, record, record_branch, short, unpushed, valid_branch,
     },
+    lock::Lock,
     report::Report,
     style::Tone,
-    workspace::{Workspace, parse_shared_name},
+    workspace::{Checkout, Workspace, parse_shared_name},
     ws_prune::uncommitted,
 };
 
@@ -618,6 +619,102 @@ pub fn add(
     Ok(dest)
 }
 
+/// The revision [`add`] would check out from `source` for `start`, by the
+/// refs the source has: the local branch, or the remote's when the local one
+/// is behind it or diverged from it; else the remote's branch; else `base`.
+fn start_rev(source: &Path, base: &str, remote: Option<&str>, start: Start) -> String {
+    let Start::Branch(b) = start else {
+        return match start {
+            Start::Detached(at) => at.to_string(),
+            _ => base.to_string(),
+        };
+    };
+    let theirs = remote.and_then(|r| rev(source, &format!("refs/remotes/{r}/{b}")));
+    match (rev(source, &format!("refs/heads/{b}")), theirs) {
+        (Some(local), Some(theirs)) if theirs != local && !is_ancestor(source, &theirs, &local) => {
+            theirs
+        }
+        (Some(local), _) => local,
+        (None, Some(theirs)) => theirs,
+        (None, None) => base.to_string(),
+    }
+}
+
+/// The lock of the checkout `name` that [`add`] would make for `start`, read
+/// from its source after fetching the base's remote. A fetch that fails is
+/// left for [`add`] to report.
+fn lock_at_start(
+    config: &Config,
+    name: &str,
+    start: Start,
+    fetcher: &Fetcher,
+) -> Result<Option<Lock>> {
+    let repo_config = config.repo(&checkout_repo(name)?)?;
+    let source = &repo_config.source;
+    let base = repo_config.base();
+    let remote = base_remote(source, base)?;
+    if let Some(remote) = &remote {
+        let _ = fetcher.fetch(source, remote);
+    }
+    let at = start_rev(source, base, remote.as_deref(), start);
+    match git_ok(source, &["show", &format!("{at}:flake.lock")]) {
+        Some(text) => Lock::parse(&text)
+            .map(Some)
+            .with_context(|| format!("parsing flake.lock of {name} at {at}")),
+        None => Ok(None),
+    }
+}
+
+/// Refuses the layout of the workspace `root` once the checkouts `adding`
+/// are added (each with where it starts) when a checkout in it would
+/// override nothing it is meant to ([`Workspace::misnamed`]): the checkouts
+/// present with their locks, the added ones with their locks where they
+/// start. With `only`, only what involves that checkout is refused.
+pub fn check_layout(
+    config: &Config,
+    root: &Path,
+    adding: &[(&str, Start)],
+    fetcher: &Fetcher,
+    only: Option<&str>,
+) -> Result<()> {
+    let mut ws = if root.is_dir() {
+        Workspace::scan(root)?
+    } else {
+        Workspace {
+            root: root.to_path_buf(),
+            checkouts: Vec::new(),
+        }
+    };
+    let present: Vec<String> = ws.checkouts.iter().map(|c| c.name.clone()).collect();
+    let mut starts = BTreeMap::new();
+    for (name, start) in adding {
+        if present.iter().any(|p| p == name) {
+            continue;
+        }
+        ws.checkouts.push(Checkout {
+            name: name.to_string(),
+            dir: ws.root.join(name),
+            shared: parse_shared_name(name)?,
+        });
+        starts.insert(name.to_string(), *start);
+    }
+    ws.checkouts.sort_by(|a, b| a.name.cmp(&b.name));
+    let load = |c: &Checkout| match starts.get(&c.name) {
+        Some(start) => lock_at_start(config, &c.name, *start, fetcher),
+        None => Lock::read(&c.dir),
+    };
+    let refused: Vec<String> = ws
+        .misnamed(config, &load)?
+        .iter()
+        .filter(|m| only.is_none_or(|n| m.involves(n)))
+        .map(|m| m.refusal(&ws, present.iter().any(|p| p == m.checkout())))
+        .collect();
+    if !refused.is_empty() {
+        bail!("{}", refused.join("\n"));
+    }
+    Ok(())
+}
+
 /// What to warn of when a shared checkout at `dir`, on `branch`, is behind
 /// its `base`: it is built and tested against an old base (and its lock)
 /// until it is rebased. A warning, not a refusal.
@@ -674,6 +771,10 @@ pub fn run(
         Some(b) => Start::Branch(b),
         None => Start::Base,
     };
+    // An existing checkout is left to `add`'s refusal.
+    if !root.join(name).exists() {
+        check_layout(config, root, &[(name, start)], fetcher, Some(name))?;
+    }
     let dest = add(
         config,
         root,

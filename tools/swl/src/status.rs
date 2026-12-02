@@ -2238,7 +2238,14 @@ pub fn run(
     reader: &dyn PrReader,
     fetcher: &Fetcher,
 ) -> Result<()> {
-    let rows = collect(ws, config, reader, fetcher)?;
+    let mut rows = collect(ws, config, reader, fetcher)?;
+    // On stderr with the fix, and on the row whose input is not overridden
+    // (or of the shared checkout that overrides nothing) without it.
+    for m in crate::env::warn_misnamed(ws, config, "swl") {
+        if let Some(row) = rows.iter_mut().find(|r| r.name == m.row()) {
+            row.details.push(m.text());
+        }
+    }
     crate::status_tree::print(&rows);
     if let Some(why) = holds_no_change(ws, &rows) {
         let _ = writeln!(anstream::stdout(), "\n{why}");

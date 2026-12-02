@@ -88,7 +88,7 @@ fn selectors_and_enclosing_workspace_work_for_every_workspace_command() {
     // ws add and publish already have positional checkout/consumer arguments.
     stdout(&f.swl(
         &nested,
-        &["ws", "add", "swan-lake-common@common", "--no-fetch"],
+        &["ws", "add", "swan-lake-common@lib", "--no-fetch"],
     ));
     stdout(&f.swl(
         &f.root,

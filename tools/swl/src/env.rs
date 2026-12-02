@@ -11,10 +11,11 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     config::Config,
+    lock::Lock,
     nix::Nix,
     shim::Tool,
     style::{self, Tone},
-    workspace::{Override, Workspace, overrides_summary},
+    workspace::{Misnamed, Override, Workspace, overrides_summary},
 };
 
 /// The indirect GC root, inside the workspace, of the swl store path that
@@ -264,7 +265,29 @@ pub fn run_to(
             );
         }
     }
+    warn_misnamed(ws, config, "swl env");
     Ok(())
+}
+
+/// Warns, as `prefix`, of each checkout whose name makes it override nothing
+/// it is meant to ([`Workspace::misnamed`]), with the fix.
+pub fn warn_misnamed(ws: &Workspace, config: &Config, prefix: &str) -> Vec<Misnamed> {
+    match ws.misnamed(config, &|c| Lock::read(&c.dir)) {
+        Ok(found) => {
+            for m in &found {
+                style::tell(prefix, Tone::Warn, format!("warning: {}", m.warning(ws)));
+            }
+            found
+        }
+        Err(e) => {
+            style::tell(
+                prefix,
+                Tone::Warn,
+                format!("warning: could not check the checkout names: {e:#}"),
+            );
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]

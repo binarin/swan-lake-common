@@ -380,7 +380,7 @@ fn ws_add_warns_about_a_shared_branch_behind_its_base() {
         &[
             "ws",
             "add",
-            "swan-lake-common@extra",
+            "zwanenzang@zwanenzang",
             "--workspace",
             &ws_s,
             "--no-env",
@@ -418,9 +418,90 @@ fn ws_add_runs_env_and_reports_a_refusal() {
         fs::read_to_string(ws.join("swan-lake/.envrc.local")).unwrap(),
         "# mine\n"
     );
-    // --no-env skips it.
-    let out = stdout(&add("swan-lake-common@extra", &["--no-env"]));
+    // A shared checkout that would override nothing is refused, also with
+    // --no-env; nothing is added. Its repo's input lib is overridden
+    // already: no name to give it.
+    let out = add("swan-lake-common@extra", &["--no-env"]);
+    failed(
+        &out,
+        2,
+        "swl: swan-lake-common@extra would override nothing: no checkout locks \
+         swan-lake-common as extra\n",
+    );
+    assert!(!ws.join("swan-lake-common@extra").exists());
+    assert!(
+        !f.git(&f.source("swan-lake-common"), &["worktree", "list"])
+            .contains("@extra")
+    );
+}
+
+#[test]
+fn ws_add_refuses_a_checkout_that_would_override_nothing() {
+    let f = Forge::new("add-misnamed");
+    let ws = f.root.join("ws");
+    let ws_s = ws.display().to_string();
+    let add = |name: &str| f.swl(&f.root, &["ws", "add", name, "--workspace", &ws_s]);
+
+    // With a consumer: a shared checkout for an input it does not lock, and
+    // its locked repo as a second consumer, are refused.
+    stdout(&add("swan-lake"));
+    failed(
+        &add("swan-lake-common@extra"),
+        2,
+        "swl: swan-lake-common@extra would override nothing: no checkout locks \
+         swan-lake-common as extra (swan-lake locks it as lib); name the checkout \
+         swan-lake-common@lib\n",
+    );
+    failed(
+        &add("swan-lake-common"),
+        2,
+        "swl: swan-lake-common would be a consumer, but swan-lake locks swan-lake-common as \
+         its input lib, and nothing would override it; name the checkout \
+         swan-lake-common@lib\n",
+    );
+    assert!(!ws.join("swan-lake-common@extra").exists());
+    assert!(!ws.join("swan-lake-common").exists());
+
+    // Without a consumer it is not judged; the consumer added after it is
+    // not refused for it, and env warns, writing its files.
+    let other = f.root.join("other");
+    let other_s = other.display().to_string();
+    let add_other = |name: &str| f.swl(&f.root, &["ws", "add", name, "--workspace", &other_s]);
+    let out = stdout(&f.swl(
+        &f.root,
+        &[
+            "ws",
+            "add",
+            "swan-lake-common@extra",
+            "--workspace",
+            &other_s,
+            "--no-env",
+        ],
+    ));
     assert!(out.contains("run `swl env`"), "{out}");
+    let out = add_other("swan-lake");
+    let warning = format!(
+        "swl env: warning: swan-lake-common@extra overrides nothing: no checkout locks \
+         swan-lake-common as extra (swan-lake locks it as lib). Fix: git -C {0}/swan-lake-common@extra \
+         worktree move {0}/swan-lake-common@extra {0}/swan-lake-common@lib && swl env, then \
+         direnv reload in swan-lake\n",
+        other.display()
+    );
+    assert!(out.status.success(), "{}", support::text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&warning),
+        "{}",
+        support::text(&out)
+    );
+    assert!(other.join("swan-lake/.envrc.local").is_file());
+    assert!(other.join(".swl/bin/nix").is_file());
+    let out = f.swl(&f.root, &["env", "--workspace", &other_s]);
+    assert!(out.status.success(), "{}", support::text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&warning),
+        "{}",
+        support::text(&out)
+    );
 }
 
 #[test]

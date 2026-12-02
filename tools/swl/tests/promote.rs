@@ -440,7 +440,22 @@ fn land_promotes_common_in_its_consumer_step_after_the_other_consumers() {
     let t = Common::new("land-mixed");
     t.f.follow_pull_refs(COMMON);
     t.f.follow_pull_refs("swan-lake");
-    let ws = t.start("SL-0031-mixed", &["swan-lake", COMMON]);
+    // swan-lake locks common, so start refuses common as a second consumer
+    // beside it: the layout is made by hand.
+    let ws = t.start("SL-0031-mixed", &[COMMON]);
+    t.f.git(
+        &t.f.source("swan-lake"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-track",
+            "-b",
+            "sl-0031-mixed",
+            &ws.join("swan-lake").display().to_string(),
+            "origin/master",
+        ],
+    );
     let lake = t.push_change(&ws, "swan-lake", "sl-0031-mixed", "notes.txt");
     t.open_mr("swan-lake", 1, "sl-0031-mixed", &lake);
     let c2 = t.push_change(&ws, COMMON, "sl-0031-mixed", "notes.txt");

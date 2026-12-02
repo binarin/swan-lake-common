@@ -247,8 +247,8 @@ fn ws_remove_refuses_what_is_not_a_workspace() {
 #[test]
 fn ws_remove_keeps_a_detached_checkouts_unpushed_commits_on_a_branch_when_forced() {
     let t = workspace("remove-detached");
-    stdout(&t.f.swl(&t.ws, &["ws", "add", "zwanenzang@zw", "--no-env"]));
-    let zw = t.ws.join("zwanenzang@zw");
+    stdout(&t.f.swl(&t.ws, &["ws", "add", "zwanenzang@zwanenzang", "--no-env"]));
+    let zw = t.ws.join("zwanenzang@zwanenzang");
     fs::write(zw.join("value.txt"), "z2").unwrap();
     t.f.git(&zw, &["commit", "-qam", "z2 detached"]);
     let z2 = t.f.git(&zw, &["rev-parse", "HEAD"]);
@@ -258,7 +258,7 @@ fn ws_remove_keeps_a_detached_checkouts_unpushed_commits_on_a_branch_when_forced
         &out,
         2,
         &format!(
-            "├─ keeping zwanenzang@zw: commits on no remote branch:\n│  {z2_short} z2 detached\n"
+            "├─ keeping zwanenzang@zwanenzang: commits on no remote branch:\n│  {z2_short} z2 detached\n"
         ),
     );
     assert!(zw.exists() && t.common.exists() && t.consumer.exists());
@@ -267,9 +267,9 @@ fn ws_remove_keeps_a_detached_checkouts_unpushed_commits_on_a_branch_when_forced
     let source = t.f.source("zwanenzang");
     assert!(
         out.contains(&format!(
-            "├─ kept the commits of zwanenzang@zw, detached at {z2}, on the branch \
-             swl-kept/SL-0005-rm-zwanenzang@zw of zwanenzang:\n│  {z2_short} z2 detached\n│  \
-             git -C {} branch -D swl-kept/SL-0005-rm-zwanenzang@zw drops them\n├─ removed {}\n",
+            "├─ kept the commits of zwanenzang@zwanenzang, detached at {z2}, on the branch \
+             swl-kept/SL-0005-rm-zwanenzang@zwanenzang of zwanenzang:\n│  {z2_short} z2 detached\n│  \
+             git -C {} branch -D swl-kept/SL-0005-rm-zwanenzang@zwanenzang drops them\n├─ removed {}\n",
             source.display(),
             zw.display()
         )),
@@ -278,7 +278,10 @@ fn ws_remove_keeps_a_detached_checkouts_unpushed_commits_on_a_branch_when_forced
     assert_eq!(
         t.f.git(
             &source,
-            &["rev-parse", "refs/heads/swl-kept/SL-0005-rm-zwanenzang@zw"]
+            &[
+                "rev-parse",
+                "refs/heads/swl-kept/SL-0005-rm-zwanenzang@zwanenzang"
+            ]
         ),
         z2
     );

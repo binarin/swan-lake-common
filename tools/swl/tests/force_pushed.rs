@@ -554,9 +554,10 @@ fn a_commit_of_its_own_on_a_force_pushed_branch_is_held_and_named_alone() {
 }
 
 /// Zwanenzang's MR 2, merged by a fast-forward of master, joined detached at
-/// its head through swan-lake's MR 5; then master is rewritten elsewhere (by
-/// the shape) and force-pushed, so that the joined rev is on no remote
-/// branch.
+/// its head through swan-lake's MR 5, beside common's MR 3 merged at its
+/// master, through which lib/zwanenzang is overridden; then zwanenzang's
+/// master is rewritten elsewhere (by the shape) and force-pushed, so that
+/// the joined rev is on no remote branch.
 fn detached(name: &str, shape: Shape) -> (Forge, PathBuf, PathBuf, String) {
     let f = Forge::new(&format!("{name}-{}", shape.name()));
     let work = f.root.join("work");
@@ -575,11 +576,21 @@ fn detached(name: &str, shape: Shape) -> (Forge, PathBuf, PathBuf, String) {
         &merged,
         Some(&merged),
     );
+    let common_master = f.git(&f.forge_repo(COMMON), &["rev-parse", "master"]);
+    f.api.set_pr(
+        COMMON,
+        3,
+        "merged",
+        "refs/pull/3/head",
+        &common_master,
+        Some(&common_master),
+    );
     let dir = f.clone_elsewhere("swan-lake", "consumer-author");
     f.git(&dir, &["switch", "-qc", CONSUMER_BRANCH]);
     fs::write(
         dir.join("swl.toml"),
-        "[inputs.\"lib/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 3\n\n\
+         [inputs.\"lib/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
     )
     .unwrap();
     f.git(&dir, &["add", "swl.toml"]);

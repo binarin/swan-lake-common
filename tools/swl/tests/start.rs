@@ -121,6 +121,144 @@ fn start_creates_a_workspace_and_is_rerunnable() {
     assert!(!elsewhere.join(".envrc.local").exists());
 }
 
+#[test]
+fn start_refuses_a_checkout_that_would_override_nothing() {
+    let f = Forge::new("start-misnamed");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+
+    // swan-lake locks common as lib, at the base it starts from: common
+    // beside it as a consumer, or as a shared checkout of another input, is
+    // refused before anything is added.
+    let out = f.swl(
+        &work,
+        &["start", "SL-0005", "swan-lake", "swan-lake-common"],
+    );
+    failed(
+        &out,
+        2,
+        "swl: swan-lake-common would be a consumer, but swan-lake locks swan-lake-common as \
+         its input lib, and nothing would override it; name the checkout \
+         swan-lake-common@lib\n",
+    );
+    let out = f.swl(
+        &work,
+        &["start", "SL-0005", "swan-lake", "swan-lake-common@comon"],
+    );
+    failed(
+        &out,
+        2,
+        "swl: swan-lake-common@comon would override nothing: no checkout locks \
+         swan-lake-common as comon (swan-lake locks it as lib); name the checkout \
+         swan-lake-common@lib\n",
+    );
+    assert!(!work.join("SL-0005").exists());
+    for repo in ["swan-lake", "swan-lake-common"] {
+        let source = f.source(repo);
+        assert!(!f.git(&source, &["worktree", "list"]).contains("SL-0005"));
+        assert_eq!(f.git(&source, &["branch", "--list", "sl-0005"]), "");
+    }
+
+    // Common alone is a consumer: nothing locks it.
+    stdout(&f.swl(&work, &["start", "SL-0006", "swan-lake-common"]));
+    assert!(work.join("SL-0006/swan-lake-common/.envrc.local").is_file());
+}
+
+#[test]
+fn a_hand_made_misnamed_checkout_is_warned_of_and_refused_by_a_rerun() {
+    let f = Forge::new("start-hand-made");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let start = ["start", "SL-0007", "swan-lake"];
+    stdout(&f.swl(&work, &start));
+    let ws = work.join("SL-0007");
+    let common = ws.join("swan-lake-common");
+    f.git(
+        &f.source("swan-lake-common"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &common.display().to_string(),
+            "origin/master",
+        ],
+    );
+    let text = "swan-lake: input lib is locked to swan-lake-common, which is checked out here \
+                as the consumer swan-lake-common, so it is not overridden";
+    let fix = format!(
+        "Fix: git -C {0} worktree move {0} {0}@lib",
+        common.display()
+    );
+
+    // env warns, and still writes every file.
+    let envrc = ws.join("swan-lake/.envrc.local");
+    fs::remove_file(&envrc).unwrap();
+    let out = f.swl(&ws, &["env"]);
+    assert!(out.status.success(), "{}", support::text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "swl env: warning: {text}. {fix} && swl env, then direnv reload in swan-lake\n"
+        )),
+        "{stderr}"
+    );
+    assert!(envrc.is_file());
+    assert!(common.join(".envrc.local").is_file());
+
+    // status warns on stderr, and says it on the row whose input is not
+    // overridden, without the fix.
+    let out = f.swl(&ws, &["status", "--no-fetch"]);
+    assert!(out.status.success(), "{}", support::text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("swl: warning: {text}. {fix} && swl env")),
+        "{stderr}"
+    );
+    let status = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = status.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(text))
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!(!lines[at].contains("Fix"), "{status}");
+    let row = lines[..at]
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("swan-lake"))
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!(row.starts_with("swan-lake "), "{status}");
+
+    // A rerun of start refuses with the move, adding nothing.
+    let rerun = ["start", "SL-0007", "swan-lake", "zwanenzang@zwanenzang"];
+    failed(
+        &f.swl(&work, &rerun),
+        2,
+        &format!("swl: {text}. {fix}, then rerun\n"),
+    );
+    assert!(!ws.join("zwanenzang@zwanenzang").exists());
+
+    // Fixed as the hint says: no warning.
+    let common_s = common.display().to_string();
+    f.git(
+        &common,
+        &["worktree", "move", &common_s, &format!("{common_s}@lib")],
+    );
+    let out = f.swl(&ws, &["env"]);
+    assert!(out.status.success(), "{}", support::text(&out));
+    assert!(
+        !support::text(&out).contains("warning"),
+        "{}",
+        support::text(&out)
+    );
+    assert!(
+        stdout(&out).contains("swan-lake: lib←swan-lake-common@lib"),
+        "{}",
+        support::text(&out)
+    );
+    stdout(&f.swl(&work, &rerun));
+}
+
 /// The consumer branch `branch` on the forge with `manifest`, and its MR `n`.
 fn publish_consumer(f: &Forge, branch: &str, manifest: &str, n: u64) -> String {
     let dir = f.clone_elsewhere("swan-lake", &format!("consumer-{branch}"));

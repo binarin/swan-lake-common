@@ -34,6 +34,37 @@ umbrella's `master` checkouts current. `plan` is not part of swl yet.
 Every direct subdirectory with a `flake.nix` is a checkout; dot directories are
 skipped. Each input name can be overridden by only one checkout per workspace.
 
+Only a shared checkout overrides anything (see [Overrides: hop
+derivation](#overrides-hop-derivation)); the name decides. So a checkout is
+misnamed, and overrides nothing it is meant to, when:
+- it has no `@` (a consumer by name), and another checkout's `flake.lock` has
+  its repo as a root input, not a `follows`, that no shared checkout
+  overrides: `swan-lake-common/` beside a `nixos-config/` that locks it as
+  `common` builds nixos-config from the locked common, not from the checkout;
+- it is a shared checkout `<repo>@<input>` and no other checkout's
+  `flake.lock` has a root input `<input>` locked to `<repo>`
+  (`swan-lake-common@extra`, a typo such as `@comon`). Judged only once the
+  workspace has a consumer.
+
+Only root inputs count, as for the overrides: a nested input counts through
+the lock of its parent's checkout (`zwanenzang@zwanenzang` through
+`swan-lake-common@common`'s). A checkout with no `@` that no other checkout
+locks is a plain consumer (`swl start X swan-lake-common` to work on common
+alone). `start` and `ws add` refuse such a layout; `env` and `status` warn of
+one made by hand, with the fix:
+
+```
+swl env: warning: nixos-config: input common is locked to swan-lake-common, which is checked out here as the consumer swan-lake-common, so it is not overridden. Fix: git -C /ws/swan-lake-common worktree move /ws/swan-lake-common /ws/swan-lake-common@common && swl env, then direnv reload in nixos-config
+swl env: warning: swan-lake-common@extra overrides nothing: no checkout locks swan-lake-common as extra (nixos-config locks it as common). Fix: git -C /ws/swan-lake-common@extra worktree move /ws/swan-lake-common@extra /ws/swan-lake-common@common && swl env, then direnv reload in nixos-config
+```
+
+The name to give is the input that the repo is locked as, without an
+override. A repo locked as several such inputs is listed (`inputs common,
+common-next are locked to …`) and no name is suggested: the fix moves it to
+`<repo>@<input>` (`Fix, <input> the input it is to override: …`). A shared checkout
+whose repo no checkout locks without an override gets no fix. swl never
+renames a checkout itself; the shims say nothing of this.
+
 ## Commands
 
 ```sh
@@ -130,6 +161,16 @@ terminal.
   workspace, rather than creating a duplicate. This also applies to
   `start --from` and explicit directories' sibling names. An existing directory
   that is not a worktree of the repo's configured source is refused.
+  Before it adds any checkout, it refuses a misnamed one (see [Workspace
+  layout](#workspace-layout)) among the checkouts there and those it would
+  add, these with their `flake.lock` at the revision each would start from
+  (as `ws add` below picks it, from the refs after the fetch), naming the
+  checkout to give: `swl: swan-lake-common would be a consumer, but
+  nixos-config locks swan-lake-common as its input common, and nothing would
+  override it; name the checkout swan-lake-common@common`. A misnamed
+  checkout already there (a rerun, a layout made by hand) is refused with
+  `env`'s warning and the move: `… Fix: git -C <ws>/<checkout> worktree
+  move <ws>/<checkout> <ws>/<repo>@<input>, then rerun`.
 - `start --from CONSUMER#MR [--workspace DIR] [--no-fetch]` joins a
   published change, for example on another machine. With git (consumer repos
   are private), it reads `refs/pull/MR/head` from the consumer source's
@@ -266,6 +307,17 @@ terminal.
     ```
 
     `start`, `start --from` and `land --from` refuse likewise.
+  - Before the worktree is added (but after the fetch), a misnamed checkout
+    (see [Workspace layout](#workspace-layout)) among the checkouts there
+    and the one added, with its `flake.lock` where it would start, is
+    refused, as by `start`, when it is the one added or the one whose lock
+    leaves it overriding nothing (`swl: swan-lake-common@extra would
+    override nothing: no checkout locks swan-lake-common as extra
+    (nixos-config locks it as common); name the checkout
+    swan-lake-common@common`); also with `--no-env`. A misnamed checkout
+    that is there already and not involved is left to `env`'s warning.
+    With no consumer in the workspace a shared checkout is not judged:
+    `env` warns once a consumer is added.
   - Then it runs `env` for the workspace, unless `--no-env`, or while the
     workspace has no consumer checkout yet. When `env` refuses (a
     hand-written `.envrc.local`), the checkout is still added; fix it and
@@ -439,8 +491,10 @@ terminal.
   needlessly. It refuses to replace a `.envrc.local` that it did not write
   (without the generated marker line) unless `--force` is given. It prints the
   overrides per consumer, and warns when a consumer's `.envrc` does not source
-  `.envrc.local` into `use_flake_args`. Rerun it after adding or removing
-  checkouts, or after a checkout's `flake.lock` changes.
+  `.envrc.local` into `use_flake_args`. It warns of each misnamed checkout,
+  with the fix (`swl env: warning: …`, see [Workspace
+  layout](#workspace-layout)), and still writes every file. Rerun it after
+  adding or removing checkouts, or after a checkout's `flake.lock` changes.
 - `status [--no-fetch]` shows where the workspace's change stands; see
   [Status](#status).
 - `ls [--no-fetch]` shows all work in progress: a line per workspace, the
@@ -756,6 +810,13 @@ below it are the local facts:
   about the MR: open (draft), its head and CI; or merged, whether the merge
   commit is in the branch the consumer's `flake.nix` declares, and whether the
   declared source (for common the GitHub mirror) has it.
+- A misnamed checkout (see [Workspace layout](#workspace-layout)), on the
+  row of the checkout whose input is not overridden (`nixos-config: input
+  common is locked to swan-lake-common, which is checked out here as the
+  consumer swan-lake-common, so it is not overridden`), or of the shared
+  checkout that overrides nothing, without the fix; the fix is in the
+  warning on stderr, `swl: warning: …`, as `env` gives it. The stage, who it
+  waits for and the next step are unchanged, and `ls` does not show it.
 
 The stages, in order:
 

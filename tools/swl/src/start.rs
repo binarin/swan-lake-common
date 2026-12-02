@@ -495,8 +495,18 @@ pub struct Started {
     pub cd: Option<PathBuf>,
 }
 
+/// Where a new checkout of `target` starts.
+fn start_of(target: &Target) -> Start<'_> {
+    match target {
+        Target::Branch(b) => Start::Branch(b),
+        Target::Detached(rev) => Start::Detached(rev),
+    }
+}
+
 /// Adds the missing checkouts, keeps the existing ones ([`keep`]; `joining`
-/// for `--from`), then `swl env` and `direnv allow`.
+/// for `--from`), then `swl env` and `direnv allow`. First, a layout with a
+/// checkout that would override nothing it is meant to is refused, before
+/// anything is added.
 pub fn execute(
     config: &Config,
     root: &Path,
@@ -505,6 +515,11 @@ pub fn execute(
     swl: &Path,
     joining: bool,
 ) -> Result<Started> {
+    let adding: Vec<(&str, Start)> = items
+        .iter()
+        .map(|i| (i.name.as_str(), start_of(&i.target)))
+        .collect();
+    ws_add::check_layout(config, root, &adding, fetcher, None)?;
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let root = root.canonicalize()?;
     let report = Report::new("swl start");
@@ -520,11 +535,14 @@ pub fn execute(
             let how = keep(&dest, &rc.source, remote.as_deref(), &item.target, joining)?;
             println!("{}: {how}", dest.display());
         } else {
-            let start = match &item.target {
-                Target::Branch(b) => Start::Branch(b),
-                Target::Detached(rev) => Start::Detached(rev),
-            };
-            ws_add::add(config, &root, &item.name, start, fetcher, &report)?;
+            ws_add::add(
+                config,
+                &root,
+                &item.name,
+                start_of(&item.target),
+                fetcher,
+                &report,
+            )?;
             if let Some(note) = &item.note {
                 println!("  {note}");
             }

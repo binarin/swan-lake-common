@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     config::Config,
+    env::shell_quote,
     lock::{InputRef, Lock},
 };
 
@@ -63,6 +64,227 @@ pub fn overrides_summary(overrides: &[Override]) -> String {
         .map(|o| format!("{}←{}", o.input_path, o.checkout))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A checkout whose name makes it override nothing that it is meant to
+/// ([`Workspace::misnamed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Misnamed {
+    /// A consumer by name whose repo `locker`'s lock has as the root
+    /// inputs `inputs`, which no shared checkout overrides.
+    NotOverridden {
+        checkout: String,
+        locker: String,
+        inputs: Vec<String>,
+    },
+    /// A shared checkout `<repo>@<input>` whose input no checkout's lock has
+    /// as a root input locked to the repo. `locked_as`: the checkouts that
+    /// lock the repo as other root inputs that nothing overrides, with those
+    /// inputs.
+    OverridesNothing {
+        checkout: String,
+        repo: String,
+        input: String,
+        locked_as: Vec<(String, Vec<String>)>,
+    },
+}
+
+impl Misnamed {
+    /// The misnamed checkout.
+    pub fn checkout(&self) -> &str {
+        match self {
+            Self::NotOverridden { checkout, .. } | Self::OverridesNothing { checkout, .. } => {
+                checkout
+            }
+        }
+    }
+
+    /// Whether the checkout `name` is the misnamed one or, for
+    /// [`Misnamed::NotOverridden`], the one whose lock makes it so.
+    pub fn involves(&self, name: &str) -> bool {
+        self.checkout() == name || self.row() == name
+    }
+
+    /// The checkout whose status row carries [`Misnamed::text`]: the one
+    /// whose input is not overridden, else the shared checkout.
+    pub fn row(&self) -> &str {
+        match self {
+            Self::NotOverridden { locker, .. } => locker,
+            Self::OverridesNothing { checkout, .. } => checkout,
+        }
+    }
+
+    /// The name `<repo>@<input>` the checkout should have: none when its repo
+    /// is locked as several inputs, or as none.
+    pub fn suggested_name(&self) -> Option<String> {
+        let (repo, inputs): (&str, Vec<&String>) = match self {
+            Self::NotOverridden {
+                checkout, inputs, ..
+            } => (checkout, inputs.iter().collect()),
+            Self::OverridesNothing {
+                repo, locked_as, ..
+            } => {
+                let mut all: Vec<&String> = locked_as.iter().flat_map(|(_, i)| i).collect();
+                all.sort();
+                all.dedup();
+                (repo, all)
+            }
+        };
+        match inputs.as_slice() {
+            [input] => Some(format!("{repo}@{input}")),
+            _ => None,
+        }
+    }
+
+    /// What is wrong, without a fix: `swl env`'s and `swl status`'s warning
+    /// and status's detail line.
+    pub fn text(&self) -> String {
+        match self {
+            Self::NotOverridden {
+                checkout,
+                locker,
+                inputs,
+            } => {
+                let (what, are, them) = match inputs.as_slice() {
+                    [one] => (format!("input {one}"), "is", "it is"),
+                    many => (format!("inputs {}", many.join(", ")), "are", "they are"),
+                };
+                format!(
+                    "{locker}: {what} {are} locked to {checkout}, which is checked out here as \
+                     the consumer {checkout}, so {them} not overridden"
+                )
+            }
+            Self::OverridesNothing {
+                checkout,
+                repo,
+                input,
+                locked_as,
+            } => format!(
+                "{checkout} overrides nothing: no checkout locks {repo} as {input}{}",
+                locked_as_note(locked_as)
+            ),
+        }
+    }
+
+    /// `git -C <dir> worktree move <dir> <ws>/<new>`, with `<repo>@<input>`
+    /// for a name it cannot suggest.
+    fn move_command(&self, ws: &Workspace) -> String {
+        let dir = ws.root.join(self.checkout());
+        let to = match self.suggested_name() {
+            Some(name) => shell_quote(ws.root.join(name).as_os_str()),
+            None => format!(
+                "{}/{}@<input>",
+                shell_quote(ws.root.as_os_str()),
+                self.repo()
+            ),
+        };
+        let dir = shell_quote(dir.as_os_str());
+        format!("git -C {dir} worktree move {dir} {to}")
+    }
+
+    fn repo(&self) -> &str {
+        match self {
+            Self::NotOverridden { checkout, .. } => checkout,
+            Self::OverridesNothing { repo, .. } => repo,
+        }
+    }
+
+    /// Whether there is a name to move the checkout to: none for a shared
+    /// checkout whose repo no checkout locks without an override.
+    fn has_fix(&self) -> bool {
+        !matches!(self, Self::OverridesNothing { locked_as, .. } if locked_as.is_empty())
+    }
+
+    /// `Fix: `, saying what `<input>` is when there is no name to suggest.
+    fn fix_label(&self) -> &'static str {
+        match self.suggested_name() {
+            Some(_) => "Fix: ",
+            None => "Fix, <input> the input it is to override: ",
+        }
+    }
+
+    /// [`Misnamed::text`] with the fix: the move, `swl env`, then `direnv
+    /// reload` in the consumers.
+    pub fn warning(&self, ws: &Workspace) -> String {
+        let text = self.text();
+        if !self.has_fix() {
+            return text;
+        }
+        let consumers: Vec<&str> = ws
+            .checkouts
+            .iter()
+            .filter(|c| c.is_consumer() && c.name != self.checkout())
+            .map(|c| c.name.as_str())
+            .collect();
+        format!(
+            "{text}. {}{} && swl env, then direnv reload in {}",
+            self.fix_label(),
+            self.move_command(ws),
+            consumers.join(", ")
+        )
+    }
+
+    /// The refusal of `swl start` and `swl ws add`: for a checkout that
+    /// `exists` already, [`Misnamed::text`] with the move; else that it
+    /// would be misnamed, with the name to give it.
+    pub fn refusal(&self, ws: &Workspace, exists: bool) -> String {
+        if exists {
+            let text = self.text();
+            if !self.has_fix() {
+                return text;
+            }
+            return format!(
+                "{text}. {}{}, then rerun",
+                self.fix_label(),
+                self.move_command(ws)
+            );
+        }
+        let name = match self.suggested_name() {
+            _ if !self.has_fix() => String::new(),
+            Some(name) => format!("; name the checkout {name}"),
+            None => format!(
+                "; name the checkout {}@<input>, <input> the input it is to override",
+                self.repo()
+            ),
+        };
+        match self {
+            Self::NotOverridden {
+                checkout,
+                locker,
+                inputs,
+            } => {
+                let (what, it) = match inputs.as_slice() {
+                    [one] => (format!("its input {one}"), "it"),
+                    many => (format!("its inputs {}", many.join(", ")), "them"),
+                };
+                format!(
+                    "{checkout} would be a consumer, but {locker} locks {checkout} as {what}, \
+                     and nothing would override {it}{name}"
+                )
+            }
+            Self::OverridesNothing {
+                checkout,
+                repo,
+                input,
+                locked_as,
+            } => format!(
+                "{checkout} would override nothing: no checkout locks {repo} as {input}{}{name}",
+                locked_as_note(locked_as)
+            ),
+        }
+    }
+}
+
+/// ` (swan-lake locks it as common; nixos-config locks it as common, common-next)`.
+fn locked_as_note(locked_as: &[(String, Vec<String>)]) -> String {
+    if locked_as.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = locked_as
+        .iter()
+        .map(|(locker, inputs)| format!("{locker} locks it as {}", inputs.join(", ")))
+        .collect();
+    format!(" ({})", parts.join("; "))
 }
 
 /// Splits a checkout directory name; `None` for a consumer name.
@@ -127,6 +349,84 @@ impl Workspace {
     pub fn checkout_at(&self, dir: &Path) -> Option<&Checkout> {
         let dir = dir.canonicalize().ok()?;
         self.checkouts.iter().find(|c| c.dir == dir)
+    }
+
+    /// The checkouts named so that they override nothing they are meant to,
+    /// from the checkouts' locks (`load`, called once per checkout):
+    /// - a consumer by name whose repo another checkout's lock has as a root
+    ///   input, not a `follows`, that no shared checkout overrides;
+    /// - a shared checkout `<repo>@<input>` whose input no other checkout's
+    ///   lock has as a root input locked to the repo, judged only once the
+    ///   workspace has a consumer.
+    ///
+    /// Only root inputs count, as in hop derivation: a nested input counts
+    /// through the lock of the checkout of the repo that declares it.
+    pub fn misnamed(
+        &self,
+        config: &Config,
+        load: &dyn Fn(&Checkout) -> Result<Option<Lock>>,
+    ) -> Result<Vec<Misnamed>> {
+        let mut locks = Vec::new();
+        for c in &self.checkouts {
+            if let Some(lock) = load(c)? {
+                locks.push((c, lock));
+            }
+        }
+        let overridden = |input: &str, repo: &str| {
+            self.shared_for_input(input)
+                .and_then(|c| c.shared.as_ref())
+                .is_some_and(|(r, _)| r == repo)
+        };
+        // `(locker, inputs)` of the checkouts but `not` that lock `repo` as
+        // root inputs.
+        let locked_as = |repo: &str, not: &str| -> Vec<(String, Vec<String>)> {
+            locks
+                .iter()
+                .filter(|(c, _)| c.name != not)
+                .map(|(c, lock)| (c.name.clone(), root_inputs_locked_to(config, lock, repo)))
+                .filter(|(_, inputs)| !inputs.is_empty())
+                .collect()
+        };
+        let has_consumer = self.checkouts.iter().any(Checkout::is_consumer);
+        let mut out = Vec::new();
+        for c in &self.checkouts {
+            match &c.shared {
+                None => {
+                    for (locker, mut inputs) in locked_as(&c.name, &c.name) {
+                        inputs.retain(|i| !overridden(i, &c.name));
+                        if !inputs.is_empty() {
+                            out.push(Misnamed::NotOverridden {
+                                checkout: c.name.clone(),
+                                locker,
+                                inputs,
+                            });
+                        }
+                    }
+                }
+                Some((repo, input)) if has_consumer => {
+                    let locked = locked_as(repo, &c.name);
+                    if locked.iter().any(|(_, inputs)| inputs.contains(input)) {
+                        continue;
+                    }
+                    let locked_as = locked
+                        .into_iter()
+                        .map(|(locker, mut inputs)| {
+                            inputs.retain(|i| !overridden(i, repo));
+                            (locker, inputs)
+                        })
+                        .filter(|(_, inputs)| !inputs.is_empty())
+                        .collect();
+                    out.push(Misnamed::OverridesNothing {
+                        checkout: c.name.clone(),
+                        repo: repo.clone(),
+                        input: input.clone(),
+                        locked_as,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(out)
     }
 
     /// The overrides for the flake of checkout `target`, read from the
@@ -231,6 +531,22 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+/// The root inputs of `lock`, not `follows`, locked to `repo`.
+fn root_inputs_locked_to(config: &Config, lock: &Lock, repo: &str) -> Vec<String> {
+    let Some(root) = lock.node(&lock.root) else {
+        return Vec::new();
+    };
+    root.inputs
+        .iter()
+        .filter_map(|(name, input)| match input {
+            InputRef::Node(key) => Some((name, lock.node(key)?)),
+            InputRef::Follows(_) => None,
+        })
+        .filter(|(_, node)| node.urls().iter().any(|u| config.url_names_repo(u, repo)))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// The directory of the flake a path flake reference names: the nearest
@@ -406,6 +722,231 @@ mod tests {
             derive(&ws, "swan-lake", &consumer, locks),
             "common←swan-lake-common@common zwanenzang←zwanenzang@zwanenzang"
         );
+    }
+
+    /// Like nixos-config: common alone, its nixpkgs following common's.
+    fn nixos_lock() -> Lock {
+        Lock::parse(&format!(
+            r#"{{ "root": "root", "version": 7, "nodes": {{
+              "root": {{ "inputs": {{ "common": "common", "nixpkgs": ["common", "nixpkgs"] }} }},
+              "common": {{ "inputs": {{ "nixpkgs": "nixpkgs" }}, "locked": {common}, "original": {common} }},
+              "nixpkgs": {{ "locked": {nixpkgs}, "original": {nixpkgs} }}
+            }} }}"#,
+            common = github("swan-lake-common"),
+            nixpkgs = github("nixpkgs"),
+        ))
+        .unwrap()
+    }
+
+    /// The misnamed checkouts of a workspace of `names`, where nixos-config,
+    /// swan-lake and swan-lake-common checkouts have their locks.
+    fn misnamed(names: &[&str]) -> (Workspace, Vec<Misnamed>) {
+        let ws = workspace(names);
+        let load = |c: &Checkout| {
+            Ok(match c.name.split('@').next().unwrap() {
+                "nixos-config" => Some(nixos_lock()),
+                "swan-lake" => Some(consumer_lock()),
+                "swan-lake-common" => Some(common_lock()),
+                _ => None,
+            })
+        };
+        let found = ws.misnamed(&Config::default(), &load).unwrap();
+        (ws, found)
+    }
+
+    #[test]
+    fn misnamed_consumer_whose_repo_another_checkout_locks() {
+        let (ws, found) = misnamed(&["nixos-config", "swan-lake-common"]);
+        let [m] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(
+            *m,
+            Misnamed::NotOverridden {
+                checkout: "swan-lake-common".into(),
+                locker: "nixos-config".into(),
+                inputs: vec!["common".into()],
+            }
+        );
+        assert_eq!(m.row(), "nixos-config");
+        assert!(m.involves("nixos-config") && m.involves("swan-lake-common"));
+        assert_eq!(
+            m.text(),
+            "nixos-config: input common is locked to swan-lake-common, which is checked out \
+             here as the consumer swan-lake-common, so it is not overridden"
+        );
+        assert_eq!(
+            m.warning(&ws),
+            format!(
+                "{}. Fix: git -C /ws/swan-lake-common worktree move /ws/swan-lake-common \
+                 /ws/swan-lake-common@common && swl env, then direnv reload in nixos-config",
+                m.text()
+            )
+        );
+        assert_eq!(
+            m.refusal(&ws, false),
+            "swan-lake-common would be a consumer, but nixos-config locks swan-lake-common as \
+             its input common, and nothing would override it; name the checkout \
+             swan-lake-common@common"
+        );
+        assert_eq!(
+            m.refusal(&ws, true),
+            format!(
+                "{}. Fix: git -C /ws/swan-lake-common worktree move /ws/swan-lake-common \
+                 /ws/swan-lake-common@common, then rerun",
+                m.text()
+            )
+        );
+    }
+
+    #[test]
+    fn misnamed_shared_checkout_whose_input_no_checkout_locks() {
+        let (ws, found) = misnamed(&["nixos-config", "swan-lake-common@extra"]);
+        let [m] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(
+            *m,
+            Misnamed::OverridesNothing {
+                checkout: "swan-lake-common@extra".into(),
+                repo: "swan-lake-common".into(),
+                input: "extra".into(),
+                locked_as: vec![("nixos-config".into(), vec!["common".into()])],
+            }
+        );
+        assert_eq!(m.row(), "swan-lake-common@extra");
+        assert!(!m.involves("nixos-config"));
+        assert_eq!(
+            m.text(),
+            "swan-lake-common@extra overrides nothing: no checkout locks swan-lake-common as \
+             extra (nixos-config locks it as common)"
+        );
+        assert_eq!(
+            m.refusal(&ws, false),
+            "swan-lake-common@extra would override nothing: no checkout locks swan-lake-common \
+             as extra (nixos-config locks it as common); name the checkout \
+             swan-lake-common@common"
+        );
+        assert!(
+            m.warning(&ws).ends_with(
+                "Fix: git -C /ws/swan-lake-common@extra worktree move \
+                 /ws/swan-lake-common@extra /ws/swan-lake-common@common && swl env, then \
+                 direnv reload in nixos-config"
+            ),
+            "{}",
+            m.warning(&ws)
+        );
+
+        // Its input already overridden by another checkout: no name to give.
+        let (ws, found) = misnamed(&[
+            "nixos-config",
+            "swan-lake-common@common",
+            "swan-lake-common@extra",
+        ]);
+        let [m] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(
+            m.warning(&ws),
+            "swan-lake-common@extra overrides nothing: no checkout locks swan-lake-common as \
+             extra"
+        );
+        assert_eq!(
+            m.refusal(&ws, false),
+            m.warning(&ws).replace("overrides", "would override")
+        );
+    }
+
+    #[test]
+    fn misnamed_repo_locked_as_several_inputs_gets_no_name() {
+        let (ws, found) = misnamed(&["swan-lake", "swan-lake-common"]);
+        let [m] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(m.suggested_name(), None);
+        assert_eq!(
+            m.text(),
+            "swan-lake: inputs common, common-next are locked to swan-lake-common, which is \
+             checked out here as the consumer swan-lake-common, so they are not overridden"
+        );
+        assert!(
+            m.warning(&ws).ends_with(
+                "so they are not overridden. Fix, <input> the input it is to override: git -C \
+                 /ws/swan-lake-common worktree move /ws/swan-lake-common \
+                 /ws/swan-lake-common@<input> && swl env, then direnv reload in swan-lake"
+            ),
+            "{}",
+            m.warning(&ws)
+        );
+        assert!(
+            m.refusal(&ws, false).ends_with(
+                "as its inputs common, common-next, and nothing would override them; name the \
+                 checkout swan-lake-common@<input>, <input> the input it is to override"
+            ),
+            "{}",
+            m.refusal(&ws, false)
+        );
+
+        // One of them overridden: the other is still not.
+        let (_, found) = misnamed(&["swan-lake", "swan-lake-common", "swan-lake-common@common"]);
+        let [m] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(
+            m.suggested_name().as_deref(),
+            Some("swan-lake-common@common-next")
+        );
+    }
+
+    #[test]
+    fn misnamed_counts_a_nested_input_through_the_checkout_lock() {
+        let (_, found) = misnamed(&[
+            "swan-lake",
+            "swan-lake-common@common",
+            "zwanenzang@zwanenzang",
+        ]);
+        // common-next is not checked out: nothing names swan-lake-common as
+        // a consumer, so it is not this check's business.
+        assert_eq!(found, []);
+        let (_, found) = misnamed(&["swan-lake", "swan-lake-common@common", "zwanenzang"]);
+        assert_eq!(
+            found,
+            [Misnamed::NotOverridden {
+                checkout: "zwanenzang".into(),
+                locker: "swan-lake-common@common".into(),
+                inputs: vec!["zwanenzang".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn misnamed_ignores_follows() {
+        // swan-lake's root zwanenzang and nixpkgs follow common's.
+        let (_, found) = misnamed(&["swan-lake", "zwanenzang"]);
+        assert_eq!(found, []);
+        let (_, found) = misnamed(&["nixos-config", "nixpkgs@nixpkgs"]);
+        assert_eq!(
+            found,
+            [Misnamed::OverridesNothing {
+                checkout: "nixpkgs@nixpkgs".into(),
+                repo: "nixpkgs".into(),
+                input: "nixpkgs".into(),
+                locked_as: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn misnamed_leaves_a_plain_consumer_alone() {
+        for names in [
+            &["swan-lake"][..],
+            &["swan-lake-common"],
+            &["nixos-config", "swan-lake-common@common"],
+            // No consumer yet: a shared checkout is not judged.
+            &["swan-lake-common@extra"],
+        ] {
+            assert_eq!(misnamed(names).1, [], "{names:?}");
+        }
     }
 
     #[test]
