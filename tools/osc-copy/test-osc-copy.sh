@@ -16,7 +16,8 @@ failures=0
 case_name=""
 
 # Stubs, linked into a case's bin/ when that case has the tool. They record
-# their arguments and stdin in $LOG_DIR.
+# their arguments and stdin in $LOG_DIR. The tmux stub's sleep comes from the
+# coreutils that osc-copy puts on PATH.
 stubs=$work/stubs
 mkdir -p "$stubs"
 {
@@ -33,8 +34,14 @@ mkdir -p "$stubs"
   # shellcheck disable=SC2016
   printf '%s\n' \
     'case $1 in' \
-    '  list-sessions) exit "${TMUX_LIST_EXIT:-0}" ;;' \
-    '  load-buffer) printf "%s\n" "$*" >"$LOG_DIR/tmux.args"; cat >"$LOG_DIR/tmux.data" ;;' \
+    '  list-sessions)' \
+    '    if [ -n "${TMUX_LIST_SLEEP-}" ]; then sleep "$TMUX_LIST_SLEEP"; fi' \
+    '    exit "${TMUX_LIST_EXIT:-0}" ;;' \
+    '  load-buffer)' \
+    '    if [ -n "${TMUX_LOAD_SLEEP-}" ]; then sleep "$TMUX_LOAD_SLEEP"; fi' \
+    '    printf "%s\n" "$*" >"$LOG_DIR/tmux.args"; cat >"$LOG_DIR/tmux.data"' \
+    '    if [ "${TMUX_LOAD_EXIT:-0}" != 0 ]; then printf "stub tmux\nload failed\n" >&2; fi' \
+    '    exit "${TMUX_LOAD_EXIT:-0}" ;;' \
     '  *) exit 2 ;;' \
     'esac'
 } >"$stubs/tmux"
@@ -78,6 +85,17 @@ mkproc() {
 
 # The pid osc-copy starts its walk from.
 self_pid() { ln -sfn "$1" "$root/proc/self"; }
+
+# A pi subagent's tool shell: the subagent pi has /dev/null on fd 0 and pipes
+# on 1 and 2, so the walk goes on to the parent pi, which has the pts.
+subagent_chain() {
+  mkproc 400 300 bash 'pipe:[21]' 'pipe:[22]' 'pipe:[23]'
+  mkproc 300 200 pi /dev/null 'pipe:[31]' 'pipe:[32]'
+  mkproc 200 100 pi /dev/pts/6 /dev/pts/6 /dev/pts/6
+  mkproc 100 1 hc-core /dev/null /dev/null /dev/null
+  mkproc 1 0 systemd /dev/null /dev/null /dev/null
+  self_pid 400
+}
 
 # oc [VAR=VALUE...] -- ARGS...: run osc-copy in a clean environment, stdin
 # from the caller; sets `status` and leaves stdout and stderr in $dir.
@@ -196,12 +214,60 @@ expect_absent "$dir/log/tmux.data"
 expect_stderr_has "warning: tmux: the tmux server of TMUX=/tmp/tmux-1000/default,1,0 does not answer"
 expect_stderr_has "copied 6 bytes via wl-copy"
 
-new_case tmux-server-down-alone tmux
+# The tmux check fails and wl does not apply: osc52, with a warning.
+new_case tmux-server-down-falls-back tmux
 oc TMUX=/tmp/tmux-1000/default,1,0 TMUX_LIST_EXIT=1 -- --tty "$tty_file" <<<"hello"
+expect_status 0
+expect_absent "$dir/log/tmux.data"
+expect_osc52 "$tty_file" $'hello\n'
+expect_stderr_has "warning: tmux: the tmux server of TMUX=/tmp/tmux-1000/default,1,0 does not answer; falling back to osc52"
+expect_stderr_has "copied 6 bytes via osc52 -> $tty_file"
+
+new_case tmux-not-on-path-falls-back
+subagent_chain
+oc TMUX=/tmp/tmux-1000/default,1,0 -- <<<"hello"
+expect_status 0
+expect_osc52 "$root/dev/pts/6" $'hello\n'
+expect_stderr_has "warning: tmux: tmux is not on PATH; falling back to osc52"
+expect_stderr_has "copied 6 bytes via osc52 -> /dev/pts/6 (pid 200 pi)"
+
+new_case tmux-server-down-no-terminal tmux
+oc TMUX=/tmp/tmux-1000/default,1,0 TMUX_LIST_EXIT=1 -- <<<"hello"
 expect_status 1
-expect_untouched "$tty_file"
 expect_stderr_has "nothing copied, no backend applies"
 expect_stderr_has "tmux: the tmux server"
+expect_stderr_has "osc52: no terminal"
+
+new_case tmux-server-down-forced tmux
+oc TMUX=/tmp/tmux-1000/default,1,0 TMUX_LIST_EXIT=1 -- --backend tmux --tty "$tty_file" <<<"hello"
+expect_status 1
+expect_untouched "$tty_file"
+expect_stderr_has "tmux: the tmux server"
+
+# A failure at delivery gets no fallback.
+new_case tmux-load-fails tmux
+oc TMUX=/tmp/tmux-1000/default,1,0 TMUX_LOAD_EXIT=1 -- --tty "$tty_file" <<<"hello"
+expect_status 1
+expect_untouched "$tty_file"
+expect_stderr_has "warning: failed: tmux load-buffer: stub tmux load failed"
+expect_stderr_has "nothing copied, every backend failed"
+
+new_case tmux-and-herdr wl-copy tmux
+wayland
+oc "${wl_env[@]}" TMUX=/tmp/tmux-1000/default,1,0 HC_TERMINAL_SOCKET=/run/user/1000/hc.sock -- --tty "$tty_file" <<<"hello"
+expect_status 0
+expect_file "$dir/log/wl-copy.data" "hello"
+expect_file "$dir/log/tmux.data" "hello"
+expect_osc52 "$tty_file" $'hello\n'
+expect_stderr "copied 6 bytes via wl-copy, tmux load-buffer, osc52 -> $tty_file"
+
+new_case tmux-and-herdr-server-down tmux
+oc TMUX=/tmp/tmux-1000/default,1,0 TMUX_LIST_EXIT=1 HC_TERMINAL_SOCKET=/run/user/1000/hc.sock -- --tty "$tty_file" <<<"hello"
+expect_status 0
+expect_osc52 "$tty_file" $'hello\n'
+expect_stderr_has "warning: tmux: the tmux server of TMUX=/tmp/tmux-1000/default,1,0 does not answer"
+if grep -qF "falling back" "$dir/stderr"; then fail "herdr's osc52 reported as a fallback"; fi
+expect_stderr_has "copied 6 bytes via osc52 -> $tty_file"
 
 new_case herdr-own-env wl-copy
 wayland
@@ -293,18 +359,56 @@ expect_status 1
 expect_absent "$dir/no-such-tty"
 expect_stderr_has "no such terminal $dir/no-such-tty"
 
-# --- Terminal discovery -----------------------------------------------------
+# A stale OSC_COPY_TTY is reported, not passed over for the walk.
+new_case stale-env-tty
+subagent_chain
+oc OSC_COPY_TTY="$dir/gone-tty" -- <<<"hello"
+expect_status 1
+expect_absent "$dir/gone-tty"
+expect_untouched "$root/dev/pts/6"
+expect_stderr_has "osc52: no such terminal $dir/gone-tty (--tty or OSC_COPY_TTY)"
 
-# A pi subagent's tool shell: the subagent pi has /dev/null on fd 0 and pipes
-# on 1 and 2, so the walk goes on to the parent pi, which has the pts.
-subagent_chain() {
-  mkproc 400 300 bash 'pipe:[21]' 'pipe:[22]' 'pipe:[23]'
-  mkproc 300 200 pi /dev/null 'pipe:[31]' 'pipe:[32]'
-  mkproc 200 100 pi /dev/pts/6 /dev/pts/6 /dev/pts/6
-  mkproc 100 1 hc-core /dev/null /dev/null /dev/null
-  mkproc 1 0 systemd /dev/null /dev/null /dev/null
-  self_pid 400
-}
+# A directory cannot be written, not even by root.
+new_case osc52-write-fails
+mkdir "$dir/tty-dir"
+oc -- --tty "$dir/tty-dir" <<<"hello"
+expect_status 1
+expect_stderr_has "warning: failed: osc52 -> $dir/tty-dir: tee: $dir/tty-dir: Is a directory"
+expect_stderr_has "nothing copied, every backend failed"
+if (($(grep -c 'failed: osc52' "$dir/stderr") != 1)); then fail "osc52 failure reason not on one line"; fi
+
+new_case osc52-write-fails-wl-delivers wl-copy
+wayland
+mkdir "$dir/tty-dir"
+oc "${wl_env[@]}" HC_TERMINAL_SOCKET=/run/user/1000/hc.sock -- --tty "$dir/tty-dir" <<<"hello"
+expect_status 0
+expect_file "$dir/log/wl-copy.data" "hello"
+expect_stderr_has "warning: failed: osc52 -> $dir/tty-dir: tee:"
+expect_stderr_has "copied 6 bytes via wl-copy"
+
+# --- Timeouts (OSC_COPY_TEST_TIMEOUT=1) ---------------------------------------
+
+# Nothing reads the FIFO, so the open itself blocks.
+new_case timeout-osc52-open
+mkfifo "$dir/fifo"
+oc OSC_COPY_TEST_TIMEOUT=1 -- --tty "$dir/fifo" <<<"hello"
+expect_status 1
+expect_stderr_has "warning: failed: osc52 -> $dir/fifo: timed out after 1 s; the terminal may have received part of the sequence"
+
+new_case timeout-tmux-check tmux
+oc OSC_COPY_TEST_TIMEOUT=1 TMUX=/tmp/tmux-1000/default,1,0 TMUX_LIST_SLEEP=30 -- --tty "$tty_file" <<<"hello"
+expect_status 0
+expect_absent "$dir/log/tmux.data"
+expect_osc52 "$tty_file" $'hello\n'
+expect_stderr_has "warning: tmux: the tmux server of TMUX=/tmp/tmux-1000/default,1,0 did not answer within 1 s; falling back to osc52"
+
+new_case timeout-tmux-load tmux
+oc OSC_COPY_TEST_TIMEOUT=1 TMUX=/tmp/tmux-1000/default,1,0 TMUX_LOAD_SLEEP=30 -- --tty "$tty_file" <<<"hello"
+expect_status 1
+expect_untouched "$tty_file"
+expect_stderr_has "warning: failed: tmux load-buffer: timed out after 1 s"
+
+# --- Terminal discovery -----------------------------------------------------
 
 new_case walk-subagent
 subagent_chain
@@ -417,10 +521,26 @@ oc -- --max-bytes=10 --tty "$tty_file" -- 0123456789
 expect_status 0
 expect_osc52 "$tty_file" "0123456789"
 
-new_case size-max-bytes-invalid
-oc -- --max-bytes 10k --tty "$tty_file" <<<"hello"
+for invalid in 10k 08 010 -1 "" 1234567890123; do
+  new_case "size-max-bytes-invalid-${invalid:-empty}"
+  oc -- --max-bytes "$invalid" --tty "$tty_file" <<<"hello"
+  expect_status 1
+  expect_untouched "$tty_file"
+  expect_stderr "osc-copy: --max-bytes needs a decimal number of bytes, without leading zeros and at most 12 digits, not '$invalid'"
+done
+
+new_case size-max-bytes-zero
+oc -- --max-bytes 0 --tty "$tty_file" </dev/null
+expect_status 0
+expect_stderr "copied 0 bytes via osc52 -> $tty_file"
+oc -- --max-bytes 0 --tty "$tty_file" -- x
 expect_status 1
-expect_stderr_has "--max-bytes needs a number of bytes"
+expect_stderr_has "over the limit of 0 bytes"
+
+new_case size-max-bytes-twelve-digits
+oc -- --max-bytes 999999999999 --tty "$tty_file" <<<"hello"
+expect_status 0
+expect_osc52 "$tty_file" $'hello\n'
 
 # --- Input: arguments and stdin ---------------------------------------------
 
@@ -459,6 +579,25 @@ oc -- --tty "$tty_file" <"$dir/payload"
 expect_status 0
 printf '\033]52;c;%s\a' "$(base64 -w0 <"$dir/payload")" >"$dir/expected"
 cmp -s "$dir/expected" "$tty_file" || fail "OSC 52 sequence differs: $(od -c "$tty_file" | head -5)"
+
+# Run with stdin on a fresh pty, which no human is behind.
+new_case input-stdin-terminal
+status=0
+python3 -c '
+import os, subprocess, sys
+_, pty = os.openpty()
+sys.exit(subprocess.call(sys.argv[1:], stdin=pty))
+' env -i PATH="$dir/bin" TMPDIR="$dir" OSC_COPY_TEST_ROOT="$root" \
+  "$osc_copy" --tty "$tty_file" >"$dir/stdout" 2>"$dir/stderr" || status=$?
+expect_status 1
+expect_untouched "$tty_file"
+expect_stderr "osc-copy: stdin is a terminal: pipe the text in or pass it after --"
+
+new_case input-stdin-closed
+oc -- --tty "$tty_file" <&-
+expect_status 1
+expect_untouched "$tty_file"
+expect_stderr_has "osc-copy: cannot read stdin: "
 
 new_case unknown-option
 oc -- --frobnicate <<<"hello"

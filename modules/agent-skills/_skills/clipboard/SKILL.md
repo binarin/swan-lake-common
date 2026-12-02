@@ -34,9 +34,11 @@ Rules:
   text to a file without it and copy the file.
 - Over 74 KiB `osc-copy` refuses the copy. Tell the user, and offer a file
   path or smaller pieces instead; raise `--max-bytes` only when they ask.
-- On success `osc-copy` prints one line on stderr naming the paths used,
+- On success `osc-copy` prints a line on stderr naming the paths used,
   such as `copied 2105 bytes via wl-copy, osc52 -> /dev/pts/6 (pid 71376 pi)`.
   An OSC 52 write cannot be confirmed, so after every copy ask the user to
   paste and check that it arrived.
+- Success can come with `osc-copy: warning: …` lines. Pass them on to the
+  user: the copy may have reached only this machine's clipboard.
 - When it exits non-zero, nothing was copied: show its message to the user.
   Do not retry with other tools.

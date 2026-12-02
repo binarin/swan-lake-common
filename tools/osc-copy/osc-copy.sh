@@ -8,6 +8,8 @@
 # OSC_COPY_TEST_ROOT is internal, for the tests: a directory standing in for
 # `/`. Its proc/ replaces /proc, proc/self links to the pid the parent walk
 # starts from, and dev/ replaces /dev (for /dev/tty and the ttys found).
+# OSC_COPY_TEST_TIMEOUT is internal too: seconds that replace every timeout
+# below, so the tests need not wait for the real ones.
 
 usage() {
   cat <<'EOF'
@@ -19,15 +21,20 @@ Backends, each used only when its check passes:
   wl     wl-copy (text/plain), when on PATH with a live Wayland socket and
          neither SSH_CONNECTION nor HERDR_REMOTE_VIEWER is set
   tmux   tmux load-buffer -w, when TMUX is set and the server answers
+         within 5 s
   osc52  OSC 52 written to a terminal: --tty or OSC_COPY_TTY, else /dev/tty,
          else the first ancestor process with a tty on fd 0, 1 or 2
 
 Inside a multiplexer (tmux, or herdr-core: HC_TERMINAL_SOCKET set here or in
 an ancestor's environment) wl runs together with the multiplexer's path
-(tmux, or osc52 for herdr-core). Elsewhere wl runs if usable, else osc52.
+(tmux, or osc52 for herdr-core). When inside tmux alone neither wl nor tmux
+applies (say TMUX is stale or its server does not answer), osc52 is tried,
+with a warning. A backend that applies but fails to deliver gets no fallback.
+Elsewhere wl runs if usable, else osc52.
 
 Options:
-  --backend wl|tmux|osc52  use only this backend
+  --backend wl|tmux|osc52  use only this backend, with no fallback; a forced
+                           wl runs over ssh and for a remote viewer too
   --tty PATH               terminal for osc52 (default: $OSC_COPY_TTY)
   --max-bytes N            refuse input over N bytes (default 75776, 74 KiB)
   -q, --quiet              no feedback line on success
@@ -88,7 +95,13 @@ case $backend in
 "" | wl | tmux | osc52) ;;
 *) die "unknown backend '$backend': use wl, tmux or osc52" ;;
 esac
-[[ $max_bytes =~ ^[0-9]+$ ]] || die "--max-bytes needs a number of bytes, not '$max_bytes'"
+if [[ ! $max_bytes =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
+  die "--max-bytes needs a decimal number of bytes, without leading zeros and at most 12 digits, not '$max_bytes'"
+fi
+max_bytes=$((10#$max_bytes))
+
+check_timeout=${OSC_COPY_TEST_TIMEOUT:-5}
+write_timeout=${OSC_COPY_TEST_TIMEOUT:-10}
 
 if [[ -n ${OSC_COPY_TEST_ROOT-} ]]; then
   proc_root=$OSC_COPY_TEST_ROOT/proc
@@ -100,9 +113,23 @@ else
   start_pid=$$
 fi
 
+# Nobody can type the end of input into an agent's tool shell.
+if ((!have_text_args)) && [[ -t 0 ]]; then
+  die "stdin is a terminal: pipe the text in or pass it after --"
+fi
+
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/osc-copy.XXXXXX")
 trap 'rm -rf "$workdir"' EXIT
 payload=$workdir/payload
+errors=$workdir/errors
+
+# The first 500 bytes of a command's stderr, on one line; else its exit status.
+reason() { # exit status
+  local text
+  text=$(head -c 500 "$errors")
+  text=${text//$'\n'/ }
+  printf '%s' "${text:-exit status $1}"
+}
 
 # The payload is kept in a file, so that NUL bytes and trailing newlines
 # survive. Of stdin, at most one byte over the limit is read, to tell that it
@@ -113,7 +140,9 @@ if ((have_text_args)); then
     printf '%s' "${text_args[*]}" >"$payload"
   )
 else
-  head -c "$((max_bytes + 1))" >"$payload"
+  rc=0
+  head -c "$((max_bytes + 1))" >"$payload" 2>"$errors" || rc=$?
+  ((rc == 0)) || die "cannot read stdin: $(reason "$rc")"
 fi
 size=$(wc -c <"$payload")
 if ((size > max_bytes)); then
@@ -203,7 +232,12 @@ tmux_check() {
     why="tmux is not on PATH"
     return 1
   fi
-  if ! tmux list-sessions >/dev/null 2>&1; then
+  local rc=0
+  timeout "$check_timeout" tmux list-sessions >/dev/null 2>&1 || rc=$?
+  if ((rc == 124)); then
+    why="the tmux server of TMUX=$TMUX did not answer within $check_timeout s"
+    return 1
+  elif ((rc != 0)); then
     why="the tmux server of TMUX=$TMUX does not answer"
     return 1
   fi
@@ -213,11 +247,11 @@ tty_path=""
 tty_desc=""
 
 is_tty_path() {
-  [[ $1 == /dev/pts/[0-9]* || ($1 == /dev/tty?* && $1 != /dev/tty) ]]
+  [[ $1 == /dev/pts/[0-9]* || $1 == /dev/tty?* ]]
 }
 
 osc52_check() {
-  local pid n target
+  local pid n target chain
   if [[ -n $tty_option ]]; then
     if [[ ! -e $tty_option ]]; then
       why="no such terminal $tty_option (--tty or OSC_COPY_TTY)"
@@ -232,7 +266,10 @@ osc52_check() {
     tty_desc=/dev/tty
     return 0
   fi
-  while read -r pid; do
+  # Collected first: a loop reading `< <(ancestors)` would have the pipe on
+  # this process's own fd 0 while it looks at it.
+  mapfile -t chain < <(ancestors)
+  for pid in "${chain[@]}"; do
     for n in 0 1 2; do
       target=$(readlink "$proc_root/$pid/fd/$n" 2>/dev/null) || continue
       if is_tty_path "$target"; then
@@ -241,7 +278,7 @@ osc52_check() {
         return 0
       fi
     done
-  done < <(ancestors)
+  done
   why="no terminal: no --tty or OSC_COPY_TTY, /dev/tty does not open, and no ancestor process has a tty on fd 0, 1 or 2"
   return 1
 }
@@ -268,11 +305,23 @@ else
     select_if wl 0
     if ((inside_tmux)); then select_if tmux 0; fi
     if ((inside_herdr)); then select_if osc52 0; fi
+    # tmux's check failed and nothing else applies: try osc52. The nearest
+    # terminal is a tmux pane, which passes OSC 52 on with set-clipboard, or
+    # the real terminal.
+    tmux_fallback=0
+    if ((${#selected[@]} == 0 && inside_tmux && !inside_herdr)); then
+      tmux_fallback=1
+      select_if osc52 0
+    fi
     # Without the multiplexer's path a human attached from elsewhere gets
     # nothing; say so even when wl delivered.
     if ((${#selected[@]} > 0)); then
       for s in "${skipped[@]}"; do
-        [[ $s == wl:* ]] || warn "$s"
+        if [[ $s == tmux:* ]] && ((tmux_fallback)); then
+          warn "$s; falling back to osc52"
+        elif [[ $s != wl:* ]]; then
+          warn "$s"
+        fi
       done
     fi
   else
@@ -289,24 +338,28 @@ fi
 
 delivered=()
 failed=()
-errors=$workdir/errors
 
 for b in "${selected[@]}"; do
+  rc=0
   case $b in
   wl)
     # wl-copy leaves a child serving the clipboard; it must not hold on to
     # the caller's stdout or stderr, which a tool shell may wait on.
-    if wl-copy --type text/plain <"$payload" >/dev/null 2>"$errors"; then
+    wl-copy --type text/plain <"$payload" >/dev/null 2>"$errors" || rc=$?
+    if ((rc == 0)); then
       delivered+=("wl-copy")
     else
-      failed+=("wl-copy: $(head -c 500 "$errors")")
+      failed+=("wl-copy: $(reason "$rc")")
     fi
     ;;
   tmux)
-    if tmux load-buffer -w - <"$payload" >/dev/null 2>"$errors"; then
+    timeout "$write_timeout" tmux load-buffer -w - <"$payload" >/dev/null 2>"$errors" || rc=$?
+    if ((rc == 0)); then
       delivered+=("tmux load-buffer")
+    elif ((rc == 124)); then
+      failed+=("tmux load-buffer: timed out after $write_timeout s")
     else
-      failed+=("tmux load-buffer: $(head -c 500 "$errors")")
+      failed+=("tmux load-buffer: $(reason "$rc")")
     fi
     ;;
   osc52)
@@ -316,11 +369,17 @@ for b in "${selected[@]}"; do
       base64 -w0 <"$payload"
       printf '\a'
     } >"$sequence"
-    # A terminal that does not read its input would block the write forever.
-    if timeout 10 cat "$sequence" 2>"$errors" >>"$tty_path"; then
+    # A terminal that does not read its input would block the write forever,
+    # and one waiting for carrier the open: tee does both inside the timeout.
+    # --foreground keeps tee in this process group, so that writing to the
+    # controlling terminal does not stop it with SIGTTOU under `stty tostop`.
+    timeout --foreground "$write_timeout" tee -a "$tty_path" <"$sequence" >/dev/null 2>"$errors" || rc=$?
+    if ((rc == 0)); then
       delivered+=("osc52 -> $tty_desc")
+    elif ((rc == 124)); then
+      failed+=("osc52 -> $tty_desc: timed out after $write_timeout s; the terminal may have received part of the sequence")
     else
-      failed+=("osc52 -> $tty_desc: $(head -c 500 "$errors")")
+      failed+=("osc52 -> $tty_desc: $(reason "$rc")")
     fi
     ;;
   esac
