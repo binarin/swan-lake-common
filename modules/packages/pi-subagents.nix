@@ -23,7 +23,16 @@ let
       # pi-subagents returns the child boundary as a replacement system prompt,
       # which pi-claude-bridge drops. Add it as a prompt section instead, which
       # the bridge forwards to Claude Code.
-      patches = [ ./pi-subagents-child-boundary-section.patch ];
+      #
+      # The built-in reviewer may not run a shell, and its watchdog_diff cannot
+      # read committed ranges, so it cannot verify what it reviews. Give it the
+      # worker's tools and let its prompt use git diff/log of any range, builds,
+      # tests and repros. Patched in place, not renamed: the name "reviewer" is
+      # used across upstream's JS, prompts and skills.
+      patches = [
+        ./pi-subagents-child-boundary-section.patch
+        ./pi-subagents-reviewer-verify-tools.patch
+      ];
 
       nodejs = nodejs_24;
       npmDepsHash = "sha256-aGw6EkTn6zIf29rx69B/6lEjHjxF6ZZCHbslXhy4ITg=";
@@ -95,6 +104,10 @@ let
           'src/runs/background/subagent-runner-bootstrap.js']) {
           assert.ok(fs.existsSync(path), path);
         }
+        const reviewerTools = fs.readFileSync('agents/reviewer.md', 'utf8').match(/^tools:(.*)$/m);
+        assert.ok(reviewerTools, 'agents/reviewer.md has no tools line');
+        const tools = reviewerTools[1].split(',').map((tool) => tool.trim());
+        for (const tool of ['bash', 'edit', 'write']) assert.ok(tools.includes(tool), 'reviewer lacks ' + tool);
         JS
 
         runHook postInstallCheck
