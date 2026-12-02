@@ -48,7 +48,12 @@
   # machine itself. clevis seals with `noda`, so failed unseals never count
   # towards the TPM's dictionary-attack lockout.
   flake.nixosModules.encrypted-root =
-    { config, lib, ... }:
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
     let
       cfg = config.swanLake.encryptedRoot;
       inherit (lib) mkOption types;
@@ -174,6 +179,13 @@
           environment.systemPackages = [ config.boot.initrd.clevis.package ];
         }
         (lib.mkIf (cfg.clevisSecretFile != null) {
+          # clevis 24 unseals through a PCR policy session, with two tpm2-tools
+          # commands that nixpkgs' clevis module leaves out of the systemd
+          # initrd: without them every TPM unlock fails.
+          boot.initrd.systemd.storePaths = [
+            "${pkgs.tpm2-tools}/bin/tpm2_startauthsession"
+            "${pkgs.tpm2-tools}/bin/tpm2_policypcr"
+          ];
           boot.initrd.clevis = {
             enable = true;
             # Interpolation imports a Nix path and retains its store context;
