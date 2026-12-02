@@ -141,9 +141,25 @@ what is done green, the progress output's tree (see [Progress
 output](#progress-output)), and `status` (see [Status](#status)). `auto`, the
 default, colours a terminal only, never with `NO_COLOR` set, and always with
 `CLICOLOR_FORCE` set (and no `NO_COLOR`). Without colour the text is the same
-as with it, escape codes aside. `--color` does not reach the output of the
-argument parser itself (`--help`, usage errors), which colours itself on a
-terminal.
+as with it, escape codes and MR links aside. `--color` does not reach the
+output of the argument parser itself (`--help`, usage errors), which colours
+itself on a terminal.
+
+Every MR reference that swl prints, `<repo>#<N>`, links to the MR's page
+on the forge (`<SWL_FORGE_GIT>/binarin/<repo>/pulls/<N>`). With colour on
+both stdout and stderr, the reference is a terminal hyperlink (OSC 8), the
+URL not shown, and columns are measured on the text shown. Without colour
+(a pipe, a file, CI, `NO_COLOR`, `--color never`) there are no escape bytes
+at all, and the plain URL is printed near the reference instead: a listing
+line about the MR (an MR line of `ls`, a `<repo>#<N>: open, …` or `merged
+as …` detail line of `status`, an entry line of `finalize`) ends with it;
+a column or a next step (`next: merge swan-lake#31`, the workspace lines of
+`ls`, the `swl start --from` lines) has none, the MR's own listing line
+having it; any other message has ` (<url>)` after its first mention of each
+MR (`swl land: swan-lake#31 (https://…/swan-lake/pulls/31)`, `opened MR
+swan-lake-common#24 (https://…): …`). Commits and branches are not links;
+neither are commit messages and the texts of MRs, which spell `<repo>#<N>`
+plainly.
 
 - `start NAME CHECKOUT... [--workspace DIR] [--branch B] [--no-fetch]` sets up
   the workspace for one change: `DIR` (default `<workspaces>/NAME`) with each checkout
@@ -732,18 +748,22 @@ one. It prints one row per shared checkout, per `swl.toml` entry that no
 checkout follows, and per consumer, as a tree per consumer:
 
 ```
-swan-lake                              CI green  waits: owner   next: wait for swan-lake-common#24 (merge swan-lake-common#24)
+swan-lake                              CI green  waits: owner  next: wait for swan-lake-common#24 (merge swan-lake-common#24)
 │  HEAD 1c0ffee  sl-0060-foo  clean
 │  swl.toml: common swan-lake-common#24, common/zwanenzang zwanenzang#7
-│  swan-lake#31: open, sl-0060-foo at 1c0ffee00000, CI green
-└─ common: swan-lake-common@common     CI green  waits: owner   next: merge swan-lake-common#24
+│  swan-lake#31: open, sl-0060-foo at 1c0ffee00000, CI green  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/31
+└─ common: swan-lake-common@common     CI green  waits: owner  next: merge swan-lake-common#24
    │  input common  HEAD 72f1eec  sl-0060-foo  clean
    │  swan-lake: common locked 9477137, ahead 2, behind 0
-   │  swan-lake-common#24: open, sl-0060-foo at 72f1eec824d6, CI green
-   └─ common/zwanenzang: zwanenzang#7  promoted  waits: anyone  next: swl land
+   │  swan-lake-common#24: open, sl-0060-foo at 72f1eec824d6, CI green  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common/pulls/24
+   └─ common/zwanenzang: zwanenzang#7  promoted  waits: owner  next: swl land
          swan-lake: common/zwanenzang
-         zwanenzang#7: merged as 5e1f00d9a2b4, in master; the declared source is not checked
+         zwanenzang#7: merged as 5e1f00d9a2b4, in master; the declared source is not checked  https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang/pulls/7
 ```
+
+Without colour, as here, the MRs' detail lines end with their URLs; with
+colour the references are links instead (see `--color` under
+[Commands](#commands)).
 
 Each consumer is a root. Under it, by input path, come the shared checkouts
 that override its inputs and its `swl.toml` entries (`<input path>:
@@ -761,7 +781,7 @@ too), anyone yellow, nobody cyan, done (`next: -`) green, unknown red; names
 are bold, glyphs and detail lines dimmed.
 
 A row is the checkout or MR, its stage, who it waits for and the next step:
-`owner` (merging, promoting, requesting a merge), `anyone` (whoever works on
+`owner` (merging, promoting, landing, requesting a merge), `anyone` (whoever works on
 the change), or `nobody` (CI, a mirror, or nothing to do). The detail lines
 below it are the local facts:
 - `input <input>  HEAD <rev>  <branch>  clean|dirty` for a shared checkout,
@@ -953,7 +973,8 @@ The next steps are `swl publish <consumer>` (anyone), `mark <repo>#N ready`
 (anyone), wait for CI (nobody), `merge <repo>#N` (owner),
 `promote <branch>` (owner), `swl experiment promote` (owner) for a running
 experiment's MR or branch (`git push origin <branch>`, anyone, while the
-forge lacks its work), `swl refresh` and `swl land` (anyone), `open the MR`
+forge lacks its work), `swl refresh` (anyone), `swl land` (owner: only the
+owner lands, also a local landing commit to push), `open the MR`
 (anyone) and `request merge when checks succeed` (owner) once the landing
 is pushed (`fix CI`, anyone, while it fails), and `close <consumer>#N`
 (anyone) for an obsolete consumer MR.
@@ -1013,6 +1034,8 @@ has open that no workspace holds.
 ```
 workspaces in /home/binarin/personal-workspace/swan-lake-umbrella/workspaces:
   SL-0060-foo                     CI green  waits: owner   next: wait for swan-lake-common#24 (merge swan-lake-common#24)
+    swan-lake#31         open  sl-0060-foo  foo: use it  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/31
+    swan-lake-common#24  open  sl-0060-foo  foo  waits: owner  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common/pulls/24
   SL-0088-swl-version  removable  landed    waits: nobody  next: -
   SL-0094-swl-ls                  local     waits: anyone  next: swl publish swan-lake
 
@@ -1021,11 +1044,11 @@ experiments behind common, at the consumers' bases:
 
 open on the forge, in no workspace:
   SL-0042
-    swan-lake#5         open (draft)  sl-0042-a        WIP: a
-    swan-lake-common#7  open          sl-0042-a        a
+    swan-lake#5         open (draft)  sl-0042-a        WIP: a  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/5
+    swan-lake-common#7  open          sl-0042-a        a  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common/pulls/7
     swl start --from swan-lake#5
   swl-bump-common
-    swan-lake#8 (bump)  open          swl-bump-common  swl: bump common to 33a2bda17982
+    swan-lake#8 (bump)  open          swl-bump-common  swl: bump common to 33a2bda17982  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/8
     swl start --from swan-lake#8
 ```
 
@@ -1046,6 +1069,17 @@ CI-green consumer's `merge swan-lake#3 (+ nixos-config: merged)`. A
 directory without checkouts is `no change (no checkouts)`; one that cannot
 be read, `unknown (<reason>)`. The workspaces are read one after another,
 with one fetch per source (as `status` fetches) for all of them.
+
+Below each workspace's line come its open MRs, consumer and shared alike
+(those of its rows in `status`: a shared checkout's MR, a `swl.toml`
+entry's, a consumer's own), by repo and number, as the lines of the open
+MRs below: `<repo>#<N>  open [(draft)]  <branch>  <title>`, the columns
+aligned across all the workspaces. An MR whose row waits for the owner
+(merge, promote, land, `swl experiment promote`, as `status` colours it) is
+magenta with colour, and ends with `waits: owner` without; not a consumer
+MR whose step waits for an entry's (`wait for swan-lake-common#24 (merge
+swan-lake-common#24)`), whose own line is marked. Merged and closed MRs are
+not listed; with `--no-fetch`, none is.
 
 A workspace that `swl ws prune` would remove is marked `removable`, by the
 same rule (see `ws prune` in [Commands](#commands)): it is not a symbolic

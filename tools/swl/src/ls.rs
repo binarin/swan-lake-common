@@ -20,7 +20,7 @@ use crate::{
     git::git_ok,
     manifest::Manifest,
     open_mrs::{self, Held, MrLine, OpenMr},
-    status::{self, MrRead, Row, Stage, Verdict, Waits},
+    status::{self, MrRead, Row, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
     status_tree::verdict_style,
     style::{self, BOLD, DIM, OWNER, pad, paint, width},
     workspace::Workspace,
@@ -176,7 +176,8 @@ pub(crate) fn hold(ws: &Workspace, held: &mut Held) {
 
 /// The open MRs that `rows` follow or are (a consumer's own), by repo and
 /// number, each with whether its row waits for the owner (as `status`
-/// colours it).
+/// colours it), on the MR itself: not a consumer's that waits for an
+/// entry's row, whose own MR is marked.
 fn open_mrs(rows: &[Row]) -> Vec<(OpenMr, bool)> {
     let mut out: Vec<(OpenMr, bool)> = Vec::new();
     for row in rows {
@@ -193,7 +194,8 @@ fn open_mrs(rows: &[Row]) -> Vec<(OpenMr, bool)> {
             repo: which.repo,
             info: info.clone(),
         };
-        out.push((mr, verdict_style(&row.verdict).1));
+        let owner = verdict_style(&row.verdict).1 && !row.verdict.next.starts_with(WAIT_FOR_ENTRY);
+        out.push((mr, owner));
     }
     out.sort_by(|(a, _), (b, _)| (&a.repo, a.info.number).cmp(&(&b.repo, b.info.number)));
     out

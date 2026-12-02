@@ -12,7 +12,10 @@ use std::{
     process::Output,
 };
 
-use support::{Forge, MergeReply, failed, mention, mr_run, mr_sync_run, mr_url, stdout, text};
+use support::{
+    Forge, MergeReply, failed, link, mention, mr_run, mr_sync_run, mr_url, stdout, text,
+    visible_text,
+};
 
 /// A pre-receive hook that refuses pushes to `master`, as a protected branch
 /// does for anyone but the owner.
@@ -239,6 +242,25 @@ fn land_runs_to_the_end_over_reruns() {
     assert!(
         log.contains("would request the merge of swan-lake-common#1"),
         "{log}"
+    );
+    // With colour, the mentions are links to the MRs' pages, without URLs.
+    let coloured = stdout(&t.land_from(&[
+        "--dry-run",
+        "--workspace",
+        default_ws.to_str().unwrap(),
+        "--color",
+        "always",
+    ]));
+    assert!(
+        coloured.contains(&format!(
+            "would run swl start --from {} (",
+            link("swan-lake", 2)
+        )) && coloured.contains(&format!("{}\x1b[0m\n", link("swan-lake-common", 1))),
+        "{coloured:?}"
+    );
+    assert!(
+        !visible_text(&coloured).contains("https://"),
+        "{coloured:?}"
     );
     assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
 

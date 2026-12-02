@@ -553,6 +553,40 @@ swl bump: common
         assert!(text.lines().all(|l| width(l) <= LIST_WIDTH), "{text}");
     }
 
+    /// Without colour (as in unit tests), a section about an MR has its URL
+    /// in the heading, and an MR introduced in another section has it after
+    /// its first mention there.
+    #[test]
+    fn mrs_are_mentioned_with_their_urls_once_per_section() {
+        let r = Report::captured("swl land");
+        let mr = MrRef::new("swan-lake", 31);
+        let other = MrRef::new("swan-lake-common", 24);
+        r.section_mr(&mr, &["swan-lake"]);
+        r.step(format!("{}: merge it", mr.link()));
+        r.introduce(&other);
+        r.step(format!("after {0}, then {0}", other.link()));
+        r.step(format!("not {} again", other.link()));
+        r.section("common");
+        r.introduce(&other);
+        r.end(Tone::Plain, format!("{} is merged", other.link()));
+        assert_eq!(
+            report_plain(&r),
+            format!(
+                "\
+swl land: swan-lake#31 ({})
+├─ merge it
+├─ after swan-lake-common#24 ({1}), then swan-lake-common#24
+├─ not swan-lake-common#24 again
+╵
+swl land: common
+└─ swan-lake-common#24 ({1}) is merged
+",
+                mr.url(),
+                other.url()
+            )
+        );
+    }
+
     #[test]
     fn a_known_tree_ends_with_its_last_child() {
         let lines = tree("workspace /ws:", &["a  b".into(), "c  d".into()]);

@@ -1090,6 +1090,42 @@ pub fn mention(repo: &str, n: u64) -> String {
     format!("{repo}#{n} ({})", mr_url(repo, n))
 }
 
+/// `repo#n` as an OSC 8 link to its page, as output with colour has it.
+pub fn link(repo: &str, n: u64) -> String {
+    format!("\x1b]8;;{}\x1b\\{repo}#{n}\x1b]8;;\x1b\\", mr_url(repo, n))
+}
+
+/// `s` without its escape sequences: CSI (colours) and OSC 8 (links).
+pub fn visible_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The line of `out` that starts with `prefix`.
 pub fn line<'a>(out: &'a str, prefix: &str) -> &'a str {
     out.lines()

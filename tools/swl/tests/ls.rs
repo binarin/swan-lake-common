@@ -7,7 +7,7 @@ mod support;
 
 use std::fs;
 
-use support::{Forge, mr_url, stdout};
+use support::{Forge, link, mr_url, stdout, visible_text};
 
 /// The line of workspace `name`, its columns' padding collapsed to two
 /// spaces.
@@ -522,6 +522,53 @@ fn ls_shows_a_running_experiments_common_mr_as_an_experiment() {
         lines.contains(&mr_line("swan-lake-common", 4, "open  plain-x  t")),
         "{out}"
     );
+
+    // Without colour, piped or --color never: no escape bytes at all.
+    let never = f.swl_env(
+        &f.root,
+        &["--color", "never", "ls"],
+        &[("SWL_FJ_KEYS", &keys)],
+    );
+    assert_eq!(stdout(&never), out);
+    for o in [&never.stdout, &never.stderr] {
+        assert!(!o.contains(&0x1b), "{}", support::text(&never));
+    }
+    // With colour: each reference an OSC 8 link to its page, no URL shown,
+    // the owner's MR in the owner's colour instead of marked; the columns
+    // as wide as without colour.
+    let always = stdout(&f.swl_env(
+        &f.root,
+        &["--color", "always", "ls"],
+        &[("SWL_FJ_KEYS", &keys)],
+    ));
+    let link = |n: u64| link("swan-lake-common", n);
+    for n in [1, 3, 4] {
+        assert!(always.contains(&link(n)), "{always:?}");
+    }
+    let visible = visible_text(&always);
+    assert!(!visible.contains("https://"), "{visible}");
+    assert!(
+        visible
+            .lines()
+            .any(|l| l == "    swan-lake-common#1  open  sl-0108-exp  t"),
+        "{visible}"
+    );
+    let owner_line = always
+        .lines()
+        .find(|l| l.contains(&link(1)))
+        .unwrap_or_default();
+    assert!(owner_line.contains("\x1b[1m\x1b[35m"), "{owner_line:?}");
+    let plain_columns: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("plain-x") || l.contains("sl-0109-y"))
+        .map(|l| l.split("  https://").next().unwrap_or(l))
+        .collect();
+    let colour_columns: Vec<String> = visible
+        .lines()
+        .filter(|l| l.contains("plain-x") || l.contains("sl-0109-y"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(colour_columns, plain_columns, "{always:?}");
 }
 
 #[test]

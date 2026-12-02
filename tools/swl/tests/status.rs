@@ -7,7 +7,7 @@ mod support;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-use support::{Forge, mention, mr_url, stdout};
+use support::{Forge, link, mention, mr_url, stdout, visible_text};
 
 /// A line of the status without its tree glyphs.
 fn unglyphed(line: &str) -> &str {
@@ -90,6 +90,21 @@ impl Change {
             &["status", "--from", from],
             &[("SWL_FJ_KEYS", &self.keys)],
         ))
+    }
+
+    /// `swl ls`'s line of the workspace and the MR lines below it, the
+    /// padding collapsed to one space.
+    fn ls(&self) -> Vec<String> {
+        let ls = stdout(
+            &self
+                .f
+                .swl_env(&self.f.root, &["ls"], &[("SWL_FJ_KEYS", &self.keys)]),
+        );
+        let collapse = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut lines = ls.lines().skip_while(|l| !l.starts_with("  SL-0010-x"));
+        let mut out: Vec<String> = lines.next().map(collapse).into_iter().collect();
+        out.extend(lines.take_while(|l| l.starts_with("    ")).map(collapse));
+        out
     }
 
     fn commit(&self, dir: &Path, value: &str) -> String {
@@ -305,6 +320,21 @@ fn status_follows_a_change_from_local_to_landed() {
         "wait for swan-lake-common#1 (merge swan-lake-common#1)",
         "owner",
     );
+    // In ls, under the workspace's line, its open MRs: common's waits for
+    // the owner's merge, the consumer's for common's.
+    assert_eq!(
+        t.ls(),
+        [
+            "SL-0010-x CI green waits: owner next: wait for swan-lake-common#1 (merge \
+             swan-lake-common#1)"
+                .to_string(),
+            format!("swan-lake#2 open sl-0010-x t {}", mr_url("swan-lake", 2)),
+            format!(
+                "swan-lake-common#1 open sl-0010-x t waits: owner {}",
+                mr_url("swan-lake-common", 1)
+            ),
+        ]
+    );
 
     // A rejected fj login: the private consumer's MR is unknown, the public
     // common is read anonymously as before.
@@ -385,27 +415,43 @@ fn status_follows_a_change_from_local_to_landed() {
         "{out}"
     );
     // So does ls, whose workspace line waits for the owner too: under it,
-    // the open consumer MR, marked so (the merged common MR is not open).
-    let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &[("SWL_FJ_KEYS", &t.keys)]));
-    let mut lines = ls.lines().skip_while(|l| !l.starts_with("  SL-0010-x"));
-    let collapse = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    // the open consumer MR, which the owner lands (the merged common MR is
+    // not open).
     assert_eq!(
-        collapse(lines.next().unwrap_or_default()),
-        "SL-0010-x CI green waits: owner next: swl land",
-        "{ls}"
+        t.ls(),
+        [
+            "SL-0010-x CI green waits: owner next: swl land".to_string(),
+            format!(
+                "swan-lake#2 open sl-0010-x t waits: owner {}",
+                mr_url("swan-lake", 2)
+            ),
+        ]
     );
-    assert_eq!(
-        collapse(lines.next().unwrap_or_default()),
-        format!(
-            "swan-lake#2 open sl-0010-x t waits: owner {}",
-            mr_url("swan-lake", 2)
-        ),
-        "{ls}"
-    );
+    // With colour, each reference is a link to its page and no URL is
+    // shown; the next step's too. Without, no escape bytes.
+    let ws_s = t.ws.display().to_string();
+    let colour = |when: &str| {
+        t.f.swl_env(
+            &t.f.root,
+            &["--color", when, "status", "--workspace", &ws_s],
+            &[("SWL_FJ_KEYS", &t.keys)],
+        )
+    };
+    let always = stdout(&colour("always"));
+    let visible = visible_text(&always);
     assert!(
-        !lines.next().unwrap_or_default().starts_with("    "),
-        "{ls}"
+        always.contains(&format!("{}: open, sl-0010-x at ", link("swan-lake", 2)))
+            && always.contains(&format!("{}: merged as ", link("swan-lake-common", 1))),
+        "{always:?}"
     );
+    assert!(!visible.contains("https://"), "{visible}");
+    assert!(
+        visible.contains("swan-lake#2: open, sl-0010-x at "),
+        "{visible}"
+    );
+    let never = colour("never");
+    assert_eq!(stdout(&never), out);
+    assert!(!never.stdout.contains(&0x1b) && !never.stderr.contains(&0x1b));
     // The same, from the published MR alone.
     let out = t.status_from("swan-lake#2");
     assert_row(&out, "swan-lake-common#1", "promoted", "swl land", "owner");

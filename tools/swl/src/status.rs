@@ -702,6 +702,10 @@ pub fn land_from_note(mr: &MrRef, branch: &str) -> String {
     )
 }
 
+/// How a consumer's next step that waits for an entry's row starts: `wait
+/// for <repo>#<N> (<its next step>)`. Who it waits for is the entry's.
+pub const WAIT_FOR_ENTRY: &str = "wait for ";
+
 pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     let c = &f.name;
     let landed = || match &f.promotion {
@@ -910,7 +914,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     }
     if let Some((mr, v)) = f.entries.iter().find(|(_, v)| !v.landable) {
         return Verdict {
-            next: format!("wait for {} ({})", mr.link(), v.next),
+            next: format!("{WAIT_FOR_ENTRY}{} ({})", mr.link(), v.next),
             waits: v.waits,
             ..own
         };
