@@ -570,7 +570,7 @@ pub fn shared_verdict(f: &SharedFacts) -> Verdict {
             Stage::Unknown(format!(
                 "the consumers' {MANIFEST_FILE} name different MRs: {}",
                 ns.iter()
-                    .map(|n| format!("#{n}"))
+                    .map(|n| MrRef::new(&f.repo, *n).link())
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -643,9 +643,9 @@ pub struct ConsumerFacts {
     pub mr: MrFacts,
     /// An open MR of the consumer's repo on the workspace's branch (its
     /// directory name lower-cased, as `swl start` names branches), while
-    /// the checkout is at its base on another branch or none: `(number,
+    /// the checkout is at its base on another branch or none: `(MR,
     /// branch)`.
-    pub workspace_mr: Option<(u64, String)>,
+    pub workspace_mr: Option<(Box<PrInfo>, String)>,
     /// The merged MR of the topic branch, which is gone on the remote, while
     /// HEAD has commits outside the base.
     pub merged_branch_mr: Option<MergedBranchMr>,
@@ -654,6 +654,14 @@ pub struct ConsumerFacts {
     pub branch_mr_error: Option<String>,
     /// Common as the consumer, its MR merged: its promotion.
     pub promotion: Option<Box<ConsumerPromotion>>,
+}
+
+impl ConsumerFacts {
+    /// The entry that the consumer's MR waits for: the first whose row is
+    /// not landable.
+    pub fn waited_entry(&self) -> Option<&(MrRef, Verdict)> {
+        self.entries.iter().find(|(_, v)| !v.landable)
+    }
 }
 
 /// The promotion of common as a consumer whose MR merged, as a shared MR's:
@@ -912,7 +920,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     if f.entries.iter().any(|(_, v)| v.base_lock_moved) {
         return refresh_first(own);
     }
-    if let Some((mr, v)) = f.entries.iter().find(|(_, v)| !v.landable) {
+    if let Some((mr, v)) = f.waited_entry() {
         return Verdict {
             next: format!("{WAIT_FOR_ENTRY}{} ({})", mr.link(), v.next),
             waits: v.waits,
@@ -2050,7 +2058,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                         Some(info) if info.state == PrState::Open => {
                             let mr = MrRef::new(&c.name, info.number);
                             details.push(land_from_note(&mr, &b));
-                            workspace_mr = Some((info.number, b));
+                            workspace_mr = Some((Box::new(info), b));
                         }
                         _ => {}
                     }
@@ -2897,12 +2905,13 @@ mod tests {
             }),
             "unknown (forge API unreachable)"
         );
-        assert!(
+        assert_eq!(
             s(SharedFacts {
                 mr: MrFacts::Conflict(vec![1, 2]),
                 ..shared()
-            })
-            .starts_with("unknown (")
+            }),
+            "unknown (the consumers' swl.toml name different MRs: swan-lake-common#1, \
+             swan-lake-common#2)"
         );
         assert_eq!(
             s(SharedFacts {
@@ -3180,7 +3189,7 @@ mod tests {
         // The workspace's MR is open: switch to its branch.
         let held_elsewhere = |f: ConsumerFacts| {
             cv(ConsumerFacts {
-                workspace_mr: Some((7, "sl-1-y".into())),
+                workspace_mr: Some((Box::new(pr(false)), "sl-1-y".into())),
                 ..f
             })
         };

@@ -415,6 +415,13 @@ fn ls_lines_of_published_workspaces_online_and_offline() {
          git -C swan-lake switch sl-0023-held, then swl land",
         "{out}"
     );
+    // The workspace's branch MR is listed under it, not in the forge's
+    // section.
+    assert_eq!(
+        ws_mr_lines(&out, "SL-0023-held"),
+        [mr_line("swan-lake", 4, "open  sl-0023-held  t")],
+        "{out}"
+    );
     assert!(
         out.ends_with("no open MR on the forge that no workspace holds"),
         "{out}"

@@ -204,7 +204,7 @@ impl Misnamed {
     }
 
     /// [`Misnamed::text`] with the fix: the move, `swl env`, then `direnv
-    /// reload` in the consumers.
+    /// reload` in the other consumers, if any.
     pub fn warning(&self, ws: &Workspace) -> String {
         let text = self.text();
         if !self.has_fix() {
@@ -216,11 +216,14 @@ impl Misnamed {
             .filter(|c| c.is_consumer() && c.name != self.checkout())
             .map(|c| c.name.as_str())
             .collect();
+        let reload = match consumers.is_empty() {
+            true => String::new(),
+            false => format!(", then direnv reload in {}", consumers.join(", ")),
+        };
         format!(
-            "{text}. {}{} && swl env, then direnv reload in {}",
+            "{text}. {}{} && swl env{reload}",
             self.fix_label(),
             self.move_command(ws),
-            consumers.join(", ")
         )
     }
 
@@ -916,6 +919,20 @@ mod tests {
                 locker: "swan-lake-common@common".into(),
                 inputs: vec!["zwanenzang".into()],
             }]
+        );
+        // Locked by a shared checkout alone (itself overriding nothing
+        // then): no other consumer to reload.
+        let (ws, found) = misnamed(&["swan-lake-common@common", "zwanenzang"]);
+        let [_, m @ Misnamed::NotOverridden { .. }] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(
+            m.warning(&ws),
+            format!(
+                "{}. Fix: git -C /ws/zwanenzang worktree move /ws/zwanenzang \
+                 /ws/zwanenzang@zwanenzang && swl env",
+                m.text()
+            )
         );
     }
 

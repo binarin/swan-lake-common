@@ -502,6 +502,29 @@ fn ws_add_refuses_a_checkout_that_would_override_nothing() {
         "{}",
         support::text(&out)
     );
+
+    // A plain checkout alone is a valid consumer; the consumer added after
+    // it, whose lock it would then not override, is refused, with the move.
+    let third = f.root.join("third");
+    let third_s = third.display().to_string();
+    let add_third = |name: &str| f.swl(&f.root, &["ws", "add", name, "--workspace", &third_s]);
+    stdout(&add_third("swan-lake-common"));
+    failed(
+        &add_third("swan-lake"),
+        2,
+        &format!(
+            "swl: swan-lake: input lib is locked to swan-lake-common, which is checked out here \
+             as the consumer swan-lake-common, so it is not overridden. Fix: git -C \
+             {0}/swan-lake-common worktree move {0}/swan-lake-common {0}/swan-lake-common@lib, \
+             then rerun\n",
+            third.display()
+        ),
+    );
+    assert!(!third.join("swan-lake").exists());
+    assert!(
+        !f.git(&f.source("swan-lake"), &["worktree", "list"])
+            .contains(&third_s)
+    );
 }
 
 #[test]

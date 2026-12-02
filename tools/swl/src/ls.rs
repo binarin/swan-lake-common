@@ -19,8 +19,9 @@ use crate::{
     forge::{CiState, ForgeReader, PrInfo, PrReader},
     git::git_ok,
     manifest::Manifest,
+    mr_ref::MrRef,
     open_mrs::{self, Held, MrLine, OpenMr},
-    status::{self, MrRead, Row, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
+    status::{self, MrRead, Row, RowFacts, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
     status_tree::verdict_style,
     style::{self, BOLD, DIM, OWNER, pad, paint, width},
     workspace::Workspace,
@@ -174,31 +175,57 @@ pub(crate) fn hold(ws: &Workspace, held: &mut Held) {
     }
 }
 
-/// The open MRs that `rows` follow or are (a consumer's own), by repo and
-/// number, each with whether its row waits for the owner (as `status`
+/// The open MRs that `rows` follow or are (a consumer's own, and the
+/// workspace branch's of a consumer at its base on another branch), by repo
+/// and number, each with whether its row waits for the owner (as `status`
 /// colours it), on the MR itself: not a consumer's that waits for an
-/// entry's row, whose own MR is marked.
+/// entry whose MR is listed too, marked on its own line; but one that waits
+/// for an entry no longer open (merged, to be promoted) is marked.
 fn open_mrs(rows: &[Row]) -> Vec<(OpenMr, bool)> {
-    let mut out: Vec<(OpenMr, bool)> = Vec::new();
+    let mut found: Vec<(OpenMr, &Row)> = Vec::new();
     for row in rows {
-        let (Some((_, MrRead::Open { info, .. })), Some(which)) = (row.mr_read(), row.mr()) else {
-            continue;
+        let own = match (row.mr_read(), row.mr()) {
+            (Some((_, MrRead::Open { info, .. })), Some(which)) => Some((which.repo, info)),
+            _ => None,
         };
-        if out
-            .iter()
-            .any(|(m, _)| m.repo == which.repo && m.info.number == info.number)
-        {
-            continue;
+        let workspace = match &row.facts {
+            RowFacts::Consumer(f) => f
+                .workspace_mr
+                .as_ref()
+                .map(|(info, _)| (f.name.clone(), &**info)),
+            _ => None,
+        };
+        for (repo, info) in own.into_iter().chain(workspace) {
+            if !found
+                .iter()
+                .any(|(m, _)| m.repo == repo && m.info.number == info.number)
+            {
+                let mr = OpenMr {
+                    repo,
+                    info: info.clone(),
+                };
+                found.push((mr, row));
+            }
         }
-        let mr = OpenMr {
-            repo: which.repo,
-            info: info.clone(),
-        };
-        let owner = verdict_style(&row.verdict).1 && !row.verdict.next.starts_with(WAIT_FOR_ENTRY);
-        out.push((mr, owner));
     }
-    out.sort_by(|(a, _), (b, _)| (&a.repo, a.info.number).cmp(&(&b.repo, b.info.number)));
-    out
+    found.sort_by(|(a, _), (b, _)| (&a.repo, a.info.number).cmp(&(&b.repo, b.info.number)));
+    let listed = |e: &MrRef| {
+        found
+            .iter()
+            .any(|(m, _)| m.repo == e.repo && m.info.number == e.number)
+    };
+    found
+        .iter()
+        .map(|(mr, row)| {
+            let waits_for_listed = row.verdict.next.starts_with(WAIT_FOR_ENTRY)
+                && matches!(&row.facts, RowFacts::Consumer(f)
+                    if f.waited_entry().is_some_and(|(e, _)| listed(e)));
+            (
+                mr.clone(),
+                verdict_style(&row.verdict).1 && !waits_for_listed,
+            )
+        })
+        .collect()
 }
 
 fn workspace_line(

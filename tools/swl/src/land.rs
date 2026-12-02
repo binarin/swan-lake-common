@@ -1560,7 +1560,7 @@ impl Lander<'_> {
             }
             // The workspace's open MR is not checked out: landing the rest
             // would remove the workspace without it.
-            let Some((n, branch)) = &f.workspace_mr else {
+            let Some((info, branch)) = &f.workspace_mr else {
                 return Ok(Step::Done);
             };
             return stop(
@@ -1570,7 +1570,7 @@ impl Lander<'_> {
                     c.name,
                     row.verdict.stage,
                     status::switch_step(&c.dir.display().to_string(), branch),
-                    status::land_from_note(&MrRef::new(&c.name, *n), branch)
+                    status::land_from_note(&MrRef::new(&c.name, info.number), branch)
                 ),
             );
         }

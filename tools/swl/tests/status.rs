@@ -392,6 +392,19 @@ fn status_follows_a_change_from_local_to_landed() {
     let out = t.status(true);
     assert_row(&out, common, "merged", "promote current", "owner");
     assert!(out.contains("not in current yet"), "{out}");
+    // In ls, the consumer's MR, which waits for the owner's promotion of
+    // common's, is marked: common's merged MR is not listed to carry it.
+    assert_eq!(
+        t.ls(),
+        [
+            "SL-0010-x CI green waits: owner next: wait for swan-lake-common#1 (promote current)"
+                .to_string(),
+            format!(
+                "swan-lake#2 open sl-0010-x t waits: owner {}",
+                mr_url("swan-lake", 2)
+            ),
+        ]
+    );
 
     // Promoted; the declared source (here the forge itself) has it. Only
     // the owner lands.

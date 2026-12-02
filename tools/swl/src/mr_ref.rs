@@ -107,8 +107,11 @@ impl MrRef {
         let mut from = 0;
         while let Some(i) = msg[from..].find(&link).map(|i| i + from) {
             let end = i + link.len();
-            // `repo#1` is not the start of `repo#12`.
-            if msg[end..].starts_with(|c: char| c.is_ascii_digit()) {
+            // `repo#1` is neither the start of `repo#12` nor the end of
+            // `other-repo#1`.
+            if msg[end..].starts_with(|c: char| c.is_ascii_digit())
+                || msg[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            {
                 from = end;
                 continue;
             }
@@ -159,9 +162,11 @@ mod tests {
         assert_eq!(
             mr.render_mention_in(
                 false,
-                "swan-lake#310, then merge swan-lake#31; swan-lake#31"
+                "swan-lake#310, old-swan-lake#31, then merge swan-lake#31; swan-lake#31"
             ),
-            format!("swan-lake#310, then merge swan-lake#31 ({url}); swan-lake#31")
+            format!(
+                "swan-lake#310, old-swan-lake#31, then merge swan-lake#31 ({url}); swan-lake#31"
+            )
         );
         assert_eq!(mr.render_mention_in(false, "nothing"), "nothing");
         let mentioned = format!("close swan-lake#31 ({url}) on the forge");

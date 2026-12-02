@@ -62,7 +62,9 @@ The name to give is the input that the repo is locked as, without an
 override. A repo locked as several such inputs is listed (`inputs common,
 common-next are locked to …`) and no name is suggested: the fix moves it to
 `<repo>@<input>` (`Fix, <input> the input it is to override: …`). A shared checkout
-whose repo no checkout locks without an override gets no fix. swl never
+whose repo no checkout locks without an override gets no fix. The fix
+ends with `direnv reload` in the other consumers; with none (a plain
+`zwanenzang/` locked only by `swan-lake-common@common`), with `swl env`. swl never
 renames a checkout itself; the shims say nothing of this.
 
 ## Commands
@@ -1072,14 +1074,17 @@ with one fetch per source (as `status` fetches) for all of them.
 
 Below each workspace's line come its open MRs, consumer and shared alike
 (those of its rows in `status`: a shared checkout's MR, a `swl.toml`
-entry's, a consumer's own), by repo and number, as the lines of the open
-MRs below: `<repo>#<N>  open [(draft)]  <branch>  <title>`, the columns
-aligned across all the workspaces. An MR whose row waits for the owner
-(merge, promote, land, `swl experiment promote`, as `status` colours it) is
-magenta with colour, and ends with `waits: owner` without; not a consumer
-MR whose step waits for an entry's (`wait for swan-lake-common#24 (merge
-swan-lake-common#24)`), whose own line is marked. Merged and closed MRs are
-not listed; with `--no-fetch`, none is.
+entry's, a consumer's own, and the MR on the workspace's branch of a
+consumer at its base on another branch), by repo and number, as the lines
+of the open MRs below: `<repo>#<N>  open [(draft)]  <branch>  <title>`, the
+columns aligned across all the workspaces. An MR whose row waits for the
+owner (merge, promote, land, `swl experiment promote`, as `status` colours
+it) is magenta with colour, and ends with `waits: owner` without; not a
+consumer MR whose step waits for an entry's open MR (`wait for
+swan-lake-common#24 (merge swan-lake-common#24)`), whose own line is
+marked. One that waits for an entry's MR that is merged (`wait for
+swan-lake-common#24 (promote swan-lake-current)`), not listed, is marked
+itself. Merged and closed MRs are not listed; with `--no-fetch`, none is.
 
 A workspace that `swl ws prune` would remove is marked `removable`, by the
 same rule (see `ws prune` in [Commands](#commands)): it is not a symbolic
@@ -1856,7 +1861,10 @@ whom. Rerun it to continue. The steps:
    Common as a consumer (a common-only change), once its MR merged, is
    promoted as in step 2, in its own consumer step: like any consumer step,
    in the order of the consumers (by name), so only once those before it
-   are done. Its merge commit is pushed to the branch that common's
+   are done. (`swl start` refuses common as a consumer beside a consumer
+   that locks it, see [Workspace layout](#workspace-layout): this is a
+   layout made by hand, or with consumers that do not lock common.) Its
+   merge commit is pushed to the branch that common's
    consumers declare (`swan-lake-current`), and their declared sources (the
    GitHub mirror) are waited for. The branch and the sources are those that
    `swl bump` promotes to (see [Bump](#bump)): one declared branch; when
