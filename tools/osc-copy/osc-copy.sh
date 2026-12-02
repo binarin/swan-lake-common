@@ -173,14 +173,17 @@ process_name() {
 }
 
 in_herdr_core() {
-  local pid var
+  local pid var chain
   [[ -z ${HC_TERMINAL_SOCKET-} ]] || return 0
-  while read -r pid; do
+  # Collected first: returning from a loop that reads `< <(ancestors)` closes
+  # the pipe while ancestors may still write to it ("echo: write error").
+  mapfile -t chain < <(ancestors)
+  for pid in "${chain[@]}"; do
     [[ -r $proc_root/$pid/environ ]] || continue
     while IFS= read -r -d '' var; do
       [[ $var != HC_TERMINAL_SOCKET=?* ]] || return 0
     done <"$proc_root/$pid/environ"
-  done < <(ancestors)
+  done
   return 1
 }
 
