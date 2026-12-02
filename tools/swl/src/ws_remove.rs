@@ -15,7 +15,10 @@ use anyhow::{Context, Result, bail};
 use crate::{
     config::Config,
     forge::PrReader,
-    git::{git, git_ok, short, unpushed, valid_branch},
+    git::{
+        branch_record, checkout_record, force_pushed, force_pushed_message, git, git_ok,
+        refresh_record, short, unpushed, valid_branch,
+    },
     report::Report,
     start::common_dir,
     style::Tone,
@@ -163,10 +166,33 @@ fn plan<'a>(
             changed.join(", ")
         ));
     }
-    let commits = unpushed(&c.dir, "HEAD", remote.as_deref(), tracking.as_deref())?;
+    if let Some(r) = &remote
+        && fetcher.enabled()
+    {
+        refresh_record(&c.dir, r)?;
+    }
+    let recorded = checkout_record(&c.dir);
+    let commits = unpushed(
+        &c.dir,
+        "HEAD",
+        remote.as_deref(),
+        tracking.as_deref(),
+        recorded.as_deref(),
+    )?;
     let mut rebased = None;
     if !commits.is_empty() {
-        let mut why = format!("commits on no remote branch:\n{}", commit_lines(&commits));
+        let mut why = match (&branch, &tracking, &recorded) {
+            (Some(b), Some(t), Some(r)) if force_pushed(&c.dir, r, t) => force_pushed_message(
+                &format!("branch {b}"),
+                &commits,
+                &source,
+                b,
+                t.strip_prefix("refs/remotes/").unwrap_or(t),
+                r,
+                Some(&c.dir),
+            ),
+            _ => format!("commits on no remote branch:\n{}", commit_lines(&commits)),
+        };
         let base = rc.base();
         if let (Some(b), Some(_), None) = (&branch, &remote, &tracking)
             && changed.is_empty()
@@ -259,7 +285,8 @@ fn remove(report: &Report, r: &Removal, force: bool) -> Result<()> {
         }
     }
     if force && branch.is_none() {
-        let commits = unpushed(dir, "HEAD", r.remote.as_deref(), None)?;
+        let recorded = checkout_record(dir);
+        let commits = unpushed(dir, "HEAD", r.remote.as_deref(), None, recorded.as_deref())?;
         if !commits.is_empty() {
             let kept = format!("refs/heads/{}", r.kept_branch);
             git(
@@ -310,6 +337,7 @@ fn remove(report: &Report, r: &Removal, force: bool) -> Result<()> {
         delete_rebased_branch(report, &r.source, &r.repo, b, &r.head, n);
         return Ok(());
     }
+    let recorded = branch_record(&r.source, b);
     let commits = unpushed(
         &r.source,
         &format!("refs/heads/{b}"),
@@ -319,6 +347,7 @@ fn remove(report: &Report, r: &Removal, force: bool) -> Result<()> {
         r.tracking
             .as_deref()
             .filter(|_| r.branch.as_ref() == Some(b)),
+        recorded.as_deref(),
     )?;
     if !commits.is_empty() {
         report.warn(format!(

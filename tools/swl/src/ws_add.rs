@@ -13,7 +13,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::{
     config::Config,
     env::{self, shell_quote},
-    git::{behind, git, git_ok, short, unpushed, valid_branch},
+    git::{
+        behind, branch_record, force_pushed, force_pushed_message, git, git_ok,
+        gone_worktree_record, record, record_branch, short, unpushed, valid_branch,
+    },
     report::Report,
     style::Tone,
     workspace::{Workspace, parse_shared_name},
@@ -276,7 +279,8 @@ fn against_remote(source: &Path, branch: &str, remote: &str) -> String {
 
 /// What dropping the registration of the worktree `w` of `source`, whose
 /// directory is gone, keeps: for a detached one, its commits pushed
-/// nowhere ([`unpushed`], against the base `remote`), on the new branch
+/// nowhere ([`unpushed`], against the base `remote` and the remote commit
+/// recorded in the worktree's git directory), on the new branch
 /// `swl-kept/<workspace>-<checkout>`, with those commits. An error when
 /// that branch name is invalid or taken.
 fn stale_kept(
@@ -287,7 +291,8 @@ fn stale_kept(
     let (None, Some(head)) = (&w.branch, &w.head) else {
         return Ok(None);
     };
-    let commits = unpushed(source, head, remote, None)?;
+    let recorded = gone_worktree_record(source, &w.path);
+    let commits = unpushed(source, head, remote, None, recorded.as_deref())?;
     if commits.is_empty() {
         return Ok(None);
     }
@@ -418,8 +423,10 @@ fn check_kept_branch(source: &Path, kept_branch: &str, path: &Path) -> Result<()
 /// to be checked out: fast-forwarded when it is strictly behind the
 /// remote's, reset to it when it diverged from it (a stale branch, left
 /// at its old head when the remote's was rebased and force-pushed) and
-/// said so. A diverged branch with commits that are pushed nowhere
-/// ([`unpushed`]) is refused, naming them; nothing is lost.
+/// said so; the remote's head is then recorded for it, as when it is at
+/// the remote's already ([`record_branch`]). A diverged branch with commits
+/// that are pushed nowhere ([`unpushed`], the recorded remote commit it
+/// came from counting as pushed) is refused, naming them; nothing is lost.
 fn existing_branch(
     source: &Path,
     remote: Option<&str>,
@@ -434,17 +441,39 @@ fn existing_branch(
     let Some(theirs) = rev(source, &format!("refs/remotes/{tracking}")) else {
         return Ok(format!("existing branch {branch}"));
     };
+    if theirs == local {
+        record_branch(source, branch, &theirs)?;
+    }
     if theirs == local || is_ancestor(source, &theirs, &local) {
         return Ok(format!("existing branch {branch}"));
     }
     let behind = is_ancestor(source, &local, &theirs);
+    let recorded = branch_record(source, branch);
     if !behind {
         let lost = unpushed(
             source,
             &local,
             Some(remote),
             Some(&format!("refs/remotes/{tracking}")),
+            recorded.as_deref(),
         )?;
+        if let Some(r) = &recorded
+            && !lost.is_empty()
+            && force_pushed(source, r, &theirs)
+        {
+            bail!(
+                "{}\nthen rerun to join afresh",
+                force_pushed_message(
+                    &format!("branch {branch} has diverged from {tracking}"),
+                    &lost,
+                    source,
+                    branch,
+                    &tracking,
+                    r,
+                    None,
+                )
+            );
+        }
         if !lost.is_empty() {
             bail!(
                 "branch {branch} has diverged from {tracking}, and it has commits that are on no \
@@ -469,16 +498,22 @@ fn existing_branch(
             &local,
         ],
     )?;
+    record_branch(source, branch, &theirs)?;
     if behind {
         return Ok(format!(
             "existing branch {branch}, fast-forwarded to {tracking}"
         ));
     }
+    let why = if recorded.is_some_and(|r| force_pushed(source, &r, &theirs)) {
+        "its MR was force-pushed from elsewhere, and its commits came from the remote"
+    } else {
+        "its commits are on remote branches"
+    };
     report.say(
         Tone::Warn,
         format!(
             "reset the branch {branch} of {} from {} to {tracking} at {}: it had diverged, \
-             and its commits are on remote branches",
+             and {why}",
             source.display(),
             short(&local),
             short(&theirs)
@@ -489,7 +524,9 @@ fn existing_branch(
 
 /// Adds the checkout `name` (`<repo>` or `<repo>@<input>`) to the workspace
 /// `root` from the repo's configured source, after fetching the remote of its
-/// base. Returns the checkout's directory.
+/// base. A checkout put on a remote commit (a branch created from the
+/// remote's, an existing one at or moved to it, detached at a revision)
+/// gets that commit recorded ([`record`]). Returns the checkout's directory.
 pub fn add(
     config: &Config,
     root: &Path,
@@ -530,6 +567,7 @@ pub fn add(
                 source,
                 &["worktree", "add", "--quiet", "--detach", &dest_str, at],
             )?;
+            record(&dest, &git(&dest, &["rev-parse", "HEAD"])?)?;
             format!("detached at {}", crate::git::short(at))
         }
         Start::Branch(b) if rev(source, &format!("refs/heads/{b}")).is_some() => {
@@ -549,6 +587,7 @@ pub fn add(
                     "worktree", "add", "--quiet", "--track", "-b", b, &dest_str, &tracking,
                 ],
             )?;
+            record(&dest, &git(&dest, &["rev-parse", "HEAD"])?)?;
             format!("new branch {b} tracking {tracking}")
         }
         Start::Branch(b) => {

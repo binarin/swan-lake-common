@@ -14,13 +14,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::{
     config::Config,
     forge::{PrReader, PrState},
-    git::{git, git_ok, short},
+    git::{
+        checkout_record, force_pushed, force_pushed_message, git, git_ok, record, refresh_record,
+        short, unpushed,
+    },
     manifest::{MANIFEST_FILE, Manifest},
     report::{self, Report},
     shim::find_real_tool,
     style::{self, BOLD, Tone, pad, paint, width},
     workspace::parse_shared_name,
     ws_add::{self, Fetcher, Start},
+    ws_prune::uncommitted,
 };
 
 /// Where a checkout of the workspace should be.
@@ -252,8 +256,20 @@ pub fn common_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Keeps an existing checkout and says where it is against `target`. It must
-/// be a worktree of the repo's configured `source`.
-fn keep(dest: &Path, source: &Path, target: &Target) -> Result<String> {
+/// be a worktree of the repo's configured `source`. One on its branch that
+/// the head of `<remote>/<branch>` contains gets that head recorded
+/// ([`refresh_record`]). When joining an MR (`--from`), one on the
+/// target's branch, or detached for a detached target, that is not at the
+/// MR head is moved there when it is clean and all its commits came from
+/// the remote ([`move_to_mr_head`]); a joined checkout on another branch,
+/// or detached for a branch, stops it.
+fn keep(
+    dest: &Path,
+    source: &Path,
+    remote: Option<&str>,
+    target: &Target,
+    joining: bool,
+) -> Result<String> {
     let top = git(dest, &["rev-parse", "--show-toplevel"])
         .ok()
         .map(PathBuf::from)
@@ -268,19 +284,159 @@ fn keep(dest: &Path, source: &Path, target: &Target) -> Result<String> {
             source.display()
         );
     }
+    if let Some(r) = remote {
+        refresh_record(dest, r)?;
+    }
     let (branch, head) = describe_head(dest)?;
     let at = short(&head);
+    let mr_branch = |b: &str| {
+        remote.and_then(|r| {
+            let tracking = format!("{r}/{b}");
+            let theirs = git_ok(
+                dest,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/remotes/{tracking}^{{commit}}"),
+                ],
+            )?;
+            Some((tracking, theirs))
+        })
+    };
+    let elsewhere = |now: String, b: &str| {
+        bail!(
+            "{} is {now}, not on {b}, the branch of the MR: git -C {0} switch {b}, or swl ws \
+             remove the workspace, then rerun; nothing was changed",
+            dest.display()
+        )
+    };
     Ok(match (target, branch) {
-        (Target::Branch(b), Some(cur)) if *b == cur => format!("kept, on {cur}"),
+        (Target::Branch(b), Some(cur)) if *b == cur => match mr_branch(b) {
+            Some((tracking, theirs))
+                if joining
+                    && theirs != head
+                    && git_ok(dest, &["merge-base", "--is-ancestor", &theirs, &head]).is_none() =>
+            {
+                let mr = MrHead {
+                    tracking: Some(&tracking),
+                    head: &theirs,
+                };
+                move_to_mr_head(dest, source, remote, Some(b), &head, &mr)?
+            }
+            _ => format!("kept, on {cur}"),
+        },
+        (Target::Branch(b), Some(cur)) if joining => return elsewhere(format!("on {cur}"), b),
         (Target::Branch(b), Some(cur)) => format!("kept, on {cur}, not {b}; not changed"),
+        (Target::Branch(b), None) if joining => return elsewhere(format!("detached at {at}"), b),
         (Target::Branch(b), None) => format!("kept, detached at {at}, not on {b}; not changed"),
         (Target::Detached(rev), _) if *rev == head => format!("kept, detached at {at}"),
+        (Target::Detached(rev), None) if joining => {
+            let mr = MrHead {
+                tracking: None,
+                head: rev,
+            };
+            move_to_mr_head(dest, source, remote, None, &head, &mr)?
+        }
         (Target::Detached(rev), branch) => format!(
             "kept, at {} {at}, not {}; not changed",
             branch.as_deref().unwrap_or("detached"),
             short(rev)
         ),
     })
+}
+
+/// The head of the MR that a joined checkout should be at: of a branch,
+/// `<remote>/<branch>` (`tracking`) at `head`; for a detached checkout, the
+/// revision alone.
+struct MrHead<'a> {
+    tracking: Option<&'a str>,
+    head: &'a str,
+}
+
+/// Moves the joined checkout at `dest`, on `branch` (`None`: detached) at
+/// `head`, to the MR head `mr`, when it has no uncommitted or untracked
+/// files and its commits all came from the remote ([`unpushed`] against
+/// the base `remote`, the MR branch and the recorded remote commit it came
+/// from): a fast-forward when `head` is in the MR head, else a reset (the
+/// MR was force-pushed); the MR head is recorded for it then. Says `moved
+/// from <old> to <new>: …`. Otherwise it stops, naming the files and the
+/// commits of its own, with how to keep or drop them (for a branch whose
+/// MR was force-pushed, [`force_pushed_message`]); nothing is changed.
+fn move_to_mr_head(
+    dest: &Path,
+    source: &Path,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    head: &str,
+    mr: &MrHead,
+) -> Result<String> {
+    let changed = uncommitted(dest)?;
+    let recorded = checkout_record(dest);
+    let tracking_ref = mr.tracking.map(|t| format!("refs/remotes/{t}"));
+    let commits = unpushed(
+        dest,
+        "HEAD",
+        remote,
+        tracking_ref.as_deref(),
+        recorded.as_deref(),
+    )?;
+    let (from, to) = (short(head), short(mr.head));
+    let behind = git_ok(dest, &["merge-base", "--is-ancestor", head, mr.head]).is_some();
+    if changed.is_empty() && commits.is_empty() {
+        if behind {
+            git(dest, &["merge", "--quiet", "--ff-only", mr.head])?;
+        } else {
+            git(dest, &["reset", "--quiet", "--keep", mr.head])?;
+        }
+        record(dest, mr.head)?;
+        let how = if behind {
+            ", a fast-forward"
+        } else {
+            ": the MR was force-pushed"
+        };
+        return Ok(format!("moved from {from} to {to}{how}"));
+    }
+    let what = match branch {
+        Some(b) => format!("{} (on {b} at {from})", dest.display()),
+        None => format!("{} (detached at {from})", dest.display()),
+    };
+    let files = if changed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nit has uncommitted or untracked files, which stay as they are: {}",
+            changed.join(", ")
+        )
+    };
+    let not_moved = format!("not moved to the MR head {to}; nothing was changed");
+    match (branch, mr.tracking, &recorded) {
+        (Some(b), Some(t), Some(r)) if !commits.is_empty() && force_pushed(dest, r, mr.head) => {
+            bail!(
+                "{}{files}\n{not_moved}",
+                force_pushed_message(&what, &commits, source, b, t, r, Some(dest))
+            )
+        }
+        _ if commits.is_empty() => bail!(
+            "{what} is not at the MR head {to}{files}\nstash or remove them, then rerun to \
+             move it; {not_moved}"
+        ),
+        (Some(b), Some(t), _) => bail!(
+            "{what} is not at the MR head {to}, and has commits on no remote branch:\n  {}{files}\n\
+             to keep them: git -C {} rebase {t}, then swl publish; to drop them: swl ws remove \
+             --force, then git -C {} branch -D {b}; {not_moved}",
+            commits.join("\n  "),
+            dest.display(),
+            source.display()
+        ),
+        _ => bail!(
+            "{what} is not at the MR head {to}, and has commits on no remote branch:\n  {}{files}\n\
+             to keep them: git -C {} switch -c <branch>; to drop them: swl ws remove --force; \
+             {not_moved}",
+            commits.join("\n  "),
+            dest.display()
+        ),
+    }
 }
 
 /// `direnv allow` for each consumer that has an `.envrc`, or a note when
@@ -332,14 +488,15 @@ pub struct Started {
     pub cd: Option<PathBuf>,
 }
 
-/// Adds the missing checkouts, keeps the existing ones, then `swl env` and
-/// `direnv allow`.
+/// Adds the missing checkouts, keeps the existing ones ([`keep`]; `joining`
+/// for `--from`), then `swl env` and `direnv allow`.
 pub fn execute(
     config: &Config,
     root: &Path,
     items: &[Item],
     fetcher: &Fetcher,
     swl: &Path,
+    joining: bool,
 ) -> Result<Started> {
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let root = root.canonicalize()?;
@@ -348,8 +505,12 @@ pub fn execute(
     for item in items {
         let dest = root.join(&item.name);
         if dest.exists() {
-            let source = &config.repo(&ws_add::checkout_repo(&item.name)?)?.source;
-            let how = keep(&dest, source, &item.target)?;
+            let rc = config.repo(&ws_add::checkout_repo(&item.name)?)?;
+            let remote = ws_add::base_remote(&rc.source, rc.base())?;
+            if let Some(r) = &remote {
+                fetcher.fetch(&rc.source, r)?;
+            }
+            let how = keep(&dest, &rc.source, remote.as_deref(), &item.target, joining)?;
             println!("{}: {how}", dest.display());
         } else {
             let start = match &item.target {
@@ -407,7 +568,7 @@ pub fn run_new(
     let branch = branch.map_or_else(|| name.to_lowercase(), str::to_string);
     let items = new_items(config, checkouts, &branch)?;
     let root = crate::workspace_location::for_start(config, cwd, name, workspace)?;
-    execute(config, &root, &items, fetcher, swl)
+    execute(config, &root, &items, fetcher, swl, false)
 }
 
 /// `swl start --from <consumer>#<MR>`.
@@ -432,7 +593,7 @@ pub fn run_from(
         config.repo(&ws_add::checkout_repo(&item.name)?)?;
     }
     let root = crate::workspace_location::for_start(config, cwd, &mr.branch, workspace)?;
-    execute(config, &root, &items, fetcher, swl)
+    execute(config, &root, &items, fetcher, swl, true)
 }
 
 #[cfg(test)]

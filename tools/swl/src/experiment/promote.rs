@@ -48,7 +48,7 @@ use crate::{
     flake_text,
     forge::{CiState, ForgeWriter, PrInfo, PrReader, PrState},
     fork::{self, Candidate, CommonState, Forks, ForksOutcome, Repo, declared_fork_branches},
-    git::{git, git_ok, short, valid_branch},
+    git::{git, git_ok, record_push, short, valid_branch},
     github::GitHub,
     land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
     lock_change,
@@ -834,6 +834,7 @@ impl<'a> Promoter<'a> {
                 ),
             };
         }
+        record_push(dir, branch, &new_head)?;
         self.lander().report.outcome(
             Tone::Good,
             format!("{branch}: pushed {}: {subject}", short(&new_head)),

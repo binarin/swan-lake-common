@@ -30,7 +30,7 @@ use crate::{
     config::Config,
     experiment::{ExperimentInput, RunningExperiments},
     forge::{CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState},
-    git::{behind, git, git_ok, short},
+    git::{behind, branch_record, force_pushed, git, git_ok, short, unpushed},
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
     nix::Nix,
@@ -92,6 +92,12 @@ pub enum Stage {
     /// Common's MR of a running experiment: the consumers' inputs that lock
     /// its branch. `swl land` refuses it.
     Experiment(Vec<ExperimentInput>),
+    /// A checkout whose branch's MR was force-pushed from elsewhere, all
+    /// its commits from the remote ([`ForcePushed`]): `behind` when HEAD is
+    /// in the MR's new head, else superseded by it.
+    ForcePushed {
+        behind: bool,
+    },
     Unknown(String),
 }
 
@@ -125,6 +131,10 @@ impl fmt::Display for Stage {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            Stage::ForcePushed { behind: true } => f.write_str("MR force-pushed elsewhere; behind"),
+            Stage::ForcePushed { behind: false } => {
+                f.write_str("MR force-pushed elsewhere; superseded")
+            }
             Stage::Unknown(why) => write!(f, "unknown ({why})"),
         }
     }
@@ -175,6 +185,96 @@ pub enum RemoteBranch {
     Behind,
     /// Diverged, or the remote's is ahead.
     Other,
+}
+
+/// The MR of a checkout's branch, force-pushed from elsewhere: the remote
+/// commit that swl recorded the branch came from ([`branch_record`]) is not
+/// in `<remote>/<branch>`, which HEAD does not contain either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcePushed {
+    /// The checkout, for the commands of the next step.
+    pub checkout: String,
+    pub branch: String,
+    /// `<remote>/<branch>`.
+    pub tracking: String,
+    /// The recorded remote commit.
+    pub recorded: String,
+    /// The commits of its own: on no remote branch and not in the recorded
+    /// commit ([`unpushed`]), as `<short sha> <subject>`.
+    pub local: Vec<String>,
+    /// HEAD is in `<remote>/<branch>`.
+    pub behind: bool,
+}
+
+/// The checkout at `dir`, `checkout`, on `branch` at `head`, against its
+/// remote's branch at `remote_head` (`state`): [`ForcePushed`] when its MR
+/// was force-pushed from elsewhere. Read only: the record is not written.
+fn force_pushed_facts(
+    dir: &Path,
+    checkout: &str,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    head: &str,
+    remote_head: Option<&str>,
+    state: RemoteBranch,
+) -> Result<Option<ForcePushed>> {
+    let (RemoteBranch::Other, Some(r), Some(b), Some(rh)) = (state, remote, branch, remote_head)
+    else {
+        return Ok(None);
+    };
+    let Some(recorded) = branch_record(dir, b) else {
+        return Ok(None);
+    };
+    if !force_pushed(dir, &recorded, rh) {
+        return Ok(None);
+    }
+    let local = unpushed(
+        dir,
+        "HEAD",
+        Some(r),
+        Some(&format!("refs/remotes/{r}/{b}")),
+        Some(&recorded),
+    )?;
+    Ok(Some(ForcePushed {
+        checkout: checkout.to_string(),
+        branch: b.to_string(),
+        tracking: format!("{r}/{b}"),
+        recorded,
+        local,
+        behind: ancestor(dir, head, rh) == Ok(true),
+    }))
+}
+
+/// The verdict of a checkout whose MR was force-pushed from elsewhere: with
+/// no commits of its own, moved to the MR head (a fast-forward when it is
+/// behind it); with some, rebased onto it from the recorded commit, then
+/// published by `swl publish <consumer>`.
+fn force_pushed_verdict(fp: &ForcePushed, consumer: &str) -> Verdict {
+    let ForcePushed {
+        checkout,
+        branch,
+        tracking,
+        recorded,
+        local,
+        behind,
+    } = fp;
+    if !local.is_empty() {
+        return verdict(
+            Stage::NeedsPublish,
+            format!(
+                "its MR was force-pushed elsewhere: git -C {checkout} rebase --onto {tracking} {} \
+                 {branch}, then swl publish {consumer}",
+                short(recorded)
+            ),
+            Waits::Anyone,
+        );
+    }
+    let next = if *behind {
+        format!("git -C {checkout} merge --ff-only {tracking}")
+    } else {
+        format!("git -C {checkout} reset --keep {tracking}")
+    };
+    verdict(Stage::ForcePushed { behind: *behind }, next, Waits::Anyone)
 }
 
 /// Whether a merged MR's merge commit is in what the consumer's flake.nix
@@ -240,6 +340,8 @@ pub struct SharedFacts {
     /// overriding it locks.
     pub in_locked: bool,
     pub remote: RemoteBranch,
+    /// Its branch's MR was force-pushed from elsewhere.
+    pub force_pushed: Option<ForcePushed>,
     /// The consumers that override it.
     pub consumers: Vec<String>,
     /// Consumers that use a changed HEAD without a swl.toml entry for it.
@@ -445,6 +547,9 @@ pub fn shared_verdict(f: &SharedFacts) -> Verdict {
     match f.remote {
         RemoteBranch::Missing => return publish(consumer).with_stage(Stage::Local),
         RemoteBranch::Behind => return publish(consumer),
+        RemoteBranch::Other if f.force_pushed.is_some() => {
+            return force_pushed_verdict(f.force_pushed.as_ref().expect("matched"), consumer);
+        }
         RemoteBranch::Other => {
             return verdict(
                 Stage::NeedsPublish,
@@ -510,6 +615,8 @@ pub struct ConsumerFacts {
     pub dirty: bool,
     pub head_in_base: bool,
     pub remote: RemoteBranch,
+    /// Its topic branch's MR was force-pushed from elsewhere.
+    pub force_pushed: Option<ForcePushed>,
     /// The remote branch head is in the base.
     pub remote_in_base: bool,
     /// The unpushed commits change flake.lock (a local `finalize` commit).
@@ -658,6 +765,9 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             );
         }
         RemoteBranch::Behind => return publish,
+        RemoteBranch::Other if f.force_pushed.is_some() => {
+            return force_pushed_verdict(f.force_pushed.as_ref().expect("matched"), c);
+        }
         RemoteBranch::Other => {
             let tracking = format!(
                 "{}/{branch}",
@@ -1599,6 +1709,16 @@ fn shared_row(
             }
             _ => None,
         };
+        let state = remote_state(&c.dir, &head, remote_head.as_deref());
+        let force_pushed = force_pushed_facts(
+            &c.dir,
+            &c.name,
+            remote.as_deref(),
+            branch.as_deref(),
+            &head,
+            remote_head.as_deref(),
+            state,
+        )?;
         let facts = SharedFacts {
             repo: repo.to_string(),
             base,
@@ -1606,7 +1726,8 @@ fn shared_row(
             dirty,
             head_in_base,
             in_locked,
-            remote: remote_state(&c.dir, &head, remote_head.as_deref()),
+            remote: state,
+            force_pushed,
             consumers,
             missing_entry,
             mr,
@@ -1951,6 +2072,15 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 read,
             };
         }
+        let force_pushed = force_pushed_facts(
+            &c.dir,
+            &c.name,
+            remote.as_deref(),
+            topic.as_deref(),
+            &head,
+            remote_head.as_deref(),
+            state,
+        )?;
         let mut facts = ConsumerFacts {
             name: c.name.clone(),
             base,
@@ -1959,6 +2089,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             dirty,
             head_in_base,
             remote: state,
+            force_pushed,
             remote_in_base,
             local_lock_change,
             base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
@@ -2373,6 +2504,7 @@ pub fn collect_from(
             } else {
                 RemoteBranch::Same
             },
+            force_pushed: None,
             remote_in_base: head_in_base,
             local_lock_change: false,
             base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
@@ -2461,6 +2593,7 @@ mod tests {
             head_in_base: false,
             in_locked: false,
             remote: RemoteBranch::Same,
+            force_pushed: None,
             consumers: vec!["swan-lake".into()],
             missing_entry: Vec::new(),
             mr: MrFacts::None,
@@ -2494,6 +2627,50 @@ mod tests {
     fn sv(f: SharedFacts) -> (String, String, Waits) {
         let v = shared_verdict(&f);
         (v.stage.to_string(), v.next, v.waits)
+    }
+
+    #[test]
+    fn a_branch_whose_mr_was_force_pushed_elsewhere_is_no_publish_unless_it_has_its_own() {
+        let fp = |local: &[&str], behind| ForcePushed {
+            checkout: "swan-lake-common@lib".into(),
+            branch: "sl-1-x".into(),
+            tracking: "origin/sl-1-x".into(),
+            recorded: "0123456789abcdef0123456789abcdef01234567".into(),
+            local: local.iter().map(|l| l.to_string()).collect(),
+            behind,
+        };
+        let other = |fp| SharedFacts {
+            remote: RemoteBranch::Other,
+            force_pushed: Some(fp),
+            mr: open(false, None),
+            ..shared()
+        };
+        assert_eq!(
+            sv(other(fp(&[], false))),
+            (
+                "MR force-pushed elsewhere; superseded".into(),
+                "git -C swan-lake-common@lib reset --keep origin/sl-1-x".into(),
+                Waits::Anyone
+            )
+        );
+        assert_eq!(
+            sv(other(fp(&[], true))),
+            (
+                "MR force-pushed elsewhere; behind".into(),
+                "git -C swan-lake-common@lib merge --ff-only origin/sl-1-x".into(),
+                Waits::Anyone
+            )
+        );
+        assert_eq!(
+            sv(other(fp(&["abc local"], false))),
+            (
+                "needs publish".into(),
+                "its MR was force-pushed elsewhere: git -C swan-lake-common@lib rebase --onto \
+                 origin/sl-1-x 0123456789ab sl-1-x, then swl publish swan-lake"
+                    .into(),
+                Waits::Anyone
+            )
+        );
     }
 
     #[test]
@@ -2668,6 +2845,7 @@ mod tests {
             dirty: false,
             head_in_base: false,
             remote: RemoteBranch::Same,
+            force_pushed: None,
             remote_in_base: false,
             local_lock_change: false,
             base_lock_moved: false,

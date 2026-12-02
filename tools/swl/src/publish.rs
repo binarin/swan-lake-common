@@ -20,7 +20,7 @@ use crate::{
     config::Config,
     experiment::{ExperimentInput, RunningExperiments},
     forge::{ForgeWriter, PrExists, PrInfo, PrReader, PrState},
-    git::{git, git_ok, short},
+    git::{git, git_ok, record_push, short},
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
     report::Report,
@@ -229,11 +229,13 @@ fn has_locked_rev(c: &Checkout, branch: &str, input: &ExperimentInput) -> Result
 fn push(report: &Report, c: &Checkout, b: &Branch) -> Result<()> {
     report.section(&c.name);
     if b.pushed {
+        record_push(&c.dir, &b.name, &b.head)?;
         report.step(format!("{}: {} is pushed", c.name, b.name));
         return Ok(());
     }
     let refspec = format!("refs/heads/{0}:refs/heads/{0}", b.name);
     git(&c.dir, &["push", "--quiet", "origin", &refspec])?;
+    record_push(&c.dir, &b.name, &b.head)?;
     report.outcome(
         Tone::Good,
         format!("{}: pushed {} ({})", c.name, b.name, short(&b.head)),

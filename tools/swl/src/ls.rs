@@ -70,7 +70,7 @@ fn rank(stage: &Stage) -> u8 {
     match stage {
         Stage::Unknown(_) => 0,
         Stage::Local => 1,
-        Stage::NeedsPublish => 2,
+        Stage::NeedsPublish | Stage::ForcePushed { .. } => 2,
         Stage::Pushed => 3,
         Stage::MrOpen { .. } | Stage::Obsolete(_) | Stage::Experiment(_) => 4,
         Stage::Ci(_) => 5,

@@ -52,7 +52,7 @@ use crate::{
         CancelOutcome, CiState, CloseOutcome, ForgeWriter, MarkOutcome, MergeOutcome, MergeWhen,
         PrInfo, PrReader, PrState, ready_title, slug,
     },
-    git::{git, git_ok, short, valid_branch},
+    git::{git, git_ok, record_push, refresh_record, short, valid_branch},
     manifest::{Entry, MANIFEST_FILE, Manifest},
     refresh::{self, Part, Place},
     report::Report,
@@ -617,7 +617,11 @@ impl Lander<'_> {
         if let RowFacts::Shared(_) = &row.facts
             && matches!(
                 row.verdict.stage,
-                Stage::Local | Stage::NeedsPublish | Stage::Pushed | Stage::Unknown(_)
+                Stage::Local
+                    | Stage::NeedsPublish
+                    | Stage::ForcePushed { .. }
+                    | Stage::Pushed
+                    | Stage::Unknown(_)
             )
         {
             return stop_at(row);
@@ -1734,6 +1738,7 @@ impl Lander<'_> {
             }
             let refspec = format!("HEAD:refs/heads/{branch}");
             git(&c.dir, &["push", "--quiet", &remote, &refspec])?;
+            record_push(&c.dir, branch, "HEAD")?;
             return self.await_pull_head(&c.dir, &remote, &which, number);
         }
         self.merge(&which, &c.name, info, &self.rebase_step(&c.name, info))
@@ -1938,6 +1943,23 @@ impl Lander<'_> {
     }
 }
 
+/// Records, for each checkout of `ws` on a branch, the head of its base
+/// remote's branch when that contains HEAD ([`refresh_record`]), after
+/// status fetched the remotes. A checkout that git cannot read, or whose
+/// record cannot be written, is left as it is: status's row says what is
+/// wrong with it.
+fn refresh_records(ws: &Workspace, config: &Config) {
+    for c in &ws.checkouts {
+        let repo = c
+            .shared
+            .as_ref()
+            .map_or(c.name.as_str(), |(r, _)| r.as_str());
+        if let Ok(Some(r)) = base_remote(&c.dir, config.base_for(repo)) {
+            let _ = refresh_record(&c.dir, &r);
+        }
+    }
+}
+
 /// Step 4: removes the workspace's checkouts that hold nothing not in
 /// their bases, by the rule of `swl ws prune` ([`ws_prune::judge_checkout`],
 /// after a pruning fetch, so that the merges are in the bases and the
@@ -2094,6 +2116,9 @@ pub fn run(
         let _span = tracing::debug_span!("land", pass).entered();
         let ws = Workspace::scan(root)?;
         let rows = status::collect(&ws, config, reader, &Fetcher::new(true))?;
+        if !opts.dry_run {
+            refresh_records(&ws, config);
+        }
         let step = match lander.step(&ws, &rows) {
             Err(e) => match e.downcast_ref::<Repeated>() {
                 Some(r) => Step::Stop(Waits::Nobody, r.0.clone()),

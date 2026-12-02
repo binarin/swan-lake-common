@@ -696,6 +696,11 @@ fn ws_add_resets_a_branch_left_behind_by_a_force_push_unless_it_would_lose_work(
     f.git(&elsewhere, &["push", "-q", "--force", "origin", "feature"]);
     let rebased = f.git(&elsewhere, &["rev-parse", "HEAD"]);
 
+    // A branch from before swl recorded the remote commit it came from:
+    // only its old commits' changes on the remote branch let it be reset.
+    let forget = || f.git(&source, &["config", "--unset", "branch.feature.swlRemote"]);
+    forget();
+
     // Its old commits' changes are on the remote branch: reset to it.
     let out = stdout(&f.swl(&f.root, &add));
     assert!(
@@ -716,6 +721,7 @@ fn ws_add_resets_a_branch_left_behind_by_a_force_push_unless_it_would_lose_work(
 
     // Amended and force-pushed: the old change is on no remote branch.
     fs::remove_dir_all(&ws).unwrap();
+    forget();
     fs::write(elsewhere.join("notes.txt"), "another change").unwrap();
     f.git(
         &elsewhere,

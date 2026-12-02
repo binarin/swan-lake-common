@@ -143,7 +143,34 @@ terminal.
   `zwanenzang@zwanenzang`): on an open MR's head branch, or detached at a
   merged MR's merge commit. A closed or unknown MR is an error, before
   anything is added. Then `env`, `direnv allow`, the `cd` hint and
-  `$SWL_CD_FILE` as above; rerunnable likewise.
+  `$SWL_CD_FILE` as above; rerunnable likewise, but an existing checkout
+  is kept only when it is at the MR head (or ahead of it), and else moved
+  there or refused:
+  - One on the MR's branch, or detached for a merged MR, that is not at
+    the MR head (`<remote>/<branch>` after the fetch, or the merge commit),
+    with no uncommitted or untracked files and no commits of its own (each
+    on a branch of the base remote, the same patch as one on its remote
+    branch, or in the remote commit it came from, see [Where a checkout
+    came from](#where-a-checkout-came-from)), is moved to it and said so:
+    a fast-forward when it is only behind (`<checkout>: moved from <old> to
+    <new>, a fast-forward`), else a reset (`moved from <old> to <new>: the
+    MR was force-pushed`); the MR head is recorded for it.
+  - One that is dirty, or holds commits of its own, stops the run, nothing
+    changed, naming them with how to keep or drop them. When its MR was
+    force-pushed from elsewhere (the recorded commit is not in
+    `<remote>/<branch>`), only the commits not in that recorded commit are
+    named: keep them with `git -C <checkout> rebase --onto
+    <remote>/<branch> <recorded> <branch>`, then `swl publish`; drop them
+    with `swl ws remove --force`, then `git -C <source> branch -D
+    <branch>`. A bare `swl publish` would push the superseded commits back.
+  - One on another branch than the MR's, or detached for an open MR, stops
+    it too (`<checkout> is on <other>, not on <branch>, the branch of the
+    MR: git -C <checkout> switch <branch>, or swl ws remove the workspace,
+    then rerun`). One on a branch while its MR merged (the target is the
+    merge commit) is kept as it is.
+
+  `land --from` reuses the workspace through `start --from`, so the same
+  applies to it. Plain `start` keeps existing checkouts as they are.
 
 - `ws add NAME [--branch B] [--no-fetch] [--no-env]` runs `git worktree add`
   in the repo's configured source, which can be a bare repository or a main
@@ -173,13 +200,26 @@ terminal.
     its commits would be lost: each is on a branch of the remote it fetched
     (`<remote>/*`; other remotes, not fetched, do not count), or its change
     is on `<remote>/B` (the same patch, as `git cherry` tells it: a plain
-    rebase; an empty commit is never the same patch). With `--no-fetch`,
-    that is judged by the `<remote>/*` refs the source already has.
-    Otherwise it is refused, naming the commits pushed nowhere (short sha
-    and subject), with how to keep or drop them; nothing is reset. By
-    design this refuses a branch whose commits were amended, or rebased
-    with conflicts resolved, before the force-push: their patches differ.
+    rebase; an empty commit is never the same patch), or it is in the
+    remote commit recorded for B (see [Where a checkout came
+    from](#where-a-checkout-came-from)): so a branch that swl joined or
+    pushed is reset whatever the rebase made of its commits (`…: it had
+    diverged, and its MR was force-pushed from elsewhere, and its commits
+    came from the remote`). With `--no-fetch`, that is judged by the
+    `<remote>/*` refs the source already has. Otherwise it is refused,
+    naming the commits pushed nowhere (short sha and subject), with how to
+    keep or drop them; nothing is reset. When the recorded commit is not in
+    `<remote>/B` (the MR was force-pushed from elsewhere), those are the
+    commits not in it, and the ways are `git rebase --onto <remote>/B
+    <recorded> B` in a checkout of B, then `swl publish`, or `git -C
+    <source> branch -D B`. A branch without a record (made by an swl
+    without it) whose commits were amended, or rebased with conflicts
+    resolved, before the force-push is refused: their patches differ.
     Other worktrees are not touched: B is checked out in none (see below).
+    When B is at `<remote>/B`, or fast-forwarded or reset to it, that
+    commit is recorded for B; so is the commit that a branch created from
+    `<remote>/B` starts at, and the revision of a checkout added detached at
+    one (a merged MR's merge commit, for `start --from`).
   - A worktree that stands in the way, registered at the checkout's
     directory or holding the existing branch B, but whose directory is gone
     (a workspace removed by hand with `rm -rf`), is pruned first: `git
@@ -188,7 +228,8 @@ terminal.
     (branch B at <sha>) of <source>, whose directory is gone (git worktree
     remove)`; `(detached at <sha>)` for a detached one). A detached one's
     commits pushed nowhere (as for the reset above, but with no remote
-    branch to compare patches with) are kept first: on the new branch
+    branch to compare patches with, and the remote commit recorded in its
+    worktree's git directory counting as pushed) are kept first: on the new branch
     `swl-kept/<workspace>-<checkout>` of the source, named in that message
     with the commits and the `git branch -D` that drops them; it refuses,
     pruning nothing, when that branch exists already or is not a valid
@@ -242,9 +283,15 @@ terminal.
     `status.showUntrackedFiles` says), or with commits pushed nowhere, is
     listed with why, commits by short sha and subject; then nothing is
     removed and it fails, unless `--force`. Pushed means as for `ws add`'s
-    reset: on a branch of the base remote that this run fetched, or the
+    reset: on a branch of the base remote that this run fetched, the
     same patch as one on the checkout's remote branch (never for an empty
-    commit). Commits pushed nowhere do not keep a checkout without
+    commit), or in the remote commit recorded for the checkout's branch,
+    or for a detached one in its worktree (see [Where a checkout came
+    from](#where-a-checkout-came-from)): a checkout joined from an MR that
+    was then force-pushed from elsewhere is neither held nor has its branch
+    kept, also with `--force`. When it has commits of its own on top, only
+    those are named, with how to keep or drop them, as `start --from` names
+    them. Commits pushed nowhere do not keep a checkout without
     uncommitted changes or untracked files, on a branch gone from the base
     remote, whose base is known, when the branch merged rebased, by the rule
     of `ws prune` below: its MR, on the forge, merged, and the base has the
@@ -330,7 +377,12 @@ terminal.
       merged, no merge commits in `<base>..HEAD` (`git cherry` does not
       compare them), and every commit of HEAD not in the base matched by a
       patch-equivalent one there (`git cherry <base> HEAD` shows `-`), but
-      an empty commit, which matches none. A forge that cannot be asked
+      an empty commit, which matches none; a commit in the remote commit
+      recorded for the checkout (the MR head it was joined at or pushed,
+      see [Where a checkout came from](#where-a-checkout-came-from)) needs
+      no match, nor counts as a merge commit, so that a clean checkout
+      whose commits all came from the MR goes once the MR merged, however
+      it was rebased and force-pushed. A forge that cannot be asked
       (also with `--no-fetch`) keeps it, said so; so does an MR open or
       closed without merging, and so do commits without an equivalent
       (`MR <repo>#<n> merged but <k> local commits not in <base>`).
@@ -463,6 +515,69 @@ git -C <source> worktree prune                         # forget worktrees whose 
 git -C <source> log --oneline <remote>/<branch>..<branch>   # what only the local branch has
 git -C <source> branch -D <branch>                     # drop the stale branch, joining creates it anew
 # or keep the name and move it: git -C <source> branch -f <branch> <remote>/<branch>
+```
+
+### Where a checkout came from
+
+swl records in the source which remote commit a checkout came from, so
+that a branch or a detached checkout that it put on commits of the forge is
+not taken for work pushed nowhere once the MR is rebased and force-pushed
+from somewhere else. Such a rebase can redo a commit with other content (a
+version bump redone with the next version) or change its patch, and then
+`git cherry` matches neither with the new MR head.
+
+- For a branch: the config key `branch.<branch>.swlRemote` of the source,
+  a full sha. `git branch -D` drops it with the branch, and `git branch -m`
+  moves it; swl drops it itself when it deletes a branch merged rebased
+  with `git update-ref -d`.
+- For a detached worktree: the file `swl-remote` in the worktree's own git
+  directory (`<common git dir>/worktrees/<id>/`), which goes with the
+  worktree.
+
+It is written when swl puts a checkout on a remote commit: `ws add`,
+`start`, `start --from` and `land --from` creating a branch from
+`<remote>/<branch>`, finding an existing branch at it, fast-forwarding or
+resetting one to it, or adding a checkout detached at a revision; when
+`start --from` or `land --from` moves a joined checkout to the MR head;
+after each push that swl makes to an MR branch (`publish`, `land`'s push of
+the landing commit, `refresh`'s push of a rebased branch, `experiment
+start`, `experiment promote`), for the local branch when it is at the
+pushed head; and by `start`, `land`, `ws remove` and `ws prune` after their
+fetch (not with `--dry-run`, nor `--no-fetch` for the last two), for each
+checkout on a branch whose remote-tracking branch contains its HEAD: that
+branch's head. `status` and `ls` only read it. A record whose commit is not
+in the repository (garbage-collected) is no record.
+
+The rule: a commit is pushed when it is on a branch of the base remote that
+the command fetched, when its change is on the checkout's remote branch
+(the same patch), or when the recorded commit contains it. When the
+recorded commit is not in `<remote>/<branch>` any more, the MR was
+force-pushed from elsewhere: `ws remove` drops the checkout and its branch,
+`ws add` resets the branch, `start --from` and `land --from` move the
+checkout, `ws prune` removes it once the MR merged, the commits of a
+detached one get no `swl-kept/…` branch, and `status` says `MR
+force-pushed elsewhere`. Commits on top that are not in the recorded commit are the
+checkout's own: they are still held, named alone, with the ways to keep or
+drop them, never a bare `swl publish` (which would push the superseded
+commits back):
+
+```sh
+git -C <checkout> rebase --onto <remote>/<branch> <recorded> <branch>   # keep them on the MR head
+swl publish <consumer>
+swl ws remove --force; git -C <source> branch -D <branch>              # or drop them
+```
+
+Pushes and pulls outside swl leave the record as it is: what they brought
+counts by the other rules only, so nothing is lost, but such a branch may
+be held. Branches and worktrees from an swl without the record have none
+and keep the other rules: a stale branch of such a join, whose MR was then
+rebased so that `git cherry` matches its commits no more, is held by `ws
+remove`, and refused by `ws add`, `start --from` and `land --from`. Drop it
+once by hand, after checking that it holds nothing of your own:
+
+```sh
+git -C <source> log --oneline <branch> --not --remotes=<remote>   # its commits on no remote branch
+git -C <source> branch -D <branch>                                # once no worktree has it checked out
 ```
 
 ## Progress output
@@ -641,6 +756,7 @@ The stages, in order:
 |---|---|---|
 | `local` | its branch is not on the remote (or detached with commits not in the base) | likewise |
 | `needs publish` | the remote branch is behind HEAD, or no consumer's `swl.toml` names an MR for it, or a consumer that overrides it has no entry, or the MR was closed | the branch has unpushed commits, or an overridden input's checkout differs from the lock without an entry, or its MR was closed |
+| `MR force-pushed elsewhere; behind`, `MR force-pushed elsewhere; superseded` | the remote commit recorded for its branch (see [Where a checkout came from](#where-a-checkout-came-from)) is not in the remote branch any more, which HEAD does not contain, and HEAD has no commits of its own: behind when HEAD is in the remote branch, else superseded by it | likewise |
 | `pushed` | pushed, but the MR cannot be read | pushed, and no MR yet, or it cannot be read (also with the landing commit pushed) |
 | `MR open`, `MR open (draft)` | the `swl.toml` entry's MR is open; a draft has a `WIP:` title or `draft` set | the MR whose `refs/pull/N/head` is the remote branch head (not looked up once that head is in the base) |
 | `CI pending`, `CI failing`, `CI green` | the combined commit status of the MR head | likewise |
@@ -650,6 +766,19 @@ The stages, in order:
 | `obsolete: its change is in <base>` | | the MR is open, and its change is in its base already (below): close it, for anyone |
 | `experiment (<input> of <consumer>, …)` | common's MR, open or merged, of a running experiment, or its checkout on such a branch (below) | likewise, common's own MR as the consumer |
 | `landed` | merged, and every consumer that names it in `swl.toml` has landed | the MR is merged, or both the local and the remote branch heads are in the base, or the branch is gone on the remote (a merge deletes it) and HEAD, in the base, is the head of the branch's merged MR or has its merge commit; common as a consumer, its MR merged, also promoted and in the declared sources |
+
+A checkout on a branch that diverged from, or is behind, its remote branch
+is `needs publish`, next `merge or rebase onto <remote>/<branch>, then swl
+publish <consumer>`, unless swl recorded the remote commit the branch came
+from (see [Where a checkout came from](#where-a-checkout-came-from)) and the
+remote branch no longer has it: its MR was force-pushed from elsewhere.
+Without commits of its own the checkout is then `MR force-pushed elsewhere;
+superseded`, next `git -C <checkout> reset --keep <remote>/<branch>` (or
+`…; behind`, next `git -C <checkout> merge --ff-only <remote>/<branch>`),
+which `start --from` and `land --from` do themselves; with some, it is
+`needs publish`, next `its MR was force-pushed elsewhere: git -C <checkout>
+rebase --onto <remote>/<branch> <recorded> <branch>, then swl publish
+<consumer>`. `status` and `ls` read the record and never write it.
 
 A shared checkout without an MR whose HEAD is in the rev each consumer
 locks, or already in its base, is `no MR needed`; a consumer on a topic
@@ -664,9 +793,9 @@ workspace's branch (the workspace's directory name lower-cased, the branch
 consumer's repo (`GET /repos/{owner}/{repo}/pulls/{base branch}/{branch}`);
 when it is open, the next step is `git -C <consumer> switch <branch>, then
 swl land` (anyone), and a detail line names the other way, `swl land --from
-<consumer>#<MR> --workspace <new-path>`: as `start --from`, it keeps an existing
-checkout as it is, so joining elsewhere needs an explicit new directory and the
-branches of the MR's shared entries not checked out in this one. A consumer with commits
+<consumer>#<MR> --workspace <new-path>`: as `start --from`, it refuses an existing
+checkout on another branch than the MR's, so joining elsewhere needs an explicit new
+directory and the branches of the MR's shared entries not checked out in this one. A consumer with commits
 outside its base on a branch that is not on the remote is looked up
 likewise: when that branch's MR merged and its merge commit is not in HEAD's
 history (the commits from before a rebase), it is `merged`, next `remove the

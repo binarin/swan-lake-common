@@ -30,7 +30,7 @@ use crate::{
     ancestry::History,
     bump::{self, Bumper, COMMON_REPO, Opt, SETS_FILE, base_branch, is_ancestor, set_machines},
     forge::{ForgeWriter, PrExists, PrReader},
-    git::{git, git_ok, short, valid_branch},
+    git::{git, git_ok, record_push, short, valid_branch},
     land::{self, Rejection, Repeated, Step, push_rejection},
     pin_policy, publish,
     status::Waits,
@@ -221,6 +221,7 @@ pub fn run_start(
             };
             return Ok(land::exit(report, msg.0, &msg.1, dry_run));
         }
+        record_push(&checkout.dir, branch, &b.head)?;
         report.outcome(Tone::Good, format!("pushed {branch} ({})", short(&b.head)));
     }
     // 3. The mirror.

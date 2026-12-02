@@ -18,7 +18,10 @@ use crate::{
     config::Config,
     env::GENERATED_MARKER,
     forge::{PrReader, PrState},
-    git::{STATUS_PORCELAIN, changes_something, git, git_ok, short},
+    git::{
+        STATUS_PORCELAIN, changes_something, checkout_record, forget_branch_record, git, git_ok,
+        refresh_record, short,
+    },
     report::Report,
     start::common_dir,
     style::Tone,
@@ -326,9 +329,12 @@ pub(crate) fn judge_checkout(
 /// base's branch that merged, HEAD has no merge commits that the base
 /// lacks (`git cherry` does not compare them), and every commit of HEAD
 /// that the base lacks has a patch-equivalent one there (`git cherry`
-/// shows `-`), but an empty one (all empty commits are the same patch). A
-/// forge that cannot be asked keeps it. `swl ws remove` lets go of a
-/// branch with commits on no remote branch by the same rule.
+/// shows `-`), but an empty one (all empty commits are the same patch).
+/// Commits in the remote commit recorded for the checkout
+/// ([`checkout_record`]: the MR head it came from, which a rebase before
+/// the merge may have changed in any way) need neither. A forge that
+/// cannot be asked keeps it. `swl ws remove` lets go of a branch with
+/// commits on no remote branch by the same rule.
 pub(crate) fn merged_rebased(
     dir: &Path,
     repo: &str,
@@ -359,7 +365,17 @@ pub(crate) fn merged_rebased(
             info.state.describe()
         )));
     }
-    if !git(dir, &["rev-list", "--merges", &format!("{base}..HEAD")])?.is_empty() {
+    let recorded = checkout_record(dir);
+    let from_remote = |sha: &str| {
+        recorded
+            .as_deref()
+            .is_some_and(|r| git_ok(dir, &["merge-base", "--is-ancestor", sha, r]).is_some())
+    };
+    let mut merges = vec!["rev-list", "--merges", "HEAD", "--not", base];
+    if let Some(r) = &recorded {
+        merges.push(r);
+    }
+    if !git(dir, &merges)?.is_empty() {
         return Ok(Err(format!(
             "MR {mr} merged but HEAD has merge commits not in {base}"
         )));
@@ -368,6 +384,7 @@ pub(crate) fn merged_rebased(
     for line in git(dir, &["cherry", base, "HEAD"])?.lines() {
         match line.split_once(' ') {
             Some(("-", sha)) if changes_something(dir, sha)? => {}
+            Some((_, sha)) if from_remote(sha) => {}
             Some(_) => left += 1,
             None => {}
         }
@@ -401,14 +418,17 @@ pub(crate) fn delete_rebased_branch(
 ) {
     let branch_ref = format!("refs/heads/{branch}");
     match git(source, &["update-ref", "-d", &branch_ref, head]) {
-        Ok(_) => report.outcome(
-            Tone::Good,
-            format!(
-                "deleted the branch {branch} of {repo} (was {}): {}",
-                short(head),
-                rebased(repo, n)
-            ),
-        ),
+        Ok(_) => {
+            forget_branch_record(source, branch);
+            report.outcome(
+                Tone::Good,
+                format!(
+                    "deleted the branch {branch} of {repo} (was {}): {}",
+                    short(head),
+                    rebased(repo, n)
+                ),
+            );
+        }
         Err(e) => report.warn(format!(
             "kept the branch {branch} of {repo}, which moved after it was checked: {e:#}"
         )),
@@ -721,6 +741,11 @@ pub fn run(
             // A checkout that git cannot read is judged, and kept, below.
             if let Ok(Some(r)) = base_remote(&c.dir, config.base_for(repo_of(c))) {
                 fetcher.fetch(&c.dir, &r)?;
+                if !dry_run && fetcher.enabled() {
+                    // A record not written leaves the checkout as it was
+                    // judged before: no reason to stop.
+                    let _ = refresh_record(&c.dir, &r);
+                }
             }
         }
     }

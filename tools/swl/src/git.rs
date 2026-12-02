@@ -1,4 +1,7 @@
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Context, Result, bail};
 
@@ -60,22 +63,32 @@ pub fn short(rev: &str) -> &str {
 /// The commits of `rev` that are pushed nowhere, as `<short sha> <subject>`,
 /// newest first: those on no remote-tracking branch of `remote` (the one
 /// the command fetched, or would fetch but for `--no-fetch`; none counts
-/// without it) in the repository at `dir`, whose change is not on the
-/// remote branch `tracking` either (by patch id, as `git cherry` tells it).
-/// So the old commits of a branch that was rebased and force-pushed count
-/// as pushed; amended ones, or a rebase that resolved conflicts, do not.
-/// An empty commit is never the same patch as another (all empty commits
-/// have one patch id): it is pushed only when on a remote branch.
+/// without it) in the repository at `dir`, not in `recorded` (the remote
+/// commit that swl recorded the branch or checkout came from, [`record`]),
+/// whose change is not on the remote branch `tracking` either (by patch id,
+/// as `git cherry` tells it). So the old commits of a branch that was
+/// rebased and force-pushed count as pushed: by their patch, or, whatever
+/// the rebase made of them, by the record. Without a record, amended ones,
+/// or a rebase that resolved conflicts, do not. An empty commit is never
+/// the same patch as another (all empty commits have one patch id): it is
+/// pushed only when on a remote branch or in the record.
 pub fn unpushed(
     dir: &Path,
     rev: &str,
     remote: Option<&str>,
     tracking: Option<&str>,
+    recorded: Option<&str>,
 ) -> Result<Vec<String>> {
     let remotes = remote.map(|r| format!("--remotes={r}"));
     let mut args = vec!["log", "--format=%H %h %s", rev];
+    if remotes.is_some() || recorded.is_some() {
+        args.push("--not");
+    }
     if let Some(remotes) = &remotes {
-        args.extend(["--not", remotes]);
+        args.push(remotes);
+    }
+    if let Some(recorded) = recorded {
+        args.push(recorded);
     }
     let log = git(dir, &args)?;
     if log.is_empty() {
@@ -98,6 +111,196 @@ pub fn unpushed(
         .filter(|(sha, _)| !equivalent.iter().any(|e| e == sha))
         .map(|(_, line)| line.to_string())
         .collect())
+}
+
+/// The record of the remote commit a branch came from:
+/// `branch.<branch>.swlRemote` in the repository's config, which `git
+/// branch -D` drops and `git branch -m` moves with the branch.
+fn branch_record_key(branch: &str) -> String {
+    format!("branch.{branch}.swlRemote")
+}
+
+/// The record of the remote commit a detached worktree came from: this file
+/// in the worktree's own git directory (`<common dir>/worktrees/<id>`),
+/// which goes with the worktree.
+const WORKTREE_RECORD: &str = "swl-remote";
+
+/// `sha` as a commit of the repository at `dir`, when it has it: a record
+/// whose commit is gone (garbage-collected) is no record.
+fn present_commit(dir: &Path, sha: &str) -> Option<String> {
+    let sha = sha.trim();
+    if !is_rev(sha) {
+        return None;
+    }
+    git_ok(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{sha}^{{commit}}"),
+        ],
+    )
+}
+
+/// The remote commit recorded for the local `branch` of the repository at
+/// `dir` ([`record_branch`]).
+pub fn branch_record(dir: &Path, branch: &str) -> Option<String> {
+    let sha = git_ok(dir, &["config", "--get", &branch_record_key(branch)])?;
+    present_commit(dir, &sha)
+}
+
+/// Records that the local `branch` of the repository at `dir` is, or came
+/// from, the remote commit `sha`: what it contains counts as pushed
+/// ([`unpushed`]).
+pub fn record_branch(dir: &Path, branch: &str, sha: &str) -> Result<()> {
+    git(dir, &["config", &branch_record_key(branch), sha]).map(|_| ())
+}
+
+/// Drops the record of `branch`, for a branch deleted otherwise than by
+/// `git branch -D` (`git update-ref -d`), so that a new branch of that name
+/// does not inherit it. A record that is not there is no error.
+pub fn forget_branch_record(dir: &Path, branch: &str) {
+    let _ = git(dir, &["config", "--unset-all", &branch_record_key(branch)]);
+}
+
+/// The own git directory of the linked worktree at `dir`; `None` for a main
+/// working tree, whose git directory is the common one.
+fn worktree_git_dir(dir: &Path) -> Option<PathBuf> {
+    let own = PathBuf::from(git_ok(dir, &["rev-parse", "--absolute-git-dir"])?);
+    let common = dir.join(git_ok(dir, &["rev-parse", "--git-common-dir"])?);
+    let (own, common) = (own.canonicalize().ok()?, common.canonicalize().ok()?);
+    (own != common).then_some(own)
+}
+
+/// The remote commit recorded in the worktree git directory `git_dir`, of
+/// the repository at `dir`.
+fn worktree_record(dir: &Path, git_dir: &Path) -> Option<String> {
+    let sha = std::fs::read_to_string(git_dir.join(WORKTREE_RECORD)).ok()?;
+    present_commit(dir, &sha)
+}
+
+/// The remote commit recorded for the checkout at `dir`: its branch's
+/// ([`branch_record`]), or, detached, its worktree's.
+pub fn checkout_record(dir: &Path) -> Option<String> {
+    match git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        Some(b) => branch_record(dir, &b),
+        None => worktree_record(dir, &worktree_git_dir(dir)?),
+    }
+}
+
+/// Records that the checkout at `dir` is, or came from, the remote commit
+/// `sha`: on its branch ([`record_branch`]), or, detached, in its
+/// worktree's git directory. A detached main working tree gets no record.
+pub fn record(dir: &Path, sha: &str) -> Result<()> {
+    match git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        Some(b) => record_branch(dir, &b, sha),
+        None => {
+            let Some(git_dir) = worktree_git_dir(dir) else {
+                return Ok(());
+            };
+            let file = git_dir.join(WORKTREE_RECORD);
+            std::fs::write(&file, format!("{sha}\n"))
+                .with_context(|| format!("writing {}", file.display()))
+        }
+    }
+}
+
+/// The remote commit recorded for the worktree of `source` at `path`, whose
+/// directory may be gone: its git directory is the one under
+/// `<common dir>/worktrees/` whose `gitdir` points to `<path>/.git`.
+pub fn gone_worktree_record(source: &Path, path: &Path) -> Option<String> {
+    let common = source.join(git_ok(source, &["rev-parse", "--git-common-dir"])?);
+    let link = path.join(".git");
+    std::fs::read_dir(common.join("worktrees"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|d| {
+            std::fs::read_to_string(d.join("gitdir"))
+                .is_ok_and(|g| Path::new(g.trim_end_matches('\n')) == link)
+        })
+        .and_then(|d| worktree_record(source, &d))
+}
+
+/// Records the head of `refs/remotes/<remote>/<branch>` for the checkout at
+/// `dir`, on `branch`, when that head contains HEAD: the command found the
+/// checkout's commits on the remote, so they count as pushed should the
+/// branch be force-pushed elsewhere later. Nothing for a detached checkout
+/// or one ahead of, or diverged from, the remote's branch.
+pub fn refresh_record(dir: &Path, remote: &str) -> Result<()> {
+    let Some(branch) = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
+        return Ok(());
+    };
+    let tracking = format!("refs/remotes/{remote}/{branch}^{{commit}}");
+    let Some(theirs) = git_ok(dir, &["rev-parse", "--verify", "--quiet", &tracking]) else {
+        return Ok(());
+    };
+    if git_ok(dir, &["merge-base", "--is-ancestor", "HEAD", &theirs]).is_some()
+        && branch_record(dir, &branch).as_deref() != Some(theirs.as_str())
+    {
+        record_branch(dir, &branch, &theirs)?;
+    }
+    Ok(())
+}
+
+/// After a push of `rev` to the remote's `branch` from the repository at
+/// `dir`: records it for the local `branch`, when that is at it. A local
+/// branch elsewhere (not moved to a rebased head) keeps its record.
+pub fn record_push(dir: &Path, branch: &str, rev: &str) -> Result<()> {
+    let sha = git(dir, &["rev-parse", &format!("{rev}^{{commit}}")])?;
+    let local = format!("refs/heads/{branch}");
+    if git_ok(dir, &["rev-parse", "--verify", "--quiet", &local]).as_deref() != Some(&sha) {
+        return Ok(());
+    }
+    record_branch(dir, branch, &sha)
+}
+
+/// Whether the MR of a branch was force-pushed from elsewhere: the remote
+/// commit it came from, `recorded`, is not in its remote branch `tracking`
+/// any more.
+pub fn force_pushed(dir: &Path, recorded: &str, tracking: &str) -> bool {
+    git_ok(dir, &["merge-base", "--is-ancestor", recorded, tracking]).is_none()
+}
+
+/// The refusal of a branch whose MR was force-pushed from elsewhere while
+/// it holds commits of its own: `what` (where the branch is), the local
+/// commits only (those not in `recorded`, the remote commit it came from),
+/// and the remedies, never a bare `swl publish`: keep them, rebased onto
+/// the MR head `tracking` (`<remote>/<branch>`) in `checkout` (or a
+/// checkout of the branch, when `None`), then publish; or drop them with
+/// the branch of `source`, after `swl ws remove --force` when it is
+/// checked out.
+pub fn force_pushed_message(
+    what: &str,
+    commits: &[String],
+    source: &Path,
+    branch: &str,
+    tracking: &str,
+    recorded: &str,
+    checkout: Option<&Path>,
+) -> String {
+    let rebase = format!("rebase --onto {tracking} {} {branch}", short(recorded));
+    let (keep, drop) = match checkout {
+        Some(dir) => (
+            format!("git -C {} {rebase}", dir.display()),
+            format!(
+                "swl ws remove --force, then git -C {} branch -D {branch}",
+                source.display()
+            ),
+        ),
+        None => (
+            format!("git {rebase} in a checkout of {branch}"),
+            format!("git -C {} branch -D {branch}", source.display()),
+        ),
+    };
+    format!(
+        "{what}: its MR was force-pushed from elsewhere ({tracking} does not have {}, which \
+         {branch} came from), and {branch} has commits of its own, on no remote branch:\n  {}\n\
+         to keep them: {keep}, then swl publish; to drop them: {drop}",
+        short(recorded),
+        commits.join("\n  ")
+    )
 }
 
 /// Whether the (non-merge) commit `sha` changes any file:
@@ -233,22 +436,174 @@ mod tests {
         let tracking = Some("refs/remotes/origin/feature");
 
         assert_eq!(
-            unpushed(dir, &local, Some("origin"), tracking).unwrap(),
+            unpushed(dir, &local, Some("origin"), tracking, None).unwrap(),
             [empty]
         );
-        assert_eq!(unpushed(dir, &local, Some("other"), None).unwrap(), [""; 0]);
+        assert_eq!(
+            unpushed(dir, &local, Some("other"), None, None).unwrap(),
+            [""; 0]
+        );
         // Without the remote branch, both; without a remote, the base too.
         assert_eq!(
-            unpushed(dir, &local, Some("origin"), None).unwrap().len(),
+            unpushed(dir, &local, Some("origin"), None, None)
+                .unwrap()
+                .len(),
             2
         );
-        assert_eq!(unpushed(dir, &local, None, None).unwrap().len(), 3);
+        assert_eq!(unpushed(dir, &local, None, None, None).unwrap().len(), 3);
         // On the fetched remote's branches, an empty commit is pushed.
         g(dir, &["update-ref", "refs/remotes/origin/feature", &local]);
         assert_eq!(
-            unpushed(dir, &local, Some("origin"), tracking).unwrap(),
+            unpushed(dir, &local, Some("origin"), tracking, None).unwrap(),
             [""; 0]
         );
+    }
+
+    /// A commit of `file` with `value` in the checkout at `dir`; its sha.
+    fn commit(dir: &Path, file: &str, value: &str, subject: &str) -> String {
+        std::fs::write(dir.join(file), value).unwrap();
+        g(dir, &["add", file]);
+        g(dir, &["commit", "-qm", subject]);
+        g(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn the_recorded_remote_commit_counts_as_pushed_whatever_the_rebase_made_of_it() {
+        let tmp = TempDir::new("swl-git-test").unwrap();
+        let dir = tmp.path();
+        g(dir, &["init", "-q", "-b", "master"]);
+        let base = commit(dir, "a", "a", "base");
+        g(dir, &["update-ref", "refs/remotes/origin/master", &base]);
+        // Joined: a change and a version bump, as the remote had them.
+        g(dir, &["switch", "-q", "-c", "feature"]);
+        commit(dir, "notes", "a change", "a change");
+        let joined = commit(dir, "version", "0.15.1", "version 0.15.1");
+        record(dir, &joined).unwrap();
+        assert_eq!(branch_record(dir, "feature").as_deref(), Some(&*joined));
+        assert_eq!(checkout_record(dir).as_deref(), Some(&*joined));
+        // Rebased elsewhere: the bump redone with another version, the
+        // change's patch changed; force-pushed.
+        g(dir, &["switch", "-q", "--detach", &base]);
+        commit(dir, "other", "o", "other");
+        commit(dir, "notes", "a change, reworked", "a change");
+        let theirs = commit(dir, "version", "0.16.2", "version 0.16.2");
+        g(dir, &["update-ref", "refs/remotes/origin/feature", &theirs]);
+        g(dir, &["switch", "-q", "feature"]);
+        let tracking = Some("refs/remotes/origin/feature");
+        assert!(force_pushed(dir, &joined, &theirs));
+        assert!(!force_pushed(dir, &joined, &joined));
+
+        // By patch alone both old commits are pushed nowhere; with the
+        // record, none.
+        let old = unpushed(dir, "HEAD", Some("origin"), tracking, None).unwrap();
+        assert_eq!(old.len(), 2, "{old:?}");
+        let rec = checkout_record(dir);
+        assert_eq!(
+            unpushed(dir, "HEAD", Some("origin"), tracking, rec.as_deref()).unwrap(),
+            [""; 0]
+        );
+        // A commit of its own on top is still pushed nowhere, alone.
+        commit(dir, "local", "mine", "local work");
+        let mine = g(dir, &["log", "-1", "--format=%h local work"]);
+        assert_eq!(
+            unpushed(dir, "HEAD", Some("origin"), tracking, rec.as_deref()).unwrap(),
+            [mine]
+        );
+
+        // `git branch -m` moves the record, `git branch -D` drops it.
+        g(dir, &["branch", "-m", "feature", "renamed"]);
+        assert_eq!(branch_record(dir, "renamed").as_deref(), Some(&*joined));
+        assert_eq!(branch_record(dir, "feature"), None);
+        g(dir, &["switch", "-q", "--detach"]);
+        g(dir, &["branch", "-q", "-D", "renamed"]);
+        assert_eq!(branch_record(dir, "renamed"), None);
+        // A record of a commit that is not here is no record.
+        record_branch(dir, "master", &"0".repeat(40)).unwrap();
+        assert_eq!(branch_record(dir, "master"), None);
+        forget_branch_record(dir, "master");
+        forget_branch_record(dir, "master");
+        assert_eq!(
+            git_ok(dir, &["config", "--get", "branch.master.swlRemote"]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_detached_worktree_keeps_its_record_in_its_own_git_dir() {
+        let tmp = TempDir::new("swl-git-test").unwrap();
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        g(&source, &["init", "-q", "-b", "master"]);
+        let base = commit(&source, "a", "a", "base");
+        let joined = commit(&source, "b", "b", "merged");
+        g(&source, &["switch", "-q", "--detach", &base]);
+        g(&source, &["branch", "-q", "-f", "master", &base]);
+        g(
+            &source,
+            &["update-ref", "refs/remotes/origin/master", &base],
+        );
+        // A detached main working tree gets no record.
+        record(&source, &base).unwrap();
+        assert_eq!(checkout_record(&source), None);
+
+        let wt = tmp.path().join("ws").join("zw");
+        let wt_s = wt.to_string_lossy().into_owned();
+        g(
+            &source,
+            &["worktree", "add", "-q", "--detach", &wt_s, &joined],
+        );
+        record(&wt, &joined).unwrap();
+        let wt = wt.canonicalize().unwrap();
+        assert_eq!(checkout_record(&wt).as_deref(), Some(&*joined));
+        assert_eq!(
+            unpushed(&wt, "HEAD", Some("origin"), None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let rec = checkout_record(&wt);
+        assert_eq!(
+            unpushed(&wt, "HEAD", Some("origin"), None, rec.as_deref()).unwrap(),
+            [""; 0]
+        );
+        // Its directory gone, the record is found by its registration.
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert_eq!(
+            gone_worktree_record(&source, &wt).as_deref(),
+            Some(&*joined)
+        );
+        assert_eq!(gone_worktree_record(&source, &tmp.path().join("x")), None);
+        // And goes with it.
+        g(&source, &["worktree", "prune"]);
+        assert_eq!(gone_worktree_record(&source, &wt), None);
+    }
+
+    #[test]
+    fn the_record_is_refreshed_when_the_remote_branch_contains_head_and_pushed_when_at_it() {
+        let tmp = TempDir::new("swl-git-test").unwrap();
+        let dir = tmp.path();
+        g(dir, &["init", "-q", "-b", "feature"]);
+        let one = commit(dir, "a", "1", "one");
+        let two = commit(dir, "a", "2", "two");
+        g(dir, &["reset", "-q", "--hard", &one]);
+        // Behind the remote's branch: its head is recorded.
+        g(dir, &["update-ref", "refs/remotes/origin/feature", &two]);
+        refresh_record(dir, "origin").unwrap();
+        assert_eq!(branch_record(dir, "feature").as_deref(), Some(&*two));
+        // Ahead of it, or without it: not.
+        g(dir, &["update-ref", "refs/remotes/origin/feature", &one]);
+        g(dir, &["reset", "-q", "--hard", &two]);
+        forget_branch_record(dir, "feature");
+        refresh_record(dir, "origin").unwrap();
+        refresh_record(dir, "upstream").unwrap();
+        assert_eq!(branch_record(dir, "feature"), None);
+        // A push records the pushed head for a local branch at it only.
+        record_push(dir, "feature", &one).unwrap();
+        assert_eq!(branch_record(dir, "feature"), None);
+        record_push(dir, "feature", "HEAD").unwrap();
+        assert_eq!(branch_record(dir, "feature").as_deref(), Some(&*two));
+        record_push(dir, "gone", "HEAD").unwrap();
+        assert_eq!(branch_record(dir, "gone"), None);
     }
 
     #[test]

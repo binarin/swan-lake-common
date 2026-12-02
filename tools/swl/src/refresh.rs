@@ -20,7 +20,7 @@ use crate::{
     config::Config,
     env, finalize,
     forge::{PrInfo, PrReader, slug},
-    git::{base_lock_moved, git, git_ok, short, valid_branch},
+    git::{base_lock_moved, git, git_ok, record_push, short, valid_branch},
     land::{
         DryRunWriter, Lander, Options, Rejection, Step, experiment_refusal, naming_entries,
         push_rejection, say_waits, stop, waits_code,
@@ -539,7 +539,9 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         ),
     );
     if let Place::Checkout { dir, root } = part.place {
-        if let Some(why) = move_checkout(dir, branch, &observed, &head)? {
+        let not_moved = move_checkout(dir, branch, &observed, &head)?;
+        record_push(source, branch, &head)?;
+        if let Some(why) = not_moved {
             return stop(
                 Waits::Anyone,
                 format!(
@@ -553,6 +555,7 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         }
     } else {
         follow_local_branch(&l.report, source, which, branch, &observed, &head);
+        record_push(source, branch, &head)?;
     }
     l.await_pull_at(source, &remote, which, part.info.number, &head)
 }
