@@ -36,6 +36,10 @@
   # Shell commands that must succeed on each degraded boot; when empty, there
   # are no degraded boots.
   degradedChecks ? [ ],
+  # Shell commands that must succeed on each degraded boot once the missing
+  # disk is plugged in again and its LUKS device, named in $reattached, is
+  # opened with the TPM.
+  reattachChecks ? [ ],
 }:
 let
   inherit (pkgs) lib;
@@ -138,6 +142,7 @@ pkgs.testers.runNixOSTest {
     root_checks = ${builtins.toJSON rootChecks}
     install_checks = ${builtins.toJSON installChecks}
     degraded_checks = ${builtins.toJSON degradedChecks}
+    reattach_checks = ${builtins.toJSON reattachChecks}
     disks = ${builtins.toJSON disks}
     disk_luks_devices = ${builtins.toJSON diskLuksDevices}
 
@@ -196,7 +201,8 @@ pkgs.testers.runNixOSTest {
     tpm = Tpm()
 
     # The installed system on the disks with these indices; `snapshot`
-    # keeps its writes in throwaway overlays.
+    # keeps its writes in throwaway overlays and adds a PCIe port for
+    # plugging in a disk later.
     def make_machine(name, disk_indices, vars_file, snapshot=False):
         drive_args = []
         for i in disk_indices:
@@ -221,6 +227,7 @@ pkgs.testers.runNixOSTest {
                 "-device tpm-tis,tpmdev=tpm0",
                 f"-netdev user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:${toString installed.swanLake.encryptedRoot.initrdSsh.port}",
                 "-device virtio-net-pci,netdev=net0",
+                *(["-device pcie-root-port,id=reattach-port,bus=pcie.0,chassis=1"] if snapshot else []),
             ]),
             name=name,
         )
@@ -303,7 +310,7 @@ pkgs.testers.runNixOSTest {
         # store; the dummy store is enough for reading the profile links.
         # First as a fresh install (NIXOS_INSTALL_BOOTLOADER=1), which, unlike
         # the installer's, here runs with UEFI variables, as provision's does;
-        # then as an update, which must change nothing.
+        # then as an update, as later rebuilds run it.
         # The one boot entry, whatever systemd-boot's installer calls it.
         def initrd_sum():
             entry = machine.succeed("ls /boot/loader/entries/*.conf").split()
@@ -362,6 +369,18 @@ pkgs.testers.runNixOSTest {
             assert loader_partuuid in present_esps, f"booted from {loader_partuuid!r}, not from {present_esps!r}"
             for command in degraded_checks:
                 degraded.succeed(command)
+            if reattach_checks:
+                print(degraded.send_monitor_command(
+                    f"drive_add 0 if=none,id=reattached,file={installer.state_dir}/empty{missing}.qcow2,snapshot=on"
+                ))
+                print(degraded.send_monitor_command("device_add virtio-blk-pci,drive=reattached,bus=reattach-port"))
+                degraded.wait_until_succeeds(f"test -b {part_labels[missing]}", timeout=60)
+                degraded.succeed(
+                    "clevis decrypt < ${jwe}"
+                    f" | cryptsetup open --allow-discards --key-file - {part_labels[missing]} {missing_device}"
+                )
+                for command in reattach_checks:
+                    degraded.succeed(f"reattached=/dev/mapper/{missing_device}; {command}")
             degraded.shutdown()
   '';
 }

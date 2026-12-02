@@ -22,15 +22,15 @@
   # its network cards to `boot.initrd.availableKernelModules`.
   #
   # systemd-boot is installed on disk0's ESP. After every bootloader install
-  # (switch-to-configuration, so every nixos-rebuild) the ESP on /boot is
-  # copied to the one on /boot1, files that /boot no longer has removed, so
-  # that disk1 boots the same entries, through the firmware's fallback
+  # (`switch-to-configuration switch` or `boot`) the ESP on /boot is copied to
+  # the one on /boot1, files that /boot no longer has removed, so that disk1
+  # boots the same entries, through the firmware's fallback
   # EFI/BOOT/BOOTX64.EFI as well. With `boot.loader.efi.canTouchEfiVariables`
   # the install also adds a UEFI boot entry "Linux Boot Manager (disk1)" for
   # systemd-boot on disk1's ESP when there is none, right after disk0's entry
   # in the boot order (or last); it never removes or reorders other entries.
-  # When /boot1 is not mounted the install warns and leaves it; without /boot
-  # the install fails.
+  # When /boot1 is not mounted, the copy fails or the UEFI variables cannot be
+  # read or written, the install warns and goes on; without /boot it fails.
   #
   # Either disk may be missing at boot. Both LUKS devices are `nofail` in the
   # initrd's crypttab, so the boot waits for neither. udev assembles the array
@@ -40,7 +40,9 @@
   # typed over SSH as late as it comes. /boot and /boot1 are `nofail` with a
   # 10 second device timeout. A member that appears only after the array
   # started degraded, such as a second passphrase typed more than 30 seconds
-  # after the first, stays out of the array until it is added back:
+  # after the first, stays out of the array (mdadm's incremental assembly does
+  # not add it to a running array) until it is added back, which resyncs what
+  # the write-intent bitmap marks as changed since:
   #   mdadm /dev/md/root --re-add /dev/mapper/cryptroot1
   #
   # mdadm --monitor (mdmonitor.service) watches the array and logs each md
@@ -50,11 +52,16 @@
   #
   # To replace a dead disk, here disk1 (for disk0 swap the names), with one
   # at least as large:
+  #   0. If the disk failed while the machine ran, its LUKS device is still
+  #      open and in the array as faulty; take it out:
+  #        mdadm /dev/md/root --fail /dev/mapper/cryptroot1 --remove /dev/mapper/cryptroot1
+  #        cryptsetup close cryptroot1
   #   1. Copy the partition table of the surviving disk OTHER to it, give it
   #      its own GUIDs and labels, and make its ESP:
   #        sgdisk --replicate=/dev/NEW /dev/OTHER
   #        sgdisk --randomize-guids /dev/NEW
   #        sgdisk --change-name=1:disk-disk1-ESP --change-name=2:disk-disk1-luks /dev/NEW
+  #        udevadm settle
   #        mkfs.vfat /dev/disk/by-partlabel/disk-disk1-ESP
   #   2. Format its LUKS partition with the machine's passphrase, open it and
   #      add it to the array, which then rebuilds (see /proc/mdstat):
@@ -143,18 +150,25 @@
           pkgs.efibootmgr
         ];
         text = ''
-          if ! mountpoint -q /boot1; then
-            echo "warning: /boot1 is not mounted: the ESP on /boot is not copied to disk1" >&2
+          # Trouble with disk1 or the UEFI variables must not stop a deploy.
+          give_up() {
+            echo "warning: $1" >&2
             exit 0
+          }
+          if ! mountpoint -q /boot; then
+            echo "error: /boot is not mounted" >&2
+            exit 1
+          fi
+          mountpoint -q /boot1 || give_up "/boot1 is not mounted: the ESP on /boot is not copied to disk1"
+          if [ "$(findmnt -n -o MAJ:MIN /boot)" = "$(findmnt -n -o MAJ:MIN /boot1)" ]; then
+            echo "error: /boot and /boot1 are the same partition" >&2
+            exit 1
           fi
           esp_partition=$(findmnt -n -o SOURCE /boot)
           copy_partition=$(findmnt -n -o SOURCE /boot1)
-          if [ "$esp_partition" = "$copy_partition" ]; then
-            echo "error: /boot and /boot1 are both $esp_partition" >&2
-            exit 1
-          fi
-          rsync --recursive --times --modify-window=1 --checksum --delete /boot/ /boot1/
-          sync --file-system /boot1
+          rsync --recursive --times --modify-window=1 --checksum --delete /boot/ /boot1/ \
+            || give_up "copying /boot to /boot1 failed: disk1 may not boot this generation"
+          sync --file-system /boot1 || give_up "syncing /boot1 failed"
         ''
         + lib.optionalString config.boot.loader.efi.canTouchEfiVariables ''
 
@@ -170,8 +184,9 @@
               | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' \
               | head -n 1 || true
           }
-          entries=$(efibootmgr --verbose)
+          entries=$(efibootmgr --verbose) || give_up "efibootmgr cannot read the UEFI boot entries"
           copy_partuuid=$(lsblk -n -d -o PARTUUID "$copy_partition")
+          [ -n "$copy_partuuid" ] || give_up "no PARTUUID for $copy_partition: no UEFI boot entry for /boot1"
           copy_entry=$(entry_for "$copy_partuuid")
           if [ -z "$copy_entry" ]; then
             partition_name=$(basename "$(realpath "$copy_partition")")
@@ -179,18 +194,20 @@
               --disk "/dev/$(lsblk -n -d -o PKNAME "$copy_partition")" \
               --part "$(cat "/sys/class/block/$partition_name/partition")" \
               --label 'Linux Boot Manager (disk1)' \
-              --loader '\EFI\systemd\systemd-bootx64.efi' >/dev/null
-            entries=$(efibootmgr --verbose)
+              --loader '\EFI\systemd\systemd-bootx64.efi' >/dev/null \
+              || give_up "efibootmgr cannot add a UEFI boot entry for /boot1"
+            entries=$(efibootmgr --verbose) || give_up "efibootmgr cannot read the UEFI boot entries"
             copy_entry=$(entry_for "$copy_partuuid")
-            if [ -z "$copy_entry" ]; then
-              echo "error: efibootmgr made no boot entry for /boot1" >&2
-              exit 1
-            fi
+            [ -n "$copy_entry" ] || give_up "efibootmgr made no UEFI boot entry for /boot1"
           fi
           boot_order=$(sed -n 's/^BootOrder: *//p' <<<"$entries" | tr '[:lower:]' '[:upper:]')
           copy_entry=''${copy_entry^^}
           if [[ ",$boot_order," != *",$copy_entry,"* ]]; then
-            esp_entry=$(entry_for "$(lsblk -n -d -o PARTUUID "$esp_partition")")
+            esp_partuuid=$(lsblk -n -d -o PARTUUID "$esp_partition")
+            esp_entry=""
+            if [ -n "$esp_partuuid" ]; then
+              esp_entry=$(entry_for "$esp_partuuid")
+            fi
             new_order=$(
               tr , '\n' <<<"$boot_order" \
                 | awk -v after="''${esp_entry^^}" -v entry="$copy_entry" '
@@ -200,7 +217,8 @@
                   ' \
                 | paste -s -d ,
             )
-            efibootmgr --bootorder "$new_order" >/dev/null
+            efibootmgr --bootorder "$new_order" >/dev/null \
+              || give_up "efibootmgr cannot put the UEFI boot entry for /boot1 in the boot order"
           fi
         '';
       };
@@ -543,6 +561,7 @@
           "mdadm --wait /dev/md/root || true"
           "mdadm --detail /dev/md/root | grep -F 'Raid Level : raid1'"
           "mdadm --detail /dev/md/root | grep -F 'Active Devices : 2'"
+          "mdadm --detail /dev/md/root | grep -F 'Intent Bitmap : Internal'"
           "mdadm --detail /dev/md/root | grep -E '^ *State : (clean|active) *$'"
           "findmnt /boot && findmnt /boot1"
           "systemctl is-active mdmonitor.service"
@@ -580,6 +599,16 @@
           ''
           # Without disk1, a bootloader install leaves /boot1 with a warning.
           "if mountpoint -q /boot; then copy-esp-to-boot1 2>&1 | grep -F 'warning: /boot1 is not mounted'; fi"
+        ];
+        # The returning member stays out of the running array until re-added.
+        reattachChecks = [
+          "udevadm settle"
+          "test -z \"$(ls \"/sys/class/block/$(basename \"$(realpath \"$reattached\")\")/holders\")\""
+          "mdadm --detail /dev/md/root | grep -F 'Active Devices : 1'"
+          "mdadm /dev/md/root --re-add \"$reattached\""
+          "mdadm --wait /dev/md/root || true"
+          "mdadm --detail /dev/md/root | grep -F 'Active Devices : 2'"
+          "mdadm --detail /dev/md/root | grep -E '^ *State : (clean|active) *$'"
         ];
       };
     };
