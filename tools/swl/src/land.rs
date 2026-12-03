@@ -64,6 +64,7 @@ use crate::{
     },
     style::Tone,
     workspace::{Checkout, Workspace},
+    workspace_link,
     ws_add::{Fetcher, base_remote},
     ws_prune::{self, Judgement, Removal},
 };
@@ -1988,7 +1989,7 @@ fn remove_workspace(
     reader: &dyn PrReader,
     dry_run: bool,
 ) -> Result<()> {
-    report.section(format!("workspace {}", ws.root.display()));
+    report.section_workspace(&ws.root);
     let mut kept = Vec::new();
     for c in &ws.checkouts {
         let repo = c
@@ -2025,7 +2026,7 @@ fn remove_workspace(
             format!(
                 "kept {} and the workspace {}",
                 kept.join(", "),
-                ws.root.display()
+                workspace_link::path(&ws.root)
             ),
         );
         return Ok(());
@@ -2180,7 +2181,7 @@ pub fn run(
                     format!(
                         "nothing to land: no consumer of {} has a merged MR; the workspace \
                      stays",
-                        ws.root.display()
+                        workspace_link::path(&ws.root)
                     ),
                 );
                 return Ok(ExitCode::SUCCESS);
@@ -2190,7 +2191,10 @@ pub fn run(
                 if opts.keep {
                     report.say(
                         Tone::Plain,
-                        format!("keeping the workspace {} (--keep)", ws.root.display()),
+                        format!(
+                            "keeping the workspace {} (--keep)",
+                            workspace_link::path(&ws.root)
+                        ),
                     );
                 } else {
                     remove_workspace(report, &ws, config, reader, opts.dry_run)?;

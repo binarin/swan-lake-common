@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use support::{Forge, mention, stdout};
+use support::{Forge, mention, stdout, visible_text, workspace_link};
 
 const COMMON: &str = "swan-lake-common";
 
@@ -163,6 +163,30 @@ fn ws_prune_removes_landed_workspaces_and_keeps_the_others_with_why() {
     for k in &kept {
         assert!(out.contains(k.as_str()), "{k}\n{out}");
     }
+    // With colour, the workspaces it names link to their directories, each
+    // with `[tab]` after it; otherwise the text is the same.
+    let always = t.prune(&["--dry-run", "--color", "always"]);
+    let landed_link = workspace_link(&landed, &ws.to_string());
+    assert!(
+        always.contains(&format!("workspace {landed_link}\x1b[0m\n"))
+            && always.contains(&format!("would remove {landed_link}\x1b[0m\n")),
+        "{always:?}"
+    );
+    assert!(
+        always.contains(&format!(
+            "but keep {}, which has other files",
+            workspace_link(&other, &other.display().to_string())
+        )),
+        "{always:?}"
+    );
+    assert!(
+        always.contains(&format!(
+            "keeping {}: no checkouts",
+            workspace_link(&t.work.join("SL-0007-empty"), "SL-0007-empty")
+        )),
+        "{always:?}"
+    );
+    assert_eq!(visible_text(&always).replace(" [tab]", ""), out);
     assert!(
         out.ends_with(
             "swl ws prune: dry run, nothing was removed: would remove 1 workspace, the checkouts \

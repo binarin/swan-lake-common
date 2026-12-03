@@ -27,13 +27,14 @@
 //! `NO_COLOR`), as `status` draws its tree; colour comes through
 //! [`crate::style`] and is stripped where there is none.
 
-use std::{cell::RefCell, fmt::Display, io::Write};
+use std::{cell::RefCell, fmt::Display, io::Write, path::Path};
 
 use anstyle::Style;
 
 use crate::{
     mr_ref::MrRef,
     style::{BOLD, DIM, PREFIX, Tone, WARN, paint, width},
+    workspace_link,
 };
 
 /// A child that more lines follow at its level.
@@ -169,6 +170,17 @@ impl Report {
             heading: title.clone(),
             title,
             also: also.iter().map(|a| a.to_string()).collect(),
+        }));
+    }
+
+    /// The lines that follow are about the workspace at `root`: `workspace
+    /// <root>`, the path a link to it in the heading
+    /// ([`crate::workspace_link`]).
+    pub fn section_workspace(&self, root: &Path) {
+        self.state.borrow_mut().enter(Some(Section {
+            title: format!("workspace {}", root.display()),
+            heading: format!("workspace {}", workspace_link::path(root)),
+            also: Vec::new(),
         }));
     }
 

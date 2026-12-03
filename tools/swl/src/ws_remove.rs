@@ -23,6 +23,7 @@ use crate::{
     start::common_dir,
     style::Tone,
     workspace::{Checkout, Workspace},
+    workspace_link,
     ws_add::{Fetcher, base_remote, checkout_repo, worktrees},
     ws_prune::{
         delete_rebased_branch, ignored_files, merged_rebased, remove_generated_envrc, uncommitted,
@@ -400,7 +401,7 @@ pub fn run(
         .map(|c| plan(config, &name, c, force, fetcher, reader))
         .collect::<Result<Vec<_>>>()?;
     let report = Report::new("swl ws remove");
-    report.section(format!("workspace {}", ws.root.display()));
+    report.section_workspace(&ws.root);
     let held: Vec<&Removal> = removals.iter().filter(|r| !r.held.is_empty()).collect();
     for r in &held {
         let why = r.held.join("; ");
@@ -418,7 +419,7 @@ pub fn run(
             Tone::Warn,
             format!(
                 "kept the workspace {}; nothing was removed",
-                ws.root.display()
+                workspace_link::path(&ws.root)
             ),
         );
         bail!(
@@ -455,7 +456,10 @@ pub fn run(
         Ok(()) => report.end(Tone::Good, format!("removed {}", ws.root.display())),
         Err(e) => report.end(
             Tone::Warn,
-            format!("kept {}, which has other files: {e}", ws.root.display()),
+            format!(
+                "kept {}, which has other files: {e}",
+                workspace_link::path(&ws.root)
+            ),
         ),
     }
     if inside {

@@ -26,6 +26,7 @@ use crate::{
     shim::find_real_tool,
     style::{self, BOLD, Tone, pad, paint, width},
     workspace::parse_shared_name,
+    workspace_link,
     ws_add::{self, Fetcher, Start},
     ws_prune::uncommitted,
 };
@@ -725,7 +726,8 @@ pub fn execute(
         .collect();
     let mut stdout = anstream::stdout();
     let _ = writeln!(stdout);
-    for line in report::tree(format!("workspace {}:", root.display()), &children) {
+    let title = format!("workspace {}:", workspace_link::path(&root));
+    for line in report::tree(title, &children) {
         let _ = writeln!(stdout, "{line}");
     }
     let cd = consumers.into_iter().next();

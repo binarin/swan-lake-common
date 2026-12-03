@@ -5,7 +5,7 @@ mod support;
 
 use std::fs;
 
-use support::{Forge, failed, mention, stdout};
+use support::{Forge, failed, mention, stdout, workspace_link};
 
 #[test]
 fn start_creates_a_workspace_and_is_rerunnable() {
@@ -97,6 +97,14 @@ fn start_creates_a_workspace_and_is_rerunnable() {
     assert_eq!(
         f.git(&common, &["symbolic-ref", "--short", "HEAD"]),
         "other"
+    );
+
+    // With colour, the workspace links to its directory.
+    let coloured = stdout(&f.swl(&work, &[&["--color", "always"][..], &start].concat()));
+    let link = workspace_link(&ws, &ws.display().to_string());
+    assert!(
+        coloured.contains(&format!("workspace {link}:")),
+        "{coloured:?}"
     );
 
     // Without direnv on PATH: a note instead.

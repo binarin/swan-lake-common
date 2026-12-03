@@ -27,6 +27,7 @@ use crate::{
     start::common_dir,
     style::Tone,
     workspace::{Checkout, Workspace},
+    workspace_link,
     workspace_location::directories,
     ws_add::{Fetcher, base_remote, prune_stale_worktrees, worktrees},
     ws_remove::not_removable,
@@ -585,8 +586,7 @@ fn remove_workspace(
     removals: &[Removal],
     dry_run: bool,
 ) -> Result<DirectoryOutcome> {
-    let root = ws.root.display();
-    report.section(format!("workspace {root}"));
+    report.section_workspace(&ws.root);
     let mut kept = Vec::new();
     for r in removals {
         match remove_checkout(report, r, dry_run) {
@@ -607,7 +607,11 @@ fn remove_workspace(
     if !kept.is_empty() {
         report.end(
             Tone::Warn,
-            format!("kept {} and the workspace {root}", kept.join(", ")),
+            format!(
+                "kept {} and the workspace {}",
+                kept.join(", "),
+                workspace_link::path(&ws.root)
+            ),
         );
         return Ok(DirectoryOutcome::Kept);
     }
@@ -623,16 +627,17 @@ pub(crate) fn remove_directory(
     dry_run: bool,
 ) -> Result<DirectoryOutcome> {
     let root = ws.root.display();
+    let linked = workspace_link::path(&ws.root);
     let others = leftovers(ws)?;
     if dry_run {
         if others.is_empty() {
-            report.end(Tone::Plain, format!("would remove {root}"));
+            report.end(Tone::Plain, format!("would remove {linked}"));
             return Ok(DirectoryOutcome::Removed);
         }
         report.end(
             Tone::Warn,
             format!(
-                "would remove its checkouts, but keep {root}, which has other files: {}",
+                "would remove its checkouts, but keep {linked}, which has other files: {}",
                 others.join(", ")
             ),
         );
@@ -655,7 +660,7 @@ pub(crate) fn remove_directory(
             };
             report.end(
                 Tone::Warn,
-                format!("removed its checkouts, kept {root}, which has other files: {why}"),
+                format!("removed its checkouts, kept {linked}, which has other files: {why}"),
             );
             Ok(DirectoryOutcome::OtherFiles)
         }
@@ -739,10 +744,7 @@ pub fn run(
     let scanned: Vec<(String, Result<Workspace, String>)> = dirs
         .iter()
         .map(|d| {
-            let name = d.file_name().map_or_else(
-                || d.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
+            let name = workspace_link::name(d);
             let ws = match entry_keep_reason(d) {
                 Some(why) => Err(why),
                 None => Workspace::scan(d).map_err(|e| format!("{e:#}")),

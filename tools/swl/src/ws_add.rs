@@ -21,6 +21,7 @@ use crate::{
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace, parse_shared_name},
+    workspace_link,
     ws_prune::uncommitted,
 };
 
@@ -745,7 +746,7 @@ pub fn env_after_add(config: &Config, root: &Path, swl: &Path, what: &str) -> Re
     if !ws.checkouts.iter().any(|c| c.is_consumer()) {
         println!(
             "no consumer checkout in {} yet; swl env runs once one is added",
-            ws.root.display()
+            workspace_link::path(&ws.root)
         );
         return Ok(());
     }

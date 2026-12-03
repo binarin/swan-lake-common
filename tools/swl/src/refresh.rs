@@ -31,6 +31,7 @@ use crate::{
     status::{self, MrFacts, MrRead, Row, RowFacts, Waits},
     style::Tone,
     workspace::Workspace,
+    workspace_link,
     ws_add::{Fetcher, base_remote},
     ws_prune,
 };
@@ -699,7 +700,10 @@ pub fn run(
     if parts.is_empty() {
         report.say(
             Tone::Plain,
-            format!("nothing to refresh: no open MR in {}", ws.root.display()),
+            format!(
+                "nothing to refresh: no open MR in {}",
+                workspace_link::path(&ws.root)
+            ),
         );
         return Ok(ExitCode::SUCCESS);
     }
