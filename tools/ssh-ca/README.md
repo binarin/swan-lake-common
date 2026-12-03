@@ -103,8 +103,11 @@ custom or legacy server policy.
 ## Status
 
 Tested with disposable software CAs (Ed25519, ECDSA) and disposable
-`ssh-agent`s, for user and host certificates. Signing with YubiKey resident keys, `--yubikey-serial`, and
-Trezor through trezor-agent are not yet verified on hardware. trezor-agent
+`ssh-agent`s, for user and host certificates. On hardware, signing with a
+YubiKey resident key through `--ca-key` and `--yubikey-serial` works:
+swan-lake's host certificates were issued so (`sign --host`, from
+hsm-yk-usb-a-5-nfc-fixed, 2026-12-03), and OpenSSH clients accept them.
+Signing through trezor-agent is not yet verified on hardware. trezor-agent
 pads the integers of its ECDSA signatures with a redundant leading zero byte,
 which OpenSSH accepts; ssh-ca re-encodes them minimally before validating and
 keeps that canonical certificate. Resident-key recovery (`ssh-keygen -K`) is
