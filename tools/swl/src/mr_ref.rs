@@ -1,7 +1,8 @@
 //! The one formatter of the MR references that swl prints, `repo#N`, with
 //! the URL of the MR's page ([`pr_url`]). With colour on stdout and stderr
 //! (`--color always`, or `auto` on a terminal; see [`crate::style`]) a
-//! reference is an OSC 8 hyperlink to the page, the URL not shown. Without,
+//! reference is an OSC 8 hyperlink to the page, underlined so that it looks
+//! like one, the URL not shown. Without,
 //! no escape bytes: the plain URL is printed near the reference instead,
 //! where its use says:
 //!
@@ -58,7 +59,13 @@ impl MrRef {
 
     fn render_link(&self, links: bool) -> String {
         match links {
-            true => format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", self.url(), self.text()),
+            // Underline on and off (SGR 4/24), not a full reset, so that the
+            // style of the message around the link stays.
+            true => format!(
+                "\x1b]8;;{}\x1b\\\x1b[4m{}\x1b[24m\x1b]8;;\x1b\\",
+                self.url(),
+                self.text()
+            ),
             false => self.text(),
         }
     }
@@ -135,7 +142,7 @@ mod tests {
         let mr = MrRef::new("swan-lake", 31);
         let url = mr.url();
         assert!(url.ends_with("/binarin/swan-lake/pulls/31"), "{url}");
-        let link = format!("\x1b]8;;{url}\x1b\\swan-lake#31\x1b]8;;\x1b\\");
+        let link = format!("\x1b]8;;{url}\x1b\\\x1b[4mswan-lake#31\x1b[24m\x1b]8;;\x1b\\");
         assert_eq!(mr.render_link(true), link);
         assert_eq!(mr.render_mention(true), link);
         assert_eq!(mr.render_line_end(true), "");

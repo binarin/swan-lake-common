@@ -1092,7 +1092,10 @@ pub fn mention(repo: &str, n: u64) -> String {
 
 /// `repo#n` as an OSC 8 link to its page, as output with colour has it.
 pub fn link(repo: &str, n: u64) -> String {
-    format!("\x1b]8;;{}\x1b\\{repo}#{n}\x1b]8;;\x1b\\", mr_url(repo, n))
+    format!(
+        "\x1b]8;;{}\x1b\\\x1b[4m{repo}#{n}\x1b[24m\x1b]8;;\x1b\\",
+        mr_url(repo, n)
+    )
 }
 
 /// `s` without its escape sequences: CSI (colours) and OSC 8 (links).
