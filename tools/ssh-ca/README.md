@@ -1,8 +1,8 @@
 # ssh-ca
 
-Issues OpenSSH user certificates from the CAs in common's ssh-trust registry
-(`modules/ssh-trust`). OpenSSH's `ssh-keygen -s` does the signing; this tool
-plans, checks and validates around it.
+Issues OpenSSH user and host certificates from the CAs in common's ssh-trust
+registry (`modules/ssh-trust`). OpenSSH's `ssh-keygen -s` does the signing;
+this tool plans, checks and validates around it.
 
 ## Workflows
 
@@ -21,6 +21,12 @@ ssh-ca sign key.pub --ca hsm-tz-ca --ca-agent "$TREZOR_AGENT_SOCK" --principal c
 # Explicit principals beside targets: the certificate carries both.
 ssh-ca session --ca hsm-yk-usb-c-5-nfc --ca-key ~/.ssh/id_ed25519_sk_rk \
   --policy manifest.json --principal custom --cartesian server-a,server-b binarin
+
+# Host certificate, valid forever, for the names and addresses clients dial.
+ssh-ca sign --host secrets/keys/machines/m.ssh_host_ed25519-key.public \
+  --output secrets/keys/machines/m.ssh_host_ed25519-key-cert.pub \
+  --ca hsm-tz-ca --ca-agent "$TREZOR_AGENT_SOCK" \
+  --principal m --principal m.home.example --principal 192.168.2.10
 ```
 
 The manifest is exported by the consumer flake (nixos-config:
@@ -28,9 +34,36 @@ The manifest is exported by the consumer flake (nixos-config:
 which assumes every target accepts `MACHINE--ACCOUNT` and knows nothing about
 custom or legacy server policy.
 
+## Host certificates
+
+`sign --host` issues a host certificate (`ssh-keygen -h`) for one public key:
+
+- Principals are exactly the `--principal` values, at least one; they must
+  name the host as clients dial it (short name, FQDN, addresses), since ssh
+  checks the name it was given against them. `--target`, `--cartesian`,
+  `--policy`, `--default-principals` and `--allow-shared-principals` are
+  refused with `--host`.
+- The CA must carry the registry's `hostCa` role; user certificates still
+  need `userCa`.
+- Validity is always forever (`-V always:forever`); `--valid-for` is refused.
+  Revocation is by `@revoked` lines in known_hosts (see `modules/ssh-host-trust`),
+  not by expiry.
+- The key id is `--key-id ID`, or by default
+  `ssh-ca:CA:host:PRINCIPAL:FINGERPRINT`, with the first `--principal` as
+  given and the subject key's SHA-256 fingerprint.
+- The certificate goes to `--output FILE`, or by default OpenSSH's
+  `NAME-cert.pub` beside the key (`KEY.pub` becomes `KEY-cert.pub`, any other
+  name gets `-cert.pub` appended).
+- Plan, confirmation, CA sources and post-signing validation are those of
+  user certificates; the validation expects a host certificate valid forever.
+  ssh-key cannot represent OpenSSH's `forever` (`valid before` = 2^64-1), so
+  ssh-ca parses such a certificate with that field lowered, checks the
+  signature over the bytes as issued, and writes the certificate as issued.
+
 ## Rules
 
-- One subject and one certificate per run. `--target` and each `--cartesian
+- One subject and one certificate per run. The rules below on targets,
+  manifests and validity are for user certificates. `--target` and each `--cartesian
   MACHINES ACCOUNTS` group are expanded separately and united; groups are never
   multiplied with each other. At most 256 targets.
 - `--principal` values are certified as given and infer nothing. Combined with
@@ -70,7 +103,7 @@ custom or legacy server policy.
 ## Status
 
 Tested with disposable software CAs (Ed25519, ECDSA) and disposable
-`ssh-agent`s. Signing with YubiKey resident keys, `--yubikey-serial`, and
+`ssh-agent`s, for user and host certificates. Signing with YubiKey resident keys, `--yubikey-serial`, and
 Trezor through trezor-agent are not yet verified on hardware. trezor-agent
 pads the integers of its ECDSA signatures with a redundant leading zero byte,
 which OpenSSH accepts; ssh-ca re-encodes them minimally before validating and

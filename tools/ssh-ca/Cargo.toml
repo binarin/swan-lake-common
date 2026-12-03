@@ -2,7 +2,7 @@
 name = "ssh-ca"
 version = "0.1.0"
 edition = "2024"
-description = "Issue OpenSSH user certificates from trusted hardware-backed CAs"
+description = "Issue OpenSSH user and host certificates from trusted hardware-backed CAs"
 license = "MIT"
 publish = false
 
@@ -12,6 +12,7 @@ clap = { version = "4", features = ["derive", "env"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+signature = "2"
 ssh-agent-lib = { version = "0.6", default-features = false }
 ssh-encoding = { version = "0.2", features = ["base64", "std"] }
 ssh-key = { version = "0.6", features = ["ed25519", "p256", "rand_core", "std"] }

@@ -31,7 +31,7 @@ pkgs.rustPlatform.buildRustPackage {
   '';
   passthru = { inherit registry; };
   meta = {
-    description = "Issue OpenSSH user certificates from trusted hardware-backed CAs";
+    description = "Issue OpenSSH user and host certificates from trusted hardware-backed CAs";
     mainProgram = "ssh-ca";
     platforms = [
       "x86_64-linux"

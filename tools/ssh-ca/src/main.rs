@@ -16,12 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use ssh_key::certificate::CertType;
 use ssh_key::private::Ed25519Keypair;
 use ssh_key::public::{Ed25519PublicKey, KeyData};
 use ssh_key::{HashAlg, PublicKey};
 
-use crate::issue::{Request, Signer};
-use crate::policy::{CaIdentity, Manifest, Registry};
+use crate::issue::{ALWAYS, FOREVER, Request, Signer};
+use crate::policy::{CaIdentity, CaRole, Manifest, Registry};
 use crate::targets::{Resolution, Target, TargetResolution};
 
 /// Clock skew allowance: certificates start this many seconds in the past.
@@ -33,7 +34,7 @@ const MAX_VALIDITY_SECS: u64 = 366 * 86400;
 #[command(
     name = "ssh-ca",
     version,
-    about = "Issue OpenSSH user certificates from trusted CAs",
+    about = "Issue OpenSSH user and host certificates from trusted CAs",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -64,10 +65,33 @@ enum Command {
         keep_existing: bool,
     },
 
-    /// Certify an existing public key and write the certificate next to it.
+    /// Certify an existing public key and write the certificate next to it:
+    /// a user certificate, or with --host a host certificate.
     Sign {
         #[command(flatten)]
         common: Common,
+
+        /// Issue a host certificate, valid forever, for exactly the --principal
+        /// names (the host names and addresses clients dial). The CA needs the
+        /// registry's `hostCa` role.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "targets",
+                "cartesian",
+                "policy",
+                "default_principals",
+                "allow_shared_principals",
+                "valid_for",
+            ]
+        )]
+        host: bool,
+
+        /// Key id of the host certificate; defaults to
+        /// `ssh-ca:CA:host:PRINCIPAL:FINGERPRINT` with the first --principal
+        /// given and the subject key's fingerprint.
+        #[arg(long, value_name = "ID", requires = "host")]
+        key_id: Option<String>,
 
         /// Subject public key (OpenSSH format).
         #[arg(value_name = "PUBLIC_KEY")]
@@ -138,7 +162,7 @@ struct Common {
     #[arg(long)]
     allow_shared_principals: bool,
 
-    /// Certificate validity, such as 1w, 12h or 30m.
+    /// Certificate validity, such as 1w, 12h or 30m. User certificates only.
     #[arg(long, value_name = "DURATION", default_value = "1w", value_parser = parse_duration)]
     valid_for: u64,
 
@@ -248,8 +272,13 @@ fn default_cert_path(public_key: &Path) -> PathBuf {
 }
 
 fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
+    let host = matches!(mode_args, ModeArgs::Sign { host: true, .. });
+    let key_id_arg = match &mode_args {
+        ModeArgs::Sign { key_id, .. } => key_id.clone(),
+        ModeArgs::Session { .. } => None,
+    };
     let registry = Registry::load(&common.registry)?;
-    let ca = registry.ca(&common.ca)?;
+    let ca = registry.ca(&common.ca, if host { CaRole::Host } else { CaRole::User })?;
     let manifest = common.policy.as_deref().map(Manifest::load).transpose()?;
     if let Some(m) = &manifest
         && !m.trusts_ca(&ca)
@@ -275,6 +304,9 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
     let mut notes = Vec::new();
     let groups: Vec<Vec<String>> = common.cartesian.chunks(2).map(<[String]>::to_vec).collect();
     let requested: BTreeSet<Target> = targets::expand(&common.targets, &groups)?;
+    if host && common.principals.is_empty() {
+        bail!("a host certificate needs at least one --principal");
+    }
     if requested.is_empty() && common.principals.is_empty() {
         bail!("nothing to certify: give --target, --cartesian or --principal");
     }
@@ -311,7 +343,7 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
                 }
             }
         }
-        None if !resolution.explicit.is_empty() => {
+        None if !host && !resolution.explicit.is_empty() => {
             notes.push("no manifest: which servers accept these principals is unknown".to_string())
         }
         None => {}
@@ -339,16 +371,19 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
         );
     }
 
-    if !(MIN_VALIDITY_SECS..=MAX_VALIDITY_SECS).contains(&common.valid_for) {
-        bail!(
-            "--valid-for must be between {} and {}",
-            format_duration(MIN_VALIDITY_SECS),
-            format_duration(MAX_VALIDITY_SECS)
-        );
-    }
-    let start = now();
-    let valid_after = start - BACKDATE_SECS;
-    let valid_before = start + common.valid_for;
+    let (valid_after, valid_before) = if host {
+        (ALWAYS, FOREVER)
+    } else {
+        if !(MIN_VALIDITY_SECS..=MAX_VALIDITY_SECS).contains(&common.valid_for) {
+            bail!(
+                "--valid-for must be between {} and {}",
+                format_duration(MIN_VALIDITY_SECS),
+                format_duration(MAX_VALIDITY_SECS)
+            );
+        }
+        let start = now();
+        (start - BACKDATE_SECS, start + common.valid_for)
+    };
 
     let (mode, subject_fp) = match mode_args {
         ModeArgs::Session {
@@ -385,6 +420,7 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
             public_key,
             output,
             force,
+            ..
         } => {
             let subject = PublicKey::read_openssh_file(&public_key).with_context(|| {
                 format!("cannot read subject public key {}", public_key.display())
@@ -406,17 +442,32 @@ fn build_plan(common: &Common, mode_args: ModeArgs) -> Result<Plan> {
         }
     };
 
-    let key_id = format!(
-        "ssh-ca:{}:{}:{}",
-        ca.id,
-        subject_fp.as_deref().unwrap_or("session"),
-        valid_after
-    );
+    let key_id = match key_id_arg {
+        Some(id) => {
+            if id.is_empty() || id.chars().any(char::is_control) {
+                bail!("invalid --key-id `{id}`: must be non-empty, without control characters");
+            }
+            id
+        }
+        None if host => format!(
+            "ssh-ca:{}:host:{}:{}",
+            ca.id,
+            common.principals[0],
+            subject_fp.as_deref().expect("sign mode has a subject")
+        ),
+        None => format!(
+            "ssh-ca:{}:{}:{}",
+            ca.id,
+            subject_fp.as_deref().unwrap_or("session"),
+            valid_after
+        ),
+    };
     Ok(Plan {
         ca,
         signer,
         resolution,
         request: Request {
+            cert_type: if host { CertType::Host } else { CertType::User },
             key_id,
             principals: principals.clone(),
             valid_after,
@@ -440,6 +491,8 @@ enum ModeArgs {
         public_key: PathBuf,
         output: Option<PathBuf>,
         force: bool,
+        host: bool,
+        key_id: Option<String>,
     },
 }
 
@@ -462,6 +515,7 @@ fn render(plan: &Plan, subject_fp: Option<&str>) -> String {
             );
         }
     }
+    let _ = writeln!(w, "Type:        {} certificate", plan.request.kind());
     match &plan.resolution.targets {
         None => {
             let _ = writeln!(w, "Targets:     none inferred (explicit principals)");
@@ -522,13 +576,17 @@ fn render(plan: &Plan, subject_fp: Option<&str>) -> String {
         );
     }
     let r = &plan.request;
-    let _ = writeln!(
-        w,
-        "Valid:       {} .. {} ({})",
-        format_utc(r.valid_after),
-        format_utc(r.valid_before),
-        format_duration(r.valid_before - r.valid_after)
-    );
+    if r.is_forever() {
+        let _ = writeln!(w, "Valid:       forever (no expiry)");
+    } else {
+        let _ = writeln!(
+            w,
+            "Valid:       {} .. {} ({})",
+            format_utc(r.valid_after),
+            format_utc(r.valid_before),
+            format_duration(r.valid_before - r.valid_after)
+        );
+    }
     let _ = writeln!(w, "Key id:      {}", r.key_id);
     match &plan.mode {
         Mode::Session {
@@ -600,12 +658,16 @@ fn run(cli: Cli) -> Result<()> {
             public_key,
             output,
             force,
+            host,
+            key_id,
         } => (
             common,
             ModeArgs::Sign {
                 public_key,
                 output,
                 force,
+                host,
+                key_id,
             },
         ),
     };
@@ -654,8 +716,6 @@ fn run(cli: Cli) -> Result<()> {
     if issued.reencoded_signature {
         eprintln!("Re-encoded the CA's ECDSA signature without redundant leading zero bytes");
     }
-    let cert = issued.certificate;
-
     match &shown.mode {
         Mode::Sign { output, force, .. } => {
             let mut opts = OpenOptions::new();
@@ -668,7 +728,7 @@ fn run(cli: Cli) -> Result<()> {
             let mut f = opts
                 .open(output)
                 .with_context(|| format!("cannot write {}", output.display()))?;
-            f.write_all((cert.to_openssh()? + "\n").as_bytes())?;
+            f.write_all((issued.to_openssh()? + "\n").as_bytes())?;
             eprintln!("Wrote {}", output.display());
         }
         Mode::Session {
@@ -680,7 +740,7 @@ fn run(cli: Cli) -> Result<()> {
             let ttl = (*lifetime).min(remaining);
             let ttl = u32::try_from(ttl).context("agent lifetime too large")?;
             let key = session_key.expect("session key");
-            agent::install(agent, &cert, key, &request.key_id, ttl)?;
+            agent::install(agent, &issued.certificate, key, &request.key_id, ttl)?;
             eprintln!(
                 "Added the certified identity to {} for {} (certificate valid until {})",
                 agent.display(),
@@ -688,7 +748,11 @@ fn run(cli: Cli) -> Result<()> {
                 format_utc(request.valid_before)
             );
             if !*keep_existing {
-                match agent::remove_superseded(agent, shown.ca.public_key.key_data(), &cert) {
+                match agent::remove_superseded(
+                    agent,
+                    shown.ca.public_key.key_data(),
+                    &issued.certificate,
+                ) {
                     Ok(removed) => {
                         for id in &removed {
                             eprintln!("Removed older certificate from {}: {id}", shown.ca.id);

@@ -19,6 +19,8 @@ const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 pub struct Trust {
     #[serde(default)]
     pub user_ca: bool,
+    #[serde(default)]
+    pub host_ca: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,7 +45,16 @@ pub struct Registry {
     pub keys: BTreeMap<String, RegistryKey>,
 }
 
-/// A trusted user CA: registry id plus its public key.
+/// The kind of certificate a CA signs, and the registry trust role it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaRole {
+    /// `userCa`: user certificates, trusted by sshd.
+    User,
+    /// `hostCa`: host certificates, trusted by ssh clients.
+    Host,
+}
+
+/// A trusted CA: registry id plus its public key.
 #[derive(Debug, Clone)]
 pub struct CaIdentity {
     pub id: String,
@@ -67,13 +78,19 @@ impl Registry {
         Ok(Self { keys: doc.keys })
     }
 
-    /// Resolve `--ca ID`; the key must carry the `userCa` trust role.
-    pub fn ca(&self, id: &str) -> Result<CaIdentity> {
+    /// Resolve `--ca ID`; the key must carry the trust role of `role`.
+    pub fn ca(&self, id: &str, role: CaRole) -> Result<CaIdentity> {
         let Some(key) = self.keys.get(id) else {
             bail!("unknown CA `{id}`: not in the key registry");
         };
-        if !key.trust.user_ca {
-            bail!("registry key `{id}` is not a trusted user CA");
+        match role {
+            CaRole::User if !key.trust.user_ca => {
+                bail!("registry key `{id}` is not a trusted user CA")
+            }
+            CaRole::Host if !key.trust.host_ca => {
+                bail!("registry key `{id}` is not a trusted host CA")
+            }
+            _ => {}
         }
         let public_key = PublicKey::from_openssh(&key.public_key)
             .with_context(|| format!("registry key `{id}` has an unparsable public key"))?;

@@ -88,6 +88,19 @@ pub fn reencode_ecdsa_signature(text: &str) -> Result<Option<String>> {
 /// Offset of the signature, the last field of a certificate blob; everything
 /// before it is the signed part.
 fn signature_offset(blob: &[u8]) -> Option<usize> {
+    certificate_offsets(blob).map(|o| o.signature)
+}
+
+/// Byte offsets of fields in a certificate blob.
+pub struct CertificateOffsets {
+    /// The 8-byte `valid before` timestamp.
+    pub valid_before: usize,
+    /// The signature, the last field; everything before it is signed.
+    pub signature: usize,
+}
+
+/// `None` when the blob is not a certificate that can be walked.
+pub fn certificate_offsets(blob: &[u8]) -> Option<CertificateOffsets> {
     let mut r = blob;
     let algorithm = Algorithm::new_certificate(&String::decode(&mut r).ok()?).ok()?;
     r.drain_prefixed().ok()?; // nonce
@@ -103,12 +116,17 @@ fn signature_offset(blob: &[u8]) -> Option<usize> {
     r.drain(8 + 4).ok()?; // serial, type
     r.drain_prefixed().ok()?; // key id
     r.drain_prefixed().ok()?; // principals
-    r.drain(8 + 8).ok()?; // valid after, valid before
+    r.drain(8).ok()?; // valid after
+    let valid_before = blob.len() - r.len();
+    r.drain(8).ok()?;
     r.drain_prefixed().ok()?; // critical options
     r.drain_prefixed().ok()?; // extensions
     r.drain_prefixed().ok()?; // reserved
     r.drain_prefixed().ok()?; // signature key
-    Some(blob.len() - r.len())
+    Some(CertificateOffsets {
+        valid_before,
+        signature: blob.len() - r.len(),
+    })
 }
 
 /// The mpint without leading zero bytes that do not keep it positive.

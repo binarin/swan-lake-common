@@ -897,6 +897,7 @@ dependencies = [
  "rand_core",
  "serde",
  "serde_json",
+ "signature",
  "ssh-agent-lib",
  "ssh-encoding",
  "ssh-key",

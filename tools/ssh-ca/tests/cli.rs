@@ -91,6 +91,7 @@ impl Fixture {
         let ca = keygen(&f.path("ca"), "ed25519");
         let ca2 = keygen(&f.path("ca2"), "ecdsa");
         let other = keygen(&f.path("other"), "ed25519");
+        let host_only = keygen(&f.path("host-only"), "ed25519");
         keygen(&f.path("subject"), "ed25519");
         f.write_json(
             "registry.json",
@@ -98,9 +99,10 @@ impl Fixture {
                 "schema": "swan-lake-ssh-trust-registry",
                 "version": 1,
                 "keys": {
-                    "test-ca": { "publicKey": ca, "description": "", "trust": { "login": true, "userCa": true } },
+                    "test-ca": { "publicKey": ca, "description": "", "trust": { "login": true, "userCa": true, "hostCa": true } },
                     "test-ca2": { "publicKey": ca2, "description": "", "trust": { "login": true, "userCa": true } },
-                    "not-ca": { "publicKey": other, "description": "", "trust": { "login": false, "userCa": false } }
+                    "host-only-ca": { "publicKey": host_only, "description": "", "trust": { "login": false, "userCa": false, "hostCa": true } },
+                    "not-ca": { "publicKey": other, "description": "", "trust": { "login": false, "userCa": false, "hostCa": false } }
                 }
             }),
         );
@@ -1211,4 +1213,328 @@ fn malformed_ca_signatures_are_refused() {
         assert!(!f.cert().exists(), "{rewrite}");
         assert!(f.runtime_is_empty(), "{rewrite}");
     }
+}
+
+/// `sign --host` with the subject and CA key of the fixture.
+fn sign_host(f: &Fixture, ca: &str, ca_key: &str, extra: &[&str]) -> Output {
+    let subject = f.path("subject.pub");
+    let key = f.path(ca_key);
+    let mut args = vec![
+        "sign",
+        subject.to_str().unwrap(),
+        "--host",
+        "--ca",
+        ca,
+        "--ca-key",
+        key.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    f.run(&args)
+}
+
+fn subject_fingerprint(f: &Fixture) -> String {
+    ssh_key::PublicKey::read_openssh_file(&f.path("subject.pub"))
+        .unwrap()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string()
+}
+
+#[test]
+fn sign_host_certificate() {
+    let f = Fixture::new();
+    let o = sign_host(
+        &f,
+        "test-ca",
+        "ca",
+        &[
+            "--principal",
+            "furfur.home.example",
+            "--principal",
+            "192.168.2.10",
+            "--principal",
+            "furfur",
+            "--yes",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (principals, text) = inspect(&f.cert());
+    assert_eq!(
+        principals,
+        vec!["192.168.2.10", "furfur", "furfur.home.example"]
+    );
+    assert!(
+        text.contains("Type: ssh-ed25519-cert-v01@openssh.com host certificate"),
+        "{text}"
+    );
+    assert!(text.contains("Valid: forever"), "{text}");
+    // The first principal as given names the default key id.
+    let key_id = format!(
+        "ssh-ca:test-ca:host:furfur.home.example:{}",
+        subject_fingerprint(&f)
+    );
+    assert!(text.contains(&format!("Key ID: \"{key_id}\"")), "{text}");
+    assert!(text.contains("Extensions: (none)"), "{text}");
+    let err = stderr(&o);
+    assert!(err.contains("Type:        host certificate\n"), "{err}");
+    assert!(err.contains("Valid:       forever (no expiry)\n"), "{err}");
+    assert!(!err.contains("which servers accept"), "{err}");
+    assert!(f.runtime_is_empty(), "staging directory left behind");
+}
+
+#[test]
+fn sign_host_certificate_through_agent_to_output_with_key_id() {
+    let f = Fixture::new();
+    // swan-lake keeps host public keys as `NAME.public`.
+    let public = f.path("m.ssh_host_ed25519-key.public");
+    fs::copy(f.path("subject.pub"), &public).unwrap();
+    let out = f.path("m.ssh_host_ed25519-key-cert.pub");
+    let agent = Agent::start(f.dir.path(), "ca.sock");
+    agent.add(&f.path("ca"));
+    let o = f.run(&[
+        "sign",
+        public.to_str().unwrap(),
+        "--host",
+        "--ca",
+        "test-ca",
+        "--ca-agent",
+        agent.socket.to_str().unwrap(),
+        "--principal",
+        "m.example",
+        "--key-id",
+        "m initrd",
+        "--output",
+        out.to_str().unwrap(),
+        "--yes",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (principals, text) = inspect(&out);
+    assert_eq!(principals, vec!["m.example"]);
+    assert!(text.contains("host certificate"), "{text}");
+    assert!(text.contains("Key ID: \"m initrd\""), "{text}");
+
+    // Without --output the certificate is `NAME-cert.pub`, beside the key.
+    let o = f.run(&[
+        "sign",
+        public.to_str().unwrap(),
+        "--host",
+        "--ca",
+        "test-ca",
+        "--ca-agent",
+        agent.socket.to_str().unwrap(),
+        "--principal",
+        "m.example",
+        "--yes",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(f.path("m.ssh_host_ed25519-key.public-cert.pub").exists());
+}
+
+#[test]
+fn certificate_kind_needs_its_ca_role() {
+    let f = Fixture::new();
+    // A user CA without the hostCa role.
+    let o = sign_host(&f, "test-ca2", "ca2", &["--principal", "h", "--yes"]);
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("registry key `test-ca2` is not a trusted host CA"),
+        "{}",
+        stderr(&o)
+    );
+    let o = sign_host(&f, "not-ca", "other", &["--principal", "h", "--yes"]);
+    assert!(
+        stderr(&o).contains("is not a trusted host CA"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!f.cert().exists());
+
+    // A host CA without the userCa role signs no user certificates.
+    let subject = f.path("subject.pub");
+    let host_only = f.path("host-only");
+    let o = f.run(&[
+        "sign",
+        subject.to_str().unwrap(),
+        "--ca",
+        "host-only-ca",
+        "--ca-key",
+        host_only.to_str().unwrap(),
+        "--principal",
+        "x",
+        "--yes",
+    ]);
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("registry key `host-only-ca` is not a trusted user CA"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!f.cert().exists());
+
+    let o = sign_host(
+        &f,
+        "host-only-ca",
+        "host-only",
+        &["--principal", "h", "--yes"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(inspect(&f.cert()).1.contains("host certificate"));
+}
+
+#[test]
+fn host_certificate_takes_explicit_principals_only() {
+    let f = Fixture::new();
+    let m = f.manifest();
+    let usage: &[(&[&str], &str)] = &[
+        (&["--principal", "h", "--target", "alpha/root"], "--target"),
+        (
+            &["--principal", "h", "--cartesian", "a", "root"],
+            "--cartesian",
+        ),
+        (&["--principal", "h", "--policy", &m], "--policy"),
+        (
+            &["--principal", "h", "--default-principals"],
+            "--default-principals",
+        ),
+        (
+            &["--principal", "h", "--allow-shared-principals"],
+            "--allow-shared-principals",
+        ),
+        (&["--principal", "h", "--valid-for", "1d"], "--valid-for"),
+    ];
+    for (args, conflicting) in usage {
+        let o = sign_host(&f, "test-ca", "ca", args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+        let err = stderr(&o);
+        assert!(
+            err.contains("'--host' cannot be used with") && err.contains(conflicting),
+            "{args:?}: {err}"
+        );
+    }
+
+    let o = sign_host(&f, "test-ca", "ca", &["--yes"]);
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("a host certificate needs at least one --principal"),
+        "{}",
+        stderr(&o)
+    );
+    let o = sign_host(
+        &f,
+        "test-ca",
+        "ca",
+        &["--principal", "h", "--key-id", "", "--yes"],
+    );
+    assert!(stderr(&o).contains("invalid --key-id"), "{}", stderr(&o));
+    let o = sign_host(&f, "test-ca", "ca", &["--principal", "a,b", "--yes"]);
+    assert!(stderr(&o).contains("invalid principal"), "{}", stderr(&o));
+    assert!(!f.cert().exists());
+
+    // --key-id is for host certificates.
+    let o = f.sign(&["--principal", "x", "--key-id", "k"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(stderr(&o).contains("--host"), "{}", stderr(&o));
+}
+
+#[test]
+fn host_plan_touches_nothing() {
+    let f = Fixture::new();
+    let missing = f.path("no-such-agent");
+    let subject = f.path("subject.pub");
+    let o = f.run(&[
+        "sign",
+        subject.to_str().unwrap(),
+        "--host",
+        "--ca",
+        "test-ca",
+        "--ca-agent",
+        missing.to_str().unwrap(),
+        "--principal",
+        "h.example",
+        "--plan",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    for want in [
+        "Type:        host certificate\n",
+        "Targets:     none inferred (explicit principals)\nPrincipals:  h.example\n",
+        "Valid:       forever (no expiry)\n",
+        "Key id:      ssh-ca:test-ca:host:h.example:SHA256:",
+    ] {
+        assert!(stdout.contains(want), "{want}: {stdout}");
+    }
+    assert!(!f.cert().exists());
+    assert!(f.runtime_is_empty());
+}
+
+/// An `ssh-keygen` that passes its arguments through `sed EXPR` first.
+fn editing_ssh_keygen(f: &Fixture, name: &str, sed: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = f.path(name);
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             for a; do shift; set -- \"$@\" \"$(printf %s \"$a\" | sed '{sed}')\"; done\n\
+             exec ssh-keygen \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn host_certificate_is_validated_against_the_plan() {
+    let f = Fixture::new();
+    let subject = f.path("subject.pub");
+    let ca = f.path("ca");
+    let cases = [
+        // `-h` becomes the no-op `-q`: a user certificate comes back.
+        ("user", "s/^-h$/-q/", "not a host certificate"),
+        ("bounded", "s/^always:forever$/-5m:+1d/", "validity differs"),
+        ("principals", "s/^h.example$/other.example/", "principals"),
+    ];
+    for (name, sed, want) in cases {
+        let keygen = editing_ssh_keygen(&f, name, sed);
+        let o = f
+            .command(&[
+                "sign",
+                subject.to_str().unwrap(),
+                "--host",
+                "--ca",
+                "test-ca",
+                "--ca-key",
+                ca.to_str().unwrap(),
+                "--principal",
+                "h.example",
+                "--yes",
+            ])
+            .env("SSH_CA_SSH_KEYGEN", &keygen)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{name}");
+        assert!(stderr(&o).contains(want), "{name}: {}", stderr(&o));
+        assert!(!f.cert().exists(), "{name}");
+        assert!(f.runtime_is_empty(), "{name}");
+    }
+
+    // User certificates are still checked for their bounded validity.
+    let keygen = editing_ssh_keygen(&f, "forever", "s/^0x[0-9a-f]*:0x[0-9a-f]*$/always:forever/");
+    let o = f
+        .command(&[
+            "sign",
+            subject.to_str().unwrap(),
+            "--ca",
+            "test-ca",
+            "--ca-key",
+            ca.to_str().unwrap(),
+            "--principal",
+            "x",
+            "--yes",
+        ])
+        .env("SSH_CA_SSH_KEYGEN", &keygen)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("validity differs"), "{}", stderr(&o));
 }

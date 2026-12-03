@@ -24,7 +24,7 @@ in
       });
       apps.ssh-ca = {
         type = "app";
-        meta.description = "Issue OpenSSH user certificates from trusted CAs";
+        meta.description = "Issue OpenSSH user and host certificates from trusted CAs";
         program = lib.getExe self'.packages.ssh-ca;
       };
       devShells.ssh-ca = pkgs.mkShell {

@@ -11,14 +11,16 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
+use signature::Verifier;
 use ssh_agent_lib::blocking::Client;
+use ssh_encoding::base64::{Base64, Encoding};
 use ssh_key::certificate::CertType;
 use ssh_key::public::KeyData;
 use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey};
 use tempfile::TempDir;
 
 use crate::policy::CaIdentity;
-use crate::signature::reencode_ecdsa_signature;
+use crate::signature::{certificate_offsets, reencode_ecdsa_signature};
 
 /// Set while `ssh-keygen` runs, so an interrupt is left to the child and the
 /// staging directory is still cleaned up on the way out.
@@ -145,13 +147,33 @@ fn check_yubikey_present(serial: &str) -> Result<()> {
     )
 }
 
+/// `valid_after` and `valid_before` of a certificate without expiry, which
+/// `ssh-keygen -V always:forever` issues.
+pub const ALWAYS: u64 = 0;
+pub const FOREVER: u64 = u64::MAX;
+
 /// What the certificate must contain.
 #[derive(Debug, Clone)]
 pub struct Request {
+    pub cert_type: CertType,
     pub key_id: String,
     pub principals: Vec<String>,
     pub valid_after: u64,
     pub valid_before: u64,
+}
+
+impl Request {
+    pub fn is_forever(&self) -> bool {
+        self.valid_after == ALWAYS && self.valid_before == FOREVER
+    }
+
+    /// `user` or `host`.
+    pub fn kind(&self) -> &'static str {
+        match self.cert_type {
+            CertType::User => "user",
+            CertType::Host => "host",
+        }
+    }
 }
 
 /// A private directory on volatile runtime storage for the public subject
@@ -179,10 +201,34 @@ pub fn ssh_keygen() -> OsString {
 
 /// A validated certificate from `ssh-keygen`.
 pub struct Issued {
+    /// The parsed certificate; for one valid forever, with `valid before`
+    /// lowered as `Forever` describes.
     pub certificate: Certificate,
+    pub forever: Option<Forever>,
     /// The ECDSA CA signature had redundant leading zero bytes in its
     /// integers, removed before validation.
     pub reencoded_signature: bool,
+}
+
+/// OpenSSH encodes `forever` as a `valid before` of `u64::MAX`, which ssh-key
+/// refuses: it holds at most `i64::MAX`. Such a certificate is parsed with
+/// that field lowered to `i64::MAX`, so the parsed signature no longer covers
+/// it; the certificate as issued is kept here.
+pub struct Forever {
+    /// The certificate as issued, in OpenSSH text form.
+    pub openssh: String,
+    /// The bytes its CA signature covers.
+    signed: Vec<u8>,
+}
+
+impl Issued {
+    /// The certificate as it is written to a file.
+    pub fn to_openssh(&self) -> Result<String> {
+        Ok(match &self.forever {
+            Some(f) => f.openssh.clone(),
+            None => self.certificate.to_openssh()?,
+        })
+    }
 }
 
 /// Run `ssh-keygen -s` for `subject` and return the validated certificate.
@@ -211,15 +257,20 @@ pub fn issue(
             cmd.arg("-s").arg(path).env_remove("SSH_AUTH_SOCK");
         }
     }
+    if request.cert_type == CertType::Host {
+        cmd.arg("-h");
+    }
+    let validity = if request.is_forever() {
+        "always:forever".to_string()
+    } else {
+        format!("{:#x}:{:#x}", request.valid_after, request.valid_before)
+    };
     cmd.arg("-I")
         .arg(&request.key_id)
         .arg("-n")
         .arg(request.principals.join(","))
         .arg("-V")
-        .arg(format!(
-            "{:#x}:{:#x}",
-            request.valid_after, request.valid_before
-        ))
+        .arg(validity)
         .arg(&subject_path);
 
     CHILD_RUNNING.store(true, Ordering::SeqCst);
@@ -234,15 +285,56 @@ pub fn issue(
     let text = fs::read_to_string(&cert_path).context("ssh-keygen produced no certificate")?;
     let issued =
         parse_certificate(text.trim()).context("ssh-keygen returned an unparsable certificate")?;
-    validate(&issued.certificate, ca, subject.key_data(), request)?;
+    validate(&issued, ca, subject.key_data(), request)?;
     Ok(issued)
 }
 
 fn parse_certificate(text: &str) -> Result<Issued> {
+    let Some(lowered) = lower_forever(text) else {
+        return parse_bounded(text);
+    };
+    let mut issued = parse_bounded(&lowered)?;
+    let openssh = if issued.reencoded_signature {
+        reencode_ecdsa_signature(text)?
+            .context("the certificate does not re-encode as its lowered form did")?
+    } else {
+        text.to_string()
+    };
+    let blob = certificate_blob(&openssh).context("malformed certificate encoding")?;
+    let offsets = certificate_offsets(&blob).context("malformed certificate")?;
+    issued.forever = Some(Forever {
+        signed: blob[..offsets.signature].to_vec(),
+        openssh,
+    });
+    Ok(issued)
+}
+
+fn certificate_blob(text: &str) -> Option<Vec<u8>> {
+    Base64::decode_vec(text.split(' ').nth(1)?).ok()
+}
+
+/// `text` with `valid before` lowered from `u64::MAX` to `i64::MAX`, or `None`
+/// when it is not a certificate valid forever.
+fn lower_forever(text: &str) -> Option<String> {
+    let mut fields: Vec<&str> = text.splitn(3, ' ').collect();
+    let mut blob = certificate_blob(text)?;
+    let at = certificate_offsets(&blob)?.valid_before;
+    let field = &mut blob[at..at + 8];
+    if field != u64::MAX.to_be_bytes() {
+        return None;
+    }
+    field.copy_from_slice(&(i64::MAX as u64).to_be_bytes());
+    let encoded = Base64::encode_string(&blob);
+    fields[1] = &encoded;
+    Some(fields.join(" "))
+}
+
+fn parse_bounded(text: &str) -> Result<Issued> {
     let error = match Certificate::from_openssh(text) {
         Ok(certificate) => {
             return Ok(Issued {
                 certificate,
+                forever: None,
                 reencoded_signature: false,
             });
         }
@@ -255,19 +347,24 @@ fn parse_certificate(text: &str) -> Result<Issued> {
         .context("the certificate does not parse after re-encoding its ECDSA signature")?;
     Ok(Issued {
         certificate,
+        forever: None,
         reencoded_signature: true,
     })
 }
 
 /// The returned certificate must be exactly what was planned.
 pub fn validate(
-    cert: &Certificate,
+    issued: &Issued,
     ca: &CaIdentity,
     subject: &KeyData,
     request: &Request,
 ) -> Result<()> {
-    if cert.cert_type() != CertType::User {
-        bail!("returned certificate is not a user certificate");
+    let cert = &issued.certificate;
+    if cert.cert_type() != request.cert_type {
+        bail!(
+            "returned certificate is not a {} certificate",
+            request.kind()
+        );
     }
     if cert.signature_key() != ca.public_key.key_data() {
         bail!("returned certificate is signed by an unexpected CA");
@@ -284,14 +381,163 @@ pub fn validate(
             request.principals
         );
     }
-    if cert.valid_after() != request.valid_after || cert.valid_before() != request.valid_before {
+    let valid_before = match issued.forever {
+        Some(_) => FOREVER,
+        None => cert.valid_before(),
+    };
+    if cert.valid_after() != request.valid_after || valid_before != request.valid_before {
         bail!("returned certificate validity differs from the requested interval");
     }
     if cert.key_id() != request.key_id {
         bail!("returned certificate key id differs from the requested one");
     }
-    let fp = ca.public_key.fingerprint(HashAlg::Sha256);
-    cert.validate_at(request.valid_after, [&fp])
-        .context("returned certificate signature does not verify against the CA")?;
+    let verified = match &issued.forever {
+        Some(f) => ca
+            .public_key
+            .key_data()
+            .verify(&f.signed, cert.signature())
+            .map_err(anyhow::Error::from),
+        None => {
+            let fp = ca.public_key.fingerprint(HashAlg::Sha256);
+            cert.validate_at(request.valid_after, [&fp])
+                .map_err(anyhow::Error::from)
+        }
+    };
+    verified.context("returned certificate signature does not verify against the CA")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssh_encoding::{Decode, Encode};
+
+    /// A host certificate for `h.example` from real `ssh-keygen`, with a fresh
+    /// CA of `kind` and validity `-V validity`.
+    fn host_cert(dir: &Path, kind: &str, validity: &str) -> (CaIdentity, PublicKey, String) {
+        for (name, kind) in [("ca", kind), ("subject", "ed25519")] {
+            let st = Command::new("ssh-keygen")
+                .args(["-q", "-t", kind, "-N", "", "-C", "test", "-f"])
+                .arg(dir.join(name))
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let st = Command::new("ssh-keygen")
+            .arg("-q")
+            .arg("-s")
+            .arg(dir.join("ca"))
+            .args(["-h", "-I", "k", "-n", "h.example", "-V", validity])
+            .arg(dir.join("subject.pub"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let ca = CaIdentity {
+            id: "ca".to_string(),
+            public_key: PublicKey::read_openssh_file(&dir.join("ca.pub")).unwrap(),
+        };
+        let subject = PublicKey::read_openssh_file(&dir.join("subject.pub")).unwrap();
+        let text = fs::read_to_string(dir.join("subject-cert.pub")).unwrap();
+        (ca, subject, text.trim().to_string())
+    }
+
+    fn forever_request() -> Request {
+        Request {
+            cert_type: CertType::Host,
+            key_id: "k".to_string(),
+            principals: vec!["h.example".to_string()],
+            valid_after: ALWAYS,
+            valid_before: FOREVER,
+        }
+    }
+
+    /// `text` with the blob edited by `edit`.
+    fn edited(text: &str, edit: impl FnOnce(&mut Vec<u8>)) -> String {
+        let mut fields: Vec<&str> = text.splitn(3, ' ').collect();
+        let mut blob = certificate_blob(text).unwrap();
+        edit(&mut blob);
+        let encoded = Base64::encode_string(&blob);
+        fields[1] = &encoded;
+        fields.join(" ")
+    }
+
+    /// A redundant leading zero byte on both ECDSA signature integers, as
+    /// trezor-agent returns them.
+    fn pad_ecdsa_signature(blob: &mut Vec<u8>) {
+        let at = certificate_offsets(blob).unwrap().signature;
+        let mut rest = &blob[at..];
+        let sig = Vec::<u8>::decode(&mut rest).unwrap();
+        let mut sig = sig.as_slice();
+        let algorithm = String::decode(&mut sig).unwrap();
+        let ints = Vec::<u8>::decode(&mut sig).unwrap();
+        let mut ints = ints.as_slice();
+        let mut padded = Vec::new();
+        for _ in 0..2 {
+            let mut i = Vec::<u8>::decode(&mut ints).unwrap();
+            i.insert(0, 0);
+            i.encode(&mut padded).unwrap();
+        }
+        let mut signature = Vec::new();
+        algorithm.encode(&mut signature).unwrap();
+        padded.encode(&mut signature).unwrap();
+        blob.truncate(at);
+        signature.encode(blob).unwrap();
+    }
+
+    #[test]
+    fn forever_certificate_is_kept_as_issued_and_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, subject, text) = host_cert(dir.path(), "ed25519", "always:forever");
+        assert!(
+            Certificate::from_openssh(&text).is_err(),
+            "ssh-key now parses forever"
+        );
+        let issued = parse_certificate(&text).unwrap();
+        assert!(issued.forever.is_some());
+        assert!(!issued.reencoded_signature);
+        assert_eq!(issued.to_openssh().unwrap(), text);
+        validate(&issued, &ca, subject.key_data(), &forever_request()).unwrap();
+
+        let bounded = Request {
+            valid_after: 1,
+            valid_before: 2,
+            ..forever_request()
+        };
+        let err = validate(&issued, &ca, subject.key_data(), &bounded).unwrap_err();
+        assert!(err.to_string().contains("validity differs"), "{err}");
+        let user = Request {
+            cert_type: CertType::User,
+            ..forever_request()
+        };
+        let err = validate(&issued, &ca, subject.key_data(), &user).unwrap_err();
+        assert!(err.to_string().contains("not a user certificate"), "{err}");
+
+        // A changed byte in the signed part, here the nonce.
+        let tampered = parse_certificate(&edited(&text, |b| b[40] ^= 1)).unwrap();
+        let err = validate(&tampered, &ca, subject.key_data(), &forever_request()).unwrap_err();
+        assert!(err.to_string().contains("does not verify"), "{err}");
+    }
+
+    #[test]
+    fn forever_certificate_with_padded_ecdsa_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, subject, text) = host_cert(dir.path(), "ecdsa", "always:forever");
+        let padded = edited(&text, pad_ecdsa_signature);
+        let issued = parse_certificate(&padded).unwrap();
+        assert!(issued.reencoded_signature);
+        assert!(issued.forever.is_some());
+        // ssh-keygen's own certificate is minimally encoded already.
+        assert_eq!(issued.to_openssh().unwrap(), text);
+        validate(&issued, &ca, subject.key_data(), &forever_request()).unwrap();
+    }
+
+    #[test]
+    fn bounded_certificate_at_ssh_key_limit_is_not_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, subject, text) = host_cert(dir.path(), "ed25519", "always:0x7fffffffffffffff");
+        let issued = parse_certificate(&text).unwrap();
+        assert!(issued.forever.is_none());
+        let err = validate(&issued, &ca, subject.key_data(), &forever_request()).unwrap_err();
+        assert!(err.to_string().contains("validity differs"), "{err}");
+    }
 }
