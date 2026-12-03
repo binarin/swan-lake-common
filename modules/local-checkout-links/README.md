@@ -35,10 +35,12 @@ Use it when a consumer requires every file to resolve inside the linked folder.
 A new child shows at once; switching between local and fallback needs an
 activation, as for files. A target that is a real directory (including one
 left from an earlier `directory` declaration, once its owned leaves are
-retired) is a conflict and goes to trash. Supported leaves are regular files, including symlinks
-resolving to regular files. Dangling local links count as missing; directory
-symlinks, special files, present type mismatches and source/destination overlap
-fail before writes. Permission/I/O errors fail rather than selecting fallback.
+retired) is a conflict and goes to trash.
+
+Supported leaves are regular files, including symlinks resolving to regular
+files. Dangling local links count as missing; directory symlinks, special
+files, present type mismatches and source/destination overlap fail before
+writes. Permission/I/O errors fail rather than selecting fallback.
 
 Run the same generation's activation again to discover checkout disappearance,
 reappearance or new children. Local content edits are visible immediately through
