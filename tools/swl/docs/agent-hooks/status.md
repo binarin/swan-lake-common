@@ -26,7 +26,10 @@ Who a row waits for:
   check again later.
 
 The stages, from least to most advanced:
-- `local`: the branch is not on the remote. Next: `swl publish`.
+- `local`: the branch is not on the remote. Next: `swl publish`. A
+  checkout with changes but no topic branch (detached) is `local` too; the
+  next step names the `git -C <checkout> switch …` that puts it on the
+  workspace's branch, and whether the remote has that branch.
 - `needs publish`: unpushed commits, no `swl.toml` entry yet, or the MR
   closed. Also a branch that diverged from or is behind its remote
   branch: merge or rebase onto it, then publish.
@@ -46,10 +49,10 @@ The stages, from least to most advanced:
 
 Also: `no MR needed` (a shared checkout at what the consumers lock),
 `no change` (a consumer branch with nothing new), `not a change (detached
-at origin/master)` (a consumer as `ws add` left it), `unknown (<reason>)`
-(the forge or a ref could not be read; a rejected login says
-`run fj auth login`). A misnamed checkout is noted on its row, with the fix
-on stderr.
+at origin/master)` (a consumer added with `ws add --detached`),
+`unknown (<reason>)` (the forge or a ref could not be read; a rejected
+login says `run fj auth login`). A misnamed checkout is noted on its row,
+with the fix on stderr.
 
 After the rows, a workspace's status names the running swl and the one its
 wrappers exec; when they differ, a warning says to rerun `swl env`.

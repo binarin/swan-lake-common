@@ -285,7 +285,16 @@ fn ws_remove_refuses_what_is_not_a_workspace() {
 #[test]
 fn ws_remove_keeps_a_detached_checkouts_unpushed_commits_on_a_branch_when_forced() {
     let t = workspace("remove-detached");
-    stdout(&t.f.swl(&t.ws, &["ws", "add", "zwanenzang@zwanenzang", "--no-env"]));
+    stdout(&t.f.swl(
+        &t.ws,
+        &[
+            "ws",
+            "add",
+            "zwanenzang@zwanenzang",
+            "--no-env",
+            "--detached",
+        ],
+    ));
     let zw = t.ws.join("zwanenzang@zwanenzang");
     fs::write(zw.join("value.txt"), "z2").unwrap();
     t.f.git(&zw, &["commit", "-qam", "z2 detached"]);

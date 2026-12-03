@@ -515,9 +515,12 @@ enum WsCommands {
     #[command(about = "Add a worktree checkout: <consumer> or <repo>@<input>")]
     Add {
         name: String,
-        /// Check out this branch: the local one, else one tracking the remote's, else a new one at the base [default: detached at the base]
+        /// Check out this branch: the local one, else one tracking the remote's, else a new one at the base [default: the workspace's branch, its name lower-cased]
         #[arg(long)]
         branch: Option<String>,
+        /// Detach the checkout at the base instead, for a checkout that is only built against
+        #[arg(long, conflicts_with = "branch")]
+        detached: bool,
         /// Workspace name, ticket ID or path [default: enclosing workspace]
         #[arg(long, value_name = "WORKSPACE")]
         workspace: Option<PathBuf>,
@@ -650,6 +653,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 WsCommands::Add {
                     name,
                     branch,
+                    detached,
                     workspace,
                     no_fetch,
                     no_env,
@@ -666,6 +670,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 )?,
                 &name,
                 branch.as_deref(),
+                detached,
                 &ws_add::Fetcher::new(!no_fetch),
                 swl.as_deref(),
             )?;

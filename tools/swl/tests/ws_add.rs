@@ -17,7 +17,14 @@ fn ws_add_fetches_the_base_unless_no_fetch() {
     let new = f.commit_on_forge("swan-lake-common", "master", "c-new");
     let out = stdout(&f.swl(
         &f.root,
-        &["ws", "add", "swan-lake-common@lib", "--workspace", &ws_s],
+        &[
+            "ws",
+            "add",
+            "swan-lake-common@lib",
+            "--workspace",
+            &ws_s,
+            "--detached",
+        ],
     ));
     assert!(out.contains("detached at origin/master"), "{out}");
     assert!(out.contains("no consumer checkout"), "{out}");
@@ -57,6 +64,165 @@ fn ws_add_fetches_the_base_unless_no_fetch() {
     offline.push("--no-fetch");
     stdout(&f.swl(&f.root, &offline));
     assert!(ws.join("zwanenzang@zwanenzang/flake.nix").is_file());
+}
+
+#[test]
+fn ws_add_puts_the_checkout_on_the_workspaces_branch_unless_detached() {
+    let f = Forge::new("add-ws-branch");
+    let ws = f.root.join("work").join("SL-0007-ws-branch");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_s = ws.display().to_string();
+    let branch = "sl-0007-ws-branch";
+    let on = |dir: &std::path::Path| f.git(dir, &["symbolic-ref", "--short", "HEAD"]);
+    let upstream = |dir: &std::path::Path| {
+        f.git(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(upstream:short)",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+    };
+
+    // Only the forge has the branch: a local one tracking it. A consumer,
+    // added from inside the workspace.
+    let published = f.commit_on_forge("swan-lake", branch, "consumer-2");
+    let out = stdout(&f.swl(&ws, &["ws", "add", "swan-lake", "--no-env"]));
+    assert!(
+        out.contains(&format!("new branch {branch} tracking origin/{branch}")),
+        "{out}"
+    );
+    let consumer = ws.join("swan-lake");
+    assert_eq!(on(&consumer), branch);
+    assert_eq!(f.git(&consumer, &["rev-parse", "HEAD"]), published);
+    assert_eq!(upstream(&consumer), format!("origin/{branch}"));
+
+    // Neither has it: a new one at the base, without an upstream. A shared
+    // checkout, added from elsewhere with --workspace.
+    let out = stdout(&f.swl(
+        &f.root,
+        &[
+            "ws",
+            "add",
+            "swan-lake-common@lib",
+            "--workspace",
+            "sl-7",
+            "--no-env",
+        ],
+    ));
+    assert!(
+        out.contains(&format!("new branch {branch} at origin/master")),
+        "{out}"
+    );
+    let lib = ws.join("swan-lake-common@lib");
+    assert_eq!(on(&lib), branch);
+    assert_eq!(
+        f.git(&lib, &["rev-parse", "HEAD"]),
+        f.git(&lib, &["rev-parse", "origin/master"])
+    );
+    assert_eq!(upstream(&lib), "");
+
+    // The local branch exists, behind the forge's, and another worktree
+    // holds it: refused as for --branch, nothing added.
+    let zw_source = f.source("zwanenzang");
+    f.commit_on_forge("zwanenzang", branch, "z2");
+    f.git(&zw_source, &["fetch", "-q", "origin"]);
+    f.git(&zw_source, &["branch", branch, &format!("origin/{branch}")]);
+    let z3 = f.commit_on_forge("zwanenzang", branch, "z3");
+    let elsewhere = f.root.join("elsewhere");
+    f.git(
+        &zw_source,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &elsewhere.display().to_string(),
+            branch,
+        ],
+    );
+    let add_zw = [
+        "ws",
+        "add",
+        "zwanenzang@zwanenzang",
+        "--workspace",
+        &ws_s,
+        "--no-env",
+    ];
+    failed(
+        &f.swl(&f.root, &add_zw),
+        2,
+        &format!(
+            "branch {branch} is already checked out at {}: that worktree is clean",
+            elsewhere.display()
+        ),
+    );
+    let zw = ws.join("zwanenzang@zwanenzang");
+    assert!(!zw.exists());
+
+    // Freed: that local branch, fast-forwarded to the forge's.
+    f.git(&elsewhere, &["switch", "-q", "--detach"]);
+    let out = stdout(&f.swl(&f.root, &add_zw));
+    assert!(
+        out.contains(&format!(
+            "existing branch {branch}, fast-forwarded to origin/{branch}"
+        )),
+        "{out}"
+    );
+    assert_eq!(on(&zw), branch);
+    assert_eq!(f.git(&zw, &["rev-parse", "HEAD"]), z3);
+    assert_eq!(upstream(&zw), format!("origin/{branch}"));
+
+    // --branch wins, and --detached keeps the checkout detached at the base;
+    // the two together are refused.
+    let other = f.root.join("work").join("SL-0008-other");
+    fs::create_dir_all(&other).unwrap();
+    let add_other = |extra: &[&str]| {
+        let mut args = vec!["ws", "add", "swan-lake", "--no-env"];
+        args.extend(extra);
+        f.swl(&other, &args)
+    };
+    failed(
+        &add_other(&["--branch", "feature", "--detached"]),
+        2,
+        "cannot be used with",
+    );
+    assert!(!other.join("swan-lake").exists());
+    let out = stdout(&add_other(&["--detached"]));
+    assert!(out.contains("detached at origin/master"), "{out}");
+    f.git(
+        &f.source("swan-lake"),
+        &[
+            "worktree",
+            "remove",
+            &other.join("swan-lake").display().to_string(),
+        ],
+    );
+    let out = stdout(&add_other(&["--branch", "feature"]));
+    assert!(out.contains("new branch feature at origin/master"), "{out}");
+    assert_eq!(on(&other.join("swan-lake")), "feature");
+
+    // A workspace whose name is no valid branch name: --branch or --detached.
+    let bad = f.root.join("bad..ws");
+    failed(
+        &f.swl(
+            &f.root,
+            &[
+                "ws",
+                "add",
+                "swan-lake",
+                "--workspace",
+                &bad.display().to_string(),
+                "--no-env",
+            ],
+        ),
+        2,
+        &format!(
+            "the name of the workspace {} gives no valid branch name; pass --branch <branch>, or \
+             --detached",
+            bad.display()
+        ),
+    );
 }
 
 #[test]
@@ -563,10 +729,10 @@ fn ws_add_prunes_worktrees_removed_by_hand_and_refuses_a_locked_one() {
     // Added again where one was removed by hand, detached: its path is
     // registered until pruned.
     let extra = ws.join("swan-lake-common@extra");
-    stdout(&add("swan-lake-common@extra", &[]));
+    stdout(&add("swan-lake-common@extra", &["--detached"]));
     let extra_head = f.git(&extra, &["rev-parse", "HEAD"]);
     fs::remove_dir_all(&extra).unwrap();
-    let out = stdout(&add("swan-lake-common@extra", &[]));
+    let out = stdout(&add("swan-lake-common@extra", &["--detached"]));
     assert!(
         out.contains(&format!(
             "swl ws add: pruned the worktree {} (detached at {extra_head}) of {}, whose \
@@ -579,7 +745,7 @@ fn ws_add_prunes_worktrees_removed_by_hand_and_refuses_a_locked_one() {
     assert!(extra.join("flake.nix").is_file());
 
     // No prune when nothing stands in the way.
-    let out = stdout(&add("swan-lake-common@lib", &[]));
+    let out = stdout(&add("swan-lake-common@lib", &["--detached"]));
     assert!(!out.contains("pruned"), "{out}");
 
     // A locked worktree whose directory is gone still refuses.
@@ -607,7 +773,15 @@ fn ws_add_prunes_only_the_registration_in_the_way_and_refuses_a_locked_one_at_th
     let add = |name: &str| {
         f.swl(
             &f.root,
-            &["ws", "add", name, "--workspace", &ws_s, "--no-env"],
+            &[
+                "ws",
+                "add",
+                name,
+                "--workspace",
+                &ws_s,
+                "--no-env",
+                "--detached",
+            ],
         )
     };
     let a = ws.join("swan-lake-common@a");
@@ -671,6 +845,7 @@ fn ws_add_keeps_the_unpushed_commits_of_a_detached_worktree_removed_by_hand_on_a
                 "--workspace",
                 &ws_s,
                 "--no-env",
+                "--detached",
             ],
         )
     };
@@ -748,6 +923,7 @@ fn ws_add_keeps_the_unpushed_commits_of_a_detached_worktree_removed_by_hand_on_a
                 "--workspace",
                 &bad_s,
                 "--no-env",
+                "--detached",
             ],
         )
     };

@@ -626,7 +626,14 @@ fn land_refuses_a_workspace_whose_consumer_is_detached_at_the_base() {
     let ws_s = ws.display().to_string();
     stdout(&f.swl(
         &f.root,
-        &["ws", "add", "nixos-config", "--workspace", &ws_s],
+        &[
+            "ws",
+            "add",
+            "nixos-config",
+            "--workspace",
+            &ws_s,
+            "--detached",
+        ],
     ));
     let land = || {
         f.swl_env(

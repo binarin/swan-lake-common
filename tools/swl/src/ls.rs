@@ -27,7 +27,7 @@ use crate::{
     status::{self, MrRead, Row, RowFacts, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
     status_tree::verdict_style,
     style::{self, BOLD, DIM, OWNER, pad, paint, width},
-    workspace::Workspace,
+    workspace::{Workspace, workspace_branch},
     workspace_link,
     workspace_location::directories,
     ws_add::Fetcher,
@@ -147,10 +147,7 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
 /// branches) in its consumers' repos, also with the checkout detached or on
 /// another branch, and its consumers' `swl.toml` entries.
 pub(crate) fn hold(ws: &Workspace, held: &mut Held) {
-    let ws_branch = ws
-        .root
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase());
+    let ws_branch = workspace_branch(&ws.root);
     for c in &ws.checkouts {
         let repo = c
             .shared

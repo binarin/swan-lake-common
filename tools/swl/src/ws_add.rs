@@ -20,7 +20,7 @@ use crate::{
     lock::Lock,
     report::Report,
     style::Tone,
-    workspace::{Checkout, Workspace, parse_shared_name},
+    workspace::{Checkout, Workspace, parse_shared_name, workspace_branch},
     workspace_link,
     ws_prune::uncommitted,
 };
@@ -759,18 +759,41 @@ pub fn env_after_add(config: &Config, root: &Path, swl: &Path, what: &str) -> Re
     })
 }
 
+/// The branch `swl ws add` puts a checkout of the workspace `root` on
+/// without `--branch`: the workspace's ([`workspace_branch`]). Refuses a
+/// workspace whose name gives no valid branch name.
+fn default_branch(root: &Path) -> Result<String> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    match workspace_branch(&root) {
+        Some(b) if valid_branch(&b) => Ok(b),
+        _ => bail!(
+            "the name of the workspace {} gives no valid branch name; pass --branch <branch>, or \
+             --detached",
+            root.display()
+        ),
+    }
+}
+
 /// `swl ws add`: [`add`], then `swl env` unless `swl` is `None` (`--no-env`).
+/// The checkout is on `branch`, else detached at the base when `detached`,
+/// else on the workspace's branch ([`default_branch`]).
 pub fn run(
     config: &Config,
     root: &Path,
     name: &str,
     branch: Option<&str>,
+    detached: bool,
     fetcher: &Fetcher,
     swl: Option<&Path>,
 ) -> Result<()> {
+    let ws_branch;
     let start = match branch {
         Some(b) => Start::Branch(b),
-        None => Start::Base,
+        None if detached => Start::Base,
+        None => {
+            ws_branch = default_branch(root)?;
+            Start::Branch(&ws_branch)
+        }
     };
     // An existing checkout is left to `add`'s refusal.
     if !root.join(name).exists() {

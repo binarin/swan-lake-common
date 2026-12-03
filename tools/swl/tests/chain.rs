@@ -237,7 +237,7 @@ fn three_level_chain_through_the_wrappers() {
 
     // Checkouts.
     fs::create_dir_all(&t.ws).unwrap();
-    stdout(&t.swl(&["ws", "add", "swan-lake"]));
+    stdout(&t.swl(&["ws", "add", "swan-lake", "--detached"]));
     stdout(&t.swl(&[
         "ws",
         "add",
@@ -245,7 +245,7 @@ fn three_level_chain_through_the_wrappers() {
         "--branch",
         "feature",
     ]));
-    stdout(&t.swl(&["ws", "add", "zwanenzang@zwanenzang"]));
+    stdout(&t.swl(&["ws", "add", "zwanenzang@zwanenzang", "--detached"]));
     assert!(
         !t.swl(&["ws", "add", "zwanenzang@zwanenzang"])
             .status
@@ -477,7 +477,7 @@ fn three_level_chain_through_the_wrappers() {
         status,
         format!(
             "\
-swan-lake                                     local  waits: anyone  next: check out a topic branch, then swl publish swan-lake
+swan-lake                                     local  waits: anyone  next: git -C swan-lake switch -c ws (a new branch), then swl publish swan-lake
 │  HEAD {consumer_rev}  detached  clean
 │  no pending swl.toml entries
 │  changed without a swl.toml entry: common, common/zwanenzang

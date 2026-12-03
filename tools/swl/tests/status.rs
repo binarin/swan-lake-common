@@ -889,8 +889,8 @@ fn the_wrappers_exec_the_package_wrapper_that_swl_self_names() {
     );
 }
 
-/// `swl start` with swan-lake on the branch, then `swl ws add nixos-config`,
-/// which leaves it detached at the base: the workspace of a change that only
+/// `swl start` with swan-lake on the branch, then `swl ws add nixos-config
+/// --detached`, which leaves it detached at the base: the workspace of a change that only
 /// nixos-config's MR holds. nixos-config is private.
 fn detached_consumer(name: &str) -> (Forge, std::path::PathBuf, String) {
     let f = Forge::new(name);
@@ -904,7 +904,14 @@ fn detached_consumer(name: &str) -> (Forge, std::path::PathBuf, String) {
     let ws_s = ws.display().to_string();
     stdout(&f.swl(
         &f.root,
-        &["ws", "add", "nixos-config", "--workspace", &ws_s],
+        &[
+            "ws",
+            "add",
+            "nixos-config",
+            "--workspace",
+            &ws_s,
+            "--detached",
+        ],
     ));
     (f, ws, keys)
 }
@@ -1050,6 +1057,65 @@ fn status_says_a_detached_consumer_is_not_a_change() {
         "nixos-config",
         &format!("not a change (detached at {short})"),
         "git -C nixos-config switch sl-0030-held, then swl land",
+        "anyone",
+    );
+}
+
+#[test]
+fn status_names_the_switch_to_the_workspaces_branch_for_a_detached_checkout_with_changes() {
+    let (f, ws, keys) = detached_consumer("status-detached-switch");
+    let ws_s = ws.display().to_string();
+    let status = || {
+        stdout(&f.swl_env(
+            &f.root,
+            &["status", "--workspace", &ws_s],
+            &[("SWL_FJ_KEYS", &keys)],
+        ))
+    };
+    let consumer = ws.join("nixos-config");
+    fs::write(consumer.join("value.txt"), "mine").unwrap();
+
+    // Neither the source nor the forge has the workspace's branch: a new one.
+    assert_row(
+        &status(),
+        "nixos-config",
+        "local",
+        "git -C nixos-config switch -c sl-0030-held (a new branch: sl-0030-held is not on \
+         origin), then swl publish nixos-config",
+        "anyone",
+    );
+
+    // Only the forge has it: the command makes a branch tracking it.
+    f.commit_file_on_forge("nixos-config", "sl-0030-held", "notes.txt", "theirs");
+    assert_row(
+        &status(),
+        "nixos-config",
+        "local",
+        "git -C nixos-config switch --track origin/sl-0030-held (origin has sl-0030-held), \
+         then swl publish nixos-config",
+        "anyone",
+    );
+    f.git(
+        &consumer,
+        &["switch", "-q", "--track", "origin/sl-0030-held"],
+    );
+    assert_eq!(
+        f.git(&consumer, &["symbolic-ref", "--short", "HEAD"]),
+        "sl-0030-held"
+    );
+    assert_eq!(
+        fs::read_to_string(consumer.join("value.txt")).unwrap(),
+        "mine"
+    );
+
+    // The local branch exists too: a plain switch.
+    f.git(&consumer, &["switch", "-q", "--detach", "origin/master"]);
+    assert_row(
+        &status(),
+        "nixos-config",
+        "local",
+        "git -C nixos-config switch sl-0030-held (origin has sl-0030-held too), then swl \
+         publish nixos-config",
         "anyone",
     );
 }

@@ -303,6 +303,13 @@ pub fn parse_shared_name(name: &str) -> Result<Option<(String, String)>> {
     }
 }
 
+/// The workspace's branch: the name of its directory `root` lower-cased, as
+/// `swl start` names branches (`SL-0123-short-name` gives
+/// `sl-0123-short-name`).
+pub fn workspace_branch(root: &Path) -> Option<String> {
+    root.file_name().map(|n| n.to_string_lossy().to_lowercase())
+}
+
 impl Workspace {
     /// Every direct subdirectory with a `flake.nix` is a checkout; dot
     /// directories are skipped.

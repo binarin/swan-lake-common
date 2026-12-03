@@ -72,7 +72,8 @@ renames a checkout itself; the shims say nothing of this.
 ```sh
 swl start SL-0060-foo swan-lake swan-lake-common@common   # a workspace for one change
 swl start --from swan-lake#12             # join a published consumer MR
-swl ws add swan-lake                      # fetch, worktree detached at the base, then env
+swl ws add swan-lake                      # fetch, worktree on the workspace's branch, then env
+swl ws add swan-lake --detached           # a checkout only built against: detached at the base
 swl ws add swan-lake-common@common --branch sl-0036-x
 swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed or rebased-landed branches, the directory
 swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with nothing local in it
@@ -302,7 +303,7 @@ just removed.
   `land --from` reuses the workspace through `start --from`, so the same
   applies to it. Plain `start` keeps existing checkouts as they are.
 
-- `ws add NAME [--branch B] [--no-fetch] [--no-env]` runs `git worktree add`
+- `ws add NAME [--branch B | --detached] [--no-fetch] [--no-env]` runs `git worktree add`
   in the repo's configured source, which can be a bare repository or a main
   checkout.
   - First it fetches the source's remote that the `base` names (`origin` for
@@ -310,11 +311,15 @@ just removed.
     starts at the current base and no branch deleted there is joined. A
     base without a remote prefix is not fetched. `--no-fetch` skips the fetch
     for offline work; a failed fetch is an error, not a stale base.
-  - Without `--branch`, the worktree is detached at `base`. With `--branch B`:
-    an existing local B is checked out, fast-forwarded first when it is
-    strictly behind `<remote>/B`; else B is created at `<remote>/B` with that
-    upstream, to join a published branch; else B is created at `base`
-    without an upstream.
+  - The worktree is on the branch B: `--branch B`, else the workspace's
+    branch (its directory name lower-cased, the branch `swl start` makes,
+    also with `--workspace` from elsewhere; a name that is no valid branch
+    name is refused). An existing local B is checked out, fast-forwarded
+    first when it is strictly behind `<remote>/B`; else B is created at
+    `<remote>/B` with that upstream, to join a published branch; else B is
+    created at `base` without an upstream. With `--detached` (which
+    `--branch` conflicts with), the worktree is detached at `base` instead,
+    for a checkout that is only built against.
   - A shared checkout (`<repo>@<input>`) whose branch B is then behind its
     base is added all the same, with a warning: `swl ws add: warning:
     <checkout>: B is behind <base> by N; rebase it onto <base> (swl refresh
@@ -943,10 +948,20 @@ A shared checkout without an MR whose HEAD is in the rev each consumer
 locks, or already in its base, is `no MR needed`; a consumer on a topic
 branch that is not on the remote, with its HEAD in its base, is `no change`.
 A consumer that is detached or on its base branch, at a commit of its base
-(as `swl ws add` leaves it), is `not a change (detached at origin/master)`:
-it does not hold the change. A consumer that uses an overridden checkout
-changed without a `swl.toml` entry (commits, or uncommitted changes to
-tracked files) is neither: it is `local`, as with commits of its own. For a consumer at its base that is not on the
+(as `swl ws add --detached` leaves it), is `not a change (detached at
+origin/master)`: it does not hold the change. A consumer that uses an
+overridden checkout changed without a `swl.toml` entry (commits, or
+uncommitted changes to tracked files) is neither: it is `local`, as with
+commits of its own. Such a consumer, or a shared checkout that is detached
+with a change, is told the command that puts it on the workspace's branch,
+saying whether the base's remote has that branch: `git -C <checkout> switch
+<branch> (origin has <branch> too)` (or `(<branch> is not on origin)`) when
+the source has the branch, `git -C <checkout> switch --track
+origin/<branch> (origin has <branch>)` when only the remote has it, `git -C
+<checkout> switch -c <branch> (a new branch: <branch> is not on origin)`
+when neither has it, then `swl publish <consumer>`. Switching to a branch
+that exists leaves HEAD's commits outside the base behind, and the step
+says to cherry-pick them. For a consumer at its base that is not on the
 workspace's branch (the workspace's directory name lower-cased, the branch
 `swl start` makes), `status` asks the forge for that branch's MR in the
 consumer's repo (`GET /repos/{owner}/{repo}/pulls/{base branch}/{branch}`);
