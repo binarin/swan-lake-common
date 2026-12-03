@@ -17,8 +17,12 @@ fn main() {
         let entry = entry.unwrap();
         let path = entry.path();
         let file = entry.file_name().into_string().expect("UTF-8 file name");
+        // Dotfiles are an editor's (Emacs's `.#overview.md` lock), not documents.
+        if file.starts_with('.') {
+            continue;
+        }
         assert!(
-            entry.file_type().unwrap().is_file() && !file.starts_with('.'),
+            entry.file_type().unwrap().is_file(),
             "unexpected entry {}",
             path.display()
         );

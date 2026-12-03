@@ -6,8 +6,10 @@ Where the change stands: a tree per consumer, its shared checkouts and
 `swl.toml` entries below it by input path. Each row is a checkout or MR
 with its stage, `waits: <who>` and `next: <step>`; detail lines below it
 give the local facts (HEAD, branch, clean or dirty, the rev each consumer
-locks and HEAD ahead/behind of it, the MR and its CI). It fetches first;
-`--no-fetch` uses the refs already known and leaves forge rows `unknown`.
+locks and HEAD ahead/behind of it, the MR and its CI). It fetches first.
+`--no-fetch` uses the refs already known and does not look up the
+consumers' MRs (the shared and `swl.toml` MRs are still read from the
+forge): a pushed consumer shows `pushed`, next `rerun without --no-fetch`.
 `--from` reads a published change without a workspace. Exit 0 unless it
 cannot run at all.
 

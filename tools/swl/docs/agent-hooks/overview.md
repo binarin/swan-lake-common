@@ -19,8 +19,8 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
   `swl fork`. Never edit `common-sets.toml` by hand. Agents run these with
   `--dry-run` only, and `swl fork set --auto` without `--apply` or forks
   named. Every run that writes is the owner's.
-- Owner only, do not run: `swl land`, `bump`, `promote`, `finalize`, and
-  experiment or fork runs that write.
+- Owner only, do not run: `swl land`, `swl bump`, `swl promote`,
+  `swl finalize`, and experiment or fork runs that write.
 - Never push master or `swan-lake-current`; never merge or promote. Your
   work ends with the published MRs, which you report.
 
@@ -31,7 +31,7 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
    `swl start --from swan-lake#12`. Then work in that directory.
 2. Edit and commit in the checkouts. Build and test from the consumer
    checkout: `direnv exec . nix build ...`.
-3. `swl publish <consumer>`: pushes, opens or updates the MRs, writes
+3. `swl publish <consumer>`: pushes, finds or opens the MRs, writes
    `swl.toml`. Rerun after new commits.
 4. `swl status`: each checkout's stage, who it waits for, the next step.
    `swl ls`: all work in progress.
