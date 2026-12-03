@@ -4,11 +4,11 @@
 // - the name changes the clicked terminal into the workspace, by typing
 //   `cd -- '<root>'` into it (hc send), but only while a shell is in front of
 //   it; with anything else there (an agent, an editor, ssh) a toast says so
-//   and nothing is typed. This holds whichever machine the link names.
+//   and nothing is typed.
 // - [tab] opens a new tab at the workspace root in the clicked terminal's
-//   space, when the link names that terminal's machine (the tab opens on the
-//   space's machine); a link from another machine (e.g. swl run through ssh)
-//   gets a toast.
+//   space (the tab opens on the space's machine).
+// Both only when the link names the clicked terminal's machine; a link from
+// another machine (e.g. swl run through ssh) gets a toast.
 // <host> is the hostname of the machine swl ran on; empty means the machine
 // that opens the link. The URI is parsed from link.raw, since link.path is
 // null for another host. Any other link the rules in mod.json let through
@@ -65,8 +65,21 @@ async function onClickedMachine(host, source) {
 
 const where = (source) => source.machine ?? "this computer";
 
-// Whichever machine the link names: a shell in front is the only condition.
+// The toast for a link to a workspace on another machine than the clicked
+// terminal's, which is not acted on.
+function elsewhere(title, ws, source) {
+  notify({
+    title,
+    body: `It is on ${ws.host}, and this terminal on ${where(source)}.`,
+    level: "warning",
+  });
+}
+
 async function cd(ws, source) {
+  if (!(await onClickedMachine(ws.host, source))) {
+    elsewhere(`Not changing into ${ws.name}`, ws, source);
+    return;
+  }
   const program = programOf(source);
   if (!program?.shell) {
     notify({
@@ -88,11 +101,7 @@ async function newTab(ws, source) {
     return;
   }
   if (!(await onClickedMachine(ws.host, source))) {
-    notify({
-      title: `No tab for ${ws.name}`,
-      body: `It is on ${ws.host}, and this terminal's space on ${where(source)}.`,
-      level: "warning",
-    });
+    elsewhere(`No tab for ${ws.name}`, ws, source);
     return;
   }
   run("tab.new", { space: source.space, folder: ws.path });
