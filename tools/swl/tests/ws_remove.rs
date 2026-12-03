@@ -219,6 +219,43 @@ fn ws_remove_keeps_dirty_or_unpushed_work_unless_forced() {
     }
 }
 
+/// Whenever it removed the workspace, `ws remove` exits 0 and ends with
+/// the removal: a branch kept because its commits are on no remote branch
+/// is a warning, not a failure.
+#[test]
+fn ws_remove_exits_0_when_it_removed_the_workspace_also_keeping_a_branch() {
+    let removed = |t: &Ws, args: &[&str]| {
+        let out = t.f.swl(&t.f.root, args);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let log = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            log.trim_end()
+                .ends_with(&format!("└─ removed {}", t.ws.display())),
+            "{}",
+            text(&out)
+        );
+        assert!(!t.ws.exists(), "{}", text(&out));
+        log
+    };
+
+    let t = workspace("remove-exit-clean");
+    let log = removed(&t, &["ws", "remove", "sl-5"]);
+    assert!(!log.contains("kept the branch"), "{log}");
+
+    let t = workspace("remove-exit-kept");
+    fs::write(t.common.join("value.txt"), "c3").unwrap();
+    t.f.git(&t.common, &["commit", "-qam", "c3 unpushed"]);
+    let log = removed(&t, &["ws", "remove", "sl-5", "--force"]);
+    assert!(
+        log.contains(
+            "├─ kept the branch sl-0005-rm of swan-lake-common, which has commits on no remote \
+             branch:"
+        ),
+        "{log}"
+    );
+    assert!(!t.branches("swan-lake-common").is_empty());
+}
+
 #[test]
 fn ws_remove_refuses_what_is_not_a_workspace() {
     let t = workspace("remove-not-ws");
