@@ -3,6 +3,7 @@
   inputs,
   sshTrust,
   nixosModule,
+  sshCa,
 }:
 let
   inherit (pkgs) lib;
@@ -342,6 +343,22 @@ let
         + "\n"
       )
     );
+
+  testRegistry = pkgs.writeText "ssh-host-trust-registry.json" (
+    builtins.toJSON {
+      schema = "swan-lake-ssh-trust-registry";
+      version = 1;
+      keys.test-host-ca = {
+        publicKey = lib.removeSuffix " snakeoil" sshKeys.snakeOilPublicKey;
+        description = "snake-oil test host CA";
+        trust = {
+          login = false;
+          userCa = false;
+          hostCa = true;
+        };
+      };
+    }
+  );
 in
 {
   ssh-host-trust =
@@ -378,12 +395,25 @@ in
         ssh-keygen -q -t ed25519 -N "" -C rogue-ca -f rogue-ca
         ssh-keygen -q -t ed25519 -N "" -C client -f client
         principals=furfur,furfur.home.example,furfur.elsewhere.example,192.168.2.10,192.168.3.10
-        for host in good revoked rogue; do
-          [ -e "$host" ] || ssh-keygen -q -t ed25519 -N "" -C "$host" -f "$host"
-          signer=ca
-          [ "$host" = rogue ] && signer=rogue-ca
-          ssh-keygen -q -s "$signer" -h -I "$host" -n "$principals" "$host.pub"
-        done
+        ssh-keygen -q -t ed25519 -N "" -C good -f good
+        ssh-keygen -q -t ed25519 -N "" -C rogue -f rogue
+        ssh-keygen -q -s ca -h -I revoked -n "$principals" revoked.pub
+        ssh-keygen -q -s rogue-ca -h -I rogue -n "$principals" rogue.pub
+
+        # The good host's certificate from ssh-ca, with the snake-oil key as
+        # the registry's only host CA; ssh-ca reads OpenSSH-format keys only.
+        ssh-keygen -q -p -P "" -N "" -f ca
+        mkdir -m 700 runtime
+        XDG_RUNTIME_DIR=$PWD/runtime SSH_CA_REGISTRY=${testRegistry} \
+          ${lib.getExe sshCa} sign --host good.pub --ca test-host-ca --ca-key ca \
+          --principal furfur.home.example ${
+            lib.concatMapStringsSep " " (p: "--principal ${p}") [
+              "furfur"
+              "furfur.elsewhere.example"
+              "192.168.2.10"
+              "192.168.3.10"
+            ]
+          } --key-id good --yes
         ssh-keygen -L -f good-cert.pub
         cp ${testKnownHosts} known_hosts
         cat known_hosts

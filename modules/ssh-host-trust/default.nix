@@ -60,11 +60,12 @@ in
     };
 
   perSystem =
-    { pkgs, ... }:
+    { pkgs, self', ... }:
     {
       checks = import ./_tests.nix {
         inherit pkgs inputs sshTrust;
         nixosModule = self.modules.nixos.ssh-host-trust;
+        sshCa = self'.packages.ssh-ca;
       };
     };
 }
