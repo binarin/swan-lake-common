@@ -21,7 +21,10 @@
   # The initrd brings every physical Ethernet port up with DHCP (unless
   # `initrdDhcpOnAllEthernet` is off and the machine brings up its own
   # interfaces) and runs sshd for root on `initrdSsh.port`, which keeps its
-  # host key apart from the system's port 22 in known_hosts. To unlock by hand:
+  # host key apart from the system's port 22 in known_hosts. With
+  # `initrdSsh.hostCertificate` it also presents that certificate of its key,
+  # which clients trusting the host CAs (ssh-host-trust) accept for
+  # `[HOST]:2222` without a known_hosts entry of its own. To unlock by hand:
   #   ssh -t -p 2222 root@HOST systemd-tty-ask-password-agent --query
   # It asks once for each LUKS device still waiting, and asks again after a
   # wrong passphrase (tries=0). If an unlock is stuck anyway, restart it with
@@ -135,6 +138,18 @@
             type = types.listOf types.str;
             description = "authorized_keys lines that may log in to the initrd as root.";
           };
+          hostCertificate = mkOption {
+            type = types.nullOr types.path;
+            default = null;
+            description = ''
+              OpenSSH host certificate of `hostKey`, such as `ssh-ca sign
+              --host` issues. It is public: the file goes into the initrd
+              image in the Nix store as `hostKey` + `-cert.pub`, and the
+              initrd sshd presents it (`HostCertificate`). It must be a file
+              in the flake or the store, not a path on the target. When null,
+              the initrd sshd offers its plain host key only.
+            '';
+          };
         };
       };
 
@@ -151,6 +166,13 @@
                 lib.hasPrefix "/" cfg.initrdSsh.hostKeySource
                 && !lib.hasPrefix builtins.storeDir cfg.initrdSsh.hostKeySource;
               message = "swanLake.encryptedRoot.initrdSsh.hostKeySource must be an absolute path outside the Nix store";
+            }
+            {
+              assertion =
+                cfg.initrdSsh.hostCertificate == null
+                || builtins.isPath cfg.initrdSsh.hostCertificate
+                || lib.hasPrefix builtins.storeDir (toString cfg.initrdSsh.hostCertificate);
+              message = "swanLake.encryptedRoot.initrdSsh.hostCertificate must be a Nix path or a store path, not a file on the target";
             }
             {
               # Without a network the initrd's SSH cannot unlock the disks.
@@ -198,6 +220,13 @@
           # For enrolment: clevis encrypt tpm2 on the running system.
           environment.systemPackages = [ config.boot.initrd.clevis.package ];
         }
+        (lib.mkIf (cfg.initrdSsh.hostCertificate != null) {
+          # The certificate is public, so the initrd image in the store holds
+          # it, beside where the host key is copied to.
+          boot.initrd.systemd.contents."${cfg.initrdSsh.hostKey}-cert.pub".source =
+            cfg.initrdSsh.hostCertificate;
+          boot.initrd.network.ssh.extraConfig = "HostCertificate ${cfg.initrdSsh.hostKey}-cert.pub";
+        })
         (lib.mkIf (cfg.clevisSecretFile != null) {
           # clevis 24 unseals through a PCR policy session, with two tpm2-tools
           # commands that nixpkgs' clevis module leaves out of the systemd

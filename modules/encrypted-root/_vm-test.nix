@@ -5,7 +5,7 @@
 # TPM:
 #   1. clevis is enabled with a JWE that no TPM opens, so the initrd falls back
 #      to the passphrase, which the test types over the initrd's SSH, for
-#      every LUKS device;
+#      every LUKS device; ssh trusts the initrd by its host certificate alone;
 #   2. on the running system the passphrase is sealed to PCR 7 with
 #      `clevis encrypt tpm2`, the bootloader is reinstalled with
 #      `switch-to-configuration boot`, and the next boot unlocks every
@@ -82,6 +82,9 @@ let
             );
             swanLake.encryptedRoot = {
               initrdSsh.authorizedKeys = [ sshKeys.snakeOilPublicKey ];
+              # Of the snake-oil Ed25519 host key, for 127.0.0.1, signed by
+              # the snake-oil ECDSA key as host CA.
+              initrdSsh.hostCertificate = ./_test-initrd-host-cert.pub;
               clevisSecretFile = jwe;
             };
 
@@ -239,9 +242,10 @@ pkgs.testers.runNixOSTest {
     client_key = f"{tmp}/id_ecdsa"
     shutil.copy("${sshKeys.snakeOilPrivateKey}", client_key)
     os.chmod(client_key, 0o600)
+    # The initrd is trusted only by its host certificate.
     known_hosts = f"{tmp}/known_hosts"
     with open(known_hosts, "w") as f:
-        f.write(f"[127.0.0.1]:{port} ${sshKeys.snakeOilEd25519PublicKey}\n")
+        f.write("@cert-authority [127.0.0.1]:* ${sshKeys.snakeOilPublicKey}\n")
 
     def initrd_ssh(command, stdin=None, tty=False):
         args = [

@@ -129,6 +129,7 @@
             port
             hostKeys
             authorizedKeys
+            extraConfig
             ;
         };
         # Sources as strings: a path in the store would be a store path here.
@@ -210,6 +211,7 @@
             port = 2222;
             hostKeys = [ hostKey ];
             authorizedKeys = [ authorizedKey ];
+            extraConfig = "";
           };
           initrdSecrets = {
             ${hostKey} = hostKey;
@@ -273,6 +275,24 @@
             initrdSecrets."/etc/secrets/initrd/ssh_host_ed25519_key" = "/run/secrets/initrd-ssh-host-ed25519";
           };
         };
+        # The certificate beside the host key in the initrd image, and
+        # HostCertificate added to the initrd sshd's configuration.
+        with-host-certificate = {
+          actual = summarize certConfig // {
+            addedContents = lib.attrNames (
+              removeAttrs (initrdContents certConfig) (lib.attrNames (initrdContents (evalWith [ ])))
+            );
+            certificateSource = toString (initrdContents certConfig).${certPath}.source;
+            sshdConfig = sshdConfig certConfig;
+          };
+          expected = lib.recursiveUpdate (expectedWith false) {
+            initrdSsh.extraConfig = "HostCertificate ${certPath}";
+            addedContents = [ certPath ];
+            certificateSource = toString hostCertificate;
+            # The last line of the generated sshd_config is extraConfig's.
+            sshdConfig = lib.removeSuffix "\n" (sshdConfig (evalWith [ ])) + "HostCertificate ${certPath}\n";
+          };
+        };
         # The machine's own units replace the DHCP on every port.
         with-own-initrd-networks = {
           actual = summarize (evalWith [
@@ -286,6 +306,12 @@
           };
         };
       };
+      initrdContents = config: config.boot.initrd.systemd.contents;
+      sshdConfig = config: (initrdContents config)."/etc/ssh/sshd_config".text;
+      hostCertificate = ../encrypted-root/_test-initrd-host-cert.pub;
+      certConfig = evalWith [ { swanLake.encryptedRoot.initrdSsh.hostCertificate = hostCertificate; } ];
+      certPath = "/etc/secrets/initrd/ssh_host_ed25519_key-cert.pub";
+
       ownInitrdNetwork = {
         matchConfig.Name = "lan0";
         networkConfig = { };
@@ -307,6 +333,11 @@
         lib.any (lib.hasInfix "initrdSsh.hostKeySource must be") (
           failedAssertions (evalWith [ { swanLake.encryptedRoot.initrdSsh.hostKeySource = source; } ])
         );
+      hostCertificateRejected =
+        certificate:
+        lib.any (lib.hasInfix "initrdSsh.hostCertificate must be") (
+          failedAssertions (evalWith [ { swanLake.encryptedRoot.initrdSsh.hostCertificate = certificate; } ])
+        );
       # Neither the DHCP on every port nor units of the machine's own.
       noInitrdNetworkRejected = lib.any (lib.hasInfix "initrdDhcpOnAllEthernet is off") (
         failedAssertions (evalWith [ { swanLake.encryptedRoot.initrdDhcpOnAllEthernet = false; } ])
@@ -327,6 +358,11 @@
           "disko-template-single-btrfs-luks: a host key source in the store is not rejected";
         assert lib.assertMsg (hostKeySourceRejected "secrets/ssh_host_ed25519_key")
           "disko-template-single-btrfs-luks: a relative host key source is not rejected";
+        assert lib.assertMsg (hostCertificateRejected "/etc/secrets/initrd/ssh_host_ed25519_key-cert.pub")
+          "disko-template-single-btrfs-luks: a host certificate on the target is not rejected";
+        assert lib.assertMsg (
+          failedAssertions certConfig == [ ] && !hostCertificateRejected "${pkgs.writeText "cert" ""}"
+        ) "disko-template-single-btrfs-luks: a host certificate in the flake or the store is rejected";
         assert lib.assertMsg noInitrdNetworkRejected
           "disko-template-single-btrfs-luks: an initrd without network units is not rejected";
         assert lib.assertMsg (builtins.hasContext
