@@ -473,11 +473,13 @@ fn three_level_chain_through_the_wrappers() {
     let version = stdout(&t.swl(&["--version"]));
     let swl = Path::new(env!("CARGO_BIN_EXE_swl")).canonicalize().unwrap();
     let swl = swl.display();
+    // The workspace's branch is the one checkout on a branch's, common's.
+    let consumer_dir = consumer.display();
     assert_eq!(
         status,
         format!(
             "\
-swan-lake                                     local  waits: anyone  next: git -C swan-lake switch -c ws (a new branch), then swl publish swan-lake
+swan-lake                                     local  waits: anyone  next: git -C {consumer_dir} switch -c feature (a new branch), then swl publish swan-lake
 │  HEAD {consumer_rev}  detached  clean
 │  no pending swl.toml entries
 │  changed without a swl.toml entry: common, common/zwanenzang

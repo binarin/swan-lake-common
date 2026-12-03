@@ -1073,6 +1073,7 @@ fn status_names_the_switch_to_the_workspaces_branch_for_a_detached_checkout_with
         ))
     };
     let consumer = ws.join("nixos-config");
+    let dir = consumer.display();
     fs::write(consumer.join("value.txt"), "mine").unwrap();
 
     // Neither the source nor the forge has the workspace's branch: a new one.
@@ -1080,24 +1081,52 @@ fn status_names_the_switch_to_the_workspaces_branch_for_a_detached_checkout_with
         &status(),
         "nixos-config",
         "local",
-        "git -C nixos-config switch -c sl-0030-held (a new branch: sl-0030-held is not on \
-         origin), then swl publish nixos-config",
+        &format!(
+            "git -C {dir} switch -c sl-0030-held (a new branch: sl-0030-held is not on origin), \
+             then swl publish nixos-config"
+        ),
         "anyone",
     );
 
     // Only the forge has it: the command makes a branch tracking it.
     f.commit_file_on_forge("nixos-config", "sl-0030-held", "notes.txt", "theirs");
+    let track = format!(
+        "git -C {dir} switch --track origin/sl-0030-held (origin has sl-0030-held), then swl \
+         publish nixos-config"
+    );
+    assert_row(&status(), "nixos-config", "local", &track, "anyone");
+    // Detached at the branch, HEAD has nothing a switch would leave behind;
+    // with a commit of its own, it says so.
+    f.git(
+        &consumer,
+        &["switch", "-q", "--detach", "origin/sl-0030-held"],
+    );
+    assert_row(&status(), "nixos-config", "local", &track, "anyone");
+    f.git(&consumer, &["commit", "-qam", "mine"]);
     assert_row(
         &status(),
         "nixos-config",
         "local",
-        "git -C nixos-config switch --track origin/sl-0030-held (origin has sl-0030-held), \
-         then swl publish nixos-config",
+        &format!(
+            "git -C {dir} switch --track origin/sl-0030-held (origin has sl-0030-held; HEAD's \
+             commits on neither sl-0030-held nor origin/master stay behind: cherry-pick them \
+             onto it), then swl publish nixos-config"
+        ),
         "anyone",
     );
+    f.git(&consumer, &["switch", "-q", "--detach", "origin/master"]);
+    fs::write(consumer.join("value.txt"), "mine").unwrap();
+    // The command works, from anywhere: the changes come along.
     f.git(
-        &consumer,
-        &["switch", "-q", "--track", "origin/sl-0030-held"],
+        &f.root,
+        &[
+            "-C",
+            &consumer.display().to_string(),
+            "switch",
+            "-q",
+            "--track",
+            "origin/sl-0030-held",
+        ],
     );
     assert_eq!(
         f.git(&consumer, &["symbolic-ref", "--short", "HEAD"]),
@@ -1114,8 +1143,62 @@ fn status_names_the_switch_to_the_workspaces_branch_for_a_detached_checkout_with
         &status(),
         "nixos-config",
         "local",
-        "git -C nixos-config switch sl-0030-held (origin has sl-0030-held too), then swl \
-         publish nixos-config",
+        &format!(
+            "git -C {dir} switch sl-0030-held (origin has sl-0030-held too), then swl publish \
+             nixos-config"
+        ),
+        "anyone",
+    );
+
+    // Another worktree holds it: where, instead of a switch that fails.
+    let elsewhere = f.root.join("elsewhere");
+    f.git(
+        &f.source("nixos-config"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &elsewhere.display().to_string(),
+            "sl-0030-held",
+        ],
+    );
+    assert_row(
+        &status(),
+        "nixos-config",
+        "local",
+        &format!(
+            "sl-0030-held is checked out at {}: move the change there, or give this checkout a \
+             branch of its own (git -C {dir} switch -c <branch>), then swl publish nixos-config",
+            elsewhere.display()
+        ),
+        "anyone",
+    );
+
+    // A shared checkout, detached with a commit of its own.
+    stdout(&f.swl(
+        &f.root,
+        &[
+            "ws",
+            "add",
+            "swan-lake-common@lib",
+            "--workspace",
+            &ws_s,
+            "--detached",
+            "--no-env",
+        ],
+    ));
+    let lib = ws.join("swan-lake-common@lib");
+    fs::write(lib.join("value.txt"), "lib-mine").unwrap();
+    f.git(&lib, &["commit", "-qam", "lib-mine"]);
+    assert_row(
+        &status(),
+        "swan-lake-common@lib",
+        "local",
+        &format!(
+            "git -C {} switch -c sl-0030-held (a new branch: sl-0030-held is not on origin), then \
+             swl publish ",
+            lib.display()
+        ),
         "anyone",
     );
 }

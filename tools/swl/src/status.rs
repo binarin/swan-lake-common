@@ -28,6 +28,7 @@ use crate::{
     check::lock_at,
     common_next::{self, CommonLocks},
     config::Config,
+    env::shell_quote,
     experiment::{ExperimentInput, RunningExperiments},
     forge::{CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState},
     git::{behind, branch_record, force_pushed, git, git_ok, short, unpushed, valid_branch},
@@ -39,8 +40,8 @@ use crate::{
     start::{parse_from, parse_ls_remote, source_remote},
     style::{self, Tone},
     tempdir::TempDir,
-    workspace::{Checkout, Workspace, workspace_branch},
-    ws_add::{Fetcher, base_remote},
+    workspace::{Checkout, Workspace},
+    ws_add::{Fetcher, Worktree, base_remote, worktrees},
 };
 
 /// Who the next step waits for.
@@ -331,8 +332,6 @@ pub enum MrFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedFacts {
     pub repo: String,
-    /// The checkout's directory name, `<repo>@<input>`.
-    pub checkout: String,
     /// The base, e.g. `origin/master`.
     pub base: String,
     pub branch: Option<String>,
@@ -357,74 +356,122 @@ pub struct SharedFacts {
     pub workspace_branch: Option<WorkspaceBranch>,
 }
 
-/// The workspace's branch ([`workspace_branch`]) as the source of a
+/// The workspace's branch ([`Workspace::branch`]) as the source of a
 /// checkout that is not on a topic branch has it, for the step that puts
 /// the checkout on it ([`switch_to_branch`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceBranch {
     pub name: String,
+    /// The checkout's directory, which the step names.
+    pub dir: PathBuf,
     /// The source has a local branch of that name.
     pub local: bool,
     /// The remote the base names, if any.
     pub remote: Option<String>,
     /// That remote has the branch, as its fetched refs say.
     pub on_remote: bool,
+    /// Another worktree of the source has the branch checked out, so that
+    /// `git switch` to it fails.
+    pub held_by: Option<Worktree>,
+    /// HEAD has commits on neither the branch (the local one, else the
+    /// remote's) nor the base, which a switch to it leaves behind.
+    pub left_behind: bool,
 }
 
-/// The step that puts `checkout`, which is not on a topic branch, on the
+/// The step that puts a checkout that is not on a topic branch on the
 /// workspace's branch `b`, saying whether the base's remote has it: `git -C
-/// <checkout> switch <branch>` for a local branch, `switch --track
+/// <dir> switch <branch>` for a local branch, `switch --track
 /// <remote>/<branch>` for the remote's alone, `switch -c <branch>` for a
-/// new one. Switching to a branch that exists leaves HEAD's commits outside
-/// `base` behind; the step says so.
-pub fn switch_to_branch(
-    checkout: &str,
-    base: &str,
-    b: &WorkspaceBranch,
-    head_in_base: bool,
-) -> String {
+/// new one; with the commits a switch to an existing branch leaves behind.
+/// When another worktree holds the branch, where it is instead.
+pub fn switch_to_branch(base: &str, b: &WorkspaceBranch) -> String {
+    let dir = shell_quote(b.dir.as_os_str());
     let name = &b.name;
-    let (command, remark) = match (b.local, b.remote.as_deref().filter(|_| b.on_remote)) {
-        (true, Some(r)) => (format!("switch {name}"), format!("{r} has {name} too")),
+    let quoted = shell_quote(name.as_ref());
+    if let Some(w) = &b.held_by {
+        let at = shell_quote(w.path.as_os_str());
+        if w.prunable {
+            return format!(
+                "{name} is held by the worktree {at}, whose directory is gone: git -C {dir} \
+                 worktree prune frees it; then rerun swl status"
+            );
+        }
+        return format!(
+            "{name} is checked out at {at}: move the change there, or give this checkout a \
+             branch of its own (git -C {dir} switch -c <branch>)"
+        );
+    }
+    let on_remote = b.remote.as_deref().filter(|_| b.on_remote);
+    let (command, remark) = match (b.local, on_remote) {
+        (true, Some(r)) => (format!("switch {quoted}"), format!("{r} has {name} too")),
         (true, None) => (
-            format!("switch {name}"),
+            format!("switch {quoted}"),
             b.remote.as_ref().map_or("a local branch".to_string(), |r| {
                 format!("{name} is not on {r}")
             }),
         ),
         (false, Some(r)) => (
-            format!("switch --track {r}/{name}"),
+            format!(
+                "switch --track {}",
+                shell_quote(format!("{r}/{name}").as_ref())
+            ),
             format!("{r} has {name}"),
         ),
         (false, None) => (
-            format!("switch -c {name}"),
+            format!("switch -c {quoted}"),
             b.remote.as_ref().map_or("a new branch".to_string(), |r| {
                 format!("a new branch: {name} is not on {r}")
             }),
         ),
     };
-    let left_behind = if !head_in_base && (b.local || b.on_remote) {
-        format!("; HEAD's commits outside {base} stay behind: cherry-pick them onto it")
+    let left_behind = if b.left_behind && (b.local || on_remote.is_some()) {
+        format!(
+            "; HEAD's commits on neither {name} nor {base} stay behind: cherry-pick them onto it"
+        )
     } else {
         String::new()
     };
-    format!("git -C {checkout} {command} ({remark}{left_behind})")
+    format!("git -C {dir} {command} ({remark}{left_behind})")
 }
 
-/// The workspace's branch as the source of the checkout at `dir` has it,
-/// with `remote` the base's remote; `None` when the workspace's name gives
-/// no valid branch name.
+/// The workspace's branch `name` as the source of the checkout at `dir`,
+/// with the base `base` and its remote `remote`, has it; `None` without a
+/// branch, or for a name that is no valid branch.
 fn workspace_branch_at(
     dir: &Path,
-    ws: &Workspace,
+    name: Option<&str>,
+    base: &str,
     remote: Option<&str>,
 ) -> Option<WorkspaceBranch> {
-    let name = workspace_branch(&ws.root).filter(|b| valid_branch(b))?;
+    let name = name.filter(|b| valid_branch(b))?;
+    let local = format!("refs/heads/{name}");
+    let theirs = remote.map(|r| format!("refs/remotes/{r}/{name}"));
+    let local_exists = rev(dir, &local).is_some();
+    let on_remote = theirs.as_deref().is_some_and(|t| rev(dir, t).is_some());
+    let target = if local_exists {
+        Some(local.as_str())
+    } else {
+        theirs.as_deref().filter(|_| on_remote)
+    };
+    // Unknown counts as left behind.
+    let left_behind = target.is_some_and(|t| {
+        git_ok(dir, &["rev-list", "--count", "HEAD", "--not", t, base]).is_none_or(|n| n != "0")
+    });
+    let here = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let held_by = worktrees(dir).ok().and_then(|all| {
+        all.into_iter().find(|w| {
+            w.branch.as_deref() == Some(name)
+                && w.path.canonicalize().unwrap_or_else(|_| w.path.clone()) != here
+        })
+    });
     Some(WorkspaceBranch {
-        local: rev(dir, &format!("refs/heads/{name}")).is_some(),
-        on_remote: remote.is_some_and(|r| rev(dir, &format!("refs/remotes/{r}/{name}")).is_some()),
+        name: name.to_string(),
+        dir: dir.to_path_buf(),
+        local: local_exists,
         remote: remote.map(str::to_string),
-        name,
+        on_remote,
+        held_by,
+        left_behind,
     })
 }
 
@@ -611,7 +658,7 @@ pub fn shared_verdict(f: &SharedFacts) -> Verdict {
     }
     let Some(branch) = &f.branch else {
         let check_out = match &f.workspace_branch {
-            Some(b) => switch_to_branch(&f.checkout, &f.base, b, f.head_in_base),
+            Some(b) => switch_to_branch(&f.base, b),
             None => "check out a branch".to_string(),
         };
         return verdict(
@@ -722,8 +769,8 @@ pub struct ConsumerFacts {
     /// The swl.toml entries' MRs and the verdicts of their rows.
     pub entries: Vec<(MrRef, Verdict)>,
     pub mr: MrFacts,
-    /// An open MR of the consumer's repo on the workspace's branch (its
-    /// directory name lower-cased, as `swl start` names branches), while
+    /// An open MR of the consumer's repo on the workspace's branch
+    /// ([`Workspace::branch`]), while
     /// the checkout is at its base on another branch or none: `(MR,
     /// branch)`.
     pub workspace_mr: Option<(Box<PrInfo>, String)>,
@@ -820,7 +867,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             at_base(Stage::NotAChange(f.head_at.clone()))
         } else {
             let check_out = match &f.workspace_branch {
-                Some(b) => switch_to_branch(c, &f.base, b, f.head_in_base),
+                Some(b) => switch_to_branch(&f.base, b),
                 None => "check out a topic branch".to_string(),
             };
             verdict(
@@ -1161,6 +1208,8 @@ type PromotionSource<'a> = (Option<&'a Path>, &'a dyn Fn() -> Result<Declared, S
 /// Reads the forge, git and nix for the rows.
 struct Ctx<'a> {
     config: &'a Config,
+    /// The workspace's branch ([`Workspace::branch`]); none for `--from`.
+    ws_branch: Option<String>,
     reader: &'a dyn PrReader,
     fetcher: &'a Fetcher,
     nix: OnceCell<Result<Nix, String>>,
@@ -1865,12 +1914,11 @@ fn shared_row(
             state,
         )?;
         let workspace_branch = match &branch {
-            None => workspace_branch_at(&c.dir, ws, remote.as_deref()),
+            None => workspace_branch_at(&c.dir, ctx.ws_branch.as_deref(), &base, remote.as_deref()),
             Some(_) => None,
         };
         let facts = SharedFacts {
             repo: repo.to_string(),
-            checkout: c.name.clone(),
             base,
             workspace_branch,
             branch,
@@ -2098,7 +2146,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
         let mut merged_branch_mr = None;
         let mut branch_mr_error = None;
         if remote.is_some() && state == RemoteBranch::Missing && ctx.fetcher.enabled() {
-            let ws_branch = workspace_branch(&ws.root);
+            let ws_branch = ctx.ws_branch.clone();
             let clean_at_base = head_in_base && !dirty && unpublished_inputs.is_empty();
             // A topic branch at the base, gone on the remote (as a merge
             // deletes it, and a pruning fetch its tracking branch): landed
@@ -2233,7 +2281,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             state,
         )?;
         let workspace_branch = match &topic {
-            None => workspace_branch_at(&c.dir, ws, remote.as_deref()),
+            None => workspace_branch_at(&c.dir, ctx.ws_branch.as_deref(), &base, remote.as_deref()),
             Some(_) => None,
         };
         let mut facts = ConsumerFacts {
@@ -2468,6 +2516,7 @@ pub fn collect(
 ) -> Result<Vec<Row>> {
     let ctx = Ctx {
         config,
+        ws_branch: ws.branch(config),
         reader,
         fetcher,
         nix: OnceCell::new(),
@@ -2549,6 +2598,7 @@ pub fn collect_from(
 ) -> Result<Vec<Row>> {
     let ctx = Ctx {
         config,
+        ws_branch: None,
         reader,
         fetcher,
         nix: OnceCell::new(),
@@ -2762,7 +2812,6 @@ mod tests {
     fn shared() -> SharedFacts {
         SharedFacts {
             repo: "swan-lake-common".into(),
-            checkout: "swan-lake-common@common".into(),
             base: "origin/master".into(),
             branch: Some("sl-1-x".into()),
             dirty: false,
@@ -3392,39 +3441,44 @@ mod tests {
     fn a_checkout_off_a_topic_branch_is_told_the_switch_to_the_workspaces_branch() {
         let b = |local, on_remote| WorkspaceBranch {
             name: "sl-1-x".into(),
+            dir: "/ws/swan-lake".into(),
             local,
             remote: Some("origin".into()),
             on_remote,
+            held_by: None,
+            left_behind: false,
         };
-        let step = |b: WorkspaceBranch, head_in_base| {
-            switch_to_branch("swan-lake", "origin/master", &b, head_in_base)
+        let step = |b: WorkspaceBranch| switch_to_branch("origin/master", &b);
+        assert_eq!(
+            step(b(true, true)),
+            "git -C /ws/swan-lake switch sl-1-x (origin has sl-1-x too)"
+        );
+        assert_eq!(
+            step(b(true, false)),
+            "git -C /ws/swan-lake switch sl-1-x (sl-1-x is not on origin)"
+        );
+        assert_eq!(
+            step(b(false, true)),
+            "git -C /ws/swan-lake switch --track origin/sl-1-x (origin has sl-1-x)"
+        );
+        assert_eq!(
+            step(b(false, false)),
+            "git -C /ws/swan-lake switch -c sl-1-x (a new branch: sl-1-x is not on origin)"
+        );
+        // Commits a switch would leave behind: said for a branch that
+        // exists; a new branch keeps them.
+        let left = |local, on_remote| WorkspaceBranch {
+            left_behind: true,
+            ..b(local, on_remote)
         };
         assert_eq!(
-            step(b(true, true), true),
-            "git -C swan-lake switch sl-1-x (origin has sl-1-x too)"
+            step(left(false, true)),
+            "git -C /ws/swan-lake switch --track origin/sl-1-x (origin has sl-1-x; HEAD's commits \
+             on neither sl-1-x nor origin/master stay behind: cherry-pick them onto it)"
         );
         assert_eq!(
-            step(b(true, false), true),
-            "git -C swan-lake switch sl-1-x (sl-1-x is not on origin)"
-        );
-        assert_eq!(
-            step(b(false, true), true),
-            "git -C swan-lake switch --track origin/sl-1-x (origin has sl-1-x)"
-        );
-        assert_eq!(
-            step(b(false, false), true),
-            "git -C swan-lake switch -c sl-1-x (a new branch: sl-1-x is not on origin)"
-        );
-        // HEAD's commits outside the base: a new branch keeps them; a switch
-        // to one that exists leaves them behind.
-        assert_eq!(
-            step(b(false, false), false),
-            "git -C swan-lake switch -c sl-1-x (a new branch: sl-1-x is not on origin)"
-        );
-        assert_eq!(
-            step(b(false, true), false),
-            "git -C swan-lake switch --track origin/sl-1-x (origin has sl-1-x; HEAD's commits \
-             outside origin/master stay behind: cherry-pick them onto it)"
+            step(left(false, false)),
+            "git -C /ws/swan-lake switch -c sl-1-x (a new branch: sl-1-x is not on origin)"
         );
         // A base that names no remote.
         let no_remote = |local| WorkspaceBranch {
@@ -3432,12 +3486,42 @@ mod tests {
             ..b(local, false)
         };
         assert_eq!(
-            step(no_remote(true), true),
-            "git -C swan-lake switch sl-1-x (a local branch)"
+            step(no_remote(true)),
+            "git -C /ws/swan-lake switch sl-1-x (a local branch)"
         );
         assert_eq!(
-            step(no_remote(false), true),
-            "git -C swan-lake switch -c sl-1-x (a new branch)"
+            step(no_remote(false)),
+            "git -C /ws/swan-lake switch -c sl-1-x (a new branch)"
+        );
+        // Paths and names that need it are quoted.
+        assert_eq!(
+            step(WorkspaceBranch {
+                name: "sl-1-$x".into(),
+                dir: "/my ws/swan-lake".into(),
+                ..b(false, true)
+            }),
+            "git -C '/my ws/swan-lake' switch --track 'origin/sl-1-$x' (origin has sl-1-$x)"
+        );
+        // Another worktree holds the branch: where, not a switch that fails.
+        let held = |prunable| WorkspaceBranch {
+            held_by: Some(Worktree {
+                path: "/ws/swan-lake-common@a".into(),
+                head: None,
+                branch: Some("sl-1-x".into()),
+                locked: false,
+                prunable,
+            }),
+            ..b(true, false)
+        };
+        assert_eq!(
+            step(held(false)),
+            "sl-1-x is checked out at /ws/swan-lake-common@a: move the change there, or give this \
+             checkout a branch of its own (git -C /ws/swan-lake switch -c <branch>)"
+        );
+        assert_eq!(
+            step(held(true)),
+            "sl-1-x is held by the worktree /ws/swan-lake-common@a, whose directory is gone: git \
+             -C /ws/swan-lake worktree prune frees it; then rerun swl status"
         );
 
         // As a consumer's next step, and a shared checkout's; without the
@@ -3455,7 +3539,7 @@ mod tests {
             cv(detached.clone()),
             (
                 "local".into(),
-                "git -C swan-lake switch --track origin/sl-1-x (origin has sl-1-x), then swl \
+                "git -C /ws/swan-lake switch --track origin/sl-1-x (origin has sl-1-x), then swl \
                  publish swan-lake"
                     .into(),
                 Waits::Anyone
@@ -3471,16 +3555,19 @@ mod tests {
         );
         let shared_detached = SharedFacts {
             branch: None,
-            workspace_branch: Some(b(true, false)),
+            workspace_branch: Some(WorkspaceBranch {
+                dir: "/ws/swan-lake-common@common".into(),
+                ..left(true, false)
+            }),
             ..shared()
         };
         assert_eq!(
             sv(shared_detached.clone()),
             (
                 "local".into(),
-                "git -C swan-lake-common@common switch sl-1-x (sl-1-x is not on origin; HEAD's \
-                 commits outside origin/master stay behind: cherry-pick them onto it), then swl \
-                 publish swan-lake"
+                "git -C /ws/swan-lake-common@common switch sl-1-x (sl-1-x is not on origin; HEAD's \
+                 commits on neither sl-1-x nor origin/master stay behind: cherry-pick them onto \
+                 it), then swl publish swan-lake"
                     .into(),
                 Waits::Anyone
             )

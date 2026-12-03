@@ -27,7 +27,7 @@ use crate::{
     status::{self, MrRead, Row, RowFacts, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
     status_tree::verdict_style,
     style::{self, BOLD, DIM, OWNER, pad, paint, width},
-    workspace::{Workspace, workspace_branch},
+    workspace::Workspace,
     workspace_link,
     workspace_location::directories,
     ws_add::Fetcher,
@@ -143,11 +143,10 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
 }
 
 /// What the workspace holds of the forge's MRs: its checkouts' branches,
-/// the workspace's branch (its name lower-cased, as `swl start` names
-/// branches) in its consumers' repos, also with the checkout detached or on
+/// the workspace's branch ([`Workspace::branch`]) in its consumers' repos, also with the checkout detached or on
 /// another branch, and its consumers' `swl.toml` entries.
-pub(crate) fn hold(ws: &Workspace, held: &mut Held) {
-    let ws_branch = workspace_branch(&ws.root);
+pub(crate) fn hold(ws: &Workspace, config: &Config, held: &mut Held) {
+    let ws_branch = ws.branch(config);
     for c in &ws.checkouts {
         let repo = c
             .shared
@@ -252,7 +251,7 @@ fn workspace_line(
             };
         }
     };
-    hold(&ws, held);
+    hold(&ws, config, held);
     let (verdict, mrs) = match status::collect(&ws, config, reader, fetcher) {
         Ok(rows) => (summary(&ws, &rows), open_mrs(&rows)),
         Err(e) => (unknown(&e), Vec::new()),

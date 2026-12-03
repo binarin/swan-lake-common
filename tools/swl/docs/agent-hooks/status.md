@@ -29,7 +29,8 @@ The stages, from least to most advanced:
 - `local`: the branch is not on the remote. Next: `swl publish`. A
   checkout with changes but no topic branch (detached) is `local` too; the
   next step names the `git -C <checkout> switch …` that puts it on the
-  workspace's branch, and whether the remote has that branch.
+  workspace's branch, and whether the remote has that branch; or, when
+  another checkout has that branch, which one.
 - `needs publish`: unpushed commits, no `swl.toml` entry yet, or the MR
   closed. Also a branch that diverged from or is behind its remote
   branch: merge or rebase onto it, then publish.

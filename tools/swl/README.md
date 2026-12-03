@@ -312,9 +312,14 @@ just removed.
     base without a remote prefix is not fetched. `--no-fetch` skips the fetch
     for offline work; a failed fetch is an error, not a stale base.
   - The worktree is on the branch B: `--branch B`, else the workspace's
-    branch (its directory name lower-cased, the branch `swl start` makes,
-    also with `--workspace` from elsewhere; a name that is no valid branch
-    name is refused). An existing local B is checked out, fast-forwarded
+    branch, also with `--workspace` from elsewhere: the branch its
+    checkouts on a topic branch (not detached, not on their base branch)
+    are all on, as `swl start --branch B` and `start --from` leave them;
+    else, with none or several, its directory name lower-cased, the branch
+    `swl start` makes (a name that is no valid branch name is refused).
+    `status` and `ls` take the workspace's branch so too. When another
+    worktree holds that default B, the refusal below also names the ways
+    to add the checkout off it: `--detached`, or `--branch <branch>`. An existing local B is checked out, fast-forwarded
     first when it is strictly behind `<remote>/B`; else B is created at
     `<remote>/B` with that upstream, to join a published branch; else B is
     created at `base` without an upstream. With `--detached` (which
@@ -953,17 +958,28 @@ origin/master)`: it does not hold the change. A consumer that uses an
 overridden checkout changed without a `swl.toml` entry (commits, or
 uncommitted changes to tracked files) is neither: it is `local`, as with
 commits of its own. Such a consumer, or a shared checkout that is detached
-with a change, is told the command that puts it on the workspace's branch,
-saying whether the base's remote has that branch: `git -C <checkout> switch
-<branch> (origin has <branch> too)` (or `(<branch> is not on origin)`) when
-the source has the branch, `git -C <checkout> switch --track
-origin/<branch> (origin has <branch>)` when only the remote has it, `git -C
-<checkout> switch -c <branch> (a new branch: <branch> is not on origin)`
-when neither has it, then `swl publish <consumer>`. Switching to a branch
-that exists leaves HEAD's commits outside the base behind, and the step
-says to cherry-pick them. For a consumer at its base that is not on the
-workspace's branch (the workspace's directory name lower-cased, the branch
-`swl start` makes), `status` asks the forge for that branch's MR in the
+with a change, is told the command that puts it on the workspace's branch
+(as `ws add` above takes it) and whether the base's remote has that
+branch, followed by `, then swl publish <consumer>`. `<dir>` is the
+checkout's full path; it and the branch are shell-quoted, so that the
+command works from anywhere:
+`git -C <dir> switch <branch> (origin has <branch> too)`, or
+`(<branch> is not on origin)`, when the source has the branch;
+`git -C <dir> switch --track origin/<branch> (origin has <branch>)` when
+only the remote has it;
+`git -C <dir> switch -c <branch> (a new branch: <branch> is not on origin)`
+when neither has it. With a base that names no remote, the
+remark is `(a local branch)` or `(a new branch)`. When HEAD has commits on
+neither the branch it would switch to nor the base, which the switch
+leaves behind, the remark adds `; HEAD's commits on neither <branch> nor
+<base> stay behind: cherry-pick them onto it`. When another worktree has
+the branch checked out, where `git switch` refuses it, the step names it
+instead: `<branch> is checked out at <path>: move the change there, or
+give this checkout a branch of its own (git -C <dir> switch -c
+<branch>)`, or, when that worktree's directory is gone, `<branch> is held
+by the worktree <path>, whose directory is gone: git -C <dir> worktree
+prune frees it; then rerun swl status`. For a consumer at its base that is
+not on the workspace's branch, `status` asks the forge for that branch's MR in the
 consumer's repo (`GET /repos/{owner}/{repo}/pulls/{base branch}/{branch}`);
 when it is open, the next step is `git -C <consumer> switch <branch>, then
 swl land` (anyone), and a detail line names the other way, `swl land --from
@@ -1210,9 +1226,9 @@ Then the open MRs (drafts too, by anyone) of every repo of the config,
 from `GET /repos/{owner}/{repo}/pulls?state=open` (read as `status` reads
 the forge, see [Forge access](#forge-access)), but those that a workspace
 holds: an MR is held when a checkout of its repo is on its branch, when it
-is of a consumer repo of a workspace on the workspace's branch (its name
-lower-cased, the branch `swl start` makes; also with that checkout detached
-or on another branch), or when a consumer's `swl.toml` in a workspace names
+is of a consumer repo of a workspace on the workspace's branch (as `ws
+add` takes it: the branch its checkouts are on, else its name lower-cased;
+also with that checkout detached or on another branch), or when a consumer's `swl.toml` in a workspace names
 it (a `swl.toml` that cannot be read names none, logged at debug). They are grouped by the
 ticket ID in their branch (`SL-NNNN`, anywhere in it after a character
 that is not a letter or digit, compared case-insensitively and without

@@ -43,13 +43,16 @@ up below `workspaces/`, ignoring case and leading zeros: `sl-123` finds
 ## Commands
 
 - `swl ws add <consumer>` or `swl ws add <repo>@<input>` adds a checkout,
-  fetching first, on the workspace's branch (`sl-0123-short-name`, also
-  with `--workspace` from elsewhere): the local branch, else one tracking
-  the remote's, else a new one at the base. `--branch <branch>` picks
-  another branch the same way; `--detached` leaves the checkout detached
-  at the base, for one that is only built against. Then it runs `swl env`.
-  It refuses a branch checked out in another worktree, naming that
-  worktree and the command that frees it.
+  fetching first, on the workspace's branch (the one its checkouts are
+  on, else `sl-0123-short-name`; also with `--workspace` from elsewhere):
+  the local branch, else one tracking the remote's, else a new one at the
+  base. `--branch <branch>` picks another branch the same way;
+  `--detached` leaves the checkout detached at the base, for one that is
+  only built against. Then it runs `swl env`. It refuses a branch checked
+  out in another worktree, naming that worktree and the command that
+  frees it. A second checkout of the same repo (two `<repo>@<input>` of
+  one repo) meets that refusal: add it with `--detached`, or with
+  `--branch <other>`, as the refusal says.
 - `swl env` rewrites each consumer's `.envrc.local` and the wrappers.
   Rerun it after adding or removing a checkout by hand, or when a
   checkout's `flake.lock` changes. It refuses to replace a `.envrc.local`

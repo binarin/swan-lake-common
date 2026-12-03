@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::{
     config::Config,
     env::shell_quote,
+    git::git_ok,
     lock::{InputRef, Lock},
 };
 
@@ -303,14 +304,35 @@ pub fn parse_shared_name(name: &str) -> Result<Option<(String, String)>> {
     }
 }
 
-/// The workspace's branch: the name of its directory `root` lower-cased, as
-/// `swl start` names branches (`SL-0123-short-name` gives
-/// `sl-0123-short-name`).
-pub fn workspace_branch(root: &Path) -> Option<String> {
-    root.file_name().map(|n| n.to_string_lossy().to_lowercase())
-}
-
 impl Workspace {
+    /// The workspace's branch: the one its checkouts on a topic branch (not
+    /// detached, not on their repo's base branch) are all on, as `swl start
+    /// --branch B` and `swl start --from` leave them; else, with none or
+    /// several, the name of its directory lower-cased, as `swl start` names
+    /// branches (`SL-0123-short-name` gives `sl-0123-short-name`).
+    pub fn branch(&self, config: &Config) -> Option<String> {
+        let mut topics = BTreeSet::new();
+        for c in &self.checkouts {
+            let Some(on) = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
+                continue;
+            };
+            let repo = c
+                .shared
+                .as_ref()
+                .map_or(c.name.as_str(), |(r, _)| r.as_str());
+            let base = config.base_for(repo);
+            if on != base.split_once('/').map_or(base, |(_, b)| b) {
+                topics.insert(on);
+            }
+        }
+        if topics.len() == 1 {
+            return topics.pop_first();
+        }
+        self.root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+    }
+
     /// Every direct subdirectory with a `flake.nix` is a checkout; dot
     /// directories are skipped.
     pub fn scan(root: &Path) -> Result<Self> {

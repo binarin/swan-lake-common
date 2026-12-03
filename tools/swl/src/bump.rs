@@ -2146,7 +2146,7 @@ impl Bumper<'_> {
             .filter_map(|dir| {
                 let ws = Workspace::scan(dir).ok()?;
                 let mut held = Held::default();
-                ls::hold(&ws, &mut held);
+                ls::hold(&ws, self.config, &mut held);
                 let name = dir.file_name()?.to_string_lossy().into_owned();
                 Some((name, held))
             })

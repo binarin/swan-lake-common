@@ -124,7 +124,8 @@ fn ws_add_puts_the_checkout_on_the_workspaces_branch_unless_detached() {
     assert_eq!(upstream(&lib), "");
 
     // The local branch exists, behind the forge's, and another worktree
-    // holds it: refused as for --branch, nothing added.
+    // holds it: refused as for --branch, nothing added; as the branch was
+    // not asked for, with the ways to add the checkout off it.
     let zw_source = f.source("zwanenzang");
     f.commit_on_forge("zwanenzang", branch, "z2");
     f.git(&zw_source, &["fetch", "-q", "origin"]);
@@ -149,14 +150,26 @@ fn ws_add_puts_the_checkout_on_the_workspaces_branch_unless_detached() {
         &ws_s,
         "--no-env",
     ];
+    let out = f.swl(&f.root, &add_zw);
     failed(
-        &f.swl(&f.root, &add_zw),
+        &out,
         2,
         &format!(
             "branch {branch} is already checked out at {}: that worktree is clean",
             elsewhere.display()
         ),
     );
+    failed(
+        &out,
+        2,
+        "\nor keep it there: add zwanenzang@zwanenzang detached at the base with --detached, or \
+         on another branch with --branch <branch>\n",
+    );
+    let mut asked = add_zw.to_vec();
+    asked.extend(["--branch", branch]);
+    let out = f.swl(&f.root, &asked);
+    failed(&out, 2, "is already checked out at");
+    assert!(!support::text(&out).contains("--detached"), "{out:?}");
     let zw = ws.join("zwanenzang@zwanenzang");
     assert!(!zw.exists());
 
@@ -201,6 +214,72 @@ fn ws_add_puts_the_checkout_on_the_workspaces_branch_unless_detached() {
     let out = stdout(&add_other(&["--branch", "feature"]));
     assert!(out.contains("new branch feature at origin/master"), "{out}");
     assert_eq!(on(&other.join("swan-lake")), "feature");
+
+    // The other half of the lookups: a consumer on its existing local
+    // branch, a shared checkout on one tracking the forge's.
+    let more = f.root.join("work").join("SL-0009-more");
+    fs::create_dir_all(&more).unwrap();
+    let more_branch = "sl-0009-more";
+    f.git(
+        &f.source("swan-lake"),
+        &["branch", "--no-track", more_branch, "origin/master"],
+    );
+    let out = stdout(&f.swl(&more, &["ws", "add", "swan-lake", "--no-env"]));
+    assert!(
+        out.contains(&format!("existing branch {more_branch} (")),
+        "{out}"
+    );
+    assert_eq!(on(&more.join("swan-lake")), more_branch);
+    let published = f.commit_on_forge("swan-lake-common", more_branch, "c-more");
+    let out = stdout(&f.swl(&more, &["ws", "add", "swan-lake-common@lib", "--no-env"]));
+    assert!(
+        out.contains(&format!(
+            "new branch {more_branch} tracking origin/{more_branch}"
+        )),
+        "{out}"
+    );
+    let more_lib = more.join("swan-lake-common@lib");
+    assert_eq!(on(&more_lib), more_branch);
+    assert_eq!(f.git(&more_lib, &["rev-parse", "HEAD"]), published);
+    // And a consumer on a new branch at the base.
+    let fresh = f.root.join("work").join("SL-0010-fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    let out = stdout(&f.swl(&fresh, &["ws", "add", "swan-lake", "--no-env"]));
+    assert!(
+        out.contains("new branch sl-0010-fresh at origin/master"),
+        "{out}"
+    );
+    assert_eq!(on(&fresh.join("swan-lake")), "sl-0010-fresh");
+
+    // The workspace's checkouts are on another branch than its name gives
+    // (swl start --branch): that one.
+    stdout(&f.swl(
+        &f.root,
+        &[
+            "start",
+            "SL-0011-named",
+            "swan-lake",
+            "--branch",
+            "feature-b",
+        ],
+    ));
+    let named = f.root.join("work").join("SL-0011-named");
+    let out = stdout(&f.swl(
+        &f.root,
+        &[
+            "ws",
+            "add",
+            "swan-lake-common@lib",
+            "--workspace",
+            "sl-11",
+            "--no-env",
+        ],
+    ));
+    assert!(
+        out.contains("new branch feature-b at origin/master"),
+        "{out}"
+    );
+    assert_eq!(on(&named.join("swan-lake-common@lib")), "feature-b");
 
     // A workspace whose name is no valid branch name: --branch or --detached.
     let bad = f.root.join("bad..ws");

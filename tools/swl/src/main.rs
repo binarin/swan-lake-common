@@ -515,7 +515,7 @@ enum WsCommands {
     #[command(about = "Add a worktree checkout: <consumer> or <repo>@<input>")]
     Add {
         name: String,
-        /// Check out this branch: the local one, else one tracking the remote's, else a new one at the base [default: the workspace's branch, its name lower-cased]
+        /// Check out this branch: the local one, else one tracking the remote's, else a new one at the base [default: the workspace's branch: the one its checkouts are on, else its name lower-cased]
         #[arg(long)]
         branch: Option<String>,
         /// Detach the checkout at the base instead, for a checkout that is only built against

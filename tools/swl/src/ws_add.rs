@@ -20,7 +20,7 @@ use crate::{
     lock::Lock,
     report::Report,
     style::Tone,
-    workspace::{Checkout, Workspace, parse_shared_name, workspace_branch},
+    workspace::{Checkout, Workspace, parse_shared_name},
     workspace_link,
     ws_prune::uncommitted,
 };
@@ -193,9 +193,9 @@ fn clear_stale_worktrees(
     if let Some(w) = blocking.iter().find(|w| !w.prunable && has_branch(w)) {
         let branch = branch.expect("matched");
         if w.path.exists() {
-            bail!("{}", held_branch(source, w, branch, remote));
+            return Err(BranchHeld(held_branch(source, w, branch, remote)).into());
         }
-        bail!(
+        return Err(BranchHeld(format!(
             "branch {branch} is already checked out at {}{}",
             w.path.display(),
             if w.locked {
@@ -203,7 +203,8 @@ fn clear_stale_worktrees(
             } else {
                 ""
             }
-        );
+        ))
+        .into());
     }
     let mut prunes = Vec::new();
     for w in blocking.iter().filter(|w| w.prunable) {
@@ -214,6 +215,19 @@ fn clear_stale_worktrees(
     }
     Ok(())
 }
+
+/// The refusal of a branch that another worktree has checked out, which
+/// `swl ws add` completes when it picked the branch itself.
+#[derive(Debug)]
+struct BranchHeld(String);
+
+impl std::fmt::Display for BranchHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BranchHeld {}
 
 /// The refusal of `branch` of `source`, held by the worktree `w` whose
 /// directory exists: whether that worktree is clean ([`uncommitted`]),
@@ -760,16 +774,23 @@ pub fn env_after_add(config: &Config, root: &Path, swl: &Path, what: &str) -> Re
 }
 
 /// The branch `swl ws add` puts a checkout of the workspace `root` on
-/// without `--branch`: the workspace's ([`workspace_branch`]). Refuses a
+/// without `--branch`: the workspace's ([`Workspace::branch`]). Refuses a
 /// workspace whose name gives no valid branch name.
-fn default_branch(root: &Path) -> Result<String> {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    match workspace_branch(&root) {
+fn default_branch(config: &Config, root: &Path) -> Result<String> {
+    let ws = if root.is_dir() {
+        Workspace::scan(root)?
+    } else {
+        Workspace {
+            root: root.to_path_buf(),
+            checkouts: Vec::new(),
+        }
+    };
+    match ws.branch(config) {
         Some(b) if valid_branch(&b) => Ok(b),
         _ => bail!(
             "the name of the workspace {} gives no valid branch name; pass --branch <branch>, or \
              --detached",
-            root.display()
+            ws.root.display()
         ),
     }
 }
@@ -786,19 +807,22 @@ pub fn run(
     fetcher: &Fetcher,
     swl: Option<&Path>,
 ) -> Result<()> {
+    // An existing checkout is left to `add`'s refusal, before the branch
+    // matters.
+    let exists = root.join(name).exists();
     let ws_branch;
     let start = match branch {
         Some(b) => Start::Branch(b),
-        None if detached => Start::Base,
+        None if detached || exists => Start::Base,
         None => {
-            ws_branch = default_branch(root)?;
+            ws_branch = default_branch(config, root)?;
             Start::Branch(&ws_branch)
         }
     };
-    // An existing checkout is left to `add`'s refusal.
-    if !root.join(name).exists() {
+    if !exists {
         check_layout(config, root, &[(name, start)], fetcher, Some(name))?;
     }
+    let defaulted = branch.is_none() && !detached;
     let dest = add(
         config,
         root,
@@ -806,7 +830,14 @@ pub fn run(
         start,
         fetcher,
         &Report::new("swl ws add"),
-    )?;
+    )
+    .map_err(|e| match e.downcast_ref::<BranchHeld>() {
+        Some(held) if defaulted => anyhow!(
+            "{held}\nor keep it there: add {name} detached at the base with --detached, or on \
+             another branch with --branch <branch>"
+        ),
+        _ => e,
+    })?;
     match swl {
         Some(swl) => env_after_add(config, root, swl, &dest.display().to_string()),
         None => {
