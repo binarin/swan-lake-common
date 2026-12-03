@@ -1,0 +1,62 @@
+# swl for agents
+
+swl makes a workspace per change across swan-lake, swan-lake-common and
+nixos-config (zwanenzang through common): side-by-side checkouts whose
+consumers build against each other, MRs tied together in `swl.toml`.
+These documents come with the swl that runs; `swl <cmd> --help` has flags.
+
+## Rules
+
+- Every change to those repos starts with `swl start` (it creates the
+  workspace under the umbrella's `workspaces/`), or
+  `swl start --from <consumer>#<MR>` to join a published change. No
+  worktrees by hand; not the `wts-*` directories.
+- Build and deploy from the consumer's dev shell in the workspace, so the
+  workspace's `nix`, `nh` and `deploy` wrappers apply the overrides. Never
+  edit `flake.lock`, or the shared inputs in `flake.nix`, by hand.
+- Experiments (`common-next*` inputs) only through `swl experiment`; the
+  forks' `swan-lake-current*`/`swan-lake-next*` branches only through
+  `swl fork`. Never edit `common-sets.toml` by hand. Agents run these with
+  `--dry-run` only, and `swl fork set --auto` without `--apply` or forks
+  named. Every run that writes is the owner's.
+- Owner only, do not run: `swl land`, `bump`, `promote`, `finalize`, and
+  experiment or fork runs that write.
+- Never push master or `swan-lake-current`; never merge or promote. Your
+  work ends with the published MRs, which you report.
+
+## Flow
+
+1. `swl start SL-0123-short-name swan-lake swan-lake-common@common`
+   (from anywhere; branch `sl-0123-short-name` in every checkout), or
+   `swl start --from swan-lake#12`. Then work in that directory.
+2. Edit and commit in the checkouts. Build and test from the consumer
+   checkout: `direnv exec . nix build ...`.
+3. `swl publish <consumer>`: pushes, opens or updates the MRs, writes
+   `swl.toml`. Rerun after new commits.
+4. `swl status`: each checkout's stage, who it waits for, the next step.
+   `swl ls`: all work in progress.
+
+## Exit status
+
+0 is done, also when a warning was printed; anything else is not. 2 is an
+error or refusal (on stderr, `swl: ...`). Multi-step commands also use 3
+(waits for the owner), 4 (anyone: you), 5 (nobody: CI, a mirror, the
+forge; rerun later). Progress is on stdout; errors and some warnings on
+stderr.
+
+## Topics
+
+| task | read |
+|---|---|
+| layout, `ws add/remove/prune`, `env`, selecting a workspace | `swl agent-hooks show-document workspace` |
+| `start`, `start --from`, rerunning them | `swl agent-hooks show-document start` |
+| building and testing, the wrappers, testing swl | `swl agent-hooks show-document testing` |
+| `publish`, `swl.toml`, `refresh` | `swl agent-hooks show-document publish` |
+| `status` and `ls`: stages, waits, next steps | `swl agent-hooks show-document status` |
+| forge logins, "must be public" errors | `swl agent-hooks show-document forge` |
+| experiments and forks, dry runs | `swl agent-hooks show-document experiment` |
+
+## Delegating
+
+When you hand swl work to another agent, paste this overview (and the
+topics it needs) into its task instead of having it read the docs again.

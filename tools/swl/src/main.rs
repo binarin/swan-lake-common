@@ -1,3 +1,4 @@
+mod agent_hooks;
 mod ancestry;
 mod bump;
 mod check;
@@ -296,6 +297,22 @@ enum Commands {
         /// Arguments for the tool
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
+    },
+    /// Agent instructions bundled with this swl, as plain text; needs no config or workspace
+    AgentHooks {
+        #[command(subcommand)]
+        command: AgentHooksCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentHooksCommands {
+    /// Print the paragraph to paste into a project's agent instructions; writes nothing
+    Init,
+    /// Print a bundled document by topic, starting with overview
+    ShowDocument {
+        #[arg(value_name = "TOPIC")]
+        topic: String,
     },
 }
 
@@ -1153,6 +1170,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return shim::run_ci(&flake, pairs, args);
         }
         Commands::Hook { shell } => print!("{}", hook::script(shell)),
+        Commands::AgentHooks {
+            command: AgentHooksCommands::Init,
+        } => print!("{}", agent_hooks::bootstrap()),
+        Commands::AgentHooks {
+            command: AgentHooksCommands::ShowDocument { topic },
+        } => print!("{}", agent_hooks::show(&topic)?),
         Commands::Shim {
             tool,
             workspace,

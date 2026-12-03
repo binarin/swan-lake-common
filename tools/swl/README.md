@@ -99,7 +99,18 @@ swl experiment promote [<experiment>] [--dry-run] [--direct]   # a running exper
 swl experiment abandon [<experiment>] [--dry-run]   # its MR closed, the consumers' slots idle again by MRs, its branches cleaned up
 swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases
 swl hook zsh|bash                         # the shell function swl, which cds after start: eval "$(swl hook zsh)"
+swl agent-hooks show-document overview    # the agents' guide bundled with this swl; init: the paragraph for AGENTS.md
 ```
+
+`agent-hooks` serves the agents' documentation, which is separate from this
+README: topic documents in `tools/swl/docs/agent-hooks/`, bundled into the
+binary at build time, so that they match the swl that runs. `show-document
+<topic>` prints one (`overview` first; an unknown topic lists them, exit 2),
+and `init` prints the paragraph that a project's `AGENTS.md` carries to
+point agents at the overview. Neither needs a config or a workspace, and
+neither writes anything. A test caps their sizes (the overview at 3584
+bytes, the others at 5120) and checks that every `show-document` they
+mention exists.
 
 `start` creates workspaces below the repos config's `workspaces` directory,
 regardless of the current directory (also with `--from`). Its default is

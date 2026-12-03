@@ -1,6 +1,8 @@
 [
   "Cargo.toml",
   "Cargo.lock",
+  "build.rs",
+  "docs",
   "src",
   "tests"
 ]

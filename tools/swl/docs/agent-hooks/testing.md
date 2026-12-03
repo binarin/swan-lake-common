@@ -1,0 +1,68 @@
+# Building and testing
+
+## In a consumer
+
+Run nix, nh and deploy in the consumer checkout through its dev shell, so
+that the workspace's wrappers apply the shared checkouts' overrides:
+
+```
+direnv exec . nix build -L .#checks.x86_64-linux.<check>
+direnv exec . nix flake check
+direnv exec . nix build .#nixosConfigurations.<machine>.config.system.build.toplevel
+```
+
+- The consumer's `.envrc` sources the `.envrc.local` that `swl env`
+  wrote, which puts the workspace's `.swl/bin` first on `PATH` and passes
+  the overrides to the dev shell. `swl start` runs `direnv allow`; if
+  direnv says the `.envrc` is blocked, run `direnv allow` there.
+- The wrappers run `swl shim`: for a local flake that is a checkout of the
+  workspace, nix gets `--override-input <input> git+file:<checkout>` for
+  each overridden input, and `--no-write-lock-file`. Other calls pass
+  through unchanged.
+- Uncommitted changes in a shared checkout count (`git+file:` sees the
+  working tree), but new files must be `git add`ed: a flake sees tracked
+  files only, in consumers and shared checkouts alike.
+- While overrides apply, the shim refuses lock updates (exit 1):
+  `nix flake lock`, `nix flake update`, `--update-input`,
+  `--recreate-lock-file`, `--commit-lock-file`, `--output-lock-file`, and
+  nh's `-u`/`-U`. A change that needs a new lock goes through its MR and
+  landing, not by hand.
+- `swl status` shows, per shared checkout, the rev each consumer locks and
+  how far HEAD is ahead of it, which tells what the overrides change.
+- After adding or removing a checkout, rerun `swl env` (then
+  `direnv reload` in the consumers).
+- A shared checkout has no `.envrc.local`. To build it with the
+  workspace's overrides (common with a zwanenzang checkout), call the
+  wrapper by its path from inside it: `../.swl/bin/nix build ...`.
+- `nh` and `deploy` go through the same wrappers; their own nix calls get
+  the overrides too.
+
+## CI
+
+CI builds an MR against the heads of the MRs its `swl.toml` names, and
+gates the MR with `swl check`: `flake.lock` may change only by a landing,
+a forward move or an experiment retarget, which swl makes. `CI green`,
+`CI failing` or `CI pending` in `swl status` is the MR head's combined
+commit status.
+
+## Testing swl itself
+
+swl lives in swan-lake-common under `tools/swl` (Rust). From a checkout of
+swan-lake-common:
+
+```
+nix build -L .#checks.x86_64-linux.swl
+```
+
+runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
+every test, as CI does. The default dev shell has no cargo. `nix build
+.#swl` builds the binary, run as `./result/bin/swl`. The nix build sees
+only the paths that `tools/swl/src-fileset.json` lists, and only tracked
+files: add a new file with `git add` before building. `nix flake check`
+runs all of common's checks.
+
+## Diagnostics
+
+`SWL_LOG=debug` logs every command swl runs (git, nix, curl) and every
+forge request on stderr; `SWL_LOG=swl::forge=trace` adds the answers.
+`SWL_SHIM_LOG=<file>` appends a line per wrapper call.

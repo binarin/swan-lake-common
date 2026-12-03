@@ -1,0 +1,61 @@
+# Starting and joining a change
+
+## A new change
+
+```
+swl start SL-0123-short-name swan-lake swan-lake-common@common
+swl start SL-0124-x nixos-config swan-lake-common@common zwanenzang@zwanenzang
+```
+
+- Arguments: the workspace name (the ticket and a short name), at least
+  one consumer, and the `<repo>@<input>` shared checkouts the change
+  touches (`swl agent-hooks show-document workspace` for the naming).
+- It works from any directory: the workspace is created below the
+  configured `workspaces/` directory. `--workspace <dir>` picks another
+  directory instead.
+- Every checkout goes on the branch named after the workspace, lower-cased
+  (`sl-0123-short-name`; `--branch` sets another). An existing local
+  branch is used, else the remote's, else a new one at the base. The
+  sources are fetched first (`--no-fetch` uses the refs already there).
+- Then it runs `swl env` and `direnv allow` in each consumer, and ends
+  with the checkouts and a `cd` hint. Only an interactive shell with the
+  `swl` shell function changes directory; you `cd` yourself.
+- Rerunnable: rerun the same command to finish an interrupted start, or
+  with more checkouts to add them. Existing checkouts are kept as they
+  are, and one on another branch is reported, never changed.
+- It refuses, before adding anything: a name that differs from an existing
+  workspace's only in case or zero-padding (use that workspace); an
+  existing directory that is not a worktree of the repo's configured
+  source; a misnamed checkout, naming the right name; a branch checked out
+  in another worktree, naming that worktree and the command that frees it.
+
+## Joining a published change
+
+```
+swl start --from swan-lake#12
+```
+
+- Reads the consumer MR's head branch and its `swl.toml`, then makes the
+  workspace `workspaces/<consumer branch>`: the consumer on its branch,
+  tracking the remote's, and for each `swl.toml` entry its
+  `<repo>@<input>` checkout, on the entry's MR branch when the MR is open,
+  detached at its merge commit when merged. A closed or unknown MR is an
+  error before anything is added.
+- For a nested entry (`common/zwanenzang`) without a parent entry, it adds
+  the parent's checkout too, detached at the rev the consumer locks, as CI
+  builds it.
+- Rerunning moves a clean checkout without commits of its own to the MR's
+  current head: a fast-forward, or a reset when the MR was force-pushed.
+  A checkout that is dirty or has commits of its own stops the run,
+  nothing changed, naming the commits and how to keep (rebase, then
+  `swl publish`) or drop them.
+- It refuses an MR whose branch is gone (merged and deleted) or ambiguous.
+
+Joining needs the forge for MR state; private consumer repos need fj's
+login (`swl agent-hooks show-document forge`).
+
+## Next
+
+Edit and commit in the checkouts, build and test from the consumer
+(`swl agent-hooks show-document testing`), then publish
+(`swl agent-hooks show-document publish`).

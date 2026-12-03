@@ -1,0 +1,49 @@
+# Forge access
+
+swl talks to the Forgejo forge through its REST API with curl; it never
+runs `fj` and needs fj only for its login (`fj auth login`). It has no
+token configuration of its own.
+
+## Reading
+
+`status`, `ls` and `start --from` read MR state and CI status
+anonymously first. On a 404 they ask again with fj's login (the token for
+the forge host in fj's `keys.json`; `SWL_FJ_KEYS` names another file),
+which covers the private consumer repos. Without a login, what the
+anonymous API cannot see is `unknown (not readable anonymously, and no fj
+login: ...)`. A login the forge rejects (401 or 403) makes rows
+`unknown (fj login rejected: run fj auth login)`; an expired OAuth login is
+no login, with a warning. The token goes to curl on stdin, never on a
+command line or into the output.
+
+## Writing
+
+`publish` (and the owner's `land`, `bump` and writing experiment runs)
+needs fj's login to open MRs; without a usable one it refuses before
+anything is pushed. Dry runs need none.
+
+## "the repo must be public"
+
+`swl check`, `swl ci env` and `swl finalize` run in CI and read MR state
+anonymously only, even with an fj login; CI also fetches each MR's
+`refs/pull/<n>/head` anonymously. So every repo that a `swl.toml` names
+(swan-lake-common, zwanenzang) must be public. An error such as
+`GET repos/binarin/<repo>/pulls/<n>: HTTP 403 (the repo must be public;
+...)` means the forge refused that anonymous read: check that the
+`swl.toml` entry names the right repo, and report a repo that is not
+public. A 5xx is the forge failing: rerun later. Should a shared repo
+become private, CI needs a dedicated read-only token, set up by the
+owner.
+
+## GitHub (forks)
+
+`swl fork` reads the owner's GitHub forks through GitHub's API,
+anonymously unless `SWL_GITHUB_TOKEN` is set; anonymous reads are limited
+to 60 an hour, and a dry run of `swl fork set --auto` takes about 26.
+Writing fork branches needs that token, and is the owner's
+(`swl agent-hooks show-document experiment`).
+
+## Tests
+
+`SWL_FORGE_API`, `SWL_FORGE_GIT`, `SWL_GITHUB_API` and `SWL_GITHUB_GIT`
+point swl at test servers; leave them unset otherwise.
