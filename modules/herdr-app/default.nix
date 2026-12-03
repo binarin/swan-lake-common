@@ -377,6 +377,10 @@
             # removed. One holding anything else is left for Home Manager to
             # report (or local-checkout-links to trash) as a conflict: the app
             # writes its type declarations only into mods with a main.js.
+            # A dry run removes nothing, so in store mode the first upgrade's
+            # dry run reports the old folder as a file that would be clobbered.
+            # The step runs before writeBoundary because the checks it precedes
+            # would otherwise fail on the old folder.
             home.activation.herdrAppLinkModFolders =
               lib.hm.dag.entryBefore [ "checkLinkTargets" "checkLocalCheckoutLinks" ]
                 ''
