@@ -12,6 +12,7 @@ let
     cat > $out/bin/herdr-app <<'EOF'
     #!${pkgs.runtimeShell}
     echo "$HERDR_APP_HOME|$HERDR_APP_ID|$HC_SESSION"
+    echo "''${HERDR_APP_WORD_SEPARATORS-unset}"
     EOF
     chmod +x $out/bin/herdr-app
     echo '<svg/>' > $out/share/icons/hicolor/scalable/apps/herdr-app.svg
@@ -45,6 +46,7 @@ let
 
   plain = hm { };
   persisted = hm impermanenceStub;
+  upstreamSeparators = hm { programs.herdr-app.wordSeparators = null; };
   fails = extra: !(builtins.tryEval (hm extra).activationPackage.drvPath).success;
 
   settingsFallback = pkgs.writeText "settings.json" ''{"font_size": 22}'';
@@ -111,6 +113,9 @@ let
 
   expect = cond: msg: lib.assertMsg cond "herdr-app test: ${msg}";
 in
+assert expect
+  (lib.elem ./word-separators.patch plain.options.programs.herdr-app.package.default.patches)
+  "the default package carries the word separators patch";
 assert expect (
   persisted.config.impermanence.persist-directories == [
     ".config/herdrs/sl"
@@ -193,9 +198,11 @@ assert expect (sharedBlock "background runs" [
 pkgs.runCommand "herdr-app-instances" { } ''
   p=${plain.config.home.path}
   out_=$("$p/bin/herdr-sl")
-  [ "$out_" = "/home/tester/.config/herdrs/sl|herdr-sl|sl" ] || { echo "env: $out_"; exit 1; }
+  [ "$out_" = ${lib.escapeShellArg "/home/tester/.config/herdrs/sl|herdr-sl|sl\n'\"`()[]{}<>,;|│"} ] || { echo "env: $out_"; exit 1; }
   out_=$(${withSettings.config.home.path}/bin/herdr-bk)
-  [ "$out_" = "/home/tester/.config/herdrs/bk|herdr-bk|bk" ] || { echo "env: $out_"; exit 1; }
+  [ "$(head -1 <<<"$out_")" = "/home/tester/.config/herdrs/bk|herdr-bk|bk" ] || { echo "env: $out_"; exit 1; }
+  out_=$(${upstreamSeparators.config.home.path}/bin/herdr-sl)
+  [ "$(tail -1 <<<"$out_")" = unset ] || { echo "env: $out_"; exit 1; }
   d="$p/share/applications/herdr-sl.desktop"
   grep -qx 'Name=Herdr (Swan Lake)' "$d"
   grep -qx 'Exec=herdr-sl' "$d"

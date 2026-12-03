@@ -27,6 +27,11 @@
   # from a mutable swan-lake-common checkout so edits apply live. Its host-spaces
   # mod titles the window "Herdr (<Title>)" from each home's window-title.txt.
   #
+  # Double-click word selection splits only at whitespace and `wordSeparators`,
+  # so refs such as nixos-config#419, foo.nix:42 or $VAR select whole; the
+  # default package is patched (./word-separators.patch) to read them from the
+  # wrapper's HERDR_APP_WORD_SEPARATORS.
+  #
   # Instance homes, core state and the shared directory are persisted under
   # impermanence.
   flake.homeModules.herdr-app =
@@ -104,6 +109,12 @@
         ) cfg.ui.hostTags;
       };
 
+      wordSeparatorsArgs = lib.optionals (cfg.wordSeparators != null) [
+        "--set"
+        "HERDR_APP_WORD_SEPARATORS"
+        cfg.wordSeparators
+      ];
+
       mkInstance =
         name: title:
         let
@@ -131,6 +142,7 @@
               --set HERDR_APP_HOME ${lib.escapeShellArg "${config.home.homeDirectory}/${relHome name}"} \
               --set HERDR_APP_ID ${lib.escapeShellArg bin} \
               --set HC_SESSION ${lib.escapeShellArg name} \
+              ${lib.escapeShellArgs wordSeparatorsArgs} \
               --run ${lib.escapeShellArg mkShared}
             install -Dm444 ${desktop}/share/applications/${bin}.desktop \
               "$out/share/applications/${bin}.desktop"
@@ -149,9 +161,29 @@
       options.programs.herdr-app = {
         package = mkOption {
           type = types.package;
-          default = pkgs.llm-agents.herdr-app;
-          defaultText = lib.literalExpression "pkgs.llm-agents.herdr-app";
-          description = "herdr-app package the instances wrap.";
+          default = pkgs.llm-agents.herdr-app.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [ ./word-separators.patch ];
+          });
+          defaultText = lib.literalExpression "pkgs.llm-agents.herdr-app with ./word-separators.patch";
+          description = ''
+            herdr-app package the instances wrap. `wordSeparators` only works
+            with a package carrying ./word-separators.patch.
+          '';
+        };
+        wordSeparators = mkOption {
+          type = types.nullOr types.str;
+          default = "'\"`()[]{}<>,;|│";
+          example = "'\"()[]{}<>";
+          description = ''
+            Characters that end a word for double-click selection (and the
+            `terminal.select` word mode), passed to each instance as
+            `HERDR_APP_WORD_SEPARATORS`; space, tab and NUL always separate.
+            The default keeps refs and paths such as `nixos-config#419`,
+            `owner/repo#12`, `foo.nix:42`, `user@host` and `$VAR` whole, and
+            leaves quotes, brackets, `,` `;` `|` and the `│` box border out of
+            a selected word. `null`: Ghostty's defaults, which also split at
+            `:` and `$`.
+          '';
         };
         instances = mkOption {
           type = types.attrsOf types.nonEmptyStr;

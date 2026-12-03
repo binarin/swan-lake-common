@@ -1,0 +1,117 @@
+diff --git a/src/vt.rs b/src/vt.rs
+index 28bf756..29e3c3e 100644
+--- a/src/vt.rs
++++ b/src/vt.rs
+@@ -522,6 +522,8 @@ pub struct Vt {
+     press: GhosttySelectionGestureEvent,
+     drag: GhosttySelectionGestureEvent,
+     release: GhosttySelectionGestureEvent,
++    /// Word boundaries for double-click and `select_at` "word"; None: Ghostty's defaults.
++    word_boundaries: Option<&'static [u32]>,
+     /// The cursor, the kitty images and the colors as last drawn: changes to
+     /// them don't mark the render state dirty.
+     drawn: (CursorKey, u64, u64),
+@@ -683,6 +685,21 @@ const SCROLLBACK_MAX_BYTES: usize = 10_000_000;
+ /// Units per pixel for selection gestures (see `select`).
+ const SUBPIXEL: f32 = 64.0;
+ 
++/// Word-selection boundaries from $HERDR_APP_WORD_SEPARATORS, read once;
++/// unset (or not UTF-8): None, Ghostty's defaults.
++fn word_boundaries() -> Option<&'static [u32]> {
++    static BOUNDARIES: OnceLock<Option<Vec<u32>>> = OnceLock::new();
++    BOUNDARIES.get_or_init(|| std::env::var("HERDR_APP_WORD_SEPARATORS").ok().map(|s| parse_word_boundaries(&s))).as_deref()
++}
++
++/// The characters of `separators`, plus NUL, space and tab, which always separate.
++fn parse_word_boundaries(separators: &str) -> Vec<u32> {
++    let mut boundaries: Vec<u32> = ['\0', ' ', '\t'].into_iter().chain(separators.chars()).map(u32::from).collect();
++    boundaries.sort_unstable();
++    boundaries.dedup();
++    boundaries
++}
++
+ impl Vt {
+     pub fn new(cols: u16, rows: u16) -> Vt {
+         unsafe {
+@@ -766,6 +783,7 @@ impl Vt {
+                 press,
+                 drag,
+                 release,
++                word_boundaries: None,
+                 drawn: Default::default(),
+                 seen: HashMap::new(),
+                 seen_with: (0, 0),
+@@ -773,10 +791,23 @@ impl Vt {
+                 win32: Default::default(),
+             };
+             vt.apply_theme();
++            vt.set_word_boundaries(word_boundaries());
+             vt
+         }
+     }
+ 
++    fn set_word_boundaries(&mut self, boundaries: Option<&'static [u32]>) {
++        self.word_boundaries = boundaries;
++        let cps = boundaries.map(|b| GhosttyCodepoints { ptr: b.as_ptr(), len: b.len() });
++        let value = cps.as_ref().map_or(std::ptr::null(), |c| c as *const _ as *const c_void);
++        // Copied into the events; a drag extends a double-click selection by words.
++        for e in [self.press, self.drag] {
++            unsafe {
++                ok(ghostty_selection_gesture_event_set(e, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_WORD_BOUNDARY_CODEPOINTS, value), "gesture word boundaries");
++            }
++        }
++    }
++
+     /// Switches colors live (settings.json changed).
+     pub fn set_theme(&mut self, theme: Theme) {
+         if self.theme != theme {
+@@ -1095,7 +1126,13 @@ impl Vt {
+         let result = unsafe {
+             match mode {
+                 "word" => {
+-                    let options = GhosttyTerminalSelectWordOptions { size: std::mem::size_of::<GhosttyTerminalSelectWordOptions>(), ref_: reference, ..Default::default() };
++                    let boundaries = self.word_boundaries.unwrap_or_default();
++                    let options = GhosttyTerminalSelectWordOptions {
++                        size: std::mem::size_of::<GhosttyTerminalSelectWordOptions>(), ref_: reference,
++                        boundary_codepoints: if boundaries.is_empty() { std::ptr::null() } else { boundaries.as_ptr() },
++                        boundary_codepoints_len: boundaries.len(),
++                        ..Default::default()
++                    };
+                     ghostty_terminal_select_word(self.term, &options, &mut selection)
+                 }
+                 "line" => {
+@@ -2334,6 +2371,34 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn double_click_uses_configured_word_boundaries() {
++        assert_eq!(parse_word_boundaries("(,("), [0, 9, 32, 40, 44]);
++        let boundaries: &'static [u32] = Vec::leak(parse_word_boundaries("'\"()"));
++        let mut vt = Vt::new(40, 3);
++        vt.set_word_boundaries(None);
++        vt.write(b"see (foo.nix:42) \"$HOME\"");
++        let click = |vt: &mut Vt, col: u16, row: u16| {
++            let (x, y) = (col as f32 * 10.0 + 5.0, row as f32 * 20.0 + 5.0);
++            vt.select(Select::Press, col, row, x, y, 10.0, 60.0);
++            vt.select(Select::Release, col, row, x, y, 10.0, 60.0);
++        };
++        let double_click = |vt: &mut Vt, col: u16| {
++            click(vt, 39, 2); // far away: the next press starts a new gesture
++            click(vt, col, 0);
++            click(vt, col, 0);
++            vt.selection_text()
++        };
++        assert_eq!(double_click(&mut vt, 6).as_deref(), Some("foo.nix"), "Ghostty's defaults split at ':'");
++        vt.set_word_boundaries(Some(boundaries));
++        assert_eq!(double_click(&mut vt, 6).as_deref(), Some("foo.nix:42"));
++        assert_eq!(double_click(&mut vt, 20).as_deref(), Some("$HOME"));
++        vt.select_at(Some(CellPosition { row: 0, col: 13 }), "word").unwrap();
++        assert_eq!(vt.selection_text().as_deref(), Some("foo.nix:42"));
++        vt.set_word_boundaries(None);
++        assert_eq!(double_click(&mut vt, 20).as_deref(), Some("HOME"));
++    }
++
+     #[test]
+     fn repeated_clicks_select_words_then_lines() {
+         let mut vt = Vt::new(30, 3);
