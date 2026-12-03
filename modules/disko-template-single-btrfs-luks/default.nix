@@ -273,6 +273,23 @@
             initrdSecrets."/etc/secrets/initrd/ssh_host_ed25519_key" = "/run/secrets/initrd-ssh-host-ed25519";
           };
         };
+        # The machine's own units replace the DHCP on every port.
+        with-own-initrd-networks = {
+          actual = summarize (evalWith [
+            {
+              swanLake.encryptedRoot.initrdDhcpOnAllEthernet = false;
+              boot.initrd.systemd.network.networks."10-lan0" = ownInitrdNetwork;
+            }
+          ]);
+          expected = (expectedWith false) // {
+            initrdNetworks."10-lan0" = ownInitrdNetwork;
+          };
+        };
+      };
+      ownInitrdNetwork = {
+        matchConfig.Name = "lan0";
+        networkConfig = { };
+        dhcpV4Config = { };
       };
 
       failures = lib.filterAttrs (_: c: c.actual != c.expected) cases;
@@ -290,6 +307,10 @@
         lib.any (lib.hasInfix "initrdSsh.hostKeySource must be") (
           failedAssertions (evalWith [ { swanLake.encryptedRoot.initrdSsh.hostKeySource = source; } ])
         );
+      # Neither the DHCP on every port nor units of the machine's own.
+      noInitrdNetworkRejected = lib.any (lib.hasInfix "initrdDhcpOnAllEthernet is off") (
+        failedAssertions (evalWith [ { swanLake.encryptedRoot.initrdDhcpOnAllEthernet = false; } ])
+      );
     in
     {
       checks.disko-template-single-btrfs-luks =
@@ -306,6 +327,8 @@
           "disko-template-single-btrfs-luks: a host key source in the store is not rejected";
         assert lib.assertMsg (hostKeySourceRejected "secrets/ssh_host_ed25519_key")
           "disko-template-single-btrfs-luks: a relative host key source is not rejected";
+        assert lib.assertMsg noInitrdNetworkRejected
+          "disko-template-single-btrfs-luks: an initrd without network units is not rejected";
         assert lib.assertMsg (builtins.hasContext
           clevisConfig.boot.initrd.secrets."/etc/clevis/cryptroot.jwe"
         ) "disko-template-single-btrfs-luks: the JWE must retain its store dependency";

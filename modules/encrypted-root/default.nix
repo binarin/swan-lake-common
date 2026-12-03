@@ -18,9 +18,10 @@
   # inside the initrd. That source must be the key file itself, not a
   # symlink: append-initrd-secrets copies with `cp -a`.
   #
-  # The initrd brings every physical Ethernet port up with DHCP and runs sshd
-  # for root on `initrdSsh.port`, which keeps its host key apart from the
-  # system's port 22 in known_hosts. To unlock by hand:
+  # The initrd brings every physical Ethernet port up with DHCP (unless
+  # `initrdDhcpOnAllEthernet` is off and the machine brings up its own
+  # interfaces) and runs sshd for root on `initrdSsh.port`, which keeps its
+  # host key apart from the system's port 22 in known_hosts. To unlock by hand:
   #   ssh -t -p 2222 root@HOST systemd-tty-ask-password-agent --query
   # It asks once for each LUKS device still waiting, and asks again after a
   # wrong passphrase (tries=0). If an unlock is stuck anyway, restart it with
@@ -69,6 +70,18 @@
           description = ''
             Names of the LUKS devices that the initrd opens for the root, set
             by the disk template.
+          '';
+        };
+        initrdDhcpOnAllEthernet = mkOption {
+          type = types.bool;
+          default = true;
+          description = ''
+            Whether the initrd brings every physical Ethernet port up with
+            DHCP, through its `10-initrd-ethernet` networkd unit. Turn it off
+            to give the initrd the machine's own units in
+            `boot.initrd.systemd.network.networks` instead; the initrd gets
+            the system's `systemd.network.links` (interface renames) in any
+            case.
           '';
         };
         installPassphraseFile = mkOption {
@@ -139,6 +152,11 @@
                 && !lib.hasPrefix builtins.storeDir cfg.initrdSsh.hostKeySource;
               message = "swanLake.encryptedRoot.initrdSsh.hostKeySource must be an absolute path outside the Nix store";
             }
+            {
+              # Without a network the initrd's SSH cannot unlock the disks.
+              assertion = cfg.initrdDhcpOnAllEthernet || config.boot.initrd.systemd.network.networks != { };
+              message = "swanLake.encryptedRoot.initrdDhcpOnAllEthernet is off, but boot.initrd.systemd.network.networks has no units";
+            }
           ];
 
           # systemd-cryptsetup allows 3 tries by default, and a failed clevis
@@ -151,15 +169,17 @@
           # stage 2 networking.* interfaces to the initrd.
           boot.initrd.systemd.network = {
             enable = true;
-            networks."10-initrd-ethernet" = {
-              matchConfig = {
-                Type = "ether";
-                Kind = "!*";
+            networks = lib.mkIf cfg.initrdDhcpOnAllEthernet {
+              "10-initrd-ethernet" = {
+                matchConfig = {
+                  Type = "ether";
+                  Kind = "!*";
+                };
+                networkConfig.DHCP = "yes";
+                # The initrd's machine-id, and so its DUID, is new on every boot;
+                # the MAC as client id keeps one lease per port.
+                dhcpV4Config.ClientIdentifier = "mac";
               };
-              networkConfig.DHCP = "yes";
-              # The initrd's machine-id, and so its DUID, is new on every boot;
-              # the MAC as client id keeps one lease per port.
-              dhcpV4Config.ClientIdentifier = "mac";
             };
           };
           boot.initrd.network.ssh = {
