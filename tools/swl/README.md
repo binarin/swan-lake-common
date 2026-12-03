@@ -143,9 +143,9 @@ what is done green, the progress output's tree (see [Progress
 output](#progress-output)), and `status` (see [Status](#status)). `auto`, the
 default, colours a terminal only, never with `NO_COLOR` set, and always with
 `CLICOLOR_FORCE` set (and no `NO_COLOR`). Without colour the text is the same
-as with it, escape codes and MR links aside. `--color` does not reach the
-output of the argument parser itself (`--help`, usage errors), which colours
-itself on a terminal.
+as with it, escape codes, MR links and workspace links aside. `--color` does
+not reach the output of the argument parser itself (`--help`, usage errors),
+which colours itself on a terminal.
 
 Every MR reference that swl prints, `<repo>#<N>`, links to the MR's page
 on the forge (`<SWL_FORGE_GIT>/binarin/<repo>/pulls/<N>`). With colour on
@@ -162,6 +162,24 @@ MR (`swl land: swan-lake#31 (https://…/swan-lake/pulls/31)`, `opened MR
 swan-lake-common#24 (https://…): …`). Commits and branches are not links;
 neither are commit messages and the texts of MRs, which spell `<repo>#<N>`
 plainly.
+
+With colour on both stdout and stderr too, a workspace that swl names as
+the subject of a message (the workspace lines of `ls`, the `workspace
+<root>` headings of `start`, `ws prune`, `ws remove` and `land`, the
+workspaces that they keep or would remove, the workspace that `land` or
+`refresh` has nothing to do in) is two terminal hyperlinks (OSC 8),
+underlined: its name or path links to `file://<hostname><root>`, and a
+` [tab]` after it to the same URI with `#tab`. `<hostname>` is this
+machine's (from the kernel), so that a terminal on another machine knows
+where the workspace is; `<root>` is the workspace's absolute directory,
+percent-encoded. A terminal that handles these links (herdr-app, with the
+link handler of `modules/herdr-app`) changes the clicked shell into the
+workspace on the name, and opens a new tab there on `[tab]`; another
+terminal opens the directory as any `file:` link. Columns are measured on
+the text shown, `[tab]` included. Without colour there is neither link nor
+`[tab]`. A workspace in a command to run (`swl env --workspace <root>`) is
+not linked, so that the command copies as it is; neither is one that was
+just removed.
 
 - `start NAME CHECKOUT... [--workspace DIR] [--branch B] [--no-fetch]` sets up
   the workspace for one change: `DIR` (default `<workspaces>/NAME`) with each checkout
@@ -1104,7 +1122,9 @@ a next step, else the least advanced. Its next step ends with the other
 roots that have a next step at another stage, `(+ <row>: <stage>, …)`: a
 CI-green consumer's `merge swan-lake#3 (+ nixos-config: merged)`. A
 directory without checkouts is `no change (no checkouts)`; one that cannot
-be read, `unknown (<reason>)`. The workspaces are read one after another,
+be read, `unknown (<reason>)`. With colour, each name links to its
+workspace and is followed by `[tab]` (see `--color` under
+[Commands](#commands)). The workspaces are read one after another,
 with one fetch per source (as `status` fetches) for all of them.
 
 Below each workspace's line come its open MRs, consumer and shared alike
