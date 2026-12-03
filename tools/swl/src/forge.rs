@@ -651,7 +651,7 @@ impl AnonApi {
     }
 }
 
-const ANON_HINT: &str = "the repo must be public; see the swl README";
+const ANON_HINT: &str = "the repo must be public; see `swl agent-hooks show-document forge`";
 
 impl PrReader for AnonApi {
     fn pr(&self, repo: &str, number: u64) -> Result<Option<PrInfo>> {
@@ -1316,6 +1316,16 @@ mod tests {
 
     fn api(json: &str) -> Result<PrInfo> {
         PrInfo::from_api(&serde_json::from_str(json).unwrap())
+    }
+
+    #[test]
+    fn the_anonymous_hint_names_a_bundled_topic() {
+        let topic = ANON_HINT
+            .split_once(&format!("`{} ", crate::agent_hooks::SHOW))
+            .and_then(|(_, rest)| rest.strip_suffix('`'))
+            .expect("ANON_HINT names a topic");
+        let text = crate::agent_hooks::document(topic).expect("the topic is bundled");
+        assert!(text.contains("public"), "{topic} does not say why");
     }
 
     #[test]
