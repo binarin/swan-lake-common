@@ -110,6 +110,11 @@ let
     };
   };
   uiCheckoutLinks = withUiCheckout.config.home.localCheckoutLinks.files;
+  viewMods = lib.subtractLists linkMods uiModDirs;
+
+  # The step removing a link mod's old folder of per-file links, run against
+  # a scratch home below.
+  linkModFolders = withUi.config.home.activation.herdrAppLinkModFolders;
 
   expect = cond: msg: lib.assertMsg cond "herdr-app test: ${msg}";
 in
@@ -140,11 +145,29 @@ assert expect (
   && settingsLinks.".config/herdrs/sl/settings.json".source == "herdr/settings.json"
   && settingsLinks.".config/herdrs/sl/settings.json".checkout == "cfg"
 ) "every instance's settings.json links to the shared checkout file";
+assert expect
+  (
+    lib.all (m: uiFiles.".config/herdrs/shared/mods/${m}".recursive or false) viewMods
+    && lib.all (
+      m:
+      uiFiles ? ".config/herdrs/shared/mods/${m}" && !uiFiles.".config/herdrs/shared/mods/${m}".recursive
+    ) linkMods
+    && uiFiles ? ".config/herdrs/shared/layouts/main-hosts.json"
+    && uiFiles ? ".config/herdrs/sl/keys.json"
+  )
+  "ui ships every mod under _ui/mods (link mods as one folder link, the rest as real folders), the layout and keys.json";
 assert expect (
-  lib.all (m: uiFiles.".config/herdrs/shared/mods/${m}".recursive or false) uiModDirs
-  && uiFiles ? ".config/herdrs/shared/layouts/main-hosts.json"
-  && uiFiles ? ".config/herdrs/sl/keys.json"
-) "ui ships every mod under _ui/mods (as real folders), the layout and keys.json";
+  linkModFolders.before == [
+    "checkLinkTargets"
+    "checkLocalCheckoutLinks"
+  ]
+  && lib.all (
+    m: lib.hasInfix "/home/tester/.config/herdrs/shared/mods/${m}" linkModFolders.data
+  ) linkMods
+  && lib.all (m: !lib.hasInfix "/mods/${m}" linkModFolders.data) viewMods
+  && withUiCheckout.config.home.activation ? herdrAppLinkModFolders
+  && !(plain.config.home.activation ? herdrAppLinkModFolders)
+) "with the ui, old per-file link folders of link mods are removed before links are checked";
 assert expect (
   lib.elem "swl-links" linkMods
   && lib.sort lib.lessThan layoutLinkMods == linkMods
@@ -174,7 +197,7 @@ assert expect (
       checkout = "common";
       source = "modules/herdr-app/_ui/mods/${m}";
       fallback = ./_ui/mods + "/${m}";
-      type = "directory";
+      type = if lib.elem m linkMods then "directory-link" else "directory";
     }
   ) uiModDirs
   && !(uiCheckoutLinks ? ".config/herdrs/sl/keys.json")
@@ -219,8 +242,15 @@ pkgs.runCommand "herdr-app-instances" { } ''
   [ -e ${withSettings.activationPackage}/activate ]
   [ -e ${withUiCheckout.activationPackage}/activate ]
   u=${withUi.config.home-files}
-  for m in ${lib.escapeShellArgs uiModDirs}; do
+  for m in ${lib.escapeShellArgs viewMods}; do
     [ -d "$u/.config/herdrs/shared/mods/$m" ] && [ ! -L "$u/.config/herdrs/shared/mods/$m" ] || { echo "mod $m is not a real folder"; exit 1; }
+  done
+  for m in ${lib.escapeShellArgs linkMods}; do
+    # herdr-app imports link.js only from within the canonical mod folder.
+    [ -L "$u/.config/herdrs/shared/mods/$m" ] && [ -f "$(readlink -f "$u/.config/herdrs/shared/mods/$m")/link.js" ] \
+      || { echo "mod $m is not a link to a folder with link.js"; exit 1; }
+  done
+  for m in ${lib.escapeShellArgs uiModDirs}; do
     # A view (main.js) or a link handler (link.js).
     { [ -e "$u/.config/herdrs/shared/mods/$m/main.js" ] || [ -e "$u/.config/herdrs/shared/mods/$m/link.js" ]; } && [ -e "$u/.config/herdrs/shared/mods/$m/mod.json" ] \
       || { echo "mod $m: no main.js or link.js, or no mod.json"; exit 1; }
@@ -235,5 +265,31 @@ pkgs.runCommand "herdr-app-instances" { } ''
   [ "$(cat "$u/.config/herdrs/bk/window-title.txt")" = "Herdr (BK)" ]
   # The mod that sets the title reads that file.
   grep -q 'const TITLE_FILE = "window-title.txt";' "$u/.config/herdrs/shared/mods/host-spaces/main.js"
+
+  # The link mod folder step, in a scratch home: a folder of only links goes,
+  # one with a user's file stays, a link or a missing folder is left alone,
+  # and a dry run changes nothing.
+  h=$TMPDIR/home
+  mods=$h/.config/herdrs/shared/mods
+  sed "s|/home/tester/|$h/|g" ${pkgs.writeText "link-mod-folders" linkModFolders.data} > step.sh
+  run() { if [[ -v DRY_RUN ]]; then echo "$@"; else "$@"; fi; }
+  verboseEcho() { :; }
+  old() { rm -rf "$mods"; mkdir -p "$mods/$1"; ln -s /nix/store/x-link.js "$mods/$1/link.js"; ln -s /nix/store/x-mod.json "$mods/$1/mod.json"; }
+  for m in ${lib.escapeShellArgs linkMods}; do
+    old "$m"
+    DRY_RUN=1 source ./step.sh > dry.log
+    [ -L "$mods/$m/link.js" ] && grep -q "rmdir $mods/$m" dry.log || { echo "dry run removed $m"; exit 1; }
+    source ./step.sh
+    [ ! -e "$mods/$m" ] && [ ! -L "$mods/$m" ] || { echo "old folder of $m kept"; exit 1; }
+    old "$m"
+    echo mine > "$mods/$m/notes.txt"
+    source ./step.sh
+    [ "$(cat "$mods/$m/notes.txt")" = mine ] && [ -L "$mods/$m/link.js" ] || { echo "user file in $m not kept"; exit 1; }
+    rm -rf "$mods"; mkdir -p "$mods/$m.real"; ln -s "$m.real" "$mods/$m"
+    source ./step.sh
+    [ -L "$mods/$m" ] && [ -d "$mods/$m.real" ] || { echo "folder link of $m touched"; exit 1; }
+    rm -rf "$mods"
+    source ./step.sh
+  done
   touch $out
 ''

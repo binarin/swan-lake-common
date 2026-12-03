@@ -77,13 +77,19 @@
         "keys-help"
         "swl-links"
       ];
+      # Mods with terminal link rules (mod.json link_handlers, code in link.js).
+      # herdr-app imports link.js through a module resolver that refuses files
+      # resolving outside the mod folder, so these are one link to the whole
+      # folder. The others (main.js is read directly) stay real folders of
+      # per-file links, where the app writes its type declarations.
+      uiLinkMods = lib.filter (m: lib.importJSON (uiDir + "/mods/${m}/mod.json") ? link_handlers) uiMods;
       uiLinks =
         lib.listToAttrs (
           map (
             m:
             lib.nameValuePair "${cfg.sharedDirectory}/mods/${m}" {
               src = "mods/${m}";
-              type = "directory";
+              type = if lib.elem m uiLinkMods then "directory-link" else "directory";
             }
           ) uiMods
         )
@@ -366,6 +372,25 @@
                 }) uiLinks
               ))
             ];
+            # Link mods used to be real folders of per-file links, which would
+            # block their folder link. Such a folder holding only symlinks is
+            # removed. One holding anything else is left for Home Manager to
+            # report (or local-checkout-links to trash) as a conflict: the app
+            # writes its type declarations only into mods with a main.js.
+            home.activation.herdrAppLinkModFolders =
+              lib.hm.dag.entryBefore [ "checkLinkTargets" "checkLocalCheckoutLinks" ]
+                ''
+                  for dir in ${lib.escapeShellArgs (map (m: "${absShared}/mods/${m}") uiLinkMods)}; do
+                    if [[ -d $dir && ! -L $dir ]]; then
+                      notLinks=$(find "$dir" -mindepth 1 ! -type l -print -quit)
+                      if [[ -z $notLinks ]]; then
+                        verboseEcho "Removing $dir, a folder of per-file links"
+                        run find "$dir" -mindepth 1 -maxdepth 1 -type l -delete
+                        run rmdir "$dir"
+                      fi
+                    fi
+                  done
+                '';
             home.localCheckoutLinks.files = lib.mkIf (cfg.ui.checkout != null) (
               lib.mapAttrs (_: l: {
                 inherit (l) type;
