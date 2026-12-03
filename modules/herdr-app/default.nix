@@ -70,6 +70,7 @@
         "host-tabs"
         "host-picker"
         "keys-help"
+        "swl-links"
       ];
       uiLinks =
         lib.listToAttrs (
@@ -183,8 +184,10 @@
             a colored [alias] of each space's and agent's machine, an overview of
             every space's tabs, unread agents, numbers while the prefix is open),
             a Ctrl+O prefix with nested keymaps and repeat maps (tmux-prefix,
-            last-tab), a fuzzy go-to (host-picker) and one list of every key
-            (keys-help). Switch to it once per instance:
+            last-tab), a fuzzy go-to (host-picker), one list of every key
+            (keys-help), and Ctrl-clicks on swl's workspace links that change
+            the clicked shell into the workspace or open a tab there
+            (swl-links). Switch to it once per instance:
             `herdr-<name> do layout.switch --name main-hosts`
           '';
           checkout = mkOption {

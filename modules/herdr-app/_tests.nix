@@ -201,9 +201,12 @@ pkgs.runCommand "herdr-app-instances" { } ''
   u=${withUi.config.home-files}
   for m in ${lib.escapeShellArgs uiModDirs}; do
     [ -d "$u/.config/herdrs/shared/mods/$m" ] && [ ! -L "$u/.config/herdrs/shared/mods/$m" ] || { echo "mod $m is not a real folder"; exit 1; }
-    [ -e "$u/.config/herdrs/shared/mods/$m/main.js" ] && [ -e "$u/.config/herdrs/shared/mods/$m/mod.json" ]
+    # A view (main.js) or a link handler (link.js).
+    { [ -e "$u/.config/herdrs/shared/mods/$m/main.js" ] || [ -e "$u/.config/herdrs/shared/mods/$m/link.js" ]; } && [ -e "$u/.config/herdrs/shared/mods/$m/mod.json" ] \
+      || { echo "mod $m: no main.js or link.js, or no mod.json"; exit 1; }
   done
   [ -e "$u/.config/herdrs/shared/layouts/main-hosts.json" ]
+  grep -q 'export async function handleLink' "$u/.config/herdrs/shared/mods/swl-links/link.js"
   grep -q '"mod:tmux-prefix"' "$u/.config/herdrs/sl/keys.json"
   [ "$(cat "$u/.config/herdrs/sl/window-title.txt")" = "Herdr (Swan Lake)" ]
   [ "$(cat "$u/.config/herdrs/bk/window-title.txt")" = "Herdr (BK)" ]
