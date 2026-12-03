@@ -241,10 +241,7 @@ fn workspace_line(
     fetcher: &Fetcher,
     held: &mut Held,
 ) -> WorkspaceLine {
-    let name = dir.file_name().map_or_else(
-        || dir.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
+    let name = workspace_link::name_of(dir);
     let _span = tracing::debug_span!("workspace", %name).entered();
     let ws = match Workspace::scan(dir) {
         Ok(ws) => ws,
@@ -579,6 +576,7 @@ mod tests {
             ]
         );
         // Without links the same columns, without `[tab]`.
+        assert!(!plain[0].contains("\x1b]8;"), "{:?}", plain[0]);
         let plain: Vec<String> = plain
             .iter()
             .map(|l| anstream::adapter::strip_str(l).to_string())
@@ -590,15 +588,13 @@ mod tests {
                 "  SL-0002-longer name             local   waits: owner  next: swl land",
             ]
         );
-        assert!(!local_lines(&lines, false, false)[0].contains("\x1b]8;"));
-        let uri = |name: &str| workspace_link::render(true, &PathBuf::from("/w").join(name), name);
-        assert!(linked[0].contains(&uri("SL-1-a")), "{:?}", linked[0]);
+        let link = |name: &str| workspace_link::render(true, &PathBuf::from("/w").join(name), name);
+        assert!(linked[0].contains(&link("SL-1-a")), "{:?}", linked[0]);
         assert!(
-            linked[1].contains(&uri("SL-0002-longer name")),
+            linked[1].contains(&link("SL-0002-longer name")),
             "{:?}",
             linked[1]
         );
-        assert!(linked[1].contains("file://"), "{:?}", linked[1]);
         assert!(
             linked[1].contains("/w/SL-0002-longer%20name#tab"),
             "{:?}",

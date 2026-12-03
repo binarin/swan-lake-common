@@ -173,9 +173,13 @@ underlined: its name or path links to `file://<hostname><root>`, and a
 machine's (from the kernel), so that a terminal on another machine knows
 where the workspace is; `<root>` is the workspace's absolute directory,
 percent-encoded. A terminal that handles these links (herdr-app, with the
-link handler of `modules/herdr-app`) changes the clicked shell into the
-workspace on the name, and opens a new tab there on `[tab]`; another
-terminal opens the directory as any `file:` link. Columns are measured on
+`swl-links` mod of `modules/herdr-app`, which `programs.herdr-app.ui`
+installs and its `main-hosts` layout turns on) changes the clicked shell
+into the workspace on the name, and opens a new tab there on `[tab]`;
+another terminal opens the directory as any `file:` link. `swl-links`
+recognises only roots of the form `…/workspaces/<name>`: a workspace
+elsewhere (a `workspaces` directory with another name, `start --workspace DIR`)
+is still linked, but its links open as plain `file:` links. Columns are measured on
 the text shown, `[tab]` included. Without colour there is neither link nor
 `[tab]`. A workspace in a command to run (`swl env --workspace <root>`) is
 not linked, so that the command copies as it is; neither is one that was

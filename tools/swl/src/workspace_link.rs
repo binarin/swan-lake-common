@@ -34,7 +34,7 @@ static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The workspace's name: the last component of its root.
-fn name_of(root: &Path) -> String {
+pub(crate) fn name_of(root: &Path) -> String {
     root.file_name().map_or_else(
         || root.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -101,27 +101,27 @@ mod tests {
 
     #[test]
     fn with_links_a_workspace_is_a_cd_link_and_a_tab_link_to_its_root() {
-        let root = Path::new("/home/u/workspaces/SL-0169-x");
-        let uri = "file://zwaansnavel/home/u/workspaces/SL-0169-x";
-        let shown = linked("zwaansnavel", root, "SL-0169-x");
+        let root = Path::new("/home/u/workspaces/SL-1-x");
+        let uri = "file://host/home/u/workspaces/SL-1-x";
+        let shown = linked("host", root, "SL-1-x");
         assert_eq!(
             shown,
             format!(
-                "\x1b]8;;{uri}\x1b\\\x1b[4mSL-0169-x\x1b[24m\x1b]8;;\x1b\\ \
+                "\x1b]8;;{uri}\x1b\\\x1b[4mSL-1-x\x1b[24m\x1b]8;;\x1b\\ \
                  \x1b]8;;{uri}#tab\x1b\\\x1b[4m[tab]\x1b[24m\x1b]8;;\x1b\\"
             )
         );
         // Columns count what is shown, and a stream without colour would
         // strip the links to it.
-        assert_eq!(width(&shown), width("SL-0169-x [tab]"));
+        assert_eq!(width(&shown), width("SL-1-x [tab]"));
         assert_eq!(
             anstream::adapter::strip_str(&shown).to_string(),
-            "SL-0169-x [tab]"
+            "SL-1-x [tab]"
         );
         // This machine's hostname, read once.
         assert_eq!(
-            render(true, root, "SL-0169-x"),
-            linked(&HOSTNAME, root, "SL-0169-x")
+            render(true, root, "SL-1-x"),
+            linked(&HOSTNAME, root, "SL-1-x")
         );
         assert!(!HOSTNAME.contains(char::is_whitespace), "{:?}", *HOSTNAME);
     }
@@ -141,14 +141,14 @@ mod tests {
 
     #[test]
     fn without_links_a_workspace_is_its_plain_text() {
-        let root = Path::new("/home/u/workspaces/SL-0169-x");
-        assert_eq!(render(false, root, "SL-0169-x"), "SL-0169-x");
+        let root = Path::new("/home/u/workspaces/SL-1-x");
+        assert_eq!(render(false, root, "SL-1-x"), "SL-1-x");
         assert_eq!(
-            render(false, root, "/home/u/workspaces/SL-0169-x"),
-            "/home/u/workspaces/SL-0169-x"
+            render(false, root, "/home/u/workspaces/SL-1-x"),
+            "/home/u/workspaces/SL-1-x"
         );
         // Links are off until swl sets them from the colour of its streams.
-        assert_eq!(name(root), "SL-0169-x");
-        assert_eq!(path(root), "/home/u/workspaces/SL-0169-x");
+        assert_eq!(name(root), "SL-1-x");
+        assert_eq!(path(root), "/home/u/workspaces/SL-1-x");
     }
 }
