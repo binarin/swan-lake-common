@@ -116,6 +116,11 @@ let
       actual = {
         login = sshTrust.loginKeyIds;
         ca = sshTrust.userCaKeyIds;
+        hostCa = sshTrust.hostCaKeyIds;
+        hostCaLines = sshTrust.hostCaKeyLines;
+        documentHostCa = lib.attrNames (
+          lib.filterAttrs (_: k: k.trust.hostCa) sshTrust.registryDocument.keys
+        );
         retired = lib.filter (id: sshTrust.keys ? ${id}) [
           "termius-pixel"
           "termius-tab-s9"
@@ -129,14 +134,19 @@ let
       expected = {
         login = loginIds;
         ca = hsmIds;
+        hostCa = hsmIds;
+        hostCaLines = hsmLines;
+        documentHostCa = hsmIds;
         retired = [ ];
         pkcs11 = {
           login = false;
           userCa = false;
+          hostCa = false;
         };
         termius = map (_: {
           login = true;
           userCa = false;
+          hostCa = false;
         }) termiusIds;
       };
     };

@@ -2,7 +2,9 @@
 #
 # Only public material belongs here. `trust` holds the universal roles; a key
 # without them is never installed anywhere unless a consumer grants it
-# explicitly for a machine and account.
+# explicitly for a machine and account. Roles: `login` (direct login
+# everywhere), `userCa` (signs user certificates sshd trusts), `hostCa` (signs
+# host certificates clients trust for swan-lake hosts).
 {
   schemaVersion = 1;
 
@@ -13,6 +15,7 @@
       trust = {
         login = true;
         userCa = true;
+        hostCa = true;
       };
     };
 
@@ -23,6 +26,7 @@
       trust = {
         login = true;
         userCa = true;
+        hostCa = true;
       };
     };
 
@@ -33,6 +37,7 @@
       trust = {
         login = true;
         userCa = true;
+        hostCa = true;
       };
     };
 
@@ -43,6 +48,7 @@
       trust = {
         login = true;
         userCa = true;
+        hostCa = true;
       };
     };
 
@@ -52,6 +58,7 @@
       trust = {
         login = true;
         userCa = true;
+        hostCa = true;
       };
     };
 
