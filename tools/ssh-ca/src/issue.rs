@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, bail};
 use signature::Verifier;
 use ssh_agent_lib::blocking::Client;
+use ssh_encoding::Decode;
 use ssh_encoding::base64::{Base64, Encoding};
 use ssh_key::certificate::CertType;
 use ssh_key::public::KeyData;
-use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey};
+use ssh_key::{Certificate, HashAlg, PublicKey};
 use tempfile::TempDir;
 
 use crate::policy::CaIdentity;
@@ -85,15 +86,13 @@ impl Signer {
                 path,
                 yubikey_serial,
             } => {
-                // The OpenSSH private key format keeps the public key in the
-                // clear, so this needs neither the device nor a passphrase.
-                let key = PrivateKey::read_openssh_file(path)
+                let key = key_file_public_key(path)
                     .with_context(|| format!("cannot read CA key file {}", path.display()))?;
-                if key.public_key().key_data() != ca.public_key.key_data() {
+                if &key != ca.public_key.key_data() {
                     bail!(
                         "CA key file {} holds {}, not {} ({})",
                         path.display(),
-                        key.public_key().fingerprint(HashAlg::Sha256),
+                        key.fingerprint(HashAlg::Sha256),
                         ca.id,
                         ca.fingerprint()
                     );
@@ -105,6 +104,42 @@ impl Signer {
         }
         Ok(())
     }
+}
+
+/// The public key of an OpenSSH private key file, read from the clear header
+/// alone: this needs neither the device nor a passphrase, and does not parse
+/// the private part. ssh-key 0.6 refuses valid ECDSA keys whose private
+/// scalar OpenSSH stores without its leading zero bytes.
+fn key_file_public_key(path: &Path) -> Result<KeyData> {
+    const BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    const END: &str = "-----END OPENSSH PRIVATE KEY-----";
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+    let text = fs::read_to_string(path)?;
+    let body = text
+        .split_once(BEGIN)
+        .and_then(|(_, rest)| rest.split_once(END))
+        .map(|(body, _)| body)
+        .context("not an OpenSSH private key file")?;
+    let body: String = body.split_whitespace().collect();
+    let blob = Base64::decode_vec(&body).context("malformed base64")?;
+    let mut r = blob
+        .strip_prefix(MAGIC)
+        .context("not an OpenSSH private key file")?;
+    let reader = &mut r;
+    let _cipher = Vec::<u8>::decode(reader)?;
+    let _kdf = Vec::<u8>::decode(reader)?;
+    let _kdf_options = Vec::<u8>::decode(reader)?;
+    let keys = u32::decode(reader)?;
+    if keys != 1 {
+        bail!("holds {keys} keys, expected one");
+    }
+    let public = Vec::<u8>::decode(reader)?;
+    let mut public = public.as_slice();
+    let key = KeyData::decode(&mut public)?;
+    if !public.is_empty() {
+        bail!("trailing data after the public key");
+    }
+    Ok(key)
 }
 
 /// The requested YubiKey must be connected. Other keys may be present: a
@@ -410,7 +445,7 @@ pub fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ssh_encoding::{Decode, Encode};
+    use ssh_encoding::Encode;
 
     /// A host certificate for `h.example` from real `ssh-keygen`, with a fresh
     /// CA of `kind` and validity `-V validity`.
@@ -439,6 +474,32 @@ mod tests {
         let subject = PublicKey::read_openssh_file(&dir.join("subject.pub")).unwrap();
         let text = fs::read_to_string(dir.join("subject-cert.pub")).unwrap();
         (ca, subject, text.trim().to_string())
+    }
+
+    /// An ECDSA key whose private scalar has a zero top byte, so OpenSSH
+    /// stores it in 31 bytes; ssh-key 0.6 cannot parse the private part.
+    #[test]
+    fn key_file_public_key_reads_ecdsa_with_short_scalar() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let path = data.join("ecdsa-short-scalar");
+        assert!(ssh_key::PrivateKey::read_openssh_file(&path).is_err());
+        let expected = PublicKey::read_openssh_file(&data.join("ecdsa-short-scalar.pub")).unwrap();
+        assert_eq!(&key_file_public_key(&path).unwrap(), expected.key_data());
+    }
+
+    #[test]
+    fn key_file_public_key_reads_encrypted_keys_and_refuses_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k");
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "secret", "-C", "test", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let expected = PublicKey::read_openssh_file(&path.with_extension("pub")).unwrap();
+        assert_eq!(&key_file_public_key(&path).unwrap(), expected.key_data());
+        assert!(key_file_public_key(&path.with_extension("pub")).is_err());
     }
 
     fn forever_request() -> Request {
