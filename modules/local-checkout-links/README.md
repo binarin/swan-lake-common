@@ -10,7 +10,8 @@ home.localCheckoutLinks = {
     checkout = "project";
     source = "config/settings.json";
     fallback = ./settings.json;
-    # type = "file"; # default; "directory" recursively merges leaf links
+    # type = "file"; # default; "directory" recursively merges leaf links,
+    # "directory-link" links the directory itself
   };
 };
 ```
@@ -25,8 +26,16 @@ lexically for ownership checks, without reading mutable home contents.
 
 Activation selects local files when present, fallback for missing children,
 and the recursive union for directories. Real directories and unrelated entries
-remain in place; directories are never linked as a unit. Local-only leaves are
-retired when removed. Supported leaves are regular files, including symlinks
+remain in place; a `directory` is never linked as a unit. Local-only leaves are
+retired when removed.
+
+A `directory-link` is one leaf instead: the target becomes a single symlink to
+the local directory when present, else to the fallback directory, never a mix.
+Use it when a consumer requires every file to resolve inside the linked folder.
+A new child shows at once; switching between local and fallback needs an
+activation, as for files. A target that is a real directory (including one
+left from an earlier `directory` declaration, once its owned leaves are
+retired) is a conflict and goes to trash. Supported leaves are regular files, including symlinks
 resolving to regular files. Dangling local links count as missing; directory
 symlinks, special files, present type mismatches and source/destination overlap
 fail before writes. Permission/I/O errors fail rather than selecting fallback.

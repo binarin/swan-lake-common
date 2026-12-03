@@ -152,6 +152,88 @@ class Runtime(unittest.TestCase):
         self.assertEqual((tree / 'a').read_text(), 'fallback-a')
         self.assertEqual((tree / 'nested').stat().st_ino, inode)
 
+    def test_directory_link_toggles_idempotence_and_retirement(self):
+        tree = self.directory_setup()
+        self.manifest['files']['tree']['type'] = 'directory-link'
+        self.run_links()
+        self.assertEqual(os.readlink(tree), str(self.local))
+        self.assertEqual((tree / 'extra').read_text(), 'extra')
+        self.assertEqual(self.ledger()['links'], {'tree': str(self.local)})
+        inode = tree.lstat().st_ino
+        self.run_links()
+        self.assertEqual(tree.lstat().st_ino, inode)
+        (self.local / 'late').write_text('late')
+        self.assertEqual((tree / 'late').read_text(), 'late')
+        self.checkout.rename(self.root / 'away')
+        self.run_links()
+        self.assertEqual(os.readlink(tree), str(self.fallback))
+        self.assertEqual((tree / 'a').read_text(), 'fallback-a')
+        (self.root / 'away').rename(self.checkout)
+        self.run_links()
+        self.assertEqual(os.readlink(tree), str(self.local))
+        self.manifest['checkouts']['test'] = None
+        self.run_links()
+        self.assertEqual(os.readlink(tree), str(self.fallback))
+        self.manifest['files'] = {}
+        self.run_links()
+        self.assertFalse(os.path.lexists(tree))
+        self.assertEqual(self.ledger()['links'], {})
+        # As for files, a changed selection trashes only the old link.
+        self.assertTrue(all(p.is_symlink() for p in self.trash.iterdir()))
+        self.assertEqual((self.local / 'a').read_text(), 'local-a')
+        self.assertEqual((self.fallback / 'a').read_text(), 'fallback-a')
+
+    def test_directory_link_replaces_merged_directory_and_back(self):
+        tree = self.directory_setup()
+        self.run_links()
+        self.assertFalse(tree.is_symlink())
+        self.manifest['files']['tree']['type'] = 'directory-link'
+        self.run_links()
+        self.assertEqual(os.readlink(tree), str(self.local))
+        self.assertEqual(self.ledger()['links'], {'tree': str(self.local)})
+        # Only the emptied real directory (and its empty child) went to trash.
+        trashed = list(self.trash.iterdir())
+        self.assertEqual(len(trashed), 1)
+        self.assertEqual([p.name for p in trashed[0].rglob('*') if not p.is_dir()], [])
+        self.manifest['files']['tree']['type'] = 'directory'
+        self.run_links()
+        self.assertFalse(tree.is_symlink())
+        self.assertEqual((tree / 'a').read_text(), 'local-a')
+        self.assertNotIn('tree', self.ledger()['links'])
+        self.assertEqual(len(list(self.trash.iterdir())), 1)
+
+    def test_directory_link_conflicts_go_to_trash(self):
+        tree = self.directory_setup()
+        self.manifest['files']['tree']['type'] = 'directory-link'
+        tree.mkdir()
+        (tree / 'keep').write_text('saved')
+        self.run_links()
+        self.assertEqual(os.readlink(tree), str(self.local))
+        self.assertEqual([(p / 'keep').read_text() for p in self.trash.iterdir()], ['saved'])
+
+    def test_directory_link_source_types_before_writes(self):
+        tree = self.directory_setup()
+        self.manifest['files']['tree']['type'] = 'directory-link'
+        shutil.rmtree(self.local)
+        for form in ('file', 'directory-symlink'):
+            with self.subTest(form=form):
+                if form == 'file':
+                    self.local.write_text('not a directory')
+                else:
+                    self.local.symlink_to(self.fallback)
+                before = self.snapshot()
+                with self.assertRaises(r.Error):
+                    self.run_links()
+                self.assertEqual(self.snapshot(), before)
+                self.local.unlink()
+        self.local.symlink_to('/missing')
+        self.run_links()
+        self.assertEqual(os.readlink(tree), str(self.fallback))
+        self.manifest['files']['tree']['fallback'] = str(self.root / 'fallback-file')
+        (self.root / 'fallback-file').write_text('file')
+        with self.assertRaisesRegex(r.Error, 'fallback type mismatch'):
+            self.reconciler()
+
     def test_directory_file_conflicts_and_type_transition(self):
         tree = self.directory_setup()
         tree.write_text('conflict')

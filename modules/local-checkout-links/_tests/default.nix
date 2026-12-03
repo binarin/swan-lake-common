@@ -71,6 +71,26 @@ let
     echo valid > "$out/valid"
     ln -s /nonexistent-zl0040 "$out/nested/broken"
   '';
+  directoryLinkModule = {
+    home.localCheckoutLinks = {
+      checkouts.project = "/home/tester/checkout";
+      files."config/linked" = {
+        checkout = "project";
+        source = "nested";
+        fallback = ./fallback/nested;
+        type = "directory-link";
+      };
+    };
+  };
+  directoryLink = hm directoryLinkModule;
+  fileAsDirectoryLinkManifest = pkgs.writeText "file-as-directory-link-manifest.json" (
+    builtins.toJSON {
+      files.tree = {
+        fallback = ./fallback/file;
+        type = "directory-link";
+      };
+    }
+  );
   danglingManifest = pkgs.writeText "dangling-fallback-manifest.json" (
     builtins.toJSON {
       files.tree = {
@@ -81,6 +101,13 @@ let
   );
   assertions = [
     (succeeds base)
+    (
+      directoryLink.config.home.localCheckoutLinks.files."config/linked".type == "directory-link"
+      && !(succeeds {
+        imports = [ directoryLinkModule ];
+        home.localCheckoutLinks.files."config/linked/child" = file;
+      })
+    )
     (succeeds {
       home.localCheckoutLinks = {
         checkouts.project = "/";
@@ -262,6 +289,14 @@ in
         exit 1
       fi
       grep -F 'dangling fallback symlink:' "$TMPDIR/bad.log"
+      # A directory-link needs a directory fallback; its manifest builds with one.
+      test -x ${directoryLink.activationPackage}/activate
+      if ${pkgs.python3}/bin/python3 ${../_runtime/reconcile.py} \
+        ${fileAsDirectoryLinkManifest} --prepare "$TMPDIR/file.json" > "$TMPDIR/file.log" 2>&1; then
+        echo 'file fallback for a directory-link unexpectedly accepted' >&2
+        exit 1
+      fi
+      grep -F 'fallback type mismatch:' "$TMPDIR/file.log"
       touch "$out"
     '';
 }

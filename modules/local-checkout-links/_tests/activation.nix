@@ -46,6 +46,12 @@ let
               fallback = ./fallback;
               type = "directory";
             };
+            files.linked = {
+              checkout = "project";
+              source = "tree";
+              fallback = ./fallback;
+              type = "directory-link";
+            };
           };
         })
       ];
@@ -109,6 +115,8 @@ let
     assert (home / 'tree/nested/child').read_text() == 'nested fallback\n'
     assert (home / 'tree/unrelated').read_text() == 'preserve'
     assert not (home / 'tree').is_symlink()
+    linked = home / 'linked'
+    assert os.readlink(linked) == str(checkout / 'tree')
     inode = target.lstat().st_ino
     activate('active')
     assert target.lstat().st_ino == inode
@@ -121,9 +129,12 @@ let
     checkout.rename(home / 'away')
     activate('active')
     assert target.read_text() == 'store fallback\n'
+    assert os.readlink(linked).startswith('/nix/store/')
+    assert (linked / 'nested/child').read_text() == 'nested fallback\n'
     (home / 'away').rename(checkout)
     activate('active')
     assert target.read_text() == 'returned'
+    assert os.readlink(linked) == str(checkout / 'tree')
     for value in ("", "1"):
         before = snapshot()
         activate('active', {'DRY_RUN': value})
@@ -172,6 +183,7 @@ let
     assert hidden.read_text() == 'user replacement'
     assert (home / 'tree/unrelated').read_text() == 'preserve'
     assert not os.path.lexists(home / 'tree/file')
+    assert not os.path.lexists(linked)
     # Two-step handback is still supported.
     activate('handback')
     assert '-home-manager-files/' in os.readlink(target)

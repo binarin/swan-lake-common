@@ -81,10 +81,15 @@ def inventory(root, watch=None, required=False):
     return result
 
 
+def root_kind(entry_type):
+    # A directory-link links its source directory itself, as one leaf.
+    return 'directory' if entry_type == 'directory-link' else entry_type
+
+
 def prepare(raw, immutable=False):
     for entry in raw['files'].values():
         tree = inventory(entry['fallback'], required=True)
-        if tree.get('') != entry['type']:
+        if tree.get('') != root_kind(entry['type']):
             raise Error(f'fallback type mismatch: {entry["fallback"]}')
         if immutable:
             for name, t in tree.items():
@@ -249,24 +254,35 @@ class Reconciler:
                     raise Error(f'checkout is not a directory: {root}')
                 self.watch(root, True)
             fallback = Path(entry['fallback'])
-            local_tree = inventory(local, lambda p: self.watch(p, True)) if local else {}
-            fallback_tree = entry['inventory']
-            if local_tree and local_tree[''] != entry['type']:
-                raise Error(f'local source type mismatch: {local}')
-            for name in set(local_tree) | set(fallback_tree):
-                if name in local_tree and name in fallback_tree and local_tree[name] != fallback_tree[name]:
-                    raise Error(f'local/fallback type mismatch at {local / name}')
-                t = local_tree.get(name, fallback_tree.get(name))
-                source = local / name if name in local_tree else fallback / name
-                dest = target + ('/' + name if name else '')
-                desired[dest] = (t, str(source) if t == 'file' else None)
+            if entry['type'] == 'directory-link':
+                # One link to the whole local directory, else to the fallback.
+                found = kind(local) if local else None
+                if found not in (None, 'directory'):
+                    raise Error(f'local source type mismatch: {local}')
+                source = local if found else fallback
+                desired[target] = ('directory-link', str(source))
                 self.watch(source, True)
-            if local:
-                # Include missing local paths and directory mtimes to detect additions/removals.
-                self.watch(local, True)
-                for name in fallback_tree:
-                    self.watch(local / name, True)
-            source_roots = [local, fallback] + [Path(text) for t, text in desired.values() if t == 'file']
+                if local:
+                    self.watch(local, True)
+            else:
+                local_tree = inventory(local, lambda p: self.watch(p, True)) if local else {}
+                fallback_tree = entry['inventory']
+                if local_tree and local_tree[''] != entry['type']:
+                    raise Error(f'local source type mismatch: {local}')
+                for name in set(local_tree) | set(fallback_tree):
+                    if name in local_tree and name in fallback_tree and local_tree[name] != fallback_tree[name]:
+                        raise Error(f'local/fallback type mismatch at {local / name}')
+                    t = local_tree.get(name, fallback_tree.get(name))
+                    source = local / name if name in local_tree else fallback / name
+                    dest = target + ('/' + name if name else '')
+                    desired[dest] = (t, str(source) if t == 'file' else None)
+                    self.watch(source, True)
+                if local:
+                    # Include missing local paths and directory mtimes to detect additions/removals.
+                    self.watch(local, True)
+                    for name in fallback_tree:
+                        self.watch(local / name, True)
+            source_roots = [local, fallback] + [Path(text) for t, text in desired.values() if text is not None]
             for source_root in source_roots:
                 if source_root:
                     resolved = str(source_root.resolve())
@@ -367,7 +383,7 @@ class Reconciler:
     def apply(self, data, desired):
         self.save(data)  # prove state is writable before home mutations
         for name, old in sorted(list(data['links'].items()), reverse=True):
-            if name in desired and desired[name][0] == 'file':
+            if name in desired and desired[name][1] is not None:
                 continue
             self.unchanged()
             path = self.home / name
@@ -387,7 +403,7 @@ class Reconciler:
             self.unchanged()
             path = self.home / name
             s = identity(path)
-            correct = s and ((t == 'directory' and stat.S_ISDIR(s[2])) or (t == 'file' and s[5] == source))
+            correct = s and ((t == 'directory' and stat.S_ISDIR(s[2])) or (source is not None and s[5] == source))
             if not correct:
                 data['pending'] = {'path': name, 'old': data['links'].get(name), 'new': source}
                 self.save(data)
@@ -414,7 +430,7 @@ class Reconciler:
                     for child in desired:
                         if str(Path(child).parent) == name:
                             self.watch(self.home / child)
-            if t == 'file':
+            if source is not None:
                 data['links'][name] = source
             data['pending'] = None
             self.save(data)

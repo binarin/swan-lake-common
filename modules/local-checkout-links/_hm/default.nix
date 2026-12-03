@@ -68,7 +68,7 @@ in
     };
     files = mkOption {
       default = { };
-      description = "Home-relative targets, recursively merged for directories. Keep this module imported for stale-link cleanup.";
+      description = "Home-relative targets, recursively merged for directories, or one link for a directory-link. Keep this module imported for stale-link cleanup.";
       type = types.attrsOf (
         types.submodule {
           options = {
@@ -93,9 +93,14 @@ in
               type = types.enum [
                 "file"
                 "directory"
+                "directory-link"
               ];
               default = "file";
-              description = "Source type; directories always merge real directories and link individual leaves.";
+              description = ''
+                Source type. "directory" merges real directories and links
+                individual leaves; "directory-link" links the directory itself,
+                to the checkout directory when present, else to the fallback.
+              '';
             };
           };
         }
