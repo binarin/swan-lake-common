@@ -8,7 +8,10 @@
 //! holds, grouped by change, each group with the `swl start --from` that
 //! joins it; common's MR of a running experiment is marked so.
 
-use std::{io::Write, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Result, bail};
 
@@ -19,12 +22,13 @@ use crate::{
     forge::{CiState, ForgeReader, PrInfo, PrReader},
     git::git_ok,
     manifest::Manifest,
-    mr_ref::MrRef,
+    mr_ref::{self, MrRef},
     open_mrs::{self, Held, MrLine, OpenMr},
     status::{self, MrRead, Row, RowFacts, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
     status_tree::verdict_style,
     style::{self, BOLD, DIM, OWNER, pad, paint, width},
     workspace::Workspace,
+    workspace_link,
     workspace_location::directories,
     ws_add::Fetcher,
     ws_prune,
@@ -54,6 +58,8 @@ impl PrReader for Offline {
 /// One workspace's line.
 struct WorkspaceLine {
     name: String,
+    /// Its directory, which its name links to.
+    root: PathBuf,
     verdict: Verdict,
     removable: bool,
     /// Its open MRs, by repo and number, and whether each waits for the
@@ -245,6 +251,7 @@ fn workspace_line(
         Err(e) => {
             return WorkspaceLine {
                 name,
+                root: dir.to_path_buf(),
                 verdict: unknown(&e),
                 removable: false,
                 mrs: Vec::new(),
@@ -269,6 +276,7 @@ fn workspace_line(
     };
     WorkspaceLine {
         name,
+        root: dir.to_path_buf(),
         verdict,
         removable,
         mrs,
@@ -276,9 +284,10 @@ fn workspace_line(
 }
 
 /// `<name>  [removable]  <stage>  waits: <who>  next: <step>`, the columns
-/// aligned and coloured as `status` colours a row; below each, its open MRs'
+/// aligned and coloured as `status` colours a row, the name a link to the
+/// workspace with `links` ([`workspace_link`]); below each, its open MRs'
 /// lines ([`open_mrs::mr_lines`], aligned across the workspaces).
-fn local_lines(lines: &[WorkspaceLine], colour: bool) -> Vec<String> {
+fn local_lines(lines: &[WorkspaceLine], colour: bool, links: bool) -> Vec<String> {
     let items: Vec<MrLine> = lines
         .iter()
         .flat_map(|l| &l.mrs)
@@ -289,7 +298,11 @@ fn local_lines(lines: &[WorkspaceLine], colour: bool) -> Vec<String> {
         })
         .collect();
     let mut mr_lines = open_mrs::mr_lines(&items, colour).into_iter();
-    let name_w = lines.iter().map(|l| width(&l.name)).max().unwrap_or(0);
+    let names: Vec<String> = lines
+        .iter()
+        .map(|l| workspace_link::render(links, &l.root, &l.name))
+        .collect();
+    let name_w = names.iter().map(|n| width(n)).max().unwrap_or(0);
     let any_removable = lines.iter().any(|l| l.removable);
     let stage_w = lines
         .iter()
@@ -302,7 +315,7 @@ fn local_lines(lines: &[WorkspaceLine], colour: bool) -> Vec<String> {
         .max()
         .unwrap_or(0);
     let mut out = Vec::new();
-    for l in lines {
+    for (l, name) in lines.iter().zip(&names) {
         let v = &l.verdict;
         let (color, owner) = verdict_style(v);
         let stage = v.stage.to_string();
@@ -314,8 +327,8 @@ fn local_lines(lines: &[WorkspaceLine], colour: bool) -> Vec<String> {
         };
         out.push(format!(
             "  {}{}  {marker}{}{}  {}{}  next: {}",
-            paint(BOLD, &l.name),
-            pad(name_w, width(&l.name)),
+            paint(BOLD, name),
+            pad(name_w, width(name)),
             paint(color, &stage),
             pad(stage_w, width(&stage)),
             paint(color, &waits),
@@ -398,7 +411,7 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
         let _ = writeln!(stdout, "no workspaces in {}", root.display());
     } else {
         let _ = writeln!(stdout, "workspaces in {}:", root.display());
-        for l in local_lines(&lines, style::stdout_colored()) {
+        for l in local_lines(&lines, style::stdout_colored(), mr_ref::links()) {
             let _ = writeln!(stdout, "{l}");
         }
     }
@@ -530,6 +543,66 @@ mod tests {
         assert_eq!(
             summary(&empty, &[]).stage,
             Stage::NoChange("no checkouts".into())
+        );
+    }
+
+    #[test]
+    fn workspace_names_link_to_their_roots_and_the_columns_stay_aligned() {
+        let line = |name: &str, stage: Stage, removable: bool| WorkspaceLine {
+            name: name.into(),
+            root: PathBuf::from("/w").join(name),
+            verdict: Verdict {
+                stage,
+                next: "swl land".into(),
+                waits: Waits::Owner,
+                landable: false,
+                base_lock_moved: false,
+            },
+            removable,
+            mrs: Vec::new(),
+        };
+        let lines = [
+            line("SL-1-a", Stage::Merged, true),
+            line("SL-0002-longer name", Stage::Local, false),
+        ];
+        let plain = local_lines(&lines, false, false);
+        let linked = local_lines(&lines, true, true);
+        let visible: Vec<String> = linked
+            .iter()
+            .map(|l| anstream::adapter::strip_str(l).to_string())
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                "  SL-1-a [tab]               removable  merged  waits: owner  next: swl land",
+                "  SL-0002-longer name [tab]             local   waits: owner  next: swl land",
+            ]
+        );
+        // Without links the same columns, without `[tab]`.
+        let plain: Vec<String> = plain
+            .iter()
+            .map(|l| anstream::adapter::strip_str(l).to_string())
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "  SL-1-a               removable  merged  waits: owner  next: swl land",
+                "  SL-0002-longer name             local   waits: owner  next: swl land",
+            ]
+        );
+        assert!(!local_lines(&lines, false, false)[0].contains("\x1b]8;"));
+        let uri = |name: &str| workspace_link::render(true, &PathBuf::from("/w").join(name), name);
+        assert!(linked[0].contains(&uri("SL-1-a")), "{:?}", linked[0]);
+        assert!(
+            linked[1].contains(&uri("SL-0002-longer name")),
+            "{:?}",
+            linked[1]
+        );
+        assert!(linked[1].contains("file://"), "{:?}", linked[1]);
+        assert!(
+            linked[1].contains("/w/SL-0002-longer%20name#tab"),
+            "{:?}",
+            linked[1]
         );
     }
 }

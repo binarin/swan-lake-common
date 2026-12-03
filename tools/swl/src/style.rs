@@ -1,8 +1,9 @@
 //! Coloured human output, through `anstream`: colour only when the stream
 //! is a terminal (or `--color always`, `CLICOLOR_FORCE`), never with
 //! `NO_COLOR` or `--color never`. Without colour the escape codes are
-//! stripped, so the text is the same as without styling. MR references are
-//! links with colour on both stdout and stderr ([`crate::mr_ref`]).
+//! stripped, so the text is the same as without styling. MR references and
+//! workspace names are links with colour on both stdout and stderr
+//! ([`crate::mr_ref`], [`crate::workspace_link`]).
 
 use std::{fmt::Display, io::Write};
 
@@ -19,8 +20,9 @@ pub enum ColorWhen {
 }
 
 /// Sets the colour choice for every stream of the process, and whether MR
-/// references are links: with colour on stdout and stderr both, so that a
-/// message prints its plain URL wherever one of them has no colour.
+/// references and workspace names are links: with colour on stdout and
+/// stderr both, so that a message prints its plain URL wherever one of them
+/// has no colour.
 pub fn init(when: ColorWhen) {
     match when {
         ColorWhen::Auto => ColorChoice::Auto,
@@ -87,6 +89,13 @@ pub fn paint(style: Style, text: impl Display) -> String {
         return text;
     }
     format!("{}{text}{}", style.render(), style.render_reset())
+}
+
+/// `text` as an OSC 8 hyperlink to `uri`, underlined so that it looks like
+/// one. Underline on and off (SGR 4/24), not a full reset, so that the style
+/// of the message around the link stays.
+pub fn hyperlink(uri: &str, text: &str) -> String {
+    format!("\x1b]8;;{uri}\x1b\\\x1b[4m{text}\x1b[24m\x1b]8;;\x1b\\")
 }
 
 /// The width of `s` in a column: its visible characters, without escape

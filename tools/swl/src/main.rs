@@ -39,6 +39,7 @@ mod tempdir;
 mod version;
 mod views;
 mod workspace;
+mod workspace_link;
 mod workspace_location;
 mod ws_add;
 mod ws_prune;

@@ -7,7 +7,7 @@ mod support;
 
 use std::fs;
 
-use support::{Forge, link, mr_url, stdout, visible_text};
+use support::{Forge, link, mr_url, stdout, visible_text, workspace_link};
 
 /// The line of workspace `name`, its columns' padding collapsed to two
 /// spaces.
@@ -471,6 +471,28 @@ fn ls_lines_of_published_workspaces_online_and_offline() {
         ),
         "{status}"
     );
+
+    // With colour, each workspace's name is a link to its directory, then
+    // `[tab]`; the columns stay aligned: each line is as without colour,
+    // `[tab]` after each name and the padding the same.
+    let names = [
+        "SL-0020-pushed",
+        "SL-0021-ci",
+        "SL-0022-two",
+        "SL-0023-held",
+    ];
+    let always = stdout(&f.swl(&f.root, &["--color", "always", "ls", "--no-fetch"]));
+    for name in names {
+        assert!(
+            always.contains(&workspace_link(&work.join(name), name)),
+            "{always:?}"
+        );
+    }
+    let mut visible = visible_text(&always);
+    for name in names {
+        visible = visible.replace(&format!("  {name} [tab]"), &format!("  {name}"));
+    }
+    assert_eq!(visible, out);
 }
 
 #[test]

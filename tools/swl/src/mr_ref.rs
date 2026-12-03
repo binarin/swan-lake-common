@@ -18,18 +18,21 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::forge::pr_url;
+use crate::{forge::pr_url, style::hyperlink};
 
-/// Whether references are links: set once by [`set_links`], from the colour
-/// of both streams; off until then (unit tests).
+/// Whether references (and workspace names, [`crate::workspace_link`]) are
+/// links: set once by [`set_links`], from the colour of both streams; off
+/// until then (unit tests).
 static LINKS: AtomicBool = AtomicBool::new(false);
 
-/// References are OSC 8 links from now on, or plain with URLs near them.
+/// References are OSC 8 links from now on, or plain with URLs near them;
+/// workspace names links too, or plain.
 pub fn set_links(on: bool) {
     LINKS.store(on, Ordering::Relaxed);
 }
 
-fn links() -> bool {
+/// Whether [`set_links`] turned links on.
+pub(crate) fn links() -> bool {
     LINKS.load(Ordering::Relaxed)
 }
 
@@ -59,13 +62,7 @@ impl MrRef {
 
     fn render_link(&self, links: bool) -> String {
         match links {
-            // Underline on and off (SGR 4/24), not a full reset, so that the
-            // style of the message around the link stays.
-            true => format!(
-                "\x1b]8;;{}\x1b\\\x1b[4m{}\x1b[24m\x1b]8;;\x1b\\",
-                self.url(),
-                self.text()
-            ),
+            true => hyperlink(&self.url(), &self.text()),
             false => self.text(),
         }
     }

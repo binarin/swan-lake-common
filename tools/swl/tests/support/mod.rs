@@ -1098,6 +1098,27 @@ pub fn link(repo: &str, n: u64) -> String {
     )
 }
 
+/// `text` naming the workspace at `root` as output with colour has it: a
+/// link to `file://<hostname><root>`, then `[tab]`, a link to the same with
+/// `#tab`.
+pub fn workspace_link(root: &Path, text: &str) -> String {
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let mut path = String::new();
+    for &b in root.as_os_str().as_encoded_bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                path.push(b as char)
+            }
+            _ => path.push_str(&format!("%{b:02X}")),
+        }
+    }
+    let uri = format!("file://{}{path}", host.trim());
+    format!(
+        "\x1b]8;;{uri}\x1b\\\x1b[4m{text}\x1b[24m\x1b]8;;\x1b\\ \
+         \x1b]8;;{uri}#tab\x1b\\\x1b[4m[tab]\x1b[24m\x1b]8;;\x1b\\"
+    )
+}
+
 /// `s` without its escape sequences: CSI (colours) and OSC 8 (links).
 pub fn visible_text(s: &str) -> String {
     let mut out = String::new();
