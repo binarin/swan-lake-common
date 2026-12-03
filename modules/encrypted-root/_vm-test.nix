@@ -316,15 +316,20 @@ pkgs.testers.runNixOSTest {
             entry = machine.succeed("ls /boot/loader/entries/*.conf").split()
             assert len(entry) == 1, f"expected one boot entry: {entry!r}"
             return machine.succeed(f"sha256sum /boot$(awk '$1 == \"initrd\" {{ print $2 }}' {entry[0]}) | cut -d ' ' -f 1")
+        # The fresh install runs without udev's database, as nixos-enter's
+        # fresh /run has none during provisioning.
         old_initrd = initrd_sum()
-        for install_bootloader in ["1", ""]:
+        for install_bootloader, wrap in [
+            ("1", "unshare --mount sh -c 'mount -t tmpfs none /run/udev && exec \"$0\" \"$@\"'"),
+            ("", ""),
+        ]:
             machine.succeed(
                 f"NIXOS_INSTALL_BOOTLOADER={install_bootloader} NIX_REMOTE=dummy://"
-                " ${toplevel}/bin/switch-to-configuration boot"
+                f" {wrap} ${toplevel}/bin/switch-to-configuration boot"
             )
+            for command in install_checks:
+                machine.succeed(command)
         assert initrd_sum() != old_initrd, "the initrd on the ESP is not rewritten with the new JWE"
-        for command in install_checks:
-            machine.succeed(command)
         machine.succeed("sync")
         machine.shutdown()
 

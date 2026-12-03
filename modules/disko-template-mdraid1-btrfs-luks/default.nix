@@ -184,14 +184,20 @@
               | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' \
               | head -n 1 || true
           }
+          # From the partition table itself: lsblk reads udev's database,
+          # which a first install inside nixos-enter (a fresh /run) lacks.
+          partuuid() {
+            blkid -p -s PART_ENTRY_UUID -o value "$1" || true
+          }
           entries=$(efibootmgr --verbose) || give_up "efibootmgr cannot read the UEFI boot entries"
-          copy_partuuid=$(lsblk -n -d -o PARTUUID "$copy_partition")
+          copy_partuuid=$(partuuid "$copy_partition")
           [ -n "$copy_partuuid" ] || give_up "no PARTUUID for $copy_partition: no UEFI boot entry for /boot1"
           copy_entry=$(entry_for "$copy_partuuid")
           if [ -z "$copy_entry" ]; then
             partition_name=$(basename "$(realpath "$copy_partition")")
+            disk_name=$(basename "$(dirname "$(realpath "/sys/class/block/$partition_name")")")
             efibootmgr --create-only \
-              --disk "/dev/$(lsblk -n -d -o PKNAME "$copy_partition")" \
+              --disk "/dev/$disk_name" \
               --part "$(cat "/sys/class/block/$partition_name/partition")" \
               --label 'Linux Boot Manager (disk1)' \
               --loader '\EFI\systemd\systemd-bootx64.efi' >/dev/null \
@@ -203,7 +209,7 @@
           boot_order=$(sed -n 's/^BootOrder: *//p' <<<"$entries" | tr '[:lower:]' '[:upper:]')
           copy_entry=''${copy_entry^^}
           if [[ ",$boot_order," != *",$copy_entry,"* ]]; then
-            esp_partuuid=$(lsblk -n -d -o PARTUUID "$esp_partition")
+            esp_partuuid=$(partuuid "$esp_partition")
             esp_entry=""
             if [ -n "$esp_partuuid" ]; then
               esp_entry=$(entry_for "$esp_partuuid")
