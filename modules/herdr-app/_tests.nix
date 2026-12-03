@@ -76,6 +76,13 @@ let
   };
   uiFiles = withUi.config.home.file;
 
+  # Mods with terminal link rules (mod.json link_handlers, code in link.js),
+  # and the ones the shipped layout turns on (its root link_handlers).
+  modJson = m: builtins.fromJSON (builtins.readFile (./_ui/mods + "/${m}/mod.json"));
+  linkMods = lib.filter (m: modJson m ? link_handlers) uiModDirs;
+  layoutLinkMods =
+    (builtins.fromJSON (builtins.readFile ./_ui/layouts/main-hosts.json)).link_handlers or [ ];
+
   # A block copied into several mods (a mod can't import outside its folder),
   # between "// ---- <name>" and "// ---- end <name> ----": exactly once in
   # each, and the same everywhere.
@@ -133,6 +140,12 @@ assert expect (
   && uiFiles ? ".config/herdrs/shared/layouts/main-hosts.json"
   && uiFiles ? ".config/herdrs/sl/keys.json"
 ) "ui ships every mod under _ui/mods (as real folders), the layout and keys.json";
+assert expect (
+  lib.elem "swl-links" linkMods
+  && lib.sort lib.lessThan layoutLinkMods == linkMods
+  && lib.all (m: builtins.pathExists (./_ui/mods + "/${m}/link.js")) linkMods
+  && lib.all (m: (modJson m).link_handlers != [ ]) linkMods
+) "the layout turns on every mod with link rules (swl-links among them), each with a link.js";
 assert expect (
   builtins.fromJSON uiFiles.".config/herdrs/sl/host-tags.json".text == {
     hosts = {

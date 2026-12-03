@@ -180,6 +180,9 @@
     "color": "border"
   },
   "titlebar": "none",
+  "link_handlers": [
+    "swl-links"
+  ],
   "traffic_lights": [
     12,
     16
