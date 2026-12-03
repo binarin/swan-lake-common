@@ -219,7 +219,10 @@ pkgs.runCommand "herdr-app-instances" { } ''
       || { echo "mod $m: no main.js or link.js, or no mod.json"; exit 1; }
   done
   [ -e "$u/.config/herdrs/shared/layouts/main-hosts.json" ]
-  grep -q 'export async function handleLink' "$u/.config/herdrs/shared/mods/swl-links/link.js"
+  for m in ${lib.escapeShellArgs linkMods}; do
+    grep -Eq 'export (async )?function handleLink|export const handleLink' "$u/.config/herdrs/shared/mods/$m/link.js" \
+      || { echo "mod $m: link.js exports no handleLink"; exit 1; }
+  done
   grep -q '"mod:tmux-prefix"' "$u/.config/herdrs/sl/keys.json"
   [ "$(cat "$u/.config/herdrs/sl/window-title.txt")" = "Herdr (Swan Lake)" ]
   [ "$(cat "$u/.config/herdrs/bk/window-title.txt")" = "Herdr (BK)" ]
