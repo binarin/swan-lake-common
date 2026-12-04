@@ -1,0 +1,62 @@
+ob-http: run curl on the remote host for a TRAMP default-directory, and
+shell-quote the :select expression.
+
+- curl runs through process-file, in the block's default-directory, so a
+  block in a TRAMP buffer runs it on that host; :dir ~ still runs it
+  locally. Paths given to curl (-d @file, --cookie-jar) are file-local-name.
+  A remote curl gets --no-styled-output: TRAMP methods that run it on a pty
+  would otherwise get bold header names, which break the header parsing.
+- :select reaches jq, pup and xmlstarlet as one shell-quoted argument.
+
+--- a/ob-http.el
++++ b/ob-http.el
+@@ -158,11 +158,11 @@
+         (body (ob-http-response-body response)))
+     (cond
+      ((and (eq 'json content-type) (executable-find "jq"))
+-      (ob-http-shell-command-to-string (format "jq -r \"%s\"" path) body))
++      (ob-http-shell-command-to-string (concat "jq -r " (shell-quote-argument (format "%s" path))) body))
+      ((and (eq 'html content-type) (executable-find "pup"))
+-      (ob-http-shell-command-to-string (format "pup -p \"%s\"" path) body))
++      (ob-http-shell-command-to-string (concat "pup -p " (shell-quote-argument (format "%s" path))) body))
+      ((and (eq 'xml content-type) (executable-find "xmlstarlet"))
+-      (ob-http-shell-command-to-string (format "xmlstarlet sel -t -c '%s' | xmlstarlet fo -o" path) body))
++      (ob-http-shell-command-to-string (concat "xmlstarlet sel -t -c " (shell-quote-argument (format "%s" path)) " | xmlstarlet fo -o") body))
+      (t body))))
+ 
+ (defun org-babel-expand-body:http (body params)
+@@ -219,7 +219,10 @@
+          (resolve (cdr (assoc :resolve params)))
+          (request-body (ob-http-request-body request))
+          (error-output (org-babel-temp-file "curl-error"))
++         (curl-directory default-directory)
+          (args (append ob-http:curl-custom-arguments (list "-i"
++                     ;; TRAMP may run curl on a pty; keep header names plain.
++                     (when (file-remote-p curl-directory) "--no-styled-output")
+                      (when (and proxy (not noproxy)) `("-x" ,proxy))
+                      (when noproxy '("--noproxy" "*"))
+                      (let ((method (ob-http-request-method request)))
+@@ -232,8 +235,8 @@
+                      (when (s-present? request-body)
+                        (let ((tmp (org-babel-temp-file "http-")))
+                          (with-temp-file tmp (insert request-body))
+-                         `("-d" ,(format "@%s" tmp))))
+-                     (when cookie-jar `("--cookie-jar" ,cookie-jar))
++                         `("-d" ,(format "@%s" (file-local-name tmp)))))
++                     (when cookie-jar `("--cookie-jar" ,(file-local-name cookie-jar)))
+                      (when cookie `("--cookie" ,cookie))
+                      (when resolve (mapcar (lambda (x) `("--resolve" ,x)) (split-string resolve ",")))
+                      (when curl (split-string-and-unquote curl))
+@@ -248,8 +251,11 @@
+               (string-join (mapcar 'shell-quote-argument (ob-http-flatten args)) " ")
+               "\n"))
+     (with-current-buffer (get-buffer-create "*curl output*")
++      ;; Run curl where the block runs (on the remote host for a TRAMP
++      ;; directory), not where this buffer was first created.
++      (setq default-directory curl-directory)
+       (erase-buffer)
+-      (if (= 0 (apply 'call-process "curl" nil `(t ,error-output) nil (ob-http-flatten args)))
++      (if (= 0 (apply 'process-file "curl" nil `(t ,error-output) nil (ob-http-flatten args)))
+           (let ((response (ob-http-parse-response (buffer-string))))
+             (when prettify (ob-http-pretty-response response (cdr pretty)))
+             (when ob-http:remove-cr (ob-http-remove-carriage-return response))

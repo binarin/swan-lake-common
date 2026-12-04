@@ -43,7 +43,10 @@ let
         jinx
         ace-window
 
-        ob-http
+        # Remote curl in TRAMP buffers (SL-122), quoted :select (SL-123).
+        (ob-http.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [ ./ob-http-tramp-and-select.patch ];
+        }))
         wgrep
         anki-editor
         avy
