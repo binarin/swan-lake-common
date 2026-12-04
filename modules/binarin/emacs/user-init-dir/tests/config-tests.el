@@ -161,6 +161,272 @@ last close must quit)."
         (b/handle-delete-frame-1 'sole)))
     (should (eq route 'save-buffers-kill-emacs))))
 
+;; Harness for the per-project dedicated frame tests.  Frames are
+;; plain symbols; the niri lookups (`b/frame-project',
+;; `b/frame-on-active-workspace-p') and frame primitives are stubbed,
+;; and the selection tracking state starts empty.
+
+;; Bound by `b/with-fake-projects'.
+(defvar b/test-selected-frame nil)
+(defvar b/test-deleted-others nil)
+
+(defmacro b/with-fake-projects (spec &rest body)
+  "Run BODY with frame primitives and niri lookups stubbed from SPEC.
+SPEC is (:frames FRAMES :projects ((FRAME . PROJECT)...)
+         :active FRAMES :selected-frame SF
+         &optional :flagged FRAMES :child FRAMES :minibuffer-only FRAMES).
+:active lists the frames on an active niri workspace (also what
+`frame-visible-p' reports).  `selected-frame' reads the variable
+`b/test-selected-frame', so BODY can switch frames with `setq'.
+`display-buffer-use-some-frame' returns (window-of FRAME) for the
+first frame accepted by the frame-predicate, and BODY sees the calls
+to `delete-other-windows' in `b/test-deleted-others'."
+  (declare (indent 1))
+  `(let* ((spec (list ,@spec))
+          (frames (plist-get spec :frames))
+          (projects (plist-get spec :projects))
+          (active (plist-get spec :active))
+          (flagged (plist-get spec :flagged))
+          (child (plist-get spec :child))
+          (minibuffer-only (plist-get spec :minibuffer-only))
+          (b/test-selected-frame (plist-get spec :selected-frame))
+          (b/test-deleted-others nil)
+          (b/frame-selection-order nil)
+          (b/last-non-dedicated-frame nil)
+          (b/project-output-frames (make-hash-table :test #'equal))
+          (b/project-last-non-dedicated-frames (make-hash-table :test #'equal)))
+     (cl-letf (((symbol-function 'frame-list) (lambda () frames))
+               ((symbol-function 'visible-frame-list)
+                (lambda () (cl-remove-if-not (lambda (f) (memq f active)) frames)))
+               ((symbol-function 'selected-frame) (lambda () b/test-selected-frame))
+               ((symbol-function 'frame-live-p) (lambda (f) (and (memq f frames) t)))
+               ((symbol-function 'frame-visible-p) (lambda (f) (and (memq f active) t)))
+               ((symbol-function 'frame-parent) (lambda (f) (and (memq f child) 'parent)))
+               ((symbol-function 'frame-parameter)
+                (lambda (f prop)
+                  (pcase prop
+                    ('b/dedicated-frame (and (memq f flagged) t))
+                    ('minibuffer (if (memq f minibuffer-only) 'only t)))))
+               ((symbol-function 'b/frame-project)
+                (lambda (f) (cdr (assq f projects))))
+               ((symbol-function 'b/frame-on-active-workspace-p)
+                (lambda (f) (and (memq f active) t)))
+               ((symbol-function 'display-buffer-use-some-frame)
+                (lambda (_buffer alist)
+                  (when-let* ((frame (cl-find-if (cdr (assq 'frame-predicate alist))
+                                                 frames)))
+                    (list 'window-of frame))))
+               ((symbol-function 'delete-other-windows)
+                (lambda (&optional window) (push window b/test-deleted-others))))
+       ,@body)))
+
+(defun b/fake-select-frame (frame)
+  "Select FRAME in a `b/with-fake-projects' body and run the tracking."
+  (setq b/test-selected-frame frame)
+  (b/track-frame-selection frame))
+
+(ert-deftest b/workspace-name-project-splits-project-prefix ()
+  (should (equal "home" (b/workspace-name-project "home/1")))
+  (should (equal "swan-lake" (b/workspace-name-project "swan-lake/3")))
+  (should (equal "proj-6" (b/workspace-name-project "proj-6/10")))
+  (should-not (b/workspace-name-project "3"))
+  (should-not (b/workspace-name-project "/3"))
+  (should-not (b/workspace-name-project nil)))
+
+(ert-deftest b/frame-project-follows-niri-window-to-workspace-name ()
+  "frame -> niri window id -> window's workspace id -> workspace name."
+  (cl-letf (((symbol-function 'b/niri-frames-available-p) (lambda () t))
+            ((symbol-function 'niri-frame-niri-id)
+             (lambda (f) (cdr (assq f '((main . 11) (extra . 12) (old . 13))))))
+            ((symbol-function 'niri-rpc-window-by-id)
+             (lambda (id) (list 'win id)))
+            ((symbol-function 'niri-rpc-window-workspace-id)
+             (lambda (win) (cdr (assq (cadr win) '((11 . 1) (12 . 2) (13 . 3))))))
+            ((symbol-function 'niri-rpc-workspace-by-id)
+             (lambda (id) (list 'ws id)))
+            ((symbol-function 'niri-rpc-workspace-name)
+             (lambda (ws) (cdr (assq (cadr ws) '((1 . "swan-lake/1") (2 . "swan-lake/3") (3 . "3")))))))
+    (should (equal "swan-lake" (b/frame-project 'main)))
+    (should (equal "swan-lake" (b/frame-project 'extra)))
+    ;; Workspace names from before the projects slice: no project.
+    (should-not (b/frame-project 'old))
+    ;; Not (yet) mapped to a niri window.
+    (should-not (b/frame-project 'unmapped))))
+
+(ert-deftest b/frame-project-nil-outside-niri ()
+  "Without niri-frame loaded and connected there is no project."
+  (skip-unless (not (featurep 'niri-frame)))
+  (should-not (b/frame-project (selected-frame)))
+  (should-not (b/frame-on-active-workspace-p (selected-frame))))
+
+(ert-deftest b/display-buffer-use-dedicated-frame-picks-projects-extra-frame ()
+  "Output goes to the selected frame's project's other visible frame,
+which becomes the only window there; the main frame is left alone."
+  (b/with-fake-projects (:frames '(m1 e1 m2 e2)
+                         :projects '((m1 . "home") (e1 . "home")
+                                     (m2 . "swan-lake") (e2 . "swan-lake"))
+                         :active '(m1 e1 m2 e2)
+                         :selected-frame 'm1)
+    (should (equal '(window-of e1)
+                   (b/display-buffer-use-dedicated-frame 'buf nil)))
+    (should (equal '((window-of e1)) b/test-deleted-others))
+    (should (eq 'e1 (gethash "home" b/project-output-frames)))
+    (should (eq 'm1 (gethash "home" b/project-last-non-dedicated-frames)))
+    (should-not (gethash "swan-lake" b/project-output-frames))
+    (setq b/test-deleted-others nil)
+    (b/fake-select-frame 'm2)
+    (should (equal '(window-of e2)
+                   (b/display-buffer-use-dedicated-frame 'buf nil)))
+    (should (equal '((window-of e2)) b/test-deleted-others))))
+
+(ert-deftest b/display-buffer-use-dedicated-frame-single-screen-falls-through ()
+  "With no other frame of the project on an active workspace, the
+action declines, so display falls through to the selected frame."
+  (b/with-fake-projects (:frames '(m1 e1 m2)
+                         :projects '((m1 . "home") (e1 . "home") (m2 . "swan-lake"))
+                         ;; e1 is on an inactive workspace of the same output.
+                         :active '(m1 m2)
+                         :selected-frame 'm1)
+    (should-not (b/display-buffer-use-dedicated-frame 'buf nil))
+    (should-not b/test-deleted-others)
+    (should-not (gethash "home" b/project-output-frames))))
+
+(ert-deftest b/display-buffer-use-dedicated-frame-without-project-unchanged ()
+  "Outside niri / without `PROJECT/n' names only the flag counts."
+  (b/with-fake-projects (:frames '(a b)
+                         :active '(a b)
+                         :selected-frame 'a)
+    (should-not (b/display-buffer-use-dedicated-frame 'buf nil))
+    (should-not (b/from-dedicated-frame-target 'a)))
+  (b/with-fake-projects (:frames '(a b)
+                         :active '(a b)
+                         :flagged '(b)
+                         :selected-frame 'a)
+    (should (equal '(window-of b) (b/display-buffer-use-dedicated-frame 'buf nil)))
+    (should (equal '((window-of b)) b/test-deleted-others))))
+
+(ert-deftest b/display-buffer-use-dedicated-frame-flag-wins-over-project ()
+  (b/with-fake-projects (:frames '(m1 e1 m2 e2)
+                         :projects '((m1 . "home") (e1 . "home")
+                                     (m2 . "swan-lake") (e2 . "swan-lake"))
+                         :active '(m1 e1 m2 e2)
+                         :flagged '(e2)
+                         :selected-frame 'm1)
+    (should (equal '(window-of e2) (b/display-buffer-use-dedicated-frame 'buf nil)))
+    (should-not (gethash "home" b/project-output-frames))
+    ;; The project roles are not consulted while a frame is flagged.
+    (puthash "home" 'e1 b/project-output-frames)
+    (should-not (b/from-dedicated-frame-target 'e1))))
+
+(ert-deftest b/from-dedicated-frame-target-returns-to-projects-main-frame ()
+  "Route m1 -> e1, select e1, jump back: lands in m1.  The same for
+the second project, without the two interfering."
+  (b/with-fake-projects (:frames '(m1 e1 m2 e2)
+                         :projects '((m1 . "home") (e1 . "home")
+                                     (m2 . "swan-lake") (e2 . "swan-lake"))
+                         :active '(m1 e1 m2 e2)
+                         :selected-frame 'm1)
+    (b/fake-select-frame 'm1)
+    (b/display-buffer-use-dedicated-frame 'buf nil)
+    ;; Clicking into the output frame doesn't make it the main frame.
+    (b/fake-select-frame 'e1)
+    (should (eq 'm1 (gethash "home" b/project-last-non-dedicated-frames)))
+    (should (eq 'm1 (b/from-dedicated-frame-target 'e1)))
+    ;; From the main frame display is not redirected.
+    (should-not (b/from-dedicated-frame-target 'm1))
+    ;; Second project.
+    (b/fake-select-frame 'm2)
+    (b/display-buffer-use-dedicated-frame 'buf nil)
+    (b/fake-select-frame 'e2)
+    (should (eq 'm2 (b/from-dedicated-frame-target 'e2)))
+    (should (eq 'm1 (b/from-dedicated-frame-target 'e1)))
+    (should-not (b/from-dedicated-frame-target 'm2))
+    ;; The jump redirects display-buffer to the main frame.
+    (should (equal '(window-of m2)
+                   (b/display-buffer-from-dedicated-frame 'buf nil)))
+    ;; Roles swap when output is routed from the former output frame.
+    (b/display-buffer-use-dedicated-frame 'buf nil)
+    (should (eq 'm2 (gethash "swan-lake" b/project-output-frames)))
+    (should (eq 'e2 (b/from-dedicated-frame-target 'm2)))
+    (should-not (b/from-dedicated-frame-target 'e2))))
+
+(ert-deftest b/from-dedicated-frame-around-advice-only-from-output-frame ()
+  (b/with-fake-projects (:frames '(m1 e1)
+                         :projects '((m1 . "home") (e1 . "home"))
+                         :active '(m1 e1)
+                         :selected-frame 'm1)
+    (b/display-buffer-use-dedicated-frame 'buf nil)
+    (let ((orig (lambda () display-buffer-overriding-action))
+          (default-action display-buffer-overriding-action))
+      (should (equal default-action
+                     (b/display-buffer-from-dedicated-frame-around-advice orig)))
+      (b/fake-select-frame 'e1)
+      (should (equal '(b/display-buffer-from-dedicated-frame)
+                     (b/display-buffer-from-dedicated-frame-around-advice orig))))))
+
+(ert-deftest b/project-frame-candidates-most-recently-selected-first ()
+  "Three screens: the other frame selected most recently wins."
+  (b/with-fake-projects (:frames '(m1 e1 x1 m2)
+                         :projects '((m1 . "home") (e1 . "home") (x1 . "home")
+                                     (m2 . "swan-lake"))
+                         :active '(m1 e1 x1 m2)
+                         :selected-frame 'm1)
+    ;; Never selected: `frame-list' order.
+    (should (equal '(e1 x1) (b/project-frame-candidates "home" 'm1)))
+    (b/fake-select-frame 'x1)
+    (b/fake-select-frame 'e1)
+    (b/fake-select-frame 'm1)
+    (should (equal '(window-of e1) (b/display-buffer-use-dedicated-frame 'buf nil)))
+    (b/fake-select-frame 'x1)
+    (b/fake-select-frame 'm1)
+    (should (equal '(window-of x1) (b/display-buffer-use-dedicated-frame 'buf nil)))))
+
+(ert-deftest b/from-dedicated-frame-target-falls-back-when-main-frame-hidden ()
+  "If the main frame left the active workspaces, use the most recently
+selected remaining candidate; with none, don't redirect."
+  (b/with-fake-projects (:frames '(m1 e1 x1)
+                         :projects '((m1 . "home") (e1 . "home") (x1 . "home"))
+                         :active '(m1 e1 x1)
+                         :selected-frame 'm1)
+    (b/fake-select-frame 'x1)
+    (b/fake-select-frame 'm1)
+    (b/display-buffer-use-dedicated-frame 'buf nil)
+    (should (eq 'x1 (gethash "home" b/project-output-frames)))
+    (setq active '(e1 x1))
+    (should (eq 'e1 (b/from-dedicated-frame-target 'x1)))
+    (setq active '(x1))
+    (should-not (b/from-dedicated-frame-target 'x1))))
+
+(ert-deftest b/track-frame-selection-ignores-child-and-minibuffer-frames ()
+  (b/with-fake-projects (:frames '(m1 child mini)
+                         :projects '((m1 . "home") (child . "home") (mini . "home"))
+                         :active '(m1 child mini)
+                         :child '(child)
+                         :minibuffer-only '(mini)
+                         :selected-frame 'm1)
+    (b/fake-select-frame 'm1)
+    (b/fake-select-frame 'child)
+    (b/fake-select-frame 'mini)
+    (should (equal '(m1) b/frame-selection-order))
+    (should (eq 'm1 b/last-non-dedicated-frame))
+    (should (eq 'm1 (gethash "home" b/project-last-non-dedicated-frames)))
+    (should-not (b/project-frame-candidates "home" 'm1))))
+
+(ert-deftest b/flagged-frame-return-target-prefers-last-non-dedicated ()
+  "The explicit flag path: from the flagged frame go back to the last
+selected unflagged frame (tracked again now that the hook exists)."
+  (b/with-fake-projects (:frames '(a b ded)
+                         :active '(a b ded)
+                         :flagged '(ded)
+                         :selected-frame 'a)
+    (b/fake-select-frame 'b)
+    (b/fake-select-frame 'ded)
+    (should (eq 'b b/last-non-dedicated-frame))
+    (should (eq 'b (b/from-dedicated-frame-target 'ded)))
+    (b/fake-select-frame 'a)
+    (should (eq 'a (b/from-dedicated-frame-target 'ded)))
+    (should-not (b/from-dedicated-frame-target 'a))))
+
 (ert-deftest b-org-test-wprintidle-socket-path-xdg ()
   "Socket path uses $XDG_RUNTIME_DIR when set."
   (let ((process-environment (cons "XDG_RUNTIME_DIR=/run/user/12345"
