@@ -534,8 +534,6 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
     use crate::{forge::PrInfo, tempdir::TempDir};
 
@@ -696,7 +694,7 @@ mod tests {
     }
 
     fn g(dir: &Path, args: &[&str]) {
-        let out = Command::new(crate::git::GIT)
+        let out = crate::git::command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])

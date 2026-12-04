@@ -1987,7 +1987,9 @@ fn bump_levels_a_running_experiment_and_moves_its_input() {
     assert_eq!(t.locked(COMMON, &merge, "zwanenzang"), x1);
     assert_eq!(t.subject(COMMON, &e2), "swl: bump zwanenzang");
     assert_eq!(t.locked(COMMON, &e2, "zwanenzang"), x2);
-    let conflicts = std::process::Command::new("git")
+    let mut c = std::process::Command::new("git");
+    t.f.env(&mut c, &t.f.base_path);
+    let conflicts = c
         .arg("-C")
         .arg(t.f.forge_repo(COMMON))
         .args(["merge-tree", "--write-tree", "--name-only", "--no-messages"])

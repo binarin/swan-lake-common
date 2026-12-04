@@ -137,6 +137,7 @@ impl Chain {
 
     fn env(&self, c: &mut Command, path: &str) {
         let home = self.root.join("home");
+        support::isolate_git(c);
         c.env("PATH", path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -144,7 +145,6 @@ impl Chain {
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("NIX_CONFIG", &self.nix_config)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "swl test")
             .env("GIT_AUTHOR_EMAIL", "swl@example.org")
             .env("GIT_COMMITTER_NAME", "swl test")

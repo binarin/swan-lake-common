@@ -223,10 +223,35 @@ pub fn write_test_gitconfig(home: &Path) {
     fs::write(home.join(".gitconfig"), text).unwrap();
 }
 
-/// git in the fake API's thread, which has no test HOME: the config of
-/// [`NO_AUTO_MAINTENANCE`] comes through the environment.
+/// The variables through which the caller's environment would give the
+/// tests' gits config of its own: [`isolate_git`] removes them.
+pub const GIT_CONFIG_ENV: [&str; 4] = [
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+/// Keeps the user's git config from a test's git, or a test's swl and the
+/// gits it runs: no config from the environment, and no system config. The
+/// caller sets `HOME` and `XDG_CONFIG_HOME` to the test's own, which hold
+/// its global config and global ignore.
+pub fn isolate_git(c: &mut Command) -> &mut Command {
+    for var in GIT_CONFIG_ENV {
+        c.env_remove(var);
+    }
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+/// git in the fake API's thread, which has no test HOME: no global config
+/// or ignore, and the config of [`NO_AUTO_MAINTENANCE`] through the
+/// environment.
 pub fn git_in(dir: &Path, args: &[&str]) -> Option<String> {
     let mut c = Command::new("git");
+    isolate_git(&mut c)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", "/dev/null")
+        .env("XDG_CONFIG_HOME", "/dev/null");
     c.env("GIT_CONFIG_COUNT", NO_AUTO_MAINTENANCE.len().to_string());
     for (i, (name, value)) in NO_AUTO_MAINTENANCE.iter().enumerate() {
         c.env(format!("GIT_CONFIG_KEY_{i}"), name)
@@ -1685,6 +1710,7 @@ impl Forge {
         ] {
             c.env_remove(var);
         }
+        isolate_git(c);
         c.env("PATH", path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -1692,7 +1718,6 @@ impl Forge {
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("NIX_CONFIG", &self.nix_config)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "swl test")
             .env("GIT_AUTHOR_EMAIL", "swl@example.org")
             .env("GIT_COMMITTER_NAME", "swl test")

@@ -11,6 +11,36 @@ pub const GIT: &str = match option_env!("SWL_GIT") {
     None => "git",
 };
 
+/// A command running [`GIT`]. In the unit tests it is [`isolated`] from the
+/// user's git config, so that they behave the same on every machine and in
+/// the sandbox.
+pub fn command() -> Command {
+    let cmd = Command::new(GIT);
+    #[cfg(test)]
+    let cmd = isolated(cmd);
+    cmd
+}
+
+/// Makes `cmd`, a git, read no system, global or per-user config: no
+/// `~/.gitconfig`, no `$XDG_CONFIG_HOME/git/config`, and no global ignore or
+/// attributes file (`$XDG_CONFIG_HOME/git/ignore`, which git reads even with
+/// no global config), nor config passed through the environment.
+#[cfg(test)]
+fn isolated(mut cmd: Command) -> Command {
+    for var in [
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_SYSTEM",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", "/dev/null")
+        .env("XDG_CONFIG_HOME", "/dev/null");
+    cmd
+}
+
 /// `git status --porcelain` with all changes and untracked files, whatever
 /// the git config says of untracked files (`status.showUntrackedFiles`) or
 /// submodules: what removing a checkout would lose.
@@ -24,13 +54,13 @@ pub const STATUS_PORCELAIN: [&str; 4] = [
 /// Runs git in `dir`; stdout without the trailing newline, or an error with
 /// git's stderr.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    run_git(Command::new(GIT), dir, args)
+    run_git(command(), dir, args)
 }
 
 /// [`git`] that never prompts for credentials (`GIT_TERMINAL_PROMPT=0`):
 /// a push that needs some fails instead, for the owner to run.
 pub fn git_no_prompt(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new(GIT);
+    let mut cmd = command();
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     run_git(cmd, dir, args)
 }
@@ -308,7 +338,7 @@ pub fn force_pushed_message(
 /// Whether the (non-merge) commit `sha` changes any file:
 /// `git diff-tree --quiet` exits 1 when it does.
 pub(crate) fn changes_something(dir: &Path, sha: &str) -> Result<bool> {
-    let out = crate::logging::output(Command::new(GIT).arg("-C").arg(dir).args([
+    let out = crate::logging::output(command().arg("-C").arg(dir).args([
         "diff-tree",
         "--quiet",
         "--root",
@@ -384,7 +414,7 @@ pub fn valid_branch(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && crate::logging::status(
-            Command::new(GIT)
+            command()
                 .args(["check-ref-format", "--branch", name])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
@@ -398,7 +428,7 @@ mod tests {
     use crate::tempdir::TempDir;
 
     fn g(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new(GIT)
+        let out = command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])

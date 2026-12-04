@@ -861,12 +861,11 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, process::Command};
+    use std::{fs, path::PathBuf};
 
     use super::*;
     use crate::{
         forge::{CiState, PrInfo},
-        git::GIT,
         tempdir::TempDir,
     };
 
@@ -913,7 +912,7 @@ mod tests {
     }
 
     fn g(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new(GIT)
+        let out = crate::git::command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])

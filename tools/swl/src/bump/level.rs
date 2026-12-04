@@ -11,7 +11,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    process::Command,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -214,7 +213,7 @@ fn merge_conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>> 
         ours,
         theirs,
     ];
-    let out = logging::output(Command::new(GIT).arg("-C").arg(dir).args(args))
+    let out = logging::output(crate::git::command().arg("-C").arg(dir).args(args))
         .with_context(|| format!("running {GIT}"))?;
     match out.status.code() {
         Some(0) => Ok(Vec::new()),

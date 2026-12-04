@@ -922,13 +922,11 @@ pub fn run_cleanup(
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
-    use crate::{git::GIT, tempdir::TempDir};
+    use crate::tempdir::TempDir;
 
     fn g(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new(GIT)
+        let out = crate::git::command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])

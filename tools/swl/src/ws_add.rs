@@ -853,7 +853,7 @@ mod tests {
     use crate::tempdir::TempDir;
 
     fn g(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new(crate::git::GIT)
+        let out = crate::git::command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])

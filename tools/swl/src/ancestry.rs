@@ -4,7 +4,7 @@
 
 use std::{
     io::Read,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -319,7 +319,7 @@ fn read_all<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Str
 
 /// `(exit code, stdout, stderr)` of git, killed after [`TIMEOUT`].
 fn run_output(args: &[&str]) -> Result<(i32, String, String), String> {
-    let mut cmd = Command::new(GIT);
+    let mut cmd = crate::git::command();
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -357,12 +357,10 @@ fn run_output(args: &[&str]) -> Result<(i32, String, String), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
 
     fn g(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = Command::new(GIT)
+        let out = crate::git::command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
