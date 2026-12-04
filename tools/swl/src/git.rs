@@ -11,7 +11,7 @@ pub const GIT: &str = match option_env!("SWL_GIT") {
     None => "git",
 };
 
-/// A command running [`GIT`]. In the unit tests it is [`isolated`] from the
+/// A command running [`GIT`]. In the unit tests it is isolated from the
 /// user's git config, so that they behave the same on every machine and in
 /// the sandbox.
 pub fn command() -> Command {
@@ -21,10 +21,10 @@ pub fn command() -> Command {
     cmd
 }
 
-/// Makes `cmd`, a git, read no system, global or per-user config: no
-/// `~/.gitconfig`, no `$XDG_CONFIG_HOME/git/config`, and no global ignore or
-/// attributes file (`$XDG_CONFIG_HOME/git/ignore`, which git reads even with
-/// no global config), nor config passed through the environment.
+/// Makes `cmd`, a git, read no system or global config: no `~/.gitconfig`,
+/// no `$XDG_CONFIG_HOME/git/config`, no system attributes, no global ignore
+/// or attributes file (`$XDG_CONFIG_HOME/git/ignore`, which git reads even
+/// with no global config), nor config passed through the environment.
 #[cfg(test)]
 fn isolated(mut cmd: Command) -> Command {
     for var in [
@@ -35,6 +35,7 @@ fn isolated(mut cmd: Command) -> Command {
         cmd.env_remove(var);
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("HOME", "/dev/null")
         .env("XDG_CONFIG_HOME", "/dev/null");

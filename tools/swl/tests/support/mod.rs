@@ -225,7 +225,7 @@ pub fn write_test_gitconfig(home: &Path) {
 
 /// The variables through which the caller's environment would give the
 /// tests' gits config of its own: [`isolate_git`] removes them.
-pub const GIT_CONFIG_ENV: [&str; 4] = [
+const GIT_CONFIG_ENV: [&str; 4] = [
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_PARAMETERS",
@@ -233,7 +233,8 @@ pub const GIT_CONFIG_ENV: [&str; 4] = [
 ];
 
 /// Keeps the user's git config from a test's git, or a test's swl and the
-/// gits it runs: no config from the environment, and no system config. The
+/// gits it runs: no config from the environment, and no system config or
+/// attributes. The
 /// caller sets `HOME` and `XDG_CONFIG_HOME` to the test's own, which hold
 /// its global config and global ignore.
 pub fn isolate_git(c: &mut Command) -> &mut Command {
@@ -241,6 +242,7 @@ pub fn isolate_git(c: &mut Command) -> &mut Command {
         c.env_remove(var);
     }
     c.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
 }
 
 /// git in the fake API's thread, which has no test HOME: no global config
