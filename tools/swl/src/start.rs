@@ -1,7 +1,7 @@
 //! `swl start`: a workspace for one change, with its checkouts on the
 //! change's branches, `swl env` and `direnv allow`. New, or joining a
-//! published consumer MR (`--from <consumer>#<MR>`). Rerunnable: existing
-//! checkouts are kept, missing ones are added.
+//! published consumer MR (`<consumer>#<MR>`, or `--from`). Rerunnable:
+//! existing checkouts are kept, missing ones are added.
 
 use std::{
     collections::BTreeMap,
@@ -752,6 +752,14 @@ pub fn run_new(
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
         bail!("{name:?} is not a workspace name, e.g. SL-0060-foo");
     }
+    // A `<consumer>#<MR>` argument joins that MR, so no name or branch has
+    // a `#`.
+    if name.contains('#') {
+        bail!("{name:?} is not a workspace name: # is reserved for <consumer>#<MR>");
+    }
+    if let Some(b) = branch.filter(|b| b.contains('#')) {
+        bail!("--branch {b:?}: # is reserved for <consumer>#<MR>");
+    }
     let branch = branch.map_or_else(|| name.to_lowercase(), str::to_string);
     let items = new_items(config, checkouts, &branch)?;
     let root = crate::workspace_location::for_start(config, cwd, name, workspace)?;
@@ -805,7 +813,7 @@ fn check_detached_revs(
     Ok(())
 }
 
-/// `swl start --from <consumer>#<MR>`.
+/// `swl start <consumer>#<MR>`, or with `--from`.
 pub fn run_from(
     config: &Config,
     cwd: &Path,

@@ -32,9 +32,15 @@ swl start SL-0124-x nixos-config swan-lake-common@common zwanenzang@zwanenzang
 ## Joining a published change
 
 ```
-swl start --from swan-lake#12
+swl start swan-lake#12
 ```
 
+- An argument `<consumer>#<MR>` is a consumer MR, never a workspace
+  name; `--from swan-lake#12` is the explicit form, and giving both is an
+  error. It takes no checkouts and no `--branch`: the MR's `swl.toml`
+  names them. A consumer that is not configured is an error. `#` is
+  reserved for this: a new workspace's name or `--branch` with one is
+  refused.
 - Reads the consumer MR's head branch and its `swl.toml`, then makes the
   workspace `workspaces/<consumer branch>`: the consumer on its branch,
   tracking the remote's, and for each `swl.toml` entry its

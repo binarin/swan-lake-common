@@ -71,21 +71,21 @@ renames a checkout itself; the shims say nothing of this.
 
 ```sh
 swl start SL-0060-foo swan-lake swan-lake-common@common   # a workspace for one change
-swl start --from swan-lake#12             # join a published consumer MR
+swl start swan-lake#12                    # join a published consumer MR (or --from swan-lake#12)
 swl ws add swan-lake                      # fetch, worktree on the workspace's branch, then env
 swl ws add swan-lake --detached           # a checkout only built against: detached at the base
 swl ws add swan-lake-common@common --branch sl-0036-x
 swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed or rebased-landed branches, the directory
 swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with nothing local in it
 swl env                                   # .envrc.local per consumer, and the wrappers
-swl status [--from swan-lake#12]          # where the change stands, and the next step
+swl status [sl-60|swan-lake#12]           # where the change stands, and the next step
 swl ls [--no-fetch]                       # every workspace's stage, and the open MRs in none
 swl shim nix --workspace <ws> -- ARGS…    # what the wrappers run
 swl publish swan-lake                     # push, open MRs, write swl.toml
 swl check                                 # CI: the MR or master gate
 swl ci env                                # CI: nix wrapper with the MR overrides
 swl finalize [--wait]                     # landed entries -> one lock commit
-swl land [--dry-run] [--keep] [--from swan-lake#12]   # merge, promote, finalize, merge, clean up
+swl land [sl-60|swan-lake#12] [--dry-run] [--keep]   # merge, promote, finalize, merge, clean up
 swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
 swl bump [--dry-run] [--check]            # common's inputs forward, promoted, a bump MR per consumer
@@ -123,10 +123,19 @@ the enclosing workspace when run anywhere inside it, including inside a
 checkout. They also accept `--workspace NAME|TICKET|PATH` from anywhere.
 `status`, `land`, `refresh`, `env` and `ws remove` accept the same selector as
 an optional positional argument; `publish` and `ws add` keep their existing
-consumer/checkout positional argument:
+consumer/checkout positional argument. For `start`, `status` and `land`, a
+positional argument of the form `CONSUMER#MR` (`swan-lake#12`) is a
+published consumer MR, as with `--from`, and never a workspace: it is not
+looked up, and a consumer that is not configured is the error `--from`
+gives. `start` refuses a name or `--branch` with a `#`, which is reserved
+for that. Given both ways, the MR is an error; otherwise the positional MR
+combines with the other flags as `--from` does (`land swan-lake#12
+--workspace DIR`):
 
 ```sh
 swl status sl-88
+swl status swan-lake#12
+swl land swan-lake#12 --dry-run
 swl env --workspace SL-0088-swl-version
 swl refresh sl-88 --dry-run
 swl publish swan-lake --workspace sl-88
@@ -224,7 +233,8 @@ just removed.
   checkout already there (a rerun, a layout made by hand) is refused with
   `env`'s warning and the move: `… Fix: git -C <ws>/<checkout> worktree
   move <ws>/<checkout> <ws>/<repo>@<input>, then rerun`.
-- `start --from CONSUMER#MR [--workspace DIR] [--no-fetch]` joins a
+- `start CONSUMER#MR [--workspace DIR] [--no-fetch]`, or with
+  `--from CONSUMER#MR`, joins a
   published change, for example on another machine. With git (consumer repos
   are private), it reads `refs/pull/MR/head` from the consumer source's
   remote and the one branch at that head, other than the base branch; with
@@ -824,8 +834,8 @@ branch, then the `cd` hint.
 ## Status
 
 `swl status [WORKSPACE] [--workspace NAME|TICKET|PATH] [--no-fetch]` for a workspace, and
-`swl status --from CONSUMER#MR [--no-fetch]` for a published change without
-one. It prints one row per shared checkout, per `swl.toml` entry that no
+`swl status CONSUMER#MR [--no-fetch]` (or `--from CONSUMER#MR`) for a
+published change without one. It prints one row per shared checkout, per `swl.toml` entry that no
 checkout follows, and per consumer, as a tree per consumer:
 
 ```
@@ -1839,8 +1849,8 @@ rest has landed. `swl publish` refuses to push a lock change.
 ### Landing
 
 `swl land [WORKSPACE] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--timeout S] [--interval S]`
-takes the workspace's change to master, and `swl land --from CONSUMER#MR`
-does so for a published change: it runs `swl start --from` first (or reuses
+takes the workspace's change to master, and `swl land CONSUMER#MR` (or
+`--from CONSUMER#MR`) does so for a published change: it runs `swl start --from` first (or reuses
 its workspace, `--workspace NAME|TICKET|PATH` or
 `<workspaces>/<consumer branch>`) and lands there;
 a consumer MR that `swl status --from` shows as landed has nothing left to

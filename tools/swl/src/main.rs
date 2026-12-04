@@ -46,9 +46,14 @@ mod ws_add;
 mod ws_prune;
 mod ws_remove;
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+    process::ExitCode,
+    time::Duration,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::{check::Event, config::Config, forge::AnonApi, shim::Tool, workspace::Workspace};
@@ -80,16 +85,20 @@ enum Commands {
     // In `about`, not a doc comment, so that rustdoc does not read the
     // placeholders as HTML tags.
     #[command(
-        about = "Create or finish a workspace for one change: <name> <consumer>... <repo>@<input>..., or --from <consumer>#<MR>"
+        about = "Create or finish a workspace for one change: <name> <consumer>... <repo>@<input>...; or join a published one: <consumer>#<MR> (or --from <consumer>#<MR>)"
     )]
     Start {
-        /// Workspace name, e.g. SL-0060-foo; the branch is its lower-case form
-        #[arg(required_unless_present = "from", conflicts_with = "from")]
+        /// Workspace name, e.g. SL-0060-foo, whose lower-case form is the branch; or a published consumer MR to join, e.g. swan-lake#12, as with --from
+        #[arg(
+            value_name = "NAME|CONSUMER#MR",
+            required_unless_present = "from",
+            conflicts_with = "from"
+        )]
         name: Option<String>,
-        /// Checkouts: at least one consumer, and <repo>@<input> shared checkouts
+        /// Checkouts: at least one consumer, and <repo>@<input> shared checkouts; none with a consumer MR
         #[arg(conflicts_with = "from")]
         checkouts: Vec<String>,
-        /// Join a published consumer MR, e.g. swan-lake#12, with the shared MRs its swl.toml names
+        /// Join a published consumer MR, e.g. swan-lake#12, with the shared MRs its swl.toml names: the explicit form of the consumer MR argument
         #[arg(long, value_name = "CONSUMER#MR")]
         from: Option<String>,
         /// Workspace directory [default: configured workspaces/<name or consumer branch>]
@@ -116,9 +125,9 @@ enum Commands {
     },
     /// Where the change stands: per checkout or MR its stage, the next step and who it waits for
     Status {
-        /// Workspace name, ticket ID or path (alternative to --workspace)
+        /// Workspace name, ticket ID or path (alternative to --workspace); or a published consumer MR, e.g. swan-lake#12, as with --from
         #[arg(
-            value_name = "WORKSPACE",
+            value_name = "WORKSPACE|CONSUMER#MR",
             conflicts_with = "workspace",
             conflicts_with = "from"
         )]
@@ -126,7 +135,7 @@ enum Commands {
         /// Workspace name, ticket ID or path [default: enclosing workspace]
         #[arg(long, value_name = "WORKSPACE", conflicts_with = "from")]
         workspace: Option<PathBuf>,
-        /// A published consumer MR, e.g. swan-lake#12, without a workspace
+        /// A published consumer MR, e.g. swan-lake#12, without a workspace: the explicit form of the consumer MR argument
         #[arg(long, value_name = "CONSUMER#MR")]
         from: Option<String>,
         /// Do not fetch; use the refs already known
@@ -156,13 +165,13 @@ enum Commands {
         /// With --direct: merge also an MR whose CI is failing
         #[arg(long, requires = "direct")]
         force: bool,
-        /// Workspace name, ticket ID or path (alternative to --workspace)
-        #[arg(value_name = "WORKSPACE", conflicts_with = "workspace")]
+        /// Workspace name, ticket ID or path (alternative to --workspace); or a published consumer MR, e.g. swan-lake#12, as with --from
+        #[arg(value_name = "WORKSPACE|CONSUMER#MR")]
         workspace_name: Option<PathBuf>,
-        /// Workspace name, ticket ID or path [default: enclosing workspace; with --from, configured workspaces/<consumer branch>]
+        /// Workspace name, ticket ID or path [default: enclosing workspace; with a consumer MR, configured workspaces/<consumer branch>]
         #[arg(long, value_name = "WORKSPACE")]
         workspace: Option<PathBuf>,
-        /// A published consumer MR, e.g. swan-lake#12: swl start --from it first (or reuse its workspace)
+        /// A published consumer MR, e.g. swan-lake#12: swl start it first (or reuse its workspace); the explicit form of the consumer MR argument
         #[arg(long, value_name = "CONSUMER#MR")]
         from: Option<String>,
         /// Seconds to wait for the mirror and the forge
@@ -569,6 +578,28 @@ fn swl_exe() -> Result<PathBuf> {
         .context("locating the swl executable")
 }
 
+/// The positional argument of `start`, `status` and `land`, and their
+/// `--from`: a positional that `--from` takes (`<consumer>#<MR>`) is the
+/// consumer MR, as if given with `--from`, and no workspace; anything else
+/// stays the positional. Refuses the MR both ways.
+fn positional_mr<T: AsRef<OsStr>>(
+    positional: Option<T>,
+    from: Option<String>,
+) -> Result<(Option<T>, Option<String>)> {
+    let mr = positional
+        .as_ref()
+        .and_then(|p| p.as_ref().to_str())
+        .filter(|p| start::parse_from(p).is_ok())
+        .map(str::to_string);
+    match (mr, from) {
+        (Some(mr), Some(from)) => {
+            bail!("the consumer MR {mr} cannot be used with --from {from}: give it once")
+        }
+        (Some(mr), None) => Ok((None, Some(mr))),
+        (None, from) => Ok((positional, from)),
+    }
+}
+
 fn workspace_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
     match flag {
         Some(dir) => Ok(dir),
@@ -727,6 +758,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
             branch,
             no_fetch,
         } => {
+            let (name, from) = positional_mr(name, from)?;
+            if let Some(from) = &from {
+                if !checkouts.is_empty() {
+                    bail!(
+                        "the checkouts {} cannot be used with the consumer MR {from}: its swl.toml names them",
+                        checkouts.join(" ")
+                    );
+                }
+                if branch.is_some() {
+                    bail!(
+                        "--branch cannot be used with the consumer MR {from}: its checkouts go on the MRs' branches"
+                    );
+                }
+            }
             let config = Config::load(config_flag)?;
             let cwd = std::env::current_dir().context("current directory")?;
             let fetcher = ws_add::Fetcher::new(!no_fetch);
@@ -744,7 +789,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 None => start::run_new(
                     &config,
                     &cwd,
-                    name.as_deref().expect("required by clap without --from"),
+                    name.as_deref()
+                        .expect("required by clap without a consumer MR"),
                     &checkouts,
                     workspace.as_deref(),
                     branch.as_deref(),
@@ -776,6 +822,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             from,
             no_fetch,
         } => {
+            let (workspace_name, from) = positional_mr(workspace_name, from)?;
             let config = Config::load(config_flag)?;
             let workspace = workspace.or(workspace_name);
             let fetcher = ws_add::Fetcher::new(!no_fetch);
@@ -808,6 +855,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             timeout,
             interval,
         } => {
+            let (workspace_name, from) = positional_mr(workspace_name, from)?;
+            if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
+                bail!(
+                    "the workspace {} cannot be used with --workspace: give it once",
+                    name.display()
+                );
+            }
             let config = Config::load(config_flag)?;
             let workspace = workspace.or(workspace_name);
             let workspace = if from.is_none() {
@@ -846,7 +900,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     &opts,
                 ),
                 None => land::run(
-                    workspace.as_deref().expect("resolved above without --from"),
+                    workspace
+                        .as_deref()
+                        .expect("resolved above without a consumer MR"),
                     &config,
                     &reader,
                     writer,

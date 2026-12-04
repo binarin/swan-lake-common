@@ -9,8 +9,8 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
 
 - Every change to those repos starts with `swl start` (it creates the
   workspace under the umbrella's `workspaces/`), or
-  `swl start --from <consumer>#<MR>` to join a published change. No
-  worktrees by hand; not the `wts-*` directories.
+  `swl start <consumer>#<MR>` to join a published change (`--from` is the
+  explicit form). No worktrees by hand; not the `wts-*` directories.
 - Build and deploy from the consumer's dev shell in the workspace, so the
   workspace's `nix`, `nh` and `deploy` wrappers apply the overrides. Never
   edit `flake.lock`, or the shared inputs in `flake.nix`, by hand.
@@ -28,12 +28,13 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
 
 1. `swl start SL-0123-short-name swan-lake swan-lake-common@common`
    (from anywhere; branch `sl-0123-short-name` in every checkout), or
-   `swl start --from swan-lake#12`. Then work in that directory.
+   `swl start swan-lake#12`. Then work in that directory.
 2. Edit and commit in the checkouts. Build and test from the consumer
    checkout: `direnv exec . nix build ...`.
 3. `swl publish <consumer>`: pushes, finds or opens the MRs, writes
    `swl.toml`. Rerun after new commits.
-4. `swl status`: each checkout's stage, who it waits for, the next step.
+4. `swl status`: each checkout's stage, who it waits for, the next step;
+   `swl status swan-lake#12` for a published change.
    `swl ls`: all work in progress.
 
 ## Exit status
@@ -49,7 +50,7 @@ stderr.
 | task | read |
 |---|---|
 | layout, `ws add/remove/prune`, `env`, selecting a workspace | `swl agent-hooks show-document workspace` |
-| `start`, `start --from`, rerunning them | `swl agent-hooks show-document start` |
+| `start`, joining an MR, rerunning them | `swl agent-hooks show-document start` |
 | building and testing, the wrappers, testing swl | `swl agent-hooks show-document testing` |
 | `publish`, `swl.toml`, `refresh` | `swl agent-hooks show-document publish` |
 | `status` and `ls`: stages, waits, next steps | `swl agent-hooks show-document status` |

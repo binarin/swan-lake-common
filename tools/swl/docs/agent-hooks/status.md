@@ -1,6 +1,6 @@
 # Status and ls
 
-## `swl status [<workspace>] [--no-fetch]`, `swl status --from <consumer>#<MR>`
+## `swl status [<workspace>] [--no-fetch]`, `swl status <consumer>#<MR>`
 
 Where the change stands: a tree per consumer, its shared checkouts and
 `swl.toml` entries below it by input path. Each row is a checkout or MR
@@ -10,8 +10,8 @@ locks and HEAD ahead/behind of it, the MR and its CI). It fetches first.
 `--no-fetch` uses the refs already known and does not look up the
 consumers' MRs (the shared and `swl.toml` MRs are still read from the
 forge): a pushed consumer shows `pushed`, next `rerun without --no-fetch`.
-`--from` reads a published change without a workspace. Exit 0 unless it
-cannot run at all.
+`swl status swan-lake#12` (or `--from swan-lake#12`) reads a published
+change without a workspace. Exit 0 unless it cannot run at all.
 
 ```
 swan-lake                          CI green  waits: owner  next: wait for swan-lake-common#24 (merge swan-lake-common#24)
@@ -36,7 +36,7 @@ The stages, from least to most advanced:
   branch: merge or rebase onto it, then publish.
 - `MR force-pushed elsewhere; behind` / `; superseded`: the MR moved on
   without your local commits; the next step names the `git` command
-  (`swl start --from` does it too).
+  (`swl start <consumer>#<MR>` does it too).
 - `pushed`: pushed, no MR yet or it cannot be read.
 - `MR open`, `MR open (draft)`, then `CI pending`, `CI failing`,
   `CI green`: CI failing is yours to fix.
@@ -67,7 +67,8 @@ All work in progress, from anywhere:
 - consumers whose locked experiment of common is behind their locked
   common;
 - the forge's open MRs that no workspace holds, grouped by ticket, each
-  group with the `swl start --from <consumer>#<MR>` that joins it.
+  group with the `swl start --from <consumer>#<MR>` that joins it (the
+  same as `swl start <consumer>#<MR>`).
 
 It fetches every source and asks the forge; `--no-fetch` reads only the
 local workspaces and refs. Exit 0, also with `unknown` lines.

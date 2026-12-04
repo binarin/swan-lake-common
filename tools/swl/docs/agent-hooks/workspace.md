@@ -38,7 +38,10 @@ enclosing workspace when run anywhere inside it, a checkout included.
 From elsewhere, pass `--workspace <name|ticket|path>`; `status`, `env`,
 `refresh` and `ws remove` also take it as their argument. A name is looked
 up below `workspaces/`, ignoring case and leading zeros: `sl-123` finds
-`SL-0123-short-name`. Several matches are an error listing them.
+`SL-0123-short-name`. Several matches are an error listing them. For
+`status` and `land` (and `start`), an argument `<consumer>#<MR>`, e.g.
+`swan-lake#12`, is a published consumer MR, as with `--from`, never a
+workspace.
 
 ## Commands
 

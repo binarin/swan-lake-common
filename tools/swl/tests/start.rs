@@ -1,11 +1,12 @@
 //! `swl start` on a disposable forge: a new workspace for a change, rerun
-//! and resumed, and joining a published consumer MR with `--from`.
+//! and resumed, and joining a published consumer MR (`<consumer>#<MR>`, or
+//! `--from`).
 
 mod support;
 
 use std::fs;
 
-use support::{Forge, failed, mention, stdout, workspace_link};
+use support::{Forge, failed, mention, stdout, text, workspace_link};
 
 #[test]
 fn start_creates_a_workspace_and_is_rerunnable() {
@@ -983,4 +984,98 @@ fn land_from_adds_the_parent_checkout_and_leaves_it_alone() {
         f.git(&ws.join("swan-lake-common@lib"), &["rev-parse", "HEAD"]),
         locked
     );
+}
+
+#[test]
+fn a_consumer_mr_argument_of_start_and_status_is_taken_as_from() {
+    let f = Forge::new("start-mr-argument");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let feature = f.commit_on_forge("swan-lake-common", "feature", "c2");
+    f.git(
+        &f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/pull/1/head", &feature],
+    );
+    f.api
+        .set_pr("swan-lake-common", 1, "open", "feature", &feature, None);
+    let head = publish_consumer(
+        &f,
+        "sl-0004-arg",
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+        5,
+    );
+    let ws = work.join("sl-0004-arg");
+
+    // status: the MR read as with --from, without a workspace.
+    let flag = stdout(&f.swl(&work, &["status", "--from", "swan-lake#5"]));
+    assert_eq!(stdout(&f.swl(&work, &["status", "swan-lake#5"])), flag);
+    for args in [
+        vec!["status", "swan-lake#5", "--workspace", "sl-4"],
+        vec!["status", "swan-lake#5", "--from", "swan-lake#5"],
+    ] {
+        failed(&f.swl(&work, &args), 2, "cannot be used with");
+    }
+
+    // A consumer that is not configured: the error of --from, no workspace
+    // lookup.
+    for command in [
+        vec!["start"],
+        vec!["status"],
+        vec!["land", "--dry-run", "--timeout", "0"],
+    ] {
+        let positional = f.swl(&work, &[command.as_slice(), &["nope#5"]].concat());
+        let flag = f.swl(&work, &[command.as_slice(), &["--from", "nope#5"]].concat());
+        assert_eq!(positional.status.code(), Some(2), "{}", text(&positional));
+        assert_eq!(positional.stderr, flag.stderr, "{}", text(&positional));
+        assert!(!text(&positional).is_empty());
+    }
+
+    // start: refused with checkouts, --branch or --from beside the MR,
+    // before anything is added.
+    failed(
+        &f.swl(&work, &["start", "swan-lake#5", "swan-lake"]),
+        2,
+        "the checkouts swan-lake cannot be used with the consumer MR swan-lake#5",
+    );
+    failed(
+        &f.swl(&work, &["start", "swan-lake#5", "--branch", "b"]),
+        2,
+        "--branch cannot be used with the consumer MR swan-lake#5",
+    );
+    failed(
+        &f.swl(&work, &["start", "swan-lake#5", "--from", "swan-lake#5"]),
+        2,
+        "cannot be used with",
+    );
+    assert!(!ws.exists());
+
+    // start: joins the MR as --from does.
+    let out = stdout(&f.swl(&work, &["start", "swan-lake#5"]));
+    assert!(
+        out.contains(&format!("{}: branch sl-0004-arg", mention("swan-lake", 5))),
+        "{out}"
+    );
+    assert_eq!(f.git(&ws.join("swan-lake"), &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        f.git(&ws.join("swan-lake-common@lib"), &["rev-parse", "HEAD"]),
+        feature
+    );
+    let rerun = stdout(&f.swl(&work, &["start", "--from", "swan-lake#5"]));
+    assert_eq!(rerun.matches(": kept,").count(), 2, "{rerun}");
+
+    // A new workspace's name and branch have no #, which names an MR.
+    failed(
+        &f.swl(&work, &["start", "SL-0005#x", "swan-lake"]),
+        2,
+        "\"SL-0005#x\" is not a workspace name: # is reserved for <consumer>#<MR>",
+    );
+    failed(
+        &f.swl(
+            &work,
+            &["start", "SL-0005-x", "swan-lake", "--branch", "a#b"],
+        ),
+        2,
+        "--branch \"a#b\": # is reserved for <consumer>#<MR>",
+    );
+    assert!(!work.join("SL-0005#x").exists() && !work.join("SL-0005-x").exists());
 }

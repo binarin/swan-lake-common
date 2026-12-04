@@ -513,6 +513,42 @@ fn land_keeps_checkouts_with_work_it_would_delete() {
 }
 
 #[test]
+fn land_takes_a_consumer_mr_argument_as_from() {
+    let t = Change::new("land-mr-argument");
+    let work = t.f.root.join("work");
+    let land = |args: &[&str]| {
+        let args = [&["land", "--dry-run", "--timeout", "0"], args].concat();
+        t.f.swl_env(&work, &args, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    // In the existing workspace, found by the consumer's branch.
+    let flag = stdout(&land(&["--from", "swan-lake#2"]));
+    assert!(
+        flag.contains("would mark swan-lake-common#1 ready"),
+        "{flag}"
+    );
+    assert_eq!(stdout(&land(&["swan-lake#2"])), flag);
+    // With --workspace naming a new one: the plan, nothing created.
+    let new_ws = t.f.root.join("work/new-workspace");
+    let new_ws = new_ws.to_str().unwrap();
+    let flag = stdout(&land(&["--from", "swan-lake#2", "--workspace", new_ws]));
+    assert!(flag.contains("would run swl start --from"), "{flag}");
+    assert_eq!(stdout(&land(&["swan-lake#2", "--workspace", new_ws])), flag);
+    assert!(!Path::new(new_ws).exists());
+    // The MR given twice, or a workspace given twice: refused.
+    failed(
+        &land(&["swan-lake#2", "--from", "swan-lake#2"]),
+        2,
+        "the consumer MR swan-lake#2 cannot be used with --from swan-lake#2",
+    );
+    let ws = t.ws.display().to_string();
+    failed(
+        &land(&["SL-0020-land", "--workspace", &ws]),
+        2,
+        "the workspace SL-0020-land cannot be used with --workspace",
+    );
+}
+
+#[test]
 fn land_from_rejoins_a_workspace_removed_by_hand() {
     let t = Change::new("land-rejoin");
     t.mirror_at_once();
