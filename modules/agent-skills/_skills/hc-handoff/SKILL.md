@@ -55,7 +55,11 @@ the project working directory). It requires Python 3, `hc` and `pi`, uses
 the caller's local core, and creates the pi session on the same host.
 Set these environment variables before invoking it:
 
-- `HANDOFF_NAME`: unique terminal/tab name.
+- `HANDOFF_NAME`: unique terminal/tab name, as Herdr requires: 1-32
+  characters of `a-z 0-9 - _ .`, starting with a letter or digit, and not
+  shaped like a terminal id (`t7`, `t6w`). For example `sl-132-name-check`.
+  The helper rejects any other name before launching; choose a valid one
+  yourself.
 - `HANDOFF_DIR`: absolute target working directory.
 - `HANDOFF_TASK`: the first message.
 - `HANDOFF_MODEL`: resolved provider/model ID.
@@ -65,7 +69,11 @@ Set these environment variables before invoking it:
 It also reads the inherited `HC_TERMINAL_SOCKET` and `HC_TERMINAL_ID`, and,
 only for a fork, `PI_SESSION_FILE`, which a fork requires. A fresh launch
 neither needs nor reads it, so other agents (Claude Code, Codex) can start
-a fresh pi tab too. Run:
+a fresh pi tab too. A missing variable, an invalid name, directory or
+`HANDOFF_FORK`, a missing fork session or an unreachable core stops the
+helper with exit status 2 and a message, before anything is created. Exit
+status 4 means a check failed after the terminal was created: it names the
+terminal to inspect. Run:
 
 ```sh
 python3 <absolute-skill-directory>/scripts/handoff.py

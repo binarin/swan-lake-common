@@ -6,6 +6,7 @@ The session is fresh by default; HANDOFF_FORK=1 forks PI_SESSION_FILE.
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -13,6 +14,41 @@ import time
 import uuid
 
 STARTUP_TIMEOUT = 60
+
+# Herdr's terminal name rule; an id is `t`, a nonzero digit, then digits and
+# consonants other than l (`t7`, `t6w`).
+NAME_RULE = ('1-32 characters of a-z 0-9 - _ ., starting with a letter or'
+             ' digit, and not shaped like a terminal id such as t7 or t6w')
+NAME_PATTERN = re.compile(r'[a-z0-9][a-z0-9._-]{0,31}')
+ID_PATTERN = re.compile(r't[1-9][0-9bcdfghjkmnpqrstvwxyz]*')
+
+
+# Set once `hc run` has created the terminal: a failure after that point
+# leaves a live agent to inspect, not a launch to retry.
+terminal = None
+
+
+def fail(message):
+    if terminal:
+        print('handoff.py: %s; terminal %s exists: inspect it, do not launch'
+              ' a duplicate' % (message, terminal), file=sys.stderr, flush=True)
+        sys.exit(4)
+    print('handoff.py: ' + message, file=sys.stderr, flush=True)
+    sys.exit(2)
+
+
+def require_env(variable):
+    value = os.environ.get(variable)
+    if not value:
+        fail('%s is not set' % variable)
+    return value
+
+
+def find_space(layout, space_id):
+    for space in layout['value']['spaces']:
+        if space['id'] == space_id:
+            return space
+    fail('Space %s is not in the herdr-app layout' % space_id)
 
 
 def verify_startup(terminal):
@@ -47,21 +83,35 @@ def verify_startup(terminal):
 if len(sys.argv) == 3 and sys.argv[1] == '--verify':
     sys.exit(verify_startup(sys.argv[2]))
 
-name = os.environ['HANDOFF_NAME']
-directory = os.environ['HANDOFF_DIR']
-task = os.environ['HANDOFF_TASK']
-model = os.environ['HANDOFF_MODEL']
+name = require_env('HANDOFF_NAME')
+if not NAME_PATTERN.fullmatch(name) or ID_PATTERN.fullmatch(name):
+    fail('HANDOFF_NAME %r is not a valid Herdr name: use %s. Nothing was'
+         ' launched.' % (name, NAME_RULE))
+directory = require_env('HANDOFF_DIR')
+if not os.path.isabs(directory) or not os.path.isdir(directory):
+    fail('HANDOFF_DIR %r is not an absolute path to a directory' % directory)
+task = require_env('HANDOFF_TASK')
+model = require_env('HANDOFF_MODEL')
 fork = os.environ.get('HANDOFF_FORK', '')
-assert fork in ('', '1'), 'HANDOFF_FORK must be 1 or unset, not %r' % fork
+if fork not in ('', '1'):
+    fail('HANDOFF_FORK must be 1 or unset, not %r' % fork)
 pi_command = ['pi']
 if fork:
-    session = os.environ['PI_SESSION_FILE']
-    assert os.path.isfile(session), 'Missing session context; do not launch fresh'
+    session = os.environ.get('PI_SESSION_FILE')
+    if not session or not os.path.isfile(session):
+        fail('Missing session context for a fork: PI_SESSION_FILE is %s;'
+             ' do not launch a fresh session instead'
+             % ('%r, not a file' % session if session else 'not set'))
     pi_command += ['--fork', session]
+terminal_socket = require_env('HC_TERMINAL_SOCKET')
+caller_id = require_env('HC_TERMINAL_ID')
 
 sock = socket.socket(socket.AF_UNIX)
 sock.settimeout(15)
-sock.connect(os.environ['HC_TERMINAL_SOCKET'])
+try:
+    sock.connect(terminal_socket)
+except OSError as error:
+    fail('Cannot connect to HC_TERMINAL_SOCKET %r: %s' % (terminal_socket, error))
 stream = sock.makefile('rwb')
 sequence = 0
 
@@ -84,12 +134,16 @@ def rpc(method, params):
 
 
 caller = json.loads(subprocess.check_output(
-    ['hc', 'get', os.environ['HC_TERMINAL_ID'], '--json']))
-space_id = caller['labels']['herdr.space']
-caller_tab = caller['labels']['herdr.tab']
-layout = rpc('doc.get', {'name': 'herdr-app'})
-space = next(s for s in layout['value']['spaces'] if s['id'] == space_id)
-assert any(t['id'] == caller_tab for t in space['tabs'])
+    ['hc', 'get', caller_id, '--json']))
+labels = caller.get('labels') or {}
+space_id = labels.get('herdr.space')
+caller_tab = labels.get('herdr.tab')
+if not space_id or not caller_tab:
+    fail('Caller terminal %s has no herdr.space/herdr.tab labels' % caller_id)
+space = find_space(rpc('doc.get', {'name': 'herdr-app'}), space_id)
+if not any(t['id'] == caller_tab for t in space['tabs']):
+    fail('Caller tab %s is not in space %s of the herdr-app layout'
+         % (caller_tab, space_id))
 
 tab_id = 'tb' + uuid.uuid4().hex
 pane_id = 'p' + uuid.uuid4().hex
@@ -109,7 +163,7 @@ new_tab = dict(id=tab_id, name=name, root=dict(
 # Retry only explicit version conflicts, always against a fresh document.
 for attempt in range(5):
     layout = rpc('doc.get', {'name': 'herdr-app'})
-    space = next(s for s in layout['value']['spaces'] if s['id'] == space_id)
+    space = find_space(layout, space_id)
     if any(t['id'] == tab_id for t in space['tabs']):
         break
     space['tabs'].append(new_tab)
@@ -121,8 +175,9 @@ for attempt in range(5):
         if 'conflict' not in str(error) or attempt == 4:
             raise
 
-layout = rpc('doc.get', {'name': 'herdr-app'})
-space = next(s for s in layout['value']['spaces'] if s['id'] == space_id)
-assert next(t for t in space['tabs'] if t['id'] == tab_id) == new_tab
+space = find_space(rpc('doc.get', {'name': 'herdr-app'}), space_id)
+if not any(t == new_tab for t in space['tabs']):
+    fail('Tab %s is not in the layout as written; inspect doc.get and hc get'
+         % tab_id)
 print('Verified desktop tab:', name, terminal, flush=True)
 sys.exit(verify_startup(terminal))
