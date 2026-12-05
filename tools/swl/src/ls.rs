@@ -387,8 +387,8 @@ fn next_behind_lines(
 /// forge, and lists no open MRs.
 pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
     let root = config.workspaces()?;
-    let fetcher = Fetcher::new(!no_fetch);
-    let forge = (!no_fetch).then(ForgeReader::from_env);
+    let fetcher = Fetcher::memoised(!no_fetch);
+    let forge = (!no_fetch).then(|| ForgeReader::from_env().memoised());
     let reader: &dyn PrReader = match &forge {
         Some(r) => r,
         None => &Offline,

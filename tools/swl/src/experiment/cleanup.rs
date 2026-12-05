@@ -70,7 +70,7 @@ pub(super) fn without_kept_forks(
         Err(e) => unread.push(format!("the open MRs of {COMMON_REPO} ({e:#})")),
     }
     for c in consumers {
-        for (input, tip) in c.start_branches(true)? {
+        for (input, tip) in c.start_branches(&crate::ws_add::Fetcher::new(true))? {
             let by = format!("{}'s {START_BRANCH_PREFIX}{input}", c.name);
             let Some(lock) = check::lock_at(&c.source, &tip)? else {
                 continue;

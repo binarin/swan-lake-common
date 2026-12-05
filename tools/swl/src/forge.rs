@@ -8,10 +8,16 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+
+use crate::{
+    memo::Memo,
+    remote_hosts::{self, STALL_SECONDS},
+};
 
 /// The curl binary: the package sets `SWL_CURL` at build time.
 const CURL: &str = match option_env!("SWL_CURL") {
@@ -281,13 +287,25 @@ pub struct Request<'a> {
     pub body: Option<&'a str>,
     /// What the server is, for errors: `forge API`, `GitHub API`.
     pub what: &'a str,
+    /// Not sent to a host that could not be reached earlier in the run
+    /// ([`crate::remote_hosts`]), which a failure to reach marks; and given
+    /// up when the transfer stalls for [`STALL_SECONDS`] seconds.
+    pub skip_unreachable: bool,
 }
 
 /// `(HTTP status, body)` of a request through curl, or an error when the
 /// server is unreachable. A token goes to curl on stdin, never on its command
-/// line, and a request with it follows no redirect.
+/// line, and a request with it follows no redirect. At most
+/// [`remote_hosts::PER_HOST`] requests run at a host at a time.
 pub fn http(req: &Request) -> Result<(u16, String)> {
     let url = req.url;
+    let host = remote_hosts::host_of(url);
+    let _permit = host.as_deref().map(remote_hosts::permit);
+    if req.skip_unreachable
+        && let Some(why) = host.as_deref().and_then(remote_hosts::unreachable)
+    {
+        bail!("{} unreachable: {} {url}: {why}", req.what, req.method);
+    }
     let mut cmd = Command::new(CURL);
     cmd.args([
         "--silent",
@@ -295,6 +313,8 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
         "--globoff",
         "--max-time",
         "30",
+        "--connect-timeout",
+        &remote_hosts::CONNECT_TIMEOUT.as_secs().to_string(),
         "--request",
         req.method,
         "--header",
@@ -302,6 +322,14 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
         "--write-out",
         "\n%{http_code}",
     ]);
+    if req.skip_unreachable {
+        cmd.args([
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            &STALL_SECONDS.to_string(),
+        ]);
+    }
     if let Some(body) = req.body {
         cmd.args([
             "--header",
@@ -332,12 +360,13 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
     crate::logging::finished(&line, started, out.as_ref().map(|o| &o.status));
     let out = out.with_context(|| format!("running {CURL}"))?;
     if !out.status.success() {
-        bail!(
-            "{} unreachable: {} {url}: {}",
-            req.what,
-            req.method,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if req.skip_unreachable
+            && let Some(host) = &host
+        {
+            remote_hosts::mark_unreachable(host, &why);
+        }
+        bail!("{} unreachable: {} {url}: {why}", req.what, req.method);
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, code) = text.rsplit_once('\n').unwrap_or(("", &text));
@@ -359,7 +388,12 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
 }
 
 /// `(HTTP status, body)` of a GET of `<base>/<path>` on the forge API.
-fn api_get(base: &str, path: &str, token: Option<&str>) -> Result<(u16, String)> {
+fn api_get(
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+    skip_unreachable: bool,
+) -> Result<(u16, String)> {
     http(&Request {
         method: "GET",
         url: &format!("{}/{path}", base.trim_end_matches('/')),
@@ -367,56 +401,61 @@ fn api_get(base: &str, path: &str, token: Option<&str>) -> Result<(u16, String)>
         accept: "application/json",
         body: None,
         what: "forge API",
+        skip_unreachable,
     })
 }
+
+/// The forge API's answer to a GET.
+#[derive(Debug, Clone)]
+struct Answer {
+    code: u16,
+    body: String,
+    /// Whether fj's token went with the request.
+    authed: bool,
+}
+
+/// How a read asks the forge API: a GET of a path below the API base.
+type Get<'a> = &'a dyn Fn(&str) -> Result<Answer>;
 
 /// What a 401 or 403 to a request with fj's token means.
 pub const LOGIN_REJECTED: &str = "fj login rejected: run fj auth login";
 
-/// The error for an HTTP status other than 200 and 404; `hint` explains it.
-fn http_error(path: &str, code: u16, token: Option<&str>, hint: &str) -> anyhow::Error {
-    match (token, code) {
-        (Some(_), 401 | 403) => anyhow!(LOGIN_REJECTED),
-        _ => anyhow!("GET {path}: HTTP {code} ({hint})"),
+/// The error for an HTTP status other than 200 and 404, explained by
+/// whether the request was anonymous.
+fn http_error(path: &str, answer: &Answer) -> anyhow::Error {
+    match (answer.authed, answer.code) {
+        (true, 401 | 403) => anyhow!(LOGIN_REJECTED),
+        (true, code) => anyhow!("GET {path}: HTTP {code} ({AUTH_HINT})"),
+        (false, code) => anyhow!("GET {path}: HTTP {code} ({ANON_HINT})"),
     }
 }
 
-/// The reads over [`api_get`]; `hint` explains other HTTP statuses.
-fn read_pr(
-    base: &str,
-    token: Option<&str>,
-    repo: &str,
-    number: u64,
-    hint: &str,
-) -> Result<Option<PrInfo>> {
+/// The reads over a [`Get`].
+fn read_pr(get: Get, repo: &str, number: u64) -> Result<Option<PrInfo>> {
     let path = format!("repos/{}/pulls/{number}", slug(repo));
-    match api_get(base, &path, token)? {
-        (200, body) => {
-            let v: Value =
-                serde_json::from_str(&body).with_context(|| format!("GET {path}: not JSON"))?;
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
             PrInfo::from_api(&v).map(Some)
         }
-        (404, _) => Ok(None),
-        (code, _) => Err(http_error(&path, code, token, hint)),
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
     }
 }
 
-fn read_commit_status(
-    base: &str,
-    token: Option<&str>,
-    repo: &str,
-    sha: &str,
-    hint: &str,
-) -> Result<Option<CiState>> {
+fn read_commit_status(get: Get, repo: &str, sha: &str) -> Result<Option<CiState>> {
     let path = format!("repos/{}/commits/{sha}/status", slug(repo));
-    match api_get(base, &path, token)? {
-        (200, body) => {
-            let v: Value =
-                serde_json::from_str(&body).with_context(|| format!("GET {path}: not JSON"))?;
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
             Ok(Some(CiState::from_api(&v)))
         }
-        (404, _) => Ok(None),
-        (code, _) => Err(http_error(&path, code, token, hint)),
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
     }
 }
 
@@ -424,23 +463,17 @@ fn read_commit_status(
 const OPEN_PAGE_LIMIT: usize = 50;
 
 /// Page `page` of the open MRs of `repo`; `Ok(None)` is a 404.
-fn read_open_page(
-    base: &str,
-    token: Option<&str>,
-    repo: &str,
-    page: usize,
-    hint: &str,
-) -> Result<Option<Vec<Value>>> {
+fn read_open_page(get: Get, repo: &str, page: usize) -> Result<Option<Vec<Value>>> {
     let path = format!(
         "repos/{}/pulls?state=open&limit={OPEN_PAGE_LIMIT}&page={page}",
         slug(repo)
     );
-    let prs = match api_get(base, &path, token)? {
-        (200, body) => {
-            serde_json::from_str::<Value>(&body).with_context(|| format!("GET {path}: not JSON"))?
-        }
-        (404, _) => return Ok(None),
-        (code, _) => return Err(http_error(&path, code, token, hint)),
+    let answer = get(&path)?;
+    let prs = match answer.code {
+        200 => serde_json::from_str::<Value>(&answer.body)
+            .with_context(|| format!("GET {path}: not JSON"))?,
+        404 => return Ok(None),
+        _ => return Err(http_error(&path, &answer)),
     };
     match prs {
         Value::Array(prs) => Ok(Some(prs)),
@@ -491,16 +524,9 @@ fn open_prs_on_page(repo: &str, prs: &[Value]) -> Vec<PrInfo> {
 
 /// The open MR from `branch` into `base`, from `GET
 /// /repos/{owner}/{repo}/pulls?state=open`, page by page.
-fn read_open_pr_from(
-    api: &str,
-    token: Option<&str>,
-    repo: &str,
-    base: &str,
-    branch: &str,
-    hint: &str,
-) -> Result<Option<PrInfo>> {
+fn read_open_pr_from(get: Get, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
     for page in 1..=20 {
-        let Some(prs) = read_open_page(api, token, repo, page, hint)? else {
+        let Some(prs) = read_open_page(get, repo, page)? else {
             return Ok(None);
         };
         if let Some(pr) = open_pr_on_page(repo, &prs, base, branch) {
@@ -516,15 +542,10 @@ fn read_open_pr_from(
 /// Every open MR of `repo`, from `GET /repos/{owner}/{repo}/pulls?state=open`,
 /// page by page (up to 20 pages), without those that cannot be read;
 /// `Ok(None)` is a 404.
-fn read_open_prs(
-    base: &str,
-    token: Option<&str>,
-    repo: &str,
-    hint: &str,
-) -> Result<Option<Vec<PrInfo>>> {
+fn read_open_prs(get: Get, repo: &str) -> Result<Option<Vec<PrInfo>>> {
     let mut out = Vec::new();
     for page in 1..=20 {
-        let Some(prs) = read_open_page(base, token, repo, page, hint)? else {
+        let Some(prs) = read_open_page(get, repo, page)? else {
             return Ok(None);
         };
         out.extend(open_prs_on_page(repo, &prs));
@@ -546,8 +567,7 @@ const RUNS_PAGE_LIMIT: usize = 50;
 /// of a push to the MR's branch (`synchronize`), though it lists them as
 /// `pull_request` runs.
 fn read_mr_runs(
-    base: &str,
-    token: Option<&str>,
+    get: Get,
     repo: &str,
     number: u64,
     head: &str,
@@ -561,16 +581,10 @@ fn read_mr_runs(
             encode_path(head, false),
             encode_path(workflow, false)
         );
-        let body = match api_get(base, &path, token)? {
-            (200, body) => body,
-            (code, _) => {
-                let hint = if token.is_some() {
-                    AUTH_HINT
-                } else {
-                    ANON_HINT
-                };
-                return Err(http_error(&path, code, token, hint));
-            }
+        let answer = get(&path)?;
+        let body = match answer.code {
+            200 => answer.body,
+            _ => return Err(http_error(&path, &answer)),
         };
         let v: Value =
             serde_json::from_str(&body).with_context(|| format!("GET {path}: not JSON"))?;
@@ -619,23 +633,17 @@ fn pr_of_branch_path(repo: &str, base: &str, branch: &str) -> String {
 /// /repos/{owner}/{repo}/pulls/{base}/{branch}`. Forgejo (17) answers with
 /// an MR of that head and base branch, open, closed or merged, also after
 /// its branch was deleted, and 404 without one; of several, any one.
-fn read_pr_of_branch(
-    api: &str,
-    token: Option<&str>,
-    repo: &str,
-    base: &str,
-    branch: &str,
-    hint: &str,
-) -> Result<Option<PrInfo>> {
+fn read_pr_of_branch(get: Get, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
     let path = pr_of_branch_path(repo, base, branch);
-    match api_get(api, &path, token)? {
-        (200, body) => {
-            let v: Value =
-                serde_json::from_str(&body).with_context(|| format!("GET {path}: not JSON"))?;
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
             PrInfo::from_api(&v).map(Some)
         }
-        (404, _) => Ok(None),
-        (code, _) => Err(http_error(&path, code, token, hint)),
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
     }
 }
 
@@ -649,29 +657,38 @@ impl AnonApi {
     pub fn from_env() -> Self {
         Self { base: api_base() }
     }
+
+    fn get(&self, path: &str) -> Result<Answer> {
+        let (code, body) = api_get(&self.base, path, None, false)?;
+        Ok(Answer {
+            code,
+            body,
+            authed: false,
+        })
+    }
 }
 
 const ANON_HINT: &str = "the repo must be public; see `swl agent-hooks show-document forge`";
 
 impl PrReader for AnonApi {
     fn pr(&self, repo: &str, number: u64) -> Result<Option<PrInfo>> {
-        read_pr(&self.base, None, repo, number, ANON_HINT)
+        read_pr(&|p| self.get(p), repo, number)
     }
 
     fn commit_status(&self, repo: &str, sha: &str) -> Result<Option<CiState>> {
-        read_commit_status(&self.base, None, repo, sha, ANON_HINT)
+        read_commit_status(&|p| self.get(p), repo, sha)
     }
 
     fn open_pr_from(&self, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
-        read_open_pr_from(&self.base, None, repo, base, branch, ANON_HINT)
+        read_open_pr_from(&|p| self.get(p), repo, base, branch)
     }
 
     fn pr_of_branch(&self, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
-        read_pr_of_branch(&self.base, None, repo, base, branch, ANON_HINT)
+        read_pr_of_branch(&|p| self.get(p), repo, base, branch)
     }
 
     fn open_prs(&self, repo: &str) -> Result<Option<Vec<PrInfo>>> {
-        read_open_prs(&self.base, None, repo, ANON_HINT)
+        read_open_prs(&|p| self.get(p), repo)
     }
 }
 
@@ -793,15 +810,23 @@ pub fn token_allowed(base: &str) -> bool {
     (https && host == FORGE_HOST) || matches!(host, "127.0.0.1" | "localhost")
 }
 
-/// The reader for `status` and `start`: the anonymous API first, so that
-/// public repos never see the token; on a 404 again with fj's login, when
-/// there is one, so that private repos (the consumers) are readable too.
-/// The exception is the list of an MR's CI runs, which `land` and `bump`
-/// read with the login whenever there is one. Reads only. The token never
-/// reaches a command line or the output.
+/// The reader for `status`, `ls`, `start`, `land` and `bump`: with fj's
+/// login when there is one, which reads private repos (the consumers) and
+/// public ones alike; anonymously without one. When the forge rejects the
+/// token (401 or 403), one warning, and the rest of the run reads
+/// anonymously: what that cannot see is [`LOGIN_REJECTED`]. Reads only.
+/// The token never reaches a command line or the output.
+///
+/// A [`ForgeReader::memoised`] reader asks each URL once per run, its
+/// threads sharing the answers, and asks no more once the forge could not
+/// be reached.
 pub struct ForgeReader {
-    anon: AnonApi,
+    base: String,
     token: Option<String>,
+    /// Set when the forge rejected the token.
+    rejected: AtomicBool,
+    /// The answer to each GET, by path, in a memoised reader.
+    answers: Option<Memo<String, Result<Answer, String>>>,
 }
 
 /// What a 404 means without an fj login.
@@ -814,8 +839,8 @@ impl ForgeReader {
     /// With fj's login to the forge host, if there is a usable one; a login
     /// that cannot be used is a warning.
     pub fn from_env() -> Self {
-        let anon = AnonApi::from_env();
-        let token = match Self::fj_token(&anon.base) {
+        let base = api_base();
+        let token = match Self::fj_token(&base) {
             Ok(t) => t,
             Err(e) => {
                 crate::style::tell(
@@ -826,7 +851,20 @@ impl ForgeReader {
                 None
             }
         };
-        Self { anon, token }
+        Self {
+            base,
+            token,
+            rejected: AtomicBool::new(false),
+            answers: None,
+        }
+    }
+
+    /// This reader, asking each URL once and an unreachable forge no more.
+    pub fn memoised(self) -> Self {
+        Self {
+            answers: Some(Memo::default()),
+            ..self
+        }
     }
 
     /// fj's usable token for the API `base`, if any; an expired login, or a
@@ -855,53 +893,80 @@ impl ForgeReader {
         }
     }
 
-    /// `anon`, then on a 404 `authed` with the token.
-    fn read<T>(
-        &self,
-        anon: impl Fn() -> Result<Option<T>>,
-        authed: impl Fn(&str) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
-        match (anon()?, &self.token) {
-            (None, Some(token)) => authed(token),
-            (found, _) => Ok(found),
+    /// The answer to a GET of `path`, once per path in a memoised reader.
+    fn get(&self, path: &str) -> Result<Answer> {
+        match &self.answers {
+            None => self.ask(path),
+            Some(answers) => answers
+                .get_or(path.to_string(), || {
+                    self.ask(path).map_err(|e| format!("{e:#}"))
+                })
+                .map_err(anyhow::Error::msg),
+        }
+    }
+
+    /// A GET of `path` with the token, unless there is none or the forge
+    /// rejected it; then anonymously. The first rejection is a warning.
+    fn ask(&self, path: &str) -> Result<Answer> {
+        let memoised = self.answers.is_some();
+        if let Some(token) = self.token.as_deref()
+            && !self.rejected.load(Ordering::SeqCst)
+        {
+            let (code, body) = api_get(&self.base, path, Some(token), memoised)?;
+            if !matches!(code, 401 | 403) {
+                return Ok(Answer {
+                    code,
+                    body,
+                    authed: true,
+                });
+            }
+            if !self.rejected.swap(true, Ordering::SeqCst) {
+                crate::style::tell(
+                    "swl",
+                    crate::style::Tone::Warn,
+                    format!(
+                        "warning: {LOGIN_REJECTED} (HTTP {code}); reading the forge anonymously"
+                    ),
+                );
+            }
+        }
+        let (code, body) = api_get(&self.base, path, None, memoised)?;
+        Ok(Answer {
+            code,
+            body,
+            authed: false,
+        })
+    }
+
+    /// `read`, but nothing found once the forge rejected the token is
+    /// [`LOGIN_REJECTED`]: what the anonymous API cannot see may be there.
+    fn found<T>(&self, read: Result<Option<T>>) -> Result<Option<T>> {
+        match read {
+            Ok(None) if self.rejected.load(Ordering::SeqCst) => bail!(LOGIN_REJECTED),
+            read => read,
         }
     }
 }
 
 impl PrReader for ForgeReader {
     fn pr(&self, repo: &str, number: u64) -> Result<Option<PrInfo>> {
-        self.read(
-            || self.anon.pr(repo, number),
-            |t| read_pr(&self.anon.base, Some(t), repo, number, AUTH_HINT),
-        )
+        self.found(read_pr(&|p| self.get(p), repo, number))
     }
 
     fn commit_status(&self, repo: &str, sha: &str) -> Result<Option<CiState>> {
-        self.read(
-            || self.anon.commit_status(repo, sha),
-            |t| read_commit_status(&self.anon.base, Some(t), repo, sha, AUTH_HINT),
-        )
+        self.found(read_commit_status(&|p| self.get(p), repo, sha))
     }
 
     fn open_pr_from(&self, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
-        self.read(
-            || self.anon.open_pr_from(repo, base, branch),
-            |t| read_open_pr_from(&self.anon.base, Some(t), repo, base, branch, AUTH_HINT),
-        )
+        self.found(read_open_pr_from(&|p| self.get(p), repo, base, branch))
     }
 
     fn pr_of_branch(&self, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
-        self.read(
-            || self.anon.pr_of_branch(repo, base, branch),
-            |t| read_pr_of_branch(&self.anon.base, Some(t), repo, base, branch, AUTH_HINT),
-        )
+        self.found(read_pr_of_branch(&|p| self.get(p), repo, base, branch))
     }
 
     fn open_prs(&self, repo: &str) -> Result<Option<Vec<PrInfo>>> {
-        self.read(
-            || self.anon.open_prs(repo),
-            |t| read_open_prs(&self.anon.base, Some(t), repo, AUTH_HINT),
-        )
+        self.found(read_open_prs(&|p| self.get(p), repo))
     }
 
     /// With fj's login, as the cancels that follow are asked; anonymously
@@ -913,8 +978,7 @@ impl PrReader for ForgeReader {
         head: &str,
         workflow: &str,
     ) -> Result<Vec<ActionRun>> {
-        let token = self.token.as_deref();
-        read_mr_runs(&self.anon.base, token, repo, number, head, workflow)
+        read_mr_runs(&|p| self.get(p), repo, number, head, workflow)
     }
 
     fn not_found(&self) -> &'static str {
@@ -1172,6 +1236,7 @@ impl FjWriter {
             accept: "application/json",
             body: body.map(Value::to_string).as_deref(),
             what: "forge API",
+            skip_unreachable: false,
         })
     }
 }

@@ -108,6 +108,7 @@ impl GitHub {
             accept: "application/vnd.github+json",
             body: None,
             what: "GitHub API",
+            skip_unreachable: false,
         })
         .map_err(|e| format!("{e:#}"))?;
         let message = || {
@@ -223,6 +224,7 @@ impl GitHub {
             accept: "application/vnd.github+json",
             body: Some(&body),
             what: "GitHub API",
+            skip_unreachable: false,
         })
         .map_err(|e| format!("{e:#}"))?;
         if matches!(code, 200 | 201) {

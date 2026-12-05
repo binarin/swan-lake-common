@@ -7,14 +7,17 @@ token configuration of its own.
 ## Reading
 
 `status`, `ls` and joining an MR (`swl start swan-lake#12`) read MR state
-and CI status anonymously first. On a 404 they ask again with fj's login
-(the token for the forge host in fj's `keys.json`; `SWL_FJ_KEYS` names
-another file), which covers the private consumer repos. Without a login,
-what the anonymous API cannot see is `unknown (not readable anonymously,
-and no fj login: ...)`. A login the forge rejects (401 or 403) makes rows
-`unknown (fj login rejected: run fj auth login)`; an expired OAuth login is
-no login, with a warning. The token goes to curl on stdin, never on a
-command line or into the output.
+and CI status with fj's login when there is one (the token for the forge
+host in fj's `keys.json`; `SWL_FJ_KEYS` names another file), public and
+private repos alike; without one, anonymously, and what the anonymous API
+cannot see is `unknown (not readable anonymously, and no fj login: ...)`.
+A login the forge rejects (401 or 403) is one warning, then the run reads
+anonymously: what that cannot see is `unknown (fj login rejected: run fj
+auth login)`. An expired OAuth login is no login, with a warning. The token
+goes to curl on stdin, never on a command line or into the output.
+
+A forge that cannot be reached makes the rows that need it `unknown (...
+unreachable ...)`.
 
 ## Writing
 

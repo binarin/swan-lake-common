@@ -237,7 +237,7 @@ impl Bumper<'_> {
         branch: &str,
         promoted: &str,
     ) -> Result<Option<(String, String)>> {
-        for (i, tip) in c.start_branches(true)? {
+        for (i, tip) in c.start_branches(&crate::ws_add::Fetcher::new(true))? {
             if i != input {
                 continue;
             }

@@ -21,6 +21,7 @@ mod lock_rules;
 mod logging;
 mod ls;
 mod manifest;
+mod memo;
 mod mr_ref;
 mod nix;
 mod nix_args;
@@ -30,6 +31,7 @@ mod pin_policy;
 mod promote;
 mod publish;
 mod refresh;
+mod remote_hosts;
 mod report;
 mod shim;
 mod start;
@@ -737,7 +739,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let config = Config::load(config_flag)?;
             let cwd = std::env::current_dir().context("current directory")?;
-            let forge = (!no_fetch).then(forge::ForgeReader::from_env);
+            let forge = (!no_fetch).then(|| forge::ForgeReader::from_env().memoised());
             let reader: &dyn forge::PrReader = match &forge {
                 Some(r) => r,
                 None => &ls::Offline,
@@ -746,7 +748,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &config,
                 &cwd,
                 dry_run,
-                &ws_add::Fetcher::new(!no_fetch),
+                &ws_add::Fetcher::memoised(!no_fetch),
                 reader,
             )?;
         }
@@ -825,8 +827,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (workspace_name, from) = positional_mr(workspace_name, from)?;
             let config = Config::load(config_flag)?;
             let workspace = workspace.or(workspace_name);
-            let fetcher = ws_add::Fetcher::new(!no_fetch);
-            let reader = forge::ForgeReader::from_env();
+            let fetcher = ws_add::Fetcher::memoised(!no_fetch);
+            let reader = forge::ForgeReader::from_env().memoised();
             match from {
                 Some(from) => status::run_from(&config, &from, &reader, &fetcher)?,
                 None => status::run(

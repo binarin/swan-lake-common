@@ -353,13 +353,13 @@ impl Consumer {
 
     /// Its start branches ([`START_BRANCH_PREFIX`]) that its base does not
     /// have: `(the input, the branch's tip)`, each tip fetched when not
-    /// known here. Asked of its remote (`ls-remote`) when `ask`, else read
-    /// from the refs already known.
-    pub(crate) fn start_branches(&self, ask: bool) -> Result<Vec<(String, String)>> {
+    /// known here. Asked of its remote (`ls-remote`, through `fetcher`) when
+    /// `fetcher` fetches, else read from the refs already known.
+    pub(crate) fn start_branches(&self, fetcher: &Fetcher) -> Result<Vec<(String, String)>> {
         let pattern = format!("refs/heads/{START_BRANCH_PREFIX}*");
-        let listed: Vec<(String, String)> = match ask {
+        let listed: Vec<(String, String)> = match fetcher.enabled() {
             true => {
-                let out = git(&self.source, &["ls-remote", &self.remote, &pattern])?;
+                let out = fetcher.ls_remote(&self.source, &self.remote, &pattern)?;
                 start::parse_ls_remote(&out)
                     .into_iter()
                     .filter_map(|(sha, r)| {
@@ -819,7 +819,7 @@ pub(crate) fn add_starting(
     running: &mut RunningExperiments,
 ) -> Result<()> {
     for c in consumers {
-        for (input, tip) in c.start_branches(fetcher.enabled())? {
+        for (input, tip) in c.start_branches(fetcher)? {
             if let Some(lock) = check::lock_at(&c.source, &tip)? {
                 running.add_starting(config, &c.name, &input, &lock, promoted);
             }

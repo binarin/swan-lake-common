@@ -1106,13 +1106,17 @@ merged: --no-fetch does not look it up)`, since that MR may have merged
 them as rebased (see above). A forge, network or git error makes
 that row `unknown (<reason>)`; it is never an error of the command.
 
-MR state and CI come from the forge API: anonymously, and for what that
-cannot see with fj's login (see [Forge access](#forge-access)). A repo that
+MR state and CI come from the forge API: with fj's login when there is
+one, else anonymously (see [Forge access](#forge-access)). A repo that
 cannot be read (private, and no login) falls back to git: the branch on the
 remote, and `landed` when its head is in the base; its MR shows as
 `unknown (not readable anonymously, and no fj login: …)`, and a pushed
-landing as `pushed`. A login the forge rejects makes the row
-`unknown (fj login rejected: run fj auth login)`.
+landing as `pushed`. A login the forge rejects is one warning, and the run
+reads anonymously: what that cannot see makes the row
+`unknown (fj login rejected: run fj auth login)`. A run asks each forge URL
+and `ls-remote` once; a host that cannot be
+reached (5 s to connect, a transfer stalled for 5 s, 10 s for git) is not
+asked again in the run, and its rows are `unknown (… unreachable …)`.
 
 `--from CONSUMER#MR` reads the consumer MR as `start --from` does (with git),
 then shows a row per `swl.toml` entry at its head and the consumer row. A
@@ -1180,7 +1184,10 @@ directory without checkouts is `no change (no checkouts)`; one that cannot
 be read, `unknown (<reason>)`. With colour, each name links to its
 workspace and is followed by `[tab]` (see `--color` under
 [Commands](#commands)). The workspaces are read one after another,
-with one fetch per source (as `status` fetches) for all of them.
+with one fetch per source (as `status` fetches) for all of them, and each
+forge URL and `ls-remote` asked once for the run. A host that cannot be reached is not asked again in the run (see
+[Status](#status)): every line is still printed, the rows that need it
+`unknown`.
 
 Below each workspace's line come its open MRs, consumer and shared alike
 (those of its rows in `status`: a shared checkout's MR, a `swl.toml`
@@ -2269,21 +2276,29 @@ swl never runs `fj`: it talks to the forge through its REST API, with curl,
 and needs fj only for its login (`fj auth login`).
 
 `status`, `ls` and `start --from` read MR state and commit status (and
-`ls` the list of open MRs) anonymously first: public repos are read
-without a token unless the read 404s. On a 404 they ask again with the
-login of `fj`: the token for `forgejo.lynx-lizard.ts.net` in fj's
-`keys.json` (`$XDG_DATA_HOME/forgejo-cli/keys.json`, default
+`ls` the list of open MRs) with the login of `fj` when there is one: the
+token for `forgejo.lynx-lizard.ts.net` in fj's `keys.json`
+(`$XDG_DATA_HOME/forgejo-cli/keys.json`, default
 `~/.local/share/forgejo-cli/keys.json`; `SWL_FJ_KEYS` overrides the path).
-That covers the private consumer repos. They only read: the token goes to
-curl on stdin, never on a command line or into the output, follows no
+It reads public repos and the private consumer repos alike, one request
+each. Without a login they read anonymously. They only read: the token goes
+to curl on stdin, never on a command line or into the output, follows no
 redirect, and goes only to `https://` on the forge host (or a loopback test
 server; an address with user info is refused). An OAuth login whose
-`expires_at` has passed is no login, with a warning; a token the forge
-rejects (401 or 403) makes the row `unknown (fj login rejected: run fj auth
-login)`. Without a login what the anonymous API cannot see is `unknown`.
+`expires_at` has passed is no login, with a warning. When the forge rejects
+the token (401 or 403), a warning (`fj login rejected: run fj auth login
+(HTTP 401); reading the forge anonymously`), once, and the rest of the run
+reads anonymously: public repos as before, and what the anonymous API
+cannot see is `unknown (fj login rejected: run fj auth login)`. Without a
+login what the anonymous API cannot see is `unknown`.
 swl has no token configuration of its own. A list of open MRs skips an MR
 that swl cannot read (a field missing or of the wrong type), with a
 warning naming it (`<repo>#<n>`); a read of one MR fails instead.
+
+`status`, `ls` and `ws prune` ask each URL once per run, sharing the
+answers between `status`'s rows and the `removable` judgement, and ask no
+more of a forge that could not be reached (see [Status](#status)). curl
+gives up connecting after 5 s in every command.
 
 `land` reads the same way, and writes with fj's login, which it needs: the
 title of a draft (`PATCH /repos/{owner}/{repo}/pulls/{n}`) and merge

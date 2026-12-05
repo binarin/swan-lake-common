@@ -1530,7 +1530,7 @@ impl Ctx<'_> {
         if !self.fetcher.enabled() {
             return MrFacts::NotLookedUp(NO_FETCH_MR.into());
         }
-        let refs = match git(dir, &["ls-remote", remote, "refs/pull/*/head"]) {
+        let refs = match self.fetcher.ls_remote(dir, remote, "refs/pull/*/head") {
             Ok(r) => r,
             Err(e) => return MrFacts::NotLookedUp(format!("{e:#}")),
         };

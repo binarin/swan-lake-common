@@ -275,51 +275,57 @@ impl FakeApi {
         let server = api.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                reader.read_line(&mut request).ok();
-                let mut auth = None;
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("authorization") {
-                            auth = Some(v.trim().to_string());
-                        } else if k.eq_ignore_ascii_case("content-length") {
-                            length = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).ok();
-                let body = String::from_utf8_lossy(&body).into_owned();
-                let mut words = request.split_whitespace();
-                let method = words.next().unwrap_or("").to_string();
-                let path = words.next().unwrap_or("").to_string();
-                server
-                    .seen_auth
-                    .lock()
-                    .unwrap()
-                    .push((path.clone(), auth.clone()));
-                server.requests.lock().unwrap().push(Seen {
-                    method: method.clone(),
-                    path: path.clone(),
-                    auth: auth.clone(),
-                    body: body.clone(),
-                });
-                let (status, body) = server.answer(&method, &path, auth.as_deref(), &body);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let Ok(stream) = stream else { continue };
+                let server = server.clone();
+                thread::spawn(move || server.serve(stream));
             }
         });
         api
+    }
+
+    /// Answers one connection; each has a thread, as a forge answers
+    /// requests side by side.
+    fn serve(&self, mut stream: std::net::TcpStream) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).ok();
+        let mut auth = None;
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("authorization") {
+                    auth = Some(v.trim().to_string());
+                } else if k.eq_ignore_ascii_case("content-length") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).ok();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let mut words = request.split_whitespace();
+        let method = words.next().unwrap_or("").to_string();
+        let path = words.next().unwrap_or("").to_string();
+        self.seen_auth
+            .lock()
+            .unwrap()
+            .push((path.clone(), auth.clone()));
+        self.requests.lock().unwrap().push(Seen {
+            method: method.clone(),
+            path: path.clone(),
+            auth: auth.clone(),
+            body: body.clone(),
+        });
+        let (status, body) = self.answer(&method, &path, auth.as_deref(), &body);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
     }
 
     fn answer(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> (String, String) {

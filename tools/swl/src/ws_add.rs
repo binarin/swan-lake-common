@@ -2,7 +2,6 @@
 //! source, then `swl env`.
 
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -18,6 +17,8 @@ use crate::{
         gone_worktree_record, record, record_branch, short, unpushed, valid_branch,
     },
     lock::Lock,
+    memo::Memo,
+    remote_hosts,
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace, parse_shared_name},
@@ -26,20 +27,41 @@ use crate::{
 };
 
 /// Fetches each repository at most once per command; disabled by
-/// `--no-fetch`.
+/// `--no-fetch`. Shared by the threads of a command: a second fetch of a
+/// repository that is being fetched waits for the first.
+///
+/// A [`Fetcher::memoised`] one, for the commands that list (`ls`,
+/// `status`, `ws prune`), also asks each `ls-remote` once, and no more of a
+/// host that could not be reached ([`remote_hosts`]), giving up a stalled
+/// transfer.
 pub struct Fetcher {
     enabled: bool,
-    /// `(git common dir, remote)` already fetched, with the error of a
-    /// fetch that failed, given again to a later caller; worktrees of one
-    /// source share their common dir.
-    done: RefCell<BTreeMap<(PathBuf, String), Option<String>>>,
+    memoised: bool,
+    /// By `(git common dir, remote)`: the error of a fetch that failed,
+    /// given again to a later caller; worktrees of one source share their
+    /// common dir.
+    fetched: Memo<(PathBuf, String), Option<String>>,
+    /// The output of each `ls-remote`, by `(git common dir, remote,
+    /// pattern)`, in a memoised fetcher.
+    listed: Memo<(PathBuf, String, String), Result<String, String>>,
 }
 
 impl Fetcher {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            done: RefCell::new(BTreeMap::new()),
+            memoised: false,
+            fetched: Memo::default(),
+            listed: Memo::default(),
+        }
+    }
+
+    /// A fetcher that asks each `ls-remote` once and an unreachable host no
+    /// more.
+    pub fn memoised(enabled: bool) -> Self {
+        Self {
+            memoised: true,
+            ..Self::new(enabled)
         }
     }
 
@@ -56,26 +78,54 @@ impl Fetcher {
         if !self.enabled {
             return Ok(());
         }
-        let common = git(dir, &["rev-parse", "--git-common-dir"])?;
-        let common = dir.join(common);
-        let common = common.canonicalize().unwrap_or(common);
-        let key = (common, remote.to_string());
-        if let Some(failed) = self.done.borrow().get(&key) {
-            return match failed {
-                Some(e) => Err(anyhow!("{e}")),
-                None => Ok(()),
-            };
-        }
-        let fetched = git(dir, &["fetch", "--quiet", "--prune", remote]).with_context(|| {
-            format!(
-                "fetching {remote} in {} (pass --no-fetch to work on the refs already known)",
-                dir.display()
-            )
+        let key = (common_dir(dir)?, remote.to_string());
+        let failed = self.fetched.get_or(key, || {
+            let fetched = self
+                .remote_git(dir, remote, &["fetch", "--quiet", "--prune", remote])
+                .with_context(|| {
+                    format!(
+                        "fetching {remote} in {} (pass --no-fetch to work on the refs already known)",
+                        dir.display()
+                    )
+                });
+            fetched.err().map(|e| format!("{e:#}"))
         });
-        let failed = fetched.as_ref().err().map(|e| format!("{e:#}"));
-        self.done.borrow_mut().insert(key, failed);
-        fetched.map(|_| ())
+        match failed {
+            Some(e) => Err(anyhow!("{e}")),
+            None => Ok(()),
+        }
     }
+
+    /// `git ls-remote <remote> <pattern>` in the repository at `dir`; once
+    /// per run in a memoised fetcher.
+    pub fn ls_remote(&self, dir: &Path, remote: &str, pattern: &str) -> Result<String> {
+        let ask = || self.remote_git(dir, remote, &["ls-remote", remote, pattern]);
+        if !self.memoised {
+            return ask();
+        }
+        let key = (common_dir(dir)?, remote.to_string(), pattern.to_string());
+        self.listed
+            .get_or(key, || ask().map_err(|e| format!("{e:#}")))
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// git `args`, which talk to `remote`, in the repository at `dir`; in a
+    /// memoised fetcher, not to a host that could not be reached, and given
+    /// up when stalled.
+    fn remote_git(&self, dir: &Path, remote: &str, args: &[&str]) -> Result<String> {
+        if !self.memoised {
+            return git(dir, args);
+        }
+        let url = git(dir, &["remote", "get-url", "--", remote])?;
+        let _turn = remote_hosts::reach(&url).map_err(anyhow::Error::msg)?;
+        git(dir, &[&remote_hosts::GIT_STALL_CONFIG[..], args].concat())
+    }
+}
+
+/// The git common dir of the repository at `dir`, canonical.
+fn common_dir(dir: &Path) -> Result<PathBuf> {
+    let common = dir.join(git(dir, &["rev-parse", "--git-common-dir"])?);
+    Ok(common.canonicalize().unwrap_or(common))
 }
 
 /// The remote a base such as `origin/master` names: the part before the first

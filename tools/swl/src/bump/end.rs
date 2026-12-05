@@ -234,7 +234,7 @@ impl Bumper<'_> {
     /// experiment `branch`: `(input, tip)`.
     pub(crate) fn starts_of(&self, c: &Consumer, branch: &str) -> Result<Vec<(String, String)>> {
         let mut out = Vec::new();
-        for (input, tip) in c.start_branches(true)? {
+        for (input, tip) in c.start_branches(&crate::ws_add::Fetcher::new(true))? {
             let lock = check::lock_at(&c.source, &tip)?;
             if lock
                 .and_then(|l| locked_branch(self.config, &l, &input))

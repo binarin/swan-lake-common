@@ -606,12 +606,15 @@ fn status_follows_a_change_from_local_to_landed() {
     let out = t.status_from("swan-lake#2");
     assert_row(&out, consumer, "landed", "-", "nobody");
 
-    // The token went only to the private consumer, after a 404.
+    // With a login the reads carry fj's token, the public common's and the
+    // private consumer's alike, and only to the forge API.
+    let seen = t.f.api.seen_auth.lock().unwrap().clone();
     assert!(
-        t.f.authed_requests("swan-lake-common").is_empty(),
-        "{:?}",
-        t.f.api.seen_auth.lock().unwrap()
+        seen.iter()
+            .all(|(p, a)| a.is_none() || p.starts_with("/api/v1/repos/binarin/")),
+        "{seen:?}"
     );
+    assert!(!t.f.authed_requests("swan-lake-common").is_empty());
     assert!(!t.f.authed_requests("swan-lake").is_empty());
 }
 
