@@ -12,8 +12,9 @@ pub const GIT: &str = match option_env!("SWL_GIT") {
 };
 
 /// A command running [`GIT`]. In the unit tests it is isolated from the
-/// user's git config, so that they behave the same on every machine and in
-/// the sandbox.
+/// user's git config and from the caller's repository environment, so that
+/// they behave the same on every machine, in the sandbox and from a git
+/// hook.
 pub fn command() -> Command {
     let cmd = Command::new(GIT);
     #[cfg(test)]
@@ -21,17 +22,39 @@ pub fn command() -> Command {
     cmd
 }
 
+/// git's repository variables, the list `git rev-parse --local-env-vars`
+/// prints (git's `local_repo_env`): `GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_INDEX_FILE` and the like, which a git hook exports and which would
+/// point a test's git at the caller's repository. Hard-coded rather than
+/// asked of git, which [`command`] would do on every call; a unit test
+/// checks that it is the list of the git the tests run.
+#[cfg(test)]
+pub const REPO_ENV: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
 /// Makes `cmd`, a git, read no system or global config: no `~/.gitconfig`,
 /// no `$XDG_CONFIG_HOME/git/config`, no system attributes, no global ignore
 /// or attributes file (`$XDG_CONFIG_HOME/git/ignore`, which git reads even
-/// with no global config), nor config passed through the environment.
+/// with no global config), nor config passed through the environment; and
+/// no repository from the environment ([`REPO_ENV`]).
 #[cfg(test)]
 fn isolated(mut cmd: Command) -> Command {
-    for var in [
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_SYSTEM",
-    ] {
+    for var in REPO_ENV.iter().chain(&["GIT_CONFIG_SYSTEM"]) {
         cmd.env_remove(var);
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
@@ -657,5 +680,64 @@ mod tests {
         for bad in ["", "-x", "--upload-pack=x", "a..b", "a b", "a~1", "x.lock"] {
             assert!(!valid_branch(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn repo_env_is_the_list_of_gits_repository_variables() {
+        let out = Command::new(GIT)
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let git: std::collections::BTreeSet<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let ours = REPO_ENV.iter().map(|v| v.to_string()).collect();
+        assert_eq!(git, ours, "update REPO_ENV to this git's list");
+    }
+
+    /// Every file below `dir` with its contents.
+    fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut all = std::collections::BTreeMap::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else {
+                    all.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        all
+    }
+
+    /// As from a git hook: with the caller's repository in `GIT_DIR`,
+    /// `GIT_WORK_TREE` and `GIT_INDEX_FILE`, a test that makes and commits
+    /// to repositories of its own passes, and the caller's is unchanged.
+    #[test]
+    fn the_callers_repository_env_reaches_no_test_git() {
+        let tmp = TempDir::new("swl-git-env-test").unwrap();
+        let other = tmp.path();
+        g(other, &["init", "-q", "-b", "master"]);
+        std::fs::write(other.join("a"), "a").unwrap();
+        g(other, &["add", "a"]);
+        g(other, &["commit", "-qm", "theirs"]);
+        let before = files(other);
+        let test =
+            "git::tests::unpushed_counts_the_fetched_remote_and_the_same_patch_but_no_empty_commit";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env("GIT_DIR", other.join(".git"))
+            .env("GIT_WORK_TREE", other)
+            .env("GIT_INDEX_FILE", other.join(".git/index"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert!(files(other) == before, "the caller's repository changed");
     }
 }
