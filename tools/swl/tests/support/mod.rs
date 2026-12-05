@@ -237,13 +237,36 @@ const GIT_CONFIG_ENV: [&str; 4] = [
     "GIT_CONFIG_COUNT",
 ];
 
-/// Keeps the user's git config from a test's git, or a test's swl and the
-/// gits it runs: no config from the environment, and no system config or
-/// attributes. The
-/// caller sets `HOME` and `XDG_CONFIG_HOME` to the test's own, which hold
-/// its global config and global ignore.
+/// git's repository variables, the list `git rev-parse --local-env-vars`
+/// prints: `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the like, which
+/// a git hook exports and which would point a test's git at the caller's
+/// repository. Hard-coded, as swl's `git::REPO_ENV`; `tests/repo_env.rs`
+/// checks that it is the list of the git on `PATH`.
+pub const GIT_REPO_ENV: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// Keeps the user's git config and repository from a test's git, or a
+/// test's swl and the gits it runs: no config from the environment, no
+/// system config or attributes, and no repository from the environment
+/// ([`GIT_REPO_ENV`]). The caller sets `HOME` and `XDG_CONFIG_HOME` to the
+/// test's own, which hold its global config and global ignore.
 pub fn isolate_git(c: &mut Command) -> &mut Command {
-    for var in GIT_CONFIG_ENV {
+    for var in GIT_CONFIG_ENV.iter().chain(&GIT_REPO_ENV) {
         c.env_remove(var);
     }
     c.env("GIT_CONFIG_NOSYSTEM", "1")
