@@ -189,20 +189,18 @@ the subject of a message (the workspace lines of `ls`, the `workspace
 <root>` headings of `start`, `ws prune`, `ws remove` and `land`, the
 workspaces that they keep or would remove, the workspace that `land` or
 `refresh` has nothing to do in) is two terminal hyperlinks (OSC 8),
-underlined: its name or path links to `file://<hostname><root>`, and a
+underlined: its name or path links to `file://<hostname><root>#cd`, and a
 ` [tab]` after it to the same URI with `#tab`. `<hostname>` is this
-machine's (from the kernel), so that a terminal on another machine knows
-where the workspace is; `<root>` is the workspace's absolute directory,
-percent-encoded. A terminal that handles these links (herdr-app, with the
-`swl-links` mod of `modules/herdr-app`, which `programs.herdr-app.ui`
-installs and its `main-hosts` layout turns on) changes the clicked shell
-into the workspace on the name, and opens a new tab there on `[tab]`, when
-the link is from the clicked terminal's machine (else a toast, as for a cd
-into a terminal without a shell in front); another terminal opens the
-directory as any `file:` link. `swl-links` recognises only roots of the
-form `…/workspaces/<name>`: a workspace elsewhere (a `workspaces` directory
-with another name, `start --workspace DIR`) is still linked, but its links
-open as plain `file:` links. Columns are measured on the text shown, `[tab]` included. Without colour there is neither link nor
+machine's, as `uname -n` prints it, so that a terminal on another machine
+knows where the workspace is; `<root>` is the workspace's absolute
+directory, percent-encoded. A terminal that handles these links (herdr-app,
+with the `swl-links` mod of `modules/herdr-app`, which `programs.herdr-app.ui`
+installs and its `main-hosts` layout turns on; its `link.js` documents the
+link format for any program) changes the clicked shell into the workspace
+on the name, and opens a new tab there on `[tab]`, when the link is from the
+clicked terminal's machine (else a toast, as for a cd into a terminal
+without a shell in front); another terminal opens the directory as any
+`file:` link. Columns are measured on the text shown, `[tab]` included. Without colour there is neither link nor
 `[tab]`. A workspace in a command to run (`swl env --workspace <root>`) is
 not linked, so that the command copies as it is; neither is one that was
 just removed.

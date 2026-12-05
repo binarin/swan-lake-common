@@ -1126,8 +1126,8 @@ pub fn link(repo: &str, n: u64) -> String {
 }
 
 /// `text` naming the workspace at `root` as output with colour has it: a
-/// link to `file://<hostname><root>`, then `[tab]`, a link to the same with
-/// `#tab`.
+/// link to `file://<hostname><root>#cd`, then `[tab]`, a link to the same
+/// with `#tab`.
 pub fn workspace_link(root: &Path, text: &str) -> String {
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
     let mut path = String::new();
@@ -1141,7 +1141,7 @@ pub fn workspace_link(root: &Path, text: &str) -> String {
     }
     let uri = format!("file://{}{path}", host.trim());
     format!(
-        "\x1b]8;;{uri}\x1b\\\x1b[4m{text}\x1b[24m\x1b]8;;\x1b\\ \
+        "\x1b]8;;{uri}#cd\x1b\\\x1b[4m{text}\x1b[24m\x1b]8;;\x1b\\ \
          \x1b]8;;{uri}#tab\x1b\\\x1b[4m[tab]\x1b[24m\x1b]8;;\x1b\\"
     )
 }

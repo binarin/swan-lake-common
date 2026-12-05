@@ -2,11 +2,12 @@
 //! links on (colour on stdout and stderr, as for MR references; see
 //! [`crate::mr_ref::set_links`]) the text that names a workspace (its name,
 //! or its path) is an OSC 8 hyperlink to the workspace's root,
-//! `file://<host><path>`, followed by ` [tab]`, a link to the same URI with
-//! `#tab`: a terminal that handles them (herdr-app) changes the clicked
-//! shell into the workspace, or opens a new tab there. `<host>` is this
-//! machine's hostname, so that a terminal on another machine knows where the
-//! workspace is; `<path>` is the absolute root, percent-encoded. Without
+//! `file://<host><path>#cd`, followed by ` [tab]`, a link to the same with
+//! `#tab` instead: a terminal that handles them (herdr-app's swl-links mod,
+//! which documents the contract) changes the clicked shell into the
+//! workspace, or opens a new tab there. `<host>` is this machine's hostname
+//! as `uname -n` prints it, so that a terminal on another machine knows where
+//! the workspace is; `<path>` is the absolute root, percent-encoded. Without
 //! links, the text alone.
 //!
 //! For a workspace named as the subject of a message, not in a command to
@@ -25,8 +26,9 @@ use crate::{mr_ref::links, style::hyperlink};
 /// What follows the linked text: the link that opens a new tab.
 const TAB: &str = "[tab]";
 
-/// This machine's hostname, from the kernel; empty when it cannot be read,
-/// which makes the URIs `file:///<path>`, of the machine that opens them.
+/// This machine's hostname, from the kernel (what `uname -n` prints); empty
+/// when it cannot be read, which makes the URIs `file:///<path>`, of the
+/// machine that opens them.
 static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| h.trim().to_string())
@@ -64,7 +66,7 @@ fn linked(host: &str, root: &Path, text: &str) -> String {
     let uri = uri(host, root);
     format!(
         "{} {}",
-        hyperlink(&uri, text),
+        hyperlink(&format!("{uri}#cd"), text),
         hyperlink(&format!("{uri}#tab"), TAB)
     )
 }
@@ -107,7 +109,7 @@ mod tests {
         assert_eq!(
             shown,
             format!(
-                "\x1b]8;;{uri}\x1b\\\x1b[4mSL-1-x\x1b[24m\x1b]8;;\x1b\\ \
+                "\x1b]8;;{uri}#cd\x1b\\\x1b[4mSL-1-x\x1b[24m\x1b]8;;\x1b\\ \
                  \x1b]8;;{uri}#tab\x1b\\\x1b[4m[tab]\x1b[24m\x1b]8;;\x1b\\"
             )
         );
