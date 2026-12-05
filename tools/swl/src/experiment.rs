@@ -22,10 +22,10 @@ use serde_json::Value;
 
 use crate::{
     bump::{COMMON_REPO, base_branch},
-    check,
+    common_next::{CommonRoot, common_roots},
     config::Config,
     git::is_rev,
-    lock_change, pin_policy,
+    pin_policy,
 };
 
 /// The branch of a consumer's start MR (`swl experiment start`) is this,
@@ -87,7 +87,12 @@ impl RunningExperiments {
         promoted: &str,
     ) {
         let master = base_branch(config.base_for(COMMON_REPO));
-        for (input, node) in common_roots(config, lock) {
+        for CommonRoot {
+            name: input, node, ..
+        } in common_roots(config, lock)
+            .into_iter()
+            .filter(|r| !r.follows)
+        {
             if !pin_policy::is_next_name(&input) || only.is_some_and(|o| o != input) {
                 continue;
             }
@@ -148,21 +153,6 @@ impl RunningExperiments {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Vec<ExperimentInput>)> {
         self.0.iter()
     }
-}
-
-/// The root inputs of `lock` that are common (`common`, `common-next…`):
-/// nodes of the repo by both their sources.
-pub(crate) fn common_roots<'a>(config: &Config, lock: &'a Value) -> Vec<(String, &'a Value)> {
-    let Ok(inputs) = lock_change::root_inputs(lock) else {
-        return Vec::new();
-    };
-    inputs
-        .into_iter()
-        .filter_map(|(name, edge)| {
-            let node = &lock["nodes"][edge.as_str()?];
-            check::node_names_repo(config, node, COMMON_REPO).then_some((name, node))
-        })
-        .collect()
 }
 
 #[cfg(test)]

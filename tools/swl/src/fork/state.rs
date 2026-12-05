@@ -12,8 +12,9 @@ use super::{Repo, follow::by_name};
 use crate::{
     bump::{self, BaseLock, COMMON_REPO, base_branch, rev_parse},
     check,
+    common_next::{CommonRoot, common_roots},
     config::Config,
-    experiment::{RunningExperiments, common_roots},
+    experiment::RunningExperiments,
     git::{is_rev, short},
     lock_change,
     report::Report,
@@ -140,7 +141,10 @@ impl CommonState {
         for base in &self.consumers {
             let label = format!("{} {} {}", base.repo, base.branch, short(&base.head));
             out.push((label.clone(), base.lock.clone()));
-            for (name, node) in common_roots(config, &base.lock) {
+            for CommonRoot { name, node, .. } in common_roots(config, &base.lock)
+                .into_iter()
+                .filter(|r| !r.follows)
+            {
                 let Some(rev) = node
                     .pointer("/locked/rev")
                     .and_then(Value::as_str)

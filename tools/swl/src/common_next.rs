@@ -43,9 +43,56 @@ impl Locked {
     }
 }
 
-/// A consumer lock's root inputs of common (both its `original` and its
-/// `locked` source name the repo), with a full locked rev: the experiment
-/// inputs and the others, one entry per lock node.
+/// A root input of common in a consumer lock: one whose lock node (both
+/// its `original` and its `locked` source) names the repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommonRoot<'a> {
+    /// The input's name (`common`, `common-next…`).
+    pub name: String,
+    /// The key of the lock node it resolves to, through `follows`.
+    pub key: String,
+    pub node: &'a Value,
+    /// It follows another input (`["common-next"]`) instead of naming a
+    /// node of its own.
+    pub follows: bool,
+}
+
+impl<'a> CommonRoot<'a> {
+    /// The full rev its node locks; `None` without one.
+    pub fn rev(&self) -> Option<&'a str> {
+        self.node
+            .pointer("/locked/rev")
+            .and_then(Value::as_str)
+            .filter(|r| is_rev(r))
+    }
+}
+
+/// The root inputs of `lock` that are common (`common`, `common-next…`), in
+/// the lock's order; an input that follows one does too. Empty for a lock
+/// without root inputs; an input whose `follows` does not resolve is left
+/// out.
+pub fn common_roots<'a>(config: &Config, lock: &'a Value) -> Vec<CommonRoot<'a>> {
+    let Ok(inputs) = root_inputs(lock) else {
+        return Vec::new();
+    };
+    inputs
+        .into_iter()
+        .filter_map(|(name, edge)| {
+            let key = resolve(lock, &edge).ok()?;
+            let node = &lock["nodes"][key.as_str()];
+            node_names_repo(config, node, COMMON_REPO).then(|| CommonRoot {
+                name,
+                key,
+                node,
+                follows: !edge.is_string(),
+            })
+        })
+        .collect()
+}
+
+/// A consumer lock's root inputs of common ([`common_roots`]) with a full
+/// locked rev: the experiment inputs and the others, one entry per lock
+/// node.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CommonLocks {
     pub common: Vec<Locked>,
@@ -55,38 +102,24 @@ pub struct CommonLocks {
 impl CommonLocks {
     pub fn of(config: &Config, lock: &Value) -> Self {
         let mut out = Self::default();
-        let Ok(inputs) = root_inputs(lock) else {
-            return out;
-        };
-        for (name, edge) in inputs {
-            let Ok(key) = resolve(lock, &edge) else {
+        for root in common_roots(config, lock) {
+            let Some(rev) = root.rev() else {
                 continue;
             };
-            let node = &lock["nodes"][key.as_str()];
-            if !node_names_repo(config, node, COMMON_REPO) {
-                continue;
-            }
-            let Some(rev) = node
-                .pointer("/locked/rev")
-                .and_then(Value::as_str)
-                .filter(|r| is_rev(r))
-            else {
-                continue;
-            };
-            let list = if is_next_name(&name) {
+            let list = if is_next_name(&root.name) {
                 &mut out.next
             } else {
                 &mut out.common
             };
-            match list.iter_mut().find(|l| l.key == key) {
+            match list.iter_mut().find(|l| l.key == root.key) {
                 Some(l) => {
                     l.name.push_str(", ");
-                    l.name.push_str(&name);
+                    l.name.push_str(&root.name);
                 }
                 None => list.push(Locked {
-                    name,
+                    name: root.name,
                     rev: rev.to_string(),
-                    key,
+                    key: root.key,
                 }),
             }
         }
@@ -299,6 +332,40 @@ mod tests {
         );
         assert!(locks.has_both());
         assert!(!CommonLocks::of(&Config::default(), &json!({})).has_both());
+    }
+
+    #[test]
+    fn common_s_root_inputs_say_which_follow_another() {
+        let lock = json!({
+            "root": "root",
+            "version": 7,
+            "nodes": {
+                "root": {"inputs": {
+                    "common": "common",
+                    "common-next": "next",
+                    "common-next-disko": ["common-next"],
+                    "common-next-lost": ["nowhere"],
+                    "elsewhere": "elsewhere",
+                }},
+                "common": node(Some(C1), "binarin"),
+                "next": node(None, "binarin"),
+                "elsewhere": node(Some(C1), "someone"),
+            },
+        });
+        let roots = common_roots(&Config::default(), &lock);
+        let got: Vec<_> = roots
+            .iter()
+            .map(|r| (r.name.as_str(), r.key.as_str(), r.follows, r.rev()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("common", "common", false, Some(C1)),
+                ("common-next", "next", false, None),
+                ("common-next-disko", "next", true, None),
+            ]
+        );
+        assert!(common_roots(&Config::default(), &json!({})).is_empty());
     }
 
     #[test]

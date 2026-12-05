@@ -12,6 +12,7 @@ use super::{
 use crate::{
     bump::{self, COMMON_REPO, rev_parse},
     check,
+    common_next::common_roots,
     fork::{Candidate, declared_fork_branches},
     git::{git, short},
 };
@@ -77,8 +78,11 @@ pub(super) fn without_kept_forks(
             if bump::locked_branch(p.config(), &lock, &input).as_deref() == Some(branch) {
                 continue;
             }
-            for (_, node) in super::common_roots(p.config(), &lock) {
-                let Some(rev) = node.pointer("/locked/rev").and_then(|r| r.as_str()) else {
+            for root in common_roots(p.config(), &lock)
+                .into_iter()
+                .filter(|r| !r.follows)
+            {
+                let Some(rev) = root.node.pointer("/locked/rev").and_then(|r| r.as_str()) else {
                     continue;
                 };
                 match known(rev, None)

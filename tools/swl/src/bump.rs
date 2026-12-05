@@ -44,6 +44,7 @@ use serde_json::Value;
 use crate::{
     ancestry::{self, History, Source},
     check,
+    common_next::{CommonRoot, common_roots},
     config::{Config, RepoConfig},
     experiment::{ExperimentInput, RunningExperiments, START_BRANCH_PREFIX},
     forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, slug},
@@ -452,20 +453,25 @@ fn common_inputs(config: &Config, lock: &Value) -> Result<Vec<CommonInput>> {
 /// The branch of common that `lock` declares its root input `input` at
 /// (by its node's `original` ref).
 pub(crate) fn locked_branch(config: &Config, lock: &Value, input: &str) -> Option<String> {
-    crate::experiment::common_roots(config, lock)
+    common_roots(config, lock)
         .into_iter()
-        .find(|(n, _)| n == input)
-        .and_then(|(_, node)| node.pointer("/original/ref")?.as_str().map(str::to_string))
+        .find(|r| !r.follows && r.name == input)
+        .and_then(|r| {
+            r.node
+                .pointer("/original/ref")?
+                .as_str()
+                .map(str::to_string)
+        })
 }
 
 /// The root inputs of `lock` that are experiment inputs (`common-next…`)
 /// of common declared at a branch, with a full locked rev: the ones a bump
 /// can move.
 fn next_inputs(config: &Config, lock: &Value) -> Vec<CommonInput> {
-    crate::experiment::common_roots(config, lock)
+    common_roots(config, lock)
         .into_iter()
-        .filter(|(name, _)| pin_policy::is_next_name(name))
-        .filter_map(|(name, node)| {
+        .filter(|r| !r.follows && pin_policy::is_next_name(&r.name))
+        .filter_map(|CommonRoot { name, node, .. }| {
             let original = &node["original"];
             let rev = node
                 .pointer("/locked/rev")
