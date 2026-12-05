@@ -1359,13 +1359,12 @@ impl Ctx<'_> {
         }
     }
 
-    /// Whether the declared source at `url` has `commit` in `branch`; `None`
-    /// when not fetching.
+    /// Whether the declared source at `url` has `commit` in `branch`
+    /// ([`ancestry::RemoteHistory::branch_has`]); `None` when not fetching.
     fn source_has(&self, url: &str, branch: &str, commit: &str) -> Option<Result<bool, String>> {
-        self.fetcher.enabled().then(|| {
-            ancestry::remote_head(url, &format!("refs/heads/{branch}"))
-                .and_then(|tip| ancestry::is_ancestor(url, commit, &tip, false))
-        })
+        self.fetcher
+            .enabled()
+            .then(|| self.fetcher.history().branch_has(url, branch, commit))
     }
 
     /// The promotion of `commit`, common's change as a consumer in `dir`

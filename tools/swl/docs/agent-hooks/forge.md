@@ -40,11 +40,14 @@ owner.
 
 ## GitHub (forks)
 
-`swl fork` reads the owner's GitHub forks through GitHub's API,
-anonymously unless `SWL_GITHUB_TOKEN` is set; anonymous reads are limited
-to 60 an hour, and a dry run of `swl fork set --auto` takes about 26.
-Writing fork branches needs that token, and is the owner's
-(`swl agent-hooks show-document experiment`).
+`swl fork` reads the owner's GitHub forks through GitHub's API with a
+token when there is one: `SWL_GITHUB_TOKEN`, else the `github.com` entry
+of nix's `access-tokens`. Without one it reads anonymously; anonymous reads
+are limited to 60 an hour, and a dry run of `swl fork set --auto` takes
+about 26. Writing fork branches needs `SWL_GITHUB_TOKEN`, and is the owner's
+(`swl agent-hooks show-document experiment`). `status` and `ls` ask GitHub's
+API whether common's mirror has a merged change only with a token; without
+one they fetch the mirror's branch history once per run.
 
 ## Tests
 

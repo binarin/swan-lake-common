@@ -26,6 +26,9 @@ pub struct FakeGitHub {
     pub refuse: Arc<Mutex<bool>>,
     /// `METHOD path body` of each write.
     pub writes: Arc<Mutex<Vec<String>>>,
+    /// `METHOD path` and the Authorization header (`-` without one) of
+    /// each request.
+    pub requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeGitHub {
@@ -63,6 +66,10 @@ impl FakeGitHub {
                 let mut words = request.split_whitespace();
                 let method = words.next().unwrap_or("").to_string();
                 let path = words.next().unwrap_or("").to_string();
+                server.requests.lock().unwrap().push(format!(
+                    "{method} {path} {}",
+                    auth.as_deref().unwrap_or("-")
+                ));
                 let (status, answer) = server.answer(&method, &path, auth.as_deref(), &body);
                 let _ = write!(
                     stream,

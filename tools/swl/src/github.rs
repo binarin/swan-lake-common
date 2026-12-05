@@ -1,9 +1,11 @@
 //! GitHub's REST API, for ancestry of GitHub sources without fetching them
 //! (a nixpkgs history fetch is too large): `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
-//! Anonymous unless `SWL_GITHUB_TOKEN` is set; anonymous requests are
-//! limited to 60 an hour per address.
+//! With a token from `SWL_GITHUB_TOKEN`, else from the `github.com` entry of
+//! nix's `access-tokens` (read once, when first needed); anonymous without
+//! either, limited to 60 requests an hour per address. The token goes only
+//! to the API ([`token_allowed`]).
 
-use std::env;
+use std::{env, sync::OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -16,7 +18,8 @@ use crate::{
 
 /// Overrides the API base, `https://api.github.com`, e.g. for tests.
 pub const API_ENV: &str = "SWL_GITHUB_API";
-/// A GitHub token for the compare API; unset means anonymous.
+/// A GitHub token for the API; unset means nix's `access-tokens` entry for
+/// `github.com`, if any.
 pub const TOKEN_ENV: &str = "SWL_GITHUB_TOKEN";
 
 const DEFAULT_API: &str = "https://api.github.com";
@@ -27,13 +30,54 @@ pub const GIT_ENV: &str = "SWL_GITHUB_GIT";
 
 const DEFAULT_GIT: &str = "https://github.com";
 
-/// The git URL of `owner/repo` on GitHub: `https://github.com/{owner}/{repo}.git`.
-pub fn git_url(owner: &str, repo: &str) -> String {
-    let base = env::var(GIT_ENV)
+/// The base of GitHub's git URLs: [`GIT_ENV`], else `https://github.com`.
+fn git_base() -> String {
+    env::var(GIT_ENV)
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_GIT.to_string());
-    format!("{}/{owner}/{repo}.git", base.trim_end_matches('/'))
+        .unwrap_or_else(|| DEFAULT_GIT.to_string())
+}
+
+/// The git URL of `owner/repo` on GitHub: `https://github.com/{owner}/{repo}.git`.
+pub fn git_url(owner: &str, repo: &str) -> String {
+    format!("{}/{owner}/{repo}.git", git_base().trim_end_matches('/'))
+}
+
+/// `(owner, repo)` of a git URL of a repo on GitHub ([`git_url`], with or
+/// without `.git`); `None` for another URL.
+pub fn repo_of_git_url(url: &str) -> Option<(String, String)> {
+    let base = git_base();
+    let path = url
+        .strip_prefix(base.trim_end_matches('/'))?
+        .strip_prefix('/')?;
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    (valid_github_name(owner) && valid_github_name(repo))
+        .then(|| (owner.to_string(), repo.to_string()))
+}
+
+/// The token for `host` in nix's `access-tokens` (`host=token`, separated
+/// by spaces), as `nix config show access-tokens` prints it.
+fn access_token_for(tokens: &str, host: &str) -> Option<String> {
+    tokens
+        .split_whitespace()
+        .filter_map(|entry| entry.split_once('='))
+        .find(|(h, t)| *h == host && !t.is_empty())
+        .map(|(_, t)| t.to_string())
+}
+
+/// The `github.com` token of nix's `access-tokens`, if nix has one. Its
+/// output is never logged.
+fn nix_token() -> Option<String> {
+    let nix = crate::nix::Nix::find().ok()?;
+    match nix.run(&["config", "show", "access-tokens"]) {
+        Ok(tokens) => access_token_for(&tokens, "github.com"),
+        Err(e) => {
+            tracing::debug!(target: "swl::github", error = %format!("{e:#}"), "no token from nix");
+            None
+        }
+    }
 }
 
 /// How `head` relates to `base` (the compare API's `status`).
@@ -69,19 +113,54 @@ pub fn token_allowed(base: &str) -> bool {
     !authority.contains('@') && matches!(host, "127.0.0.1" | "localhost")
 }
 
+/// Where the token comes from.
+enum Token {
+    /// [`TOKEN_ENV`], or none: for reads and writes.
+    Given(Option<String>),
+    /// nix's, read when first needed, for reads only: none when it is not
+    /// to go to the API base.
+    Nix(OnceLock<Option<String>>),
+}
+
 pub struct GitHub {
     base: String,
-    token: Option<String>,
+    token: Token,
+    /// Asks no more once GitHub could not be reached ([`Request::skip_unreachable`]).
+    skip_unreachable: bool,
 }
 
 impl GitHub {
+    /// With [`TOKEN_ENV`]'s token when set, else nix's.
     pub fn from_env() -> Self {
         let base = env::var(API_ENV)
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_API.to_string());
-        let token = env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty());
-        Self::new(base, token)
+        match env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()) {
+            Some(token) => Self::new(base, Some(token)),
+            None => Self {
+                base,
+                token: Token::Nix(OnceLock::new()),
+                skip_unreachable: false,
+            },
+        }
+    }
+
+    /// This client, asking no more once GitHub could not be reached.
+    pub fn skipping_unreachable(self) -> Self {
+        Self {
+            skip_unreachable: true,
+            ..self
+        }
+    }
+
+    fn token(&self) -> Option<&str> {
+        match &self.token {
+            Token::Given(t) => t.as_deref(),
+            Token::Nix(t) => t
+                .get_or_init(|| nix_token().filter(|_| token_allowed(&self.base)))
+                .as_deref(),
+        }
     }
 
     pub fn new(base: String, token: Option<String>) -> Self {
@@ -96,19 +175,31 @@ impl GitHub {
             }
             ok
         });
-        Self { base, token }
+        Self {
+            base,
+            token: Token::Given(token),
+            skip_unreachable: false,
+        }
     }
 
     fn get(&self, path: &str) -> Result<Value, String> {
+        self.get_found(path)?.ok_or_else(|| {
+            format!("GitHub API: GET {path}: not found (an unknown revision or repo)")
+        })
+    }
+
+    /// [`GitHub::get`], `None` for a 404.
+    fn get_found(&self, path: &str) -> Result<Option<Value>, String> {
         let url = format!("{}/{path}", self.base.trim_end_matches('/'));
+        let token = self.token();
         let (code, body) = http(&Request {
             method: "GET",
             url: &url,
-            token: self.token.as_deref(),
+            token,
             accept: "application/vnd.github+json",
             body: None,
             what: "GitHub API",
-            skip_unreachable: false,
+            skip_unreachable: self.skip_unreachable,
         })
         .map_err(|e| format!("{e:#}"))?;
         let message = || {
@@ -118,15 +209,15 @@ impl GitHub {
                 .unwrap_or_default()
         };
         match code {
-            200 => serde_json::from_str(&body).map_err(|e| format!("GET {path}: not JSON: {e}")),
-            403 | 429 if self.token.is_none() => Err(format!(
+            200 => serde_json::from_str(&body)
+                .map(Some)
+                .map_err(|e| format!("GET {path}: not JSON: {e}")),
+            403 | 429 if token.is_none() => Err(format!(
                 "GitHub API: HTTP {code} ({}); anonymous requests are limited to 60 an hour, \
                  set {TOKEN_ENV} for more",
                 message()
             )),
-            404 => Err(format!(
-                "GitHub API: GET {path}: not found (an unknown revision or repo)"
-            )),
+            404 => Ok(None),
             _ => Err(format!(
                 "GitHub API: GET {path}: HTTP {code} ({})",
                 message()
@@ -151,6 +242,26 @@ impl GitHub {
         parse_compare(&v).map_err(|e| format!("{e:#}"))
     }
 
+    /// [`GitHub::compare`], `None` when GitHub does not know `base` or
+    /// `head` (404).
+    pub fn compare_if_known(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Compare>, String> {
+        let found = self.get_found(&format!(
+            "{}/compare/{}...{}?per_page=1",
+            repo_path(owner, repo)?,
+            encode(base),
+            encode(head)
+        ))?;
+        found
+            .map(|v| parse_compare(&v).map_err(|e| format!("{e:#}")))
+            .transpose()
+    }
+
     /// The default branch of `owner/repo`.
     pub fn default_branch(&self, owner: &str, repo: &str) -> Result<String, String> {
         let v = self.get(&repo_path(owner, repo)?)?;
@@ -169,9 +280,23 @@ impl GitHub {
             .map(str::to_string))
     }
 
-    /// Whether writes have a token to go with.
+    /// Whether reads have a token to go with.
     pub fn has_token(&self) -> bool {
-        self.token.is_some()
+        self.token().is_some()
+    }
+
+    /// The token for writes: [`TOKEN_ENV`]'s only, never nix's, which is
+    /// for reads.
+    fn write_token(&self) -> Option<&str> {
+        match &self.token {
+            Token::Given(t) => t.as_deref(),
+            Token::Nix(_) => None,
+        }
+    }
+
+    /// Whether writes have a token to go with.
+    pub fn has_write_token(&self) -> bool {
+        self.write_token().is_some()
     }
 
     /// Creates the branch `branch` of `owner/repo` at `sha` (`POST
@@ -212,8 +337,7 @@ impl GitHub {
 
     fn write_ref(&self, method: &str, path: &str, body: &Value) -> Result<RefWrite, String> {
         let token = self
-            .token
-            .as_deref()
+            .write_token()
             .ok_or_else(|| format!("no {TOKEN_ENV} to write with"))?;
         let url = format!("{}/{path}", self.base.trim_end_matches('/'));
         let body = body.to_string();
@@ -224,7 +348,7 @@ impl GitHub {
             accept: "application/vnd.github+json",
             body: Some(&body),
             what: "GitHub API",
-            skip_unreachable: false,
+            skip_unreachable: self.skip_unreachable,
         })
         .map_err(|e| format!("{e:#}"))?;
         if matches!(code, 200 | 201) {
@@ -414,9 +538,7 @@ mod tests {
             ("200 OK", r#"{"default_branch":"nixos-unstable"}"#),
             ("200 OK", r#"{"status":"behind"}"#),
         ]);
-        let h = RemoteHistory {
-            github: GitHub::new(base, None),
-        };
+        let h = RemoteHistory::new(GitHub::new(base, None));
         let src = Source::GitHub {
             owner: "NixOS".into(),
             repo: "nixpkgs".into(),
@@ -474,6 +596,7 @@ mod tests {
         );
         let anonymous = GitHub::new(base, None);
         assert!(!anonymous.has_token());
+        assert!(!anonymous.has_write_token());
         assert!(
             anonymous
                 .create_branch("o", "r", "b", &rev)
@@ -493,6 +616,26 @@ mod tests {
             seen.lock().unwrap()
         );
         let gh = GitHub::new("https://example.org".into(), Some("gh-secret".into()));
-        assert!(gh.token.is_none());
+        assert!(gh.token().is_none());
+    }
+
+    #[test]
+    fn nix_access_tokens_and_github_git_urls() {
+        let tokens = " example.org=x github.com=gh-from-nix gitlab.com=y\n";
+        assert_eq!(
+            access_token_for(tokens, "github.com").as_deref(),
+            Some("gh-from-nix")
+        );
+        assert_eq!(access_token_for("github.com=", "github.com"), None);
+        assert_eq!(access_token_for("", "github.com"), None);
+        if env::var_os(GIT_ENV).is_none() {
+            let r = |u: &str| repo_of_git_url(u);
+            let want = Some(("binarin".to_string(), "swan-lake-common".to_string()));
+            assert_eq!(r("https://github.com/binarin/swan-lake-common.git"), want);
+            assert_eq!(r("https://github.com/binarin/swan-lake-common"), want);
+            assert_eq!(r("https://github.com/binarin/a/b"), None);
+            assert_eq!(r("https://github.com.example/binarin/x"), None);
+            assert_eq!(r("https://forgejo.example/binarin/x"), None);
+        }
     }
 }

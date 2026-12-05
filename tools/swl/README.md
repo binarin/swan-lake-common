@@ -1093,8 +1093,15 @@ By default `status` fetches each checkout's remote (as `ws add` does, once
 per source, with `--prune`) so that the stages are current, also "gone on
 the remote" whatever the git config's `fetch.prune`, and finds a consumer's
 MR with
-`git ls-remote <remote> 'refs/pull/*/head'`; the mirror check fetches commit
-history only. For the promotion of common's merged MR as a consumer, it
+`git ls-remote <remote> 'refs/pull/*/head'`. Whether a declared source (the
+GitHub mirror) has a merge commit in the declared branch is asked of
+GitHub's compare API (`compare/<rev>...<branch>`) when the source is on
+GitHub and there is a GitHub token (`SWL_GITHUB_TOKEN`, else nix's
+`access-tokens`, as for `swl check`); otherwise the branch's commit
+history is fetched (`git fetch --filter=tree:0 <url> refs/heads/<branch>`)
+once per URL and branch in a run, into one scratch repository, and each
+commit is looked up there. A revision that the source does not have is not
+in it yet. For the promotion of common's merged MR as a consumer, it
 (and so `land`) also fetches the remote of each other repo of the swl
 config, to read the branch and the declared sources of common's consumers
 at their base, as `swl bump` does. `--no-fetch` uses the refs already known
@@ -1113,8 +1120,8 @@ remote, and `landed` when its head is in the base; its MR shows as
 `unknown (not readable anonymously, and no fj login: …)`, and a pushed
 landing as `pushed`. A login the forge rejects is one warning, and the run
 reads anonymously: what that cannot see makes the row
-`unknown (fj login rejected: run fj auth login)`. A run asks each forge URL
-and `ls-remote` once; a host that cannot be
+`unknown (fj login rejected: run fj auth login)`. A run asks each forge URL,
+`ls-remote` and declared-source question once; a host that cannot be
 reached (5 s to connect, a transfer stalled for 5 s, 10 s for git) is not
 asked again in the run, and its rows are `unknown (… unreachable …)`.
 
@@ -1185,7 +1192,8 @@ be read, `unknown (<reason>)`. With colour, each name links to its
 workspace and is followed by `[tab]` (see `--color` under
 [Commands](#commands)). The workspaces are read one after another,
 with one fetch per source (as `status` fetches) for all of them, and each
-forge URL and `ls-remote` asked once for the run. A host that cannot be reached is not asked again in the run (see
+forge URL, `ls-remote` and declared-source question asked once for the
+run. A host that cannot be reached is not asked again in the run (see
 [Status](#status)): every line is still printed, the rows that need it
 `unknown`.
 
@@ -1728,10 +1736,13 @@ Exit status 1 with one line per problem.
     `git+https` URL) by a commit-only fetch; for GitHub sources (`github:`
     and `https://github.com/` URLs) by GitHub's compare API
     (`GET /repos/{owner}/{repo}/compare/{base}...{head}`), since a nixpkgs
-    fetch is too large. The API is anonymous, which GitHub limits to 60
-    requests an hour per address, a few per changed input; set
-    `SWL_GITHUB_TOKEN` to send a token (only to `https://api.github.com`, or
-    a loopback test server; `SWL_GITHUB_API` redirects it, for tests). An
+    fetch is too large. Without a token the API is anonymous, which GitHub
+    limits to 60 requests an hour per address, a few per changed input. The
+    token is `SWL_GITHUB_TOKEN`, else the `github.com` entry of nix's
+    `access-tokens` (`nix config show access-tokens`, read once per run when
+    first needed, never logged; for reads only: writes, `swl fork`'s, need
+    `SWL_GITHUB_TOKEN`); it goes only to `https://api.github.com`
+    (or a loopback test server; `SWL_GITHUB_API` redirects it, for tests). An
     answer that cannot be had (offline, rate limited, an unknown revision)
     fails the check with the reason.
   - `swl.toml`, if present, parses, and for each entry: the input is that
@@ -2676,7 +2687,8 @@ Rules for every command:
   `https://github.com/<owner>/<repo>.git`. The upstream is the fork's
   GitHub parent (`GET /repos/{owner}/{repo}`), unless the config names
   another (see [Config](#config)).
-- The API is read anonymously unless `SWL_GITHUB_TOKEN` is set, and
+- The API is read anonymously unless there is a GitHub token
+  (`SWL_GITHUB_TOKEN`, else nix's `access-tokens`, as for `swl check`), and
   anonymous reads are limited to 60 an hour. A run asks about one request
   per fork (its parent) and one per branch whose upstream moved (the
   compare): a dry run of `swl fork set --auto` over common's ten forks

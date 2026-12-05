@@ -670,7 +670,7 @@ impl<'a> Forks<'a> {
             self.report.detail(&cmd);
             return;
         }
-        if !self.github.has_token() {
+        if !self.github.has_write_token() {
             return self.stop(
                 Waits::Owner,
                 format!(

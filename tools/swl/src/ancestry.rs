@@ -5,6 +5,10 @@
 use std::{
     io::Read,
     process::Stdio,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +17,8 @@ use serde_json::Value;
 
 use crate::{
     git::{GIT, is_rev, valid_branch},
+    memo::Memo,
+    remote_hosts,
     tempdir::TempDir,
 };
 
@@ -133,13 +139,122 @@ pub trait History {
 /// GitHub.
 pub struct RemoteHistory {
     pub github: crate::github::GitHub,
+    /// The scratch repository of [`RemoteHistory::branch_has`].
+    scratch: OnceLock<Result<TempDir, String>>,
+    /// The ref in the scratch repository of each `(url, branch)` fetched.
+    fetched: Memo<(String, String), Result<String, String>>,
+    /// One fetch into the scratch repository at a time.
+    fetching: Mutex<()>,
+    /// [`RemoteHistory::branch_has`]'s answers, by `(url, branch, rev)`.
+    answers: Memo<(String, String, String), Result<bool, String>>,
+    /// Asks no more of a host that could not be reached
+    /// ([`remote_hosts`]).
+    skip_unreachable: bool,
 }
 
 impl RemoteHistory {
     pub fn from_env() -> Self {
+        Self::new(crate::github::GitHub::from_env())
+    }
+
+    pub fn new(github: crate::github::GitHub) -> Self {
         Self {
-            github: crate::github::GitHub::from_env(),
+            github,
+            scratch: OnceLock::new(),
+            fetched: Memo::default(),
+            fetching: Mutex::new(()),
+            answers: Memo::default(),
+            skip_unreachable: false,
         }
+    }
+
+    /// This history, asking no more of a host that could not be reached.
+    pub fn skipping_unreachable(self) -> Self {
+        Self {
+            github: self.github.skipping_unreachable(),
+            skip_unreachable: true,
+            ..self
+        }
+    }
+
+    /// Whether `rev` is in the history of `branch` of the repository at
+    /// `url`, once per run: through GitHub's compare API for a repo on
+    /// GitHub when there is a GitHub token; otherwise one history-only
+    /// fetch of the branch per `(url, branch)` into the run's scratch
+    /// repository, then asked there. A revision GitHub does not know, or
+    /// outside the branch's history, is not in it.
+    pub fn branch_has(&self, url: &str, branch: &str, rev: &str) -> Result<bool, String> {
+        check_rev(rev)?;
+        if !valid_branch(branch) {
+            return Err(format!("{branch:?} is not a branch name"));
+        }
+        let key = (url.to_string(), branch.to_string(), rev.to_string());
+        self.answers.get_or(key, || {
+            if let Some((owner, repo)) = crate::github::repo_of_git_url(url)
+                && self.github.has_token()
+            {
+                return self
+                    .github
+                    .compare_if_known(&owner, &repo, rev, branch)
+                    .map(|c| c.is_some_and(|c| c.contains_base()));
+            }
+            let (dir, tip) = self.fetched_branch(url, branch)?;
+            if git(&["-C", &dir, "cat-file", "-e", &format!("{rev}^{{commit}}")]).is_err() {
+                return Ok(false);
+            }
+            match run(&["-C", &dir, "merge-base", "--is-ancestor", rev, &tip])? {
+                (0, _) => Ok(true),
+                (1, _) => Ok(false),
+                (_, err) => Err(last_line(&err, "git merge-base failed")),
+            }
+        })
+    }
+
+    /// The scratch repository and the ref there of `branch` of `url`,
+    /// fetched (commit history only) the first time.
+    fn fetched_branch(&self, url: &str, branch: &str) -> Result<(String, String), String> {
+        let dir = self
+            .scratch
+            .get_or_init(|| {
+                let tmp = TempDir::new("swl-ancestry").map_err(|e| format!("{e:#}"))?;
+                git(&["init", "-q", "--bare", &tmp.path().to_string_lossy()])?;
+                Ok(tmp)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?
+            .path()
+            .to_string_lossy()
+            .into_owned();
+        let key = (url.to_string(), branch.to_string());
+        let refname = self.fetched.get_or(key, || {
+            static FETCHES: AtomicU32 = AtomicU32::new(0);
+            let refname = format!("refs/swl/{}", FETCHES.fetch_add(1, Ordering::Relaxed));
+            let _turn = match self.skip_unreachable {
+                true => remote_hosts::reach(url)?,
+                false => None,
+            };
+            let _one = self.fetching.lock().unwrap_or_else(|e| e.into_inner());
+            let refspec = format!("+refs/heads/{branch}:{refname}");
+            let mut args: Vec<&str> = Vec::new();
+            if self.skip_unreachable {
+                args.extend(remote_hosts::GIT_STALL_CONFIG);
+            }
+            args.extend([
+                "-C",
+                &dir,
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--filter=tree:0",
+                "--end-of-options",
+                url,
+                &refspec,
+            ]);
+            git(&args)?;
+            Ok(refname)
+        })?;
+        Ok((dir, refname))
     }
 }
 
@@ -332,6 +447,8 @@ fn run_output(args: &[&str]) -> Result<(i32, String, String), String> {
     let out_reader = read_all(child.stdout.take());
     let reader = read_all(child.stderr.take());
     let deadline = Instant::now() + TIMEOUT;
+    // Short waits first: most commands here are local and quick.
+    let mut wait = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -343,10 +460,13 @@ fn run_output(args: &[&str]) -> Result<(i32, String, String), String> {
                 let _ = child.wait();
                 tracing::debug!(target: "swl::cmd", ms = started.elapsed().as_millis(), "timed out: {line}");
                 // The subcommand, after `-C <dir>` if given.
-                let what = args.get(if args.first() == Some(&"-C") { 2 } else { 0 });
+                let what = args.get(args.iter().position(|a| *a == "-C").map_or(0, |at| at + 2));
                 return Err(format!("git {} timed out", what.unwrap_or(&"")));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(50));
+            }
             Err(e) => return Err(e.to_string()),
         }
     };

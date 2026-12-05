@@ -5,11 +5,13 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
+    ancestry::RemoteHistory,
     config::Config,
     env::{self, shell_quote},
     git::{
@@ -44,6 +46,8 @@ pub struct Fetcher {
     /// The output of each `ls-remote`, by `(git common dir, remote,
     /// pattern)`, in a memoised fetcher.
     listed: Memo<(PathBuf, String, String), Result<String, String>>,
+    /// The declared sources' history, for the run.
+    history: OnceLock<RemoteHistory>,
 }
 
 impl Fetcher {
@@ -53,6 +57,7 @@ impl Fetcher {
             memoised: false,
             fetched: Memo::default(),
             listed: Memo::default(),
+            history: OnceLock::new(),
         }
     }
 
@@ -67,6 +72,15 @@ impl Fetcher {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// The history of declared sources ([`RemoteHistory::branch_has`]),
+    /// one for the run.
+    pub fn history(&self) -> &RemoteHistory {
+        self.history.get_or_init(|| match self.memoised {
+            true => RemoteHistory::from_env().skipping_unreachable(),
+            false => RemoteHistory::from_env(),
+        })
     }
 
     /// `git fetch --prune <remote>` in the repository at `dir`, unless
