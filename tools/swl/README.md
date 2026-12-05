@@ -80,6 +80,7 @@ swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with not
 swl env                                   # .envrc.local per consumer, and the wrappers
 swl status [sl-60|swan-lake#12]           # where the change stands, and the next step
 swl ls [--no-fetch]                       # every workspace's stage, and the open MRs in none
+swl ls --local                            # every workspace's checkouts, from local git only
 swl shim nix --workspace <ws> -- ARGS…    # what the wrappers run
 swl publish swan-lake                     # push, open MRs, write swl.toml
 swl check                                 # CI: the MR or master gate
@@ -1150,7 +1151,8 @@ line.
 
 `swl ls [--no-fetch]` shows all work in progress: the workspaces, the
 consumers whose experiment of common is behind common, and what the forge
-has open that no workspace holds.
+has open that no workspace holds. `swl ls --local` (`-l`) lists only the
+workspaces' checkouts, from local git (see the end of this section).
 
 ```
 workspaces in /home/binarin/personal-workspace/swan-lake-umbrella/workspaces:
@@ -1190,12 +1192,17 @@ CI-green consumer's `merge swan-lake#3 (+ nixos-config: merged)`. A
 directory without checkouts is `no change (no checkouts)`; one that cannot
 be read, `unknown (<reason>)`. With colour, each name links to its
 workspace and is followed by `[tab]` (see `--color` under
-[Commands](#commands)). The workspaces are read one after another,
+[Commands](#commands)). The workspaces are read side by side, eight at a
+time, beside the consumers' base locks and the forge's list of open MRs,
 with one fetch per source (as `status` fetches) for all of them, and each
-forge URL, `ls-remote` and declared-source question asked once for the
-run. A host that cannot be reached is not asked again in the run (see
-[Status](#status)): every line is still printed, the rows that need it
-`unknown`.
+forge URL, `ls-remote` and declared-source question asked once for the run
+(a second asker waits for the first's answer); at most four requests run
+at a host at a time. The output is the same as when they are read one
+after another: the lines in the order of the names, and the warnings on
+stderr in that order too. A host that cannot be reached is not asked again
+in the run (see [Status](#status)): every line is still printed, the rows
+that need it `unknown`, and stderr ends with `swl ls: forge unreachable:
+try swl ls --no-fetch` (or the host's name for another host).
 
 Below each workspace's line come its open MRs, consumer and shared alike
 (those of its rows in `status`: a shared checkout's MR, a `swl.toml`
@@ -1283,6 +1290,23 @@ from the remote refs is `local`, next `swl publish <consumer> (unless
 that need the forge are `unknown (--no-fetch: the forge is not read)`; the
 line waits for them through the consumer's verdict only. The exit status is
 0, also with unknown lines.
+
+`--local` (`-l`) is quicker still: for each workspace, from local git only
+(no forge, no fetch or `ls-remote`, no stage), a line with its checkouts,
+each `<repo> <branch>` (`(detached)` without one), then `+N` for its commits
+on no remote-tracking branch of its base's remote, and `dirty` with
+uncommitted changes or untracked files (swl's generated `.envrc.local`
+aside), the columns aligned:
+
+```
+workspaces in /home/binarin/personal-workspace/swan-lake-umbrella/workspaces:
+  SL-0060-foo          swan-lake sl-0060-foo +1 dirty  swan-lake-common sl-0060-foo +2
+  SL-0088-swl-version  swan-lake-common sl-0088-swl-version
+  SL-0094-swl-ls       swan-lake (detached)
+```
+
+A workspace without checkouts says `no checkouts`; one that cannot be read,
+`unknown (<reason>)`.
 
 ## Testing
 

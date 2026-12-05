@@ -7,10 +7,17 @@
 //! behind their locked common; then the forge's open MRs that no workspace
 //! holds, grouped by change, each group with the `swl start --from` that
 //! joins it; common's MR of a running experiment is marked so.
+//!
+//! The workspaces are read on up to [`WORKERS`] threads, beside the
+//! consumers' base locks and the forge's open MRs, with one memoised forge
+//! reader and fetcher ([`ForgeReader::memoised`], [`Fetcher::memoised`]);
+//! the output is as if they were read one after another. `--local` lists
+//! each workspace's checkouts from local git alone.
 
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    thread,
 };
 
 use anyhow::{Result, bail};
@@ -19,20 +26,25 @@ use crate::{
     bump::{BaseLock, base_locks_by_repo, consumer_names, running_experiments},
     common_next::{self, CommonLocks},
     config::Config,
-    forge::{CiState, ForgeReader, PrInfo, PrReader},
-    git::git_ok,
+    forge::{self, CiState, ForgeReader, PrInfo, PrReader},
+    git::{git, git_ok},
     manifest::Manifest,
+    memo::parallel_map,
     mr_ref::{self, MrRef},
-    open_mrs::{self, Held, MrLine, OpenMr},
+    open_mrs::{self, Held, Listing, MrLine, OpenMr},
+    remote_hosts,
     status::{self, MrRead, Row, RowFacts, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
     status_tree::verdict_style,
-    style::{self, BOLD, DIM, OWNER, pad, paint, width},
+    style::{self, BOLD, DIM, OWNER, Tone, pad, paint, width},
     workspace::Workspace,
     workspace_link,
     workspace_location::directories,
-    ws_add::Fetcher,
+    ws_add::{Fetcher, base_remote},
     ws_prune,
 };
+
+/// Workspaces read at a time.
+const WORKERS: usize = 8;
 
 /// What `--no-fetch` answers instead of the forge.
 const OFFLINE: &str = "--no-fetch: the forge is not read";
@@ -381,24 +393,60 @@ fn next_behind_lines(
     out
 }
 
+/// Joins a thread of [`thread::scope`], passing on its panic.
+fn joined<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// `swl ls [--no-fetch]`. Each workspace's rows come from `swl status`'s
-/// computation, one workspace after another, with one fetcher, so that
-/// each source is fetched once. `--no-fetch` neither fetches nor asks the
-/// forge, and lists no open MRs.
+/// computation, the workspaces on [`WORKERS`] threads, with one fetcher, so
+/// that each source is fetched once; the consumers' base locks and the
+/// forge's open MRs are read beside them. What the threads tell on stderr
+/// comes in the order of reading one after another. `--no-fetch` neither
+/// fetches nor asks the forge, and lists no open MRs. A host that could not
+/// be reached is not asked again, and is named at the end.
 pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
     let root = config.workspaces()?;
     let fetcher = Fetcher::memoised(!no_fetch);
     let forge = (!no_fetch).then(|| ForgeReader::from_env().memoised());
-    let reader: &dyn PrReader = match &forge {
+    let reader: &(dyn PrReader + Sync) = match &forge {
         Some(r) => r,
         None => &Offline,
     };
+    let dirs = directories(&root)?;
+    let (read, bases_told, (behind, behind_told), listing) = thread::scope(|s| {
+        let fetcher = &fetcher;
+        let bases = s.spawn(move || {
+            let (bases, told) = style::captured(|| base_locks_by_repo(config, fetcher));
+            let behind = style::captured(|| next_behind_lines(config, fetcher, &bases));
+            (told, behind)
+        });
+        let listing = forge
+            .as_ref()
+            .map(|r| s.spawn(move || style::captured(|| open_mrs::list(config, r))));
+        let read = parallel_map(&dirs, WORKERS, |dir| {
+            style::captured(|| {
+                let mut held = Held::default();
+                let line = workspace_line(dir, config, reader, fetcher, &mut held);
+                (line, held)
+            })
+        });
+        let (bases_told, behind) = joined(bases);
+        (read, bases_told, behind, listing.map(joined))
+    });
     let mut held = Held::default();
-    let lines: Vec<WorkspaceLine> = directories(&root)?
-        .iter()
-        .map(|dir| workspace_line(dir, config, reader, &fetcher, &mut held))
-        .collect();
-    let bases = base_locks_by_repo(config, &fetcher);
+    let mut lines = Vec::new();
+    for ((line, h), told) in read {
+        style::replay(told);
+        for (repo, branches) in h.branches {
+            held.branches.entry(repo).or_default().extend(branches);
+        }
+        held.entries.extend(h.entries);
+        lines.push(line);
+    }
+    style::replay(bases_told);
     let mut stdout = anstream::stdout();
     if lines.is_empty() {
         let _ = writeln!(stdout, "no workspaces in {}", root.display());
@@ -408,7 +456,7 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
             let _ = writeln!(stdout, "{l}");
         }
     }
-    let behind = next_behind_lines(config, &fetcher, &bases);
+    style::replay(behind_told);
     if !behind.is_empty() {
         let _ = writeln!(
             stdout,
@@ -418,30 +466,44 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
             let _ = writeln!(stdout, "{l}");
         }
     }
-    let Some(reader) = &forge else {
-        let _ = writeln!(
-            stdout,
-            "\n{}",
-            paint(DIM, format!("{OFFLINE}: its open MRs are not listed"))
-        );
-        return Ok(());
-    };
-    let listing = open_mrs::list(config, reader);
+    match listing {
+        None => {
+            let _ = writeln!(
+                stdout,
+                "\n{}",
+                paint(DIM, format!("{OFFLINE}: its open MRs are not listed"))
+            );
+        }
+        Some((listing, told)) => {
+            style::replay(told);
+            forge_lines(config, &fetcher, listing, &held);
+        }
+    }
+    if let Some(hint) = unreachable_hint(&remote_hosts::unreachable_hosts()) {
+        style::tell("swl ls", Tone::Warn, hint);
+    }
+    Ok(())
+}
+
+/// The forge's open MRs that no workspace `held`, grouped by change, on
+/// stdout.
+fn forge_lines(config: &Config, fetcher: &Fetcher, listing: Listing, held: &Held) {
+    let mut stdout = anstream::stdout();
     let groups = open_mrs::groups(listing.mrs.into_iter().filter(|m| !held.holds(m)));
     let _ = writeln!(stdout);
     if groups.is_empty() && listing.unread.is_empty() {
         let _ = writeln!(stdout, "no open MR on the forge that no workspace holds");
-        return Ok(());
+        return;
     }
     let _ = writeln!(stdout, "open on the forge, in no workspace:");
     let consumers = if groups.is_empty() {
         Ok(Vec::new())
     } else {
-        consumer_names(config, &fetcher).map_err(|e| format!("{e:#}"))
+        consumer_names(config, fetcher).map_err(|e| format!("{e:#}"))
     };
     let experiments = match groups.is_empty() {
         true => Default::default(),
-        false => running_experiments(config, &fetcher, "swl ls").unwrap_or_else(|e| {
+        false => running_experiments(config, fetcher, "swl ls").unwrap_or_else(|e| {
             tracing::debug!(
                 target: "swl::ls",
                 error = %format!("{e:#}"),
@@ -455,6 +517,131 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
     }
     for (repo, why) in &listing.unread {
         let _ = writeln!(stdout, "  {}: not read ({why})", paint(BOLD, repo));
+    }
+}
+
+/// The hint after a run in which hosts (`host:port`) could not be reached:
+/// the forge's (its API's or git's) first.
+fn unreachable_hint(hosts: &[String]) -> Option<String> {
+    let forge_hosts = [forge::api_base(), forge::git_base()].map(|b| remote_hosts::host_of(&b));
+    let what = match hosts {
+        [] => return None,
+        _ if hosts.iter().any(|h| forge_hosts.contains(&Some(h.clone()))) => "forge".to_string(),
+        _ => hosts.join(", "),
+    };
+    Some(format!("{what} unreachable: try swl ls --no-fetch"))
+}
+
+/// A checkout's cell of `swl ls --local`: `<repo> <branch>`, or
+/// `(detached)`, then `+N` for the commits on no remote-tracking branch of
+/// its base's remote and `dirty` for uncommitted changes or untracked
+/// files (but swl's generated `.envrc.local`).
+fn local_cell(config: &Config, repo: &str, dir: &Path) -> String {
+    let branch = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .unwrap_or_else(|| "(detached)".to_string());
+    let mut cell = format!("{repo} {branch}");
+    let ahead = match base_remote(dir, config.base_for(repo)) {
+        Ok(Some(remote)) => git(
+            dir,
+            &[
+                "rev-list",
+                "--count",
+                "HEAD",
+                "--not",
+                &format!("--remotes={remote}"),
+            ],
+        )
+        .map(|n| n.parse::<u64>().unwrap_or(0)),
+        Ok(None) => Ok(0),
+        Err(e) => Err(e),
+    };
+    match ahead {
+        Ok(0) => {}
+        Ok(n) => cell.push_str(&format!(" +{n}")),
+        Err(e) => cell.push_str(&format!(" +? ({e:#})")),
+    }
+    match ws_prune::uncommitted(dir) {
+        Ok(changes) if changes.is_empty() => {}
+        Ok(_) => cell.push_str(" dirty"),
+        Err(e) => cell.push_str(&format!(" dirty? ({e:#})")),
+    }
+    cell
+}
+
+/// The cells of a workspace's `swl ls --local` line, one per checkout.
+fn local_cells(config: &Config, dir: &Path) -> Vec<String> {
+    let ws = match Workspace::scan(dir) {
+        Ok(ws) => ws,
+        Err(e) => return vec![format!("unknown ({e:#})")],
+    };
+    if ws.checkouts.is_empty() {
+        return vec!["no checkouts".to_string()];
+    }
+    ws.checkouts
+        .iter()
+        .map(|c| {
+            let repo = c
+                .shared
+                .as_ref()
+                .map_or(c.name.as_str(), |(r, _)| r.as_str());
+            local_cell(config, repo, &c.dir)
+        })
+        .collect()
+}
+
+/// `  <name>  <cell>  <cell> …`: the names linked with `links`
+/// ([`workspace_link`]) and aligned, and each column of cells too.
+fn local_listing(lines: &[(PathBuf, Vec<String>)], links: bool) -> Vec<String> {
+    let names: Vec<String> = lines
+        .iter()
+        .map(|(root, _)| workspace_link::render(links, root, &workspace_link::name_of(root)))
+        .collect();
+    let name_w = names.iter().map(|n| width(n)).max().unwrap_or(0);
+    let columns = lines.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+    let cell_w: Vec<usize> = (0..columns)
+        .map(|i| {
+            lines
+                .iter()
+                .filter_map(|(_, c)| c.get(i))
+                .map(|c| width(c))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    lines
+        .iter()
+        .zip(&names)
+        .map(|((_, cells), name)| {
+            let mut line = format!("  {}", paint(BOLD, name));
+            let mut used = width(name);
+            let mut w = name_w;
+            for (cell, cw) in cells.iter().zip(&cell_w) {
+                line.push_str(&pad(w, used));
+                line.push_str("  ");
+                line.push_str(cell);
+                (used, w) = (width(cell), *cw);
+            }
+            line
+        })
+        .collect()
+}
+
+/// `swl ls --local`: per workspace its checkouts from local git only, read
+/// on [`WORKERS`] threads: no forge, no fetch, no status.
+pub fn run_local(config: &Config) -> Result<()> {
+    let root = config.workspaces()?;
+    let dirs = directories(&root)?;
+    let lines: Vec<(PathBuf, Vec<String>)> = parallel_map(&dirs, WORKERS, |dir| {
+        (dir.clone(), local_cells(config, dir))
+    });
+    let mut stdout = anstream::stdout();
+    if lines.is_empty() {
+        let _ = writeln!(stdout, "no workspaces in {}", root.display());
+        return Ok(());
+    }
+    let _ = writeln!(stdout, "workspaces in {}:", root.display());
+    for l in local_listing(&lines, mr_ref::links()) {
+        let _ = writeln!(stdout, "{l}");
     }
     Ok(())
 }

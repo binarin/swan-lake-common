@@ -724,3 +724,188 @@ fn ls_names_the_labelled_experiment_inputs_of_one_lock_node_together() {
         "{out}"
     );
 }
+
+/// Workspaces `SL-003N-ws` with an open MR `swan-lake#N` of their pushed
+/// consumer branch, N from 1 to `n`.
+fn workspaces_with_open_mrs(f: &Forge, n: u64) -> Vec<String> {
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    (1..=n)
+        .map(|i| {
+            let name = format!("SL-003{i}-ws");
+            stdout(&f.swl(&work, &["start", &name, "swan-lake"]));
+            let consumer = work.join(&name).join("swan-lake");
+            fs::write(consumer.join("value.txt"), format!("v{i}")).unwrap();
+            f.git(&consumer, &["commit", "-qam", "v"]);
+            let branch = name.to_lowercase();
+            f.git(&consumer, &["push", "-q", "origin", &branch]);
+            let head = f.git(&consumer, &["rev-parse", "HEAD"]);
+            f.git(
+                &f.forge_repo("swan-lake"),
+                &["update-ref", &format!("refs/pull/{i}/head"), &head],
+            );
+            f.api.set_pr("swan-lake", i, "open", &branch, &head, None);
+            name
+        })
+        .collect()
+}
+
+#[test]
+fn ls_prints_the_workspaces_sorted_whichever_is_read_first() {
+    let f = Forge::new("ls-order");
+    let names = workspaces_with_open_mrs(&f, 4);
+    let quick = f.swl(&f.root, &["ls"]);
+    // The first workspace's MR answers slowest, the last's quickest: read
+    // side by side, they finish in reverse.
+    let delay = |i: u64| std::time::Duration::from_millis(400 * (5 - i));
+    for i in 1..=4 {
+        f.api
+            .delay(&format!("repos/binarin/swan-lake/pulls/{i}"), delay(i));
+    }
+    let started = std::time::Instant::now();
+    let slow = f.swl(&f.root, &["ls"]);
+    let took = started.elapsed();
+    assert_eq!(stdout(&slow), stdout(&quick));
+    assert_eq!(
+        String::from_utf8_lossy(&slow.stderr),
+        String::from_utf8_lossy(&quick.stderr)
+    );
+    let out = stdout(&slow);
+    let at: Vec<usize> = names
+        .iter()
+        .map(|n| out.find(&format!("  {n}  ")).expect(n))
+        .collect();
+    assert!(at.is_sorted(), "{out}");
+    assert!(ws_line(&out, "SL-0031-ws").contains("CI pending"), "{out}");
+    // Not one after another: less than the delays' sum.
+    let sum: std::time::Duration = (1..=4).map(delay).sum();
+    assert!(took < sum, "took {took:?}\n{out}");
+}
+
+/// A forge API that accepts connections and never answers: its base.
+fn silent_api() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!(
+        "http://127.0.0.1:{}/api/v1",
+        listener.local_addr().unwrap().port()
+    );
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    base
+}
+
+#[test]
+fn ls_with_a_forge_that_does_not_answer_lists_every_workspace_soon() {
+    let f = Forge::new("ls-silent");
+    let names = workspaces_with_open_mrs(&f, 3);
+    let api = silent_api();
+    let started = std::time::Instant::now();
+    let out = f.swl_env(&f.root, &["ls"], &[("SWL_FORGE_API", &api)]);
+    let took = started.elapsed();
+    let text = support::text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        took < std::time::Duration::from_secs(15),
+        "took {took:?}\n{text}"
+    );
+    let out_s = stdout(&out);
+    for n in &names {
+        let line = ws_line(&out_s, n);
+        assert!(
+            line.contains("unknown (") && line.contains("forge API unreachable"),
+            "{line}\n{text}"
+        );
+    }
+    assert!(
+        forge_lines(&out_s)
+            .iter()
+            .any(|l| l.starts_with("swan-lake: not read (forge API unreachable")),
+        "{text}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.lines().last(),
+        Some("swl ls: forge unreachable: try swl ls --no-fetch"),
+        "{text}"
+    );
+}
+
+#[test]
+fn ls_local_lists_the_checkouts_from_local_git_only() {
+    let f = Forge::new("ls-only-local");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0041-clean", "swan-lake"]));
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0042-work", "swan-lake", "swan-lake-common@lib"],
+    ));
+    stdout(&f.swl(&work, &["start", "SL-0043-detached", "swan-lake"]));
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0044-two", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let consumer = work.join("SL-0042-work/swan-lake");
+    fs::write(consumer.join("value.txt"), "c2").unwrap();
+    f.git(&consumer, &["commit", "-qam", "c2"]);
+    fs::write(consumer.join("value.txt"), "c3").unwrap();
+    let shared = work.join("SL-0042-work/swan-lake-common@lib");
+    for v in ["l2", "l3"] {
+        fs::write(shared.join("value.txt"), v).unwrap();
+        f.git(&shared, &["commit", "-qam", v]);
+    }
+    f.git(
+        &work.join("SL-0043-detached/swan-lake"),
+        &["switch", "-q", "--detach"],
+    );
+    f.api.requests.lock().unwrap().clear();
+
+    for flag in ["--local", "-l"] {
+        let out = f.swl_env(&f.root, &["ls", flag], &[("SWL_LOG", "debug")]);
+        let text = support::text(&out);
+        let out_s = stdout(&out);
+        assert!(
+            out_s.starts_with(&format!("workspaces in {}:\n", work.display())),
+            "{text}"
+        );
+        assert_eq!(
+            ws_line(&out_s, "SL-0041-clean"),
+            "SL-0041-clean  swan-lake sl-0041-clean",
+            "{text}"
+        );
+        assert_eq!(
+            ws_line(&out_s, "SL-0042-work"),
+            "SL-0042-work  swan-lake sl-0042-work +1 dirty  swan-lake-common sl-0042-work +2",
+            "{text}"
+        );
+        assert_eq!(
+            ws_line(&out_s, "SL-0043-detached"),
+            "SL-0043-detached  swan-lake (detached)",
+            "{text}"
+        );
+        // The second checkouts' column is aligned.
+        let column = |name: &str| {
+            out_s
+                .lines()
+                .find(|l| l.starts_with(&format!("  {name}  ")))
+                .and_then(|l| l.find("  swan-lake-common "))
+        };
+        assert!(column("SL-0044-two").is_some(), "{text}");
+        assert_eq!(column("SL-0044-two"), column("SL-0042-work"), "{text}");
+        assert!(!out_s.contains("waits:"), "{text}");
+        // No forge, no remote: no curl, no fetch, no ls-remote.
+        let err = String::from_utf8_lossy(&out.stderr);
+        for remote in ["curl", " fetch ", "ls-remote"] {
+            assert!(!err.contains(remote), "{remote}: {err}");
+        }
+        assert!(f.api.requests.lock().unwrap().is_empty(), "{text}");
+    }
+    // Without a workspace.
+    fs::remove_dir_all(f.root.join("work")).unwrap();
+    let out = stdout(&f.swl(&f.root, &["ls", "--local"]));
+    assert_eq!(out, format!("no workspaces in {}", work.display()));
+}

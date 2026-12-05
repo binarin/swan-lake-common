@@ -144,11 +144,14 @@ enum Commands {
         #[arg(long)]
         no_fetch: bool,
     },
-    /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, and the forge's open MRs that no workspace holds
+    /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, and the forge's open MRs that no workspace holds; with --local, each workspace's checkouts from local git only
     Ls {
         /// Do not fetch or ask the forge: the workspaces and the experiments behind common only, from the refs already known
         #[arg(long)]
         no_fetch: bool,
+        /// Each workspace's checkouts from local git only: repo, branch, commits not on origin (+N) and uncommitted changes (dirty); no forge, no network, no stage
+        #[arg(long, short = 'l', conflicts_with = "no_fetch")]
+        local: bool,
     },
     /// Land the workspace's change: merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
@@ -843,8 +846,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 )?,
             }
         }
-        Commands::Ls { no_fetch } => {
-            ls::run(&Config::load(config_flag)?, no_fetch)?;
+        Commands::Ls { no_fetch, local } => {
+            let config = Config::load(config_flag)?;
+            match local {
+                true => ls::run_local(&config)?,
+                false => ls::run(&config, no_fetch)?,
+            }
         }
         Commands::Land {
             workspace_name,

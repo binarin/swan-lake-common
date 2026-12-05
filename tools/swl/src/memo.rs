@@ -1,10 +1,14 @@
-//! Answers kept for one run, shared between threads. Nothing is kept on
-//! disk.
+//! Answers kept for one run, shared between threads, and work spread over a
+//! few threads. Nothing is kept on disk.
 
 use std::{
     collections::HashMap,
     hash::Hash,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
 };
 
 /// One answer per key, computed once: a second asker of a key whose answer
@@ -35,13 +39,40 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
     }
 }
 
+/// `f` of each of `items` on up to `workers` threads, the answers in the
+/// order of `items`, whichever finishes first.
+pub fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let answers: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    thread::scope(|s| {
+        for _ in 0..workers.clamp(1, items.len().max(1)) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let answer = f(item);
+                    *answers[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+                }
+            });
+        }
+    });
+    answers
+        .into_iter()
+        .map(|a| {
+            a.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("every item is answered")
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        thread,
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use super::*;
 
@@ -65,5 +96,17 @@ mod tests {
         assert_eq!(answers, [7; 8]);
         assert_eq!(computed.load(Ordering::SeqCst), 1);
         assert_eq!(memo.get_or("other", || 1), 1);
+    }
+
+    #[test]
+    fn answers_keep_the_order_of_the_items_whichever_finishes_first() {
+        let items: Vec<u64> = (0..6).collect();
+        // The first items take longest.
+        let answers = parallel_map(&items, 3, |i| {
+            thread::sleep(Duration::from_millis(60 - 10 * i));
+            i * 10
+        });
+        assert_eq!(answers, [0, 10, 20, 30, 40, 50]);
+        assert!(parallel_map(&[] as &[u8], 8, |_| ()).is_empty());
     }
 }

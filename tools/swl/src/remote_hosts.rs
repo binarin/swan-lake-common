@@ -110,6 +110,19 @@ pub fn mark_unreachable(host: &str, why: &str) {
         .or_insert_with(|| why.to_string());
 }
 
+/// The hosts that could not be reached in the run, sorted.
+pub fn unreachable_hosts() -> Vec<String> {
+    let mut hosts: Vec<String> = HOSTS
+        .unreachable
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    hosts.sort();
+    hosts
+}
+
 /// A proxy from the environment, through which git would connect rather
 /// than directly.
 fn proxied() -> bool {
@@ -240,6 +253,7 @@ mod tests {
         }
         let why = probe(&closed).unwrap_err();
         assert_eq!(unreachable(&closed), Some(why.clone()));
+        assert!(unreachable_hosts().contains(&closed));
         mark_unreachable(&closed, "another reason");
         assert_eq!(unreachable(&closed), Some(why));
         assert_eq!(unreachable(&open), None);

@@ -58,7 +58,7 @@ with the fix on stderr.
 After the rows, a workspace's status names the running swl and the one its
 wrappers exec; when they differ, a warning says to rerun `swl env`.
 
-## `swl ls [--no-fetch]`
+## `swl ls [--no-fetch]`, `swl ls --local`
 
 All work in progress, from anywhere:
 - a line per workspace below `workspaces/`: the stage, waits and next step
@@ -70,7 +70,21 @@ All work in progress, from anywhere:
   group with the `swl start --from <consumer>#<MR>` that joins it (the
   same as `swl start <consumer>#<MR>`).
 
-It fetches every source and asks the forge; `--no-fetch` reads only the
-local workspaces and refs. Exit 0, also with `unknown` lines.
+It fetches every source and asks the forge, reading the workspaces side by
+side (the output is the same as one after another); `--no-fetch` reads
+only the local workspaces and refs. A forge that cannot be reached makes
+its rows `unknown`, every line still printed, and a last line on stderr
+says to try `swl ls --no-fetch`. Exit 0, also with `unknown` lines.
+
+`swl ls --local` (`-l`) is the quickest: local git only, no forge, no
+fetch, no stage. A line per workspace with each checkout's repo and branch
+(or `(detached)`), `+N` for its commits on no branch of its remote, and
+`dirty` for uncommitted changes:
+
+```
+  SL-0060-foo  swan-lake sl-0060-foo +1 dirty  swan-lake-common sl-0060-foo +2
+```
+
+Use `swl ls` (or `swl status`) for where a change stands.
 
 Output without colour (a pipe) ends each MR line with its URL.

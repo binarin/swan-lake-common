@@ -151,6 +151,9 @@ pub struct FakeApi {
     /// Repos whose list of runs answers this HTTP status, with
     /// [`FakeApi::fail_run_lists`].
     pub failing_run_lists: Arc<Mutex<BTreeMap<String, u16>>>,
+    /// How long the answer to a GET of a path takes, with
+    /// [`FakeApi::delay`].
+    pub delays: Arc<Mutex<BTreeMap<String, std::time::Duration>>>,
 }
 
 /// A run of `workflow` for MR `n` at `sha` (event `pull_request`), as
@@ -320,6 +323,10 @@ impl FakeApi {
             auth: auth.clone(),
             body: body.clone(),
         });
+        let delay = self.delays.lock().unwrap().get(&path).copied();
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
         let (status, body) = self.answer(&method, &path, auth.as_deref(), &body);
         let _ = write!(
             stream,
@@ -895,6 +902,14 @@ impl FakeApi {
 
     pub fn base(&self) -> String {
         format!("http://127.0.0.1:{}/api/v1", self.port)
+    }
+
+    /// The answers to GETs of `path` (below `/api/v1/`) take `delay`.
+    pub fn delay(&self, path: &str, delay: std::time::Duration) {
+        self.delays
+            .lock()
+            .unwrap()
+            .insert(format!("/api/v1/{path}"), delay);
     }
 
     /// Every read (GET) of `repo` answers `code`, as a broken forge does.

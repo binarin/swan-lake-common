@@ -17,7 +17,8 @@ auth login)`. An expired OAuth login is no login, with a warning. The token
 goes to curl on stdin, never on a command line or into the output.
 
 A forge that cannot be reached makes the rows that need it `unknown (...
-unreachable ...)`.
+unreachable ...)`; `swl ls` then still lists every workspace and ends with
+`swl ls: forge unreachable: try swl ls --no-fetch`.
 
 ## Writing
 

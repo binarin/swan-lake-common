@@ -5,7 +5,7 @@
 //! workspace names are links with colour on both stdout and stderr
 //! ([`crate::mr_ref`], [`crate::workspace_link`]).
 
-use std::{fmt::Display, io::Write};
+use std::{cell::RefCell, fmt::Display, io::Write};
 
 use anstream::ColorChoice;
 use anstyle::{AnsiColor, Style};
@@ -120,9 +120,45 @@ pub fn say(prefix: &str, tone: Tone, msg: impl Display) {
     let _ = writeln!(anstream::stdout(), "{}", line(prefix, tone, msg));
 }
 
-/// `<prefix>: <msg>` on stderr, the message in `tone`.
+thread_local! {
+    /// The lines [`tell`] keeps on this thread, inside [`captured`].
+    static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// `<prefix>: <msg>` on stderr, the message in `tone`; kept instead inside
+/// [`captured`].
 pub fn tell(prefix: &str, tone: Tone, msg: impl Display) {
-    let _ = writeln!(anstream::stderr(), "{}", line(prefix, tone, msg));
+    emit(line(prefix, tone, msg));
+}
+
+/// A line on stderr, or kept by the innermost [`captured`].
+fn emit(text: String) {
+    let text = CAPTURED.with(|c| match c.borrow_mut().as_mut() {
+        Some(lines) => {
+            lines.push(text);
+            None
+        }
+        None => Some(text),
+    });
+    if let Some(text) = text {
+        let _ = writeln!(anstream::stderr(), "{text}");
+    }
+}
+
+/// `f`'s answer and the lines it [`tell`]s on this thread, kept rather than
+/// written, for [`replay`] in an order of the caller's: work done on
+/// several threads tells in the order it would one after another.
+pub fn captured<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let outer = CAPTURED.with(|c| c.borrow_mut().replace(Vec::new()));
+    let answer = f();
+    let lines = CAPTURED.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer));
+    (answer, lines.unwrap_or_default())
+}
+
+/// Writes the lines of [`captured`] on stderr (or keeps them in an
+/// enclosing capture).
+pub fn replay(lines: Vec<String>) {
+    lines.into_iter().for_each(emit);
 }
 
 #[cfg(test)]
@@ -141,5 +177,21 @@ mod tests {
         );
         assert_eq!(paint(Style::new(), "x"), "x");
         assert_eq!(paint(PREFIX, ""), "");
+    }
+
+    #[test]
+    fn told_lines_are_kept_inside_a_capture_in_their_order() {
+        let ((), outer) = captured(|| {
+            tell("swl", Tone::Warn, "one");
+            let ((), inner) = captured(|| tell("swl", Tone::Warn, "two"));
+            assert_eq!(inner.len(), 1);
+            tell("swl", Tone::Warn, "three");
+            replay(inner);
+        });
+        let plain: Vec<String> = outer
+            .iter()
+            .map(|l| anstream::adapter::strip_str(l).to_string())
+            .collect();
+        assert_eq!(plain, ["swl: one", "swl: three", "swl: two"]);
     }
 }
