@@ -9,6 +9,8 @@
 # deployable (`/deploy-rs-activate`, `/activate-rs`). Keep it in step with
 # upstream when `pkgs.deploy-rs` moves to a new release.
 #
+# `activate.systemManager` is not upstream's: see there.
+#
 # `pkgs` is the target's package set (such as `nixosConfigurations.<name>.pkgs`):
 # `/activate-rs` runs its `activate` there.
 pkgs:
@@ -87,5 +89,28 @@ in
             lib.optionalString systemd-boot.enable "sed -i '/^default /d' ${efi.efiSysMountPoint}/loader/loader.conf"
           }
         '';
+
+    # `systemManager <system-manager toplevel>`. system-manager has no
+    # dry-activate, boot or test, but its pre-activation assertions (such as
+    # the profile guard) must refuse in those modes too, so they run there
+    # alone. A switch is `bin/activate`, which runs them first itself.
+    systemManager =
+      base:
+      let
+        assertionsOnly = mode: ''
+          $PROFILE/bin/preActivationAssertions
+          echo "system-manager has no ${mode} mode: only its pre-activation assertions ran, nothing was activated."
+        '';
+      in
+      (
+        custom
+        // {
+          dryActivate = assertionsOnly "dry-activate";
+          boot = assertionsOnly "boot";
+          test = assertionsOnly "test";
+        }
+      )
+        base
+        "$PROFILE/bin/activate";
   };
 }

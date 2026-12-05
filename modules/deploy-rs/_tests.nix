@@ -22,6 +22,24 @@ let
       base
       "echo switch";
 
+  # A stand-in for a system-manager toplevel: each script names itself and
+  # exits with FAKE_EXIT, so a refusing assertion is FAKE_EXIT=1.
+  fakeScript =
+    script:
+    pkgs.writeShellScriptBin script ''
+      echo ${script}
+      exit "''${FAKE_EXIT:-0}"
+    '';
+  systemManager = activate.systemManager (
+    pkgs.symlinkJoin {
+      name = "system-manager";
+      paths = [
+        (fakeScript "activate")
+        (fakeScript "preActivationAssertions")
+      ];
+    }
+  );
+
   # What `activate.nixos` puts beside the system. Only evaluated: building it
   # would build the whole system.
   nixosProfile =
@@ -121,6 +139,30 @@ pkgs.runCommand "deploy-rs-activate-check" { } ''
     script=$(env "$mode=1" ${printing}/deploy-rs-activate)
     grep -qx 'echo switch' "$script"
   done
+
+  # deploy-rs runs `deploy-rs-activate` with PROFILE set to the profile link,
+  # or to the closure itself on a dry-activate.
+  sm() { PROFILE=${systemManager} "$@" ${systemManager}/deploy-rs-activate 2>&1; }
+  test -x ${systemManager}/activate-rs
+  test "$(sm env)" = activate
+  for mode in dry-activate boot test; do
+    case $mode in
+      dry-activate) var=DRY_ACTIVATE ;;
+      boot) var=BOOT ;;
+      test) var=TEST ;;
+    esac
+    test "$(sm env "$var=1")" = "$(
+      echo preActivationAssertions
+      echo "system-manager has no $mode mode: only its pre-activation assertions ran, nothing was activated."
+    )"
+  done
+  # A refusing assertion fails every mode, before the mode's note.
+  for var in DRY_ACTIVATE BOOT TEST; do
+    refusal=$(sm env FAKE_EXIT=1 "$var=1") && exit 1
+    test "$refusal" = preActivationAssertions
+  done
+  refusal=$(sm env FAKE_EXIT=1) && exit 1
+  test "$refusal" = activate
 
   # deploy-rs's own activate binary answers through the wrapper.
   ${dispatching}/activate-rs --help | grep -q activate

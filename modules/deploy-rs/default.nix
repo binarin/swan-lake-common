@@ -4,7 +4,8 @@ let
 in
 {
   # `(common.lib.deployRs pkgs).activate.nixos nixosConfigurations.<name>` is a
-  # deploy-rs profile path, as upstream's `deploy-rs.lib.<system>.activate.nixos`.
+  # deploy-rs profile path, as upstream's `deploy-rs.lib.<system>.activate.nixos`;
+  # `activate.systemManager systemConfigs.<name>` is one for system-manager.
   flake.lib.deployRs = deployRs;
 
   perSystem =
