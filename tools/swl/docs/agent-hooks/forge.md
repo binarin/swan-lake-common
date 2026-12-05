@@ -48,7 +48,8 @@ are limited to 60 an hour, and a dry run of `swl fork set --auto` takes
 about 26. Writing fork branches needs `SWL_GITHUB_TOKEN`, and is the owner's
 (`swl agent-hooks show-document experiment`). `status` and `ls` ask GitHub's
 API whether common's mirror has a merged change only with a token; without
-one they fetch the mirror's branch history once per run.
+one, or after one warning when GitHub rejects it, they fetch the mirror's
+branch history once per run.
 
 ## Tests
 

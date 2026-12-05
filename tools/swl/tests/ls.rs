@@ -762,9 +762,7 @@ fn ls_prints_the_workspaces_sorted_whichever_is_read_first() {
         f.api
             .delay(&format!("repos/binarin/swan-lake/pulls/{i}"), delay(i));
     }
-    let started = std::time::Instant::now();
     let slow = f.swl(&f.root, &["ls"]);
-    let took = started.elapsed();
     assert_eq!(stdout(&slow), stdout(&quick));
     assert_eq!(
         String::from_utf8_lossy(&slow.stderr),
@@ -777,9 +775,16 @@ fn ls_prints_the_workspaces_sorted_whichever_is_read_first() {
         .collect();
     assert!(at.is_sorted(), "{out}");
     assert!(ws_line(&out, "SL-0031-ws").contains("CI pending"), "{out}");
-    // Not one after another: less than the delays' sum.
-    let sum: std::time::Duration = (1..=4).map(delay).sum();
-    assert!(took < sum, "took {took:?}\n{out}");
+    // Not one after another: a delayed request came while another was
+    // being answered.
+    let delayed = f.api.delayed.lock().unwrap().clone();
+    assert_eq!(delayed.len(), 4, "{delayed:?}");
+    let overlap = delayed.iter().any(|(p, came, delay)| {
+        delayed
+            .iter()
+            .any(|(q, other, _)| p != q && came <= other && *other < *came + *delay)
+    });
+    assert!(overlap, "{delayed:?}");
 }
 
 /// A forge API that accepts connections and never answers: its base.
@@ -832,6 +837,35 @@ fn ls_with_a_forge_that_does_not_answer_lists_every_workspace_soon() {
         Some("swl ls: forge unreachable: try swl ls --no-fetch"),
         "{text}"
     );
+}
+
+#[test]
+fn ls_reads_on_from_a_forge_that_answered_when_one_request_stalls() {
+    let f = Forge::new("ls-one-stall");
+    let names = workspaces_with_open_mrs(&f, 3);
+    // Longer than a transfer may stall: curl gives that one up.
+    f.api.delay(
+        "repos/binarin/swan-lake/pulls/2",
+        std::time::Duration::from_secs(8),
+    );
+    let out = f.swl(&f.root, &["ls"]);
+    let text = support::text(&out);
+    assert!(out.status.success(), "{text}");
+    let out_s = stdout(&out);
+    let stalled = ws_line(&out_s, &names[1]);
+    assert!(
+        stalled.contains("unknown (") && stalled.contains("forge API unreachable"),
+        "{text}"
+    );
+    for n in [&names[0], &names[2]] {
+        assert!(ws_line(&out_s, n).contains("CI pending"), "{text}");
+    }
+    // The forge's open MRs are read too.
+    assert!(
+        out_s.contains("\nno open MR on the forge that no workspace holds"),
+        "{text}"
+    );
+    assert!(!text.contains("try swl ls --no-fetch"), "{text}");
 }
 
 #[test]

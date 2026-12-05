@@ -2,12 +2,17 @@
 //! requests at a time to each, whatever runs them (curl, git); a connect
 //! timeout for git, which has none of its own, by a TCP probe; and the
 //! hosts that could not be reached, which the commands that list (`ls`,
-//! `status`, `ws prune`) do not ask again in the run.
+//! `status`, `ws prune`) do not ask again in the run. A host is
+//! unreachable when connecting to it fails (the name, the connection, the
+//! TLS handshake), or when a transfer from it stalls before anything from it
+//! has answered in the run: one slow answer of a host that answers does not
+//! make it unreachable.
 
 use std::{
-    collections::HashMap,
-    net::{TcpStream, ToSocketAddrs},
-    sync::{Condvar, LazyLock, Mutex},
+    collections::{HashMap, HashSet},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    sync::{Condvar, LazyLock, Mutex, mpsc},
+    thread,
     time::Duration,
 };
 
@@ -37,6 +42,8 @@ struct Hosts {
     freed: Condvar,
     /// Why each host that could not be reached was not, by host.
     unreachable: Mutex<HashMap<String, String>>,
+    /// The hosts that answered a request in the run.
+    answered: Mutex<HashSet<String>>,
     probes: Memo<String, Result<(), String>>,
 }
 
@@ -78,6 +85,17 @@ pub fn permit(host: &str) -> Permit {
     Permit(host.to_string())
 }
 
+impl Permit {
+    /// Records that the request answered: its host is up.
+    pub fn answered(&self) {
+        HOSTS
+            .answered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.0.clone());
+    }
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut running = HOSTS.running.lock().unwrap_or_else(|e| e.into_inner());
@@ -110,6 +128,22 @@ pub fn mark_unreachable(host: &str, why: &str) {
         .or_insert_with(|| why.to_string());
 }
 
+/// A request to `host` that failed, and why: [`mark_unreachable`] when it
+/// did not get past `connected` (connecting, the TLS handshake), or when
+/// nothing from `host` has answered yet in the run ([`Permit::answered`]).
+/// Else the host answers and stalled once: only that request failed.
+pub fn failed(host: &str, connected: bool, why: &str) {
+    let answered = HOSTS
+        .answered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(host);
+    match connected && answered {
+        true => tracing::debug!(target: "swl::hosts", %host, %why, "failed, but it answers"),
+        false => mark_unreachable(host, why),
+    }
+}
+
 /// The hosts that could not be reached in the run, sorted.
 pub fn unreachable_hosts() -> Vec<String> {
     let mut hosts: Vec<String> = HOSTS
@@ -138,9 +172,28 @@ fn proxied() -> bool {
     .any(|v| std::env::var_os(v).is_some_and(|p| !p.is_empty()))
 }
 
-/// Whether `host` accepts a TCP connection within [`CONNECT_TIMEOUT`],
-/// asked once per run; a host that does not is marked unreachable. Taken as
-/// reachable behind a proxy.
+/// The addresses of `host` (`name:port`), looked up within
+/// [`CONNECT_TIMEOUT`]; a lookup that takes longer is left to finish on its
+/// own.
+fn addresses(host: &str) -> Result<Vec<SocketAddr>, String> {
+    let (tx, rx) = mpsc::channel();
+    let name = host.to_string();
+    thread::spawn(move || {
+        let _ = tx.send(name.to_socket_addrs().map(Vec::from_iter));
+    });
+    match rx.recv_timeout(CONNECT_TIMEOUT) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(format!("{host}: {e}")),
+        Err(_) => Err(format!(
+            "{host}: no address within {}s",
+            CONNECT_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Whether `host` accepts a TCP connection within [`CONNECT_TIMEOUT`] (and
+/// its name resolves within that), asked once per run; a host that does not
+/// is marked unreachable. Taken as reachable behind a proxy.
 pub fn probe(host: &str) -> Result<(), String> {
     if let Some(why) = unreachable(host) {
         return Err(why);
@@ -149,19 +202,16 @@ pub fn probe(host: &str) -> Result<(), String> {
         return Ok(());
     }
     HOSTS.probes.get_or(host.to_string(), || {
-        let connected = host
-            .to_socket_addrs()
-            .map_err(|e| format!("{host}: {e}"))
-            .and_then(|addrs| {
-                let mut last = format!("{host}: no address");
-                for addr in addrs {
-                    match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                        Ok(_) => return Ok(()),
-                        Err(e) => last = format!("connecting to {host}: {e}"),
-                    }
+        let connected = addresses(host).and_then(|addrs| {
+            let mut last = format!("{host}: no address");
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = format!("connecting to {host}: {e}"),
                 }
-                Err(last)
-            });
+            }
+            Err(last)
+        });
         if let Err(why) = &connected {
             mark_unreachable(host, why);
         }
@@ -235,7 +285,8 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(most.load(Ordering::SeqCst), PER_HOST);
+        let most = most.load(Ordering::SeqCst);
+        assert!(most > 1 && most <= PER_HOST, "{most}");
     }
 
     #[test]

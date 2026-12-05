@@ -1098,8 +1098,9 @@ MR with
 GitHub mirror) has a merge commit in the declared branch is asked of
 GitHub's compare API (`compare/<rev>...<branch>`) when the source is on
 GitHub and there is a GitHub token (`SWL_GITHUB_TOKEN`, else nix's
-`access-tokens`, as for `swl check`); otherwise the branch's commit
-history is fetched (`git fetch --filter=tree:0 <url> refs/heads/<branch>`)
+`access-tokens`, as for `swl check`); a token GitHub rejects (401 or 403)
+is one warning, and the rest of the run asks git instead. Otherwise the
+branch's commit history is fetched (`git fetch --filter=tree:0 <url> refs/heads/<branch>`)
 once per URL and branch in a run, into one scratch repository, and each
 commit is looked up there. A revision that the source does not have is not
 in it yet. For the promotion of common's merged MR as a consumer, it
@@ -1122,9 +1123,13 @@ remote, and `landed` when its head is in the base; its MR shows as
 landing as `pushed`. A login the forge rejects is one warning, and the run
 reads anonymously: what that cannot see makes the row
 `unknown (fj login rejected: run fj auth login)`. A run asks each forge URL,
-`ls-remote` and declared-source question once; a host that cannot be
-reached (5 s to connect, a transfer stalled for 5 s, 10 s for git) is not
-asked again in the run, and its rows are `unknown (… unreachable …)`.
+`ls-remote` and declared-source question once. A host that cannot be
+reached is not asked again in the run, and its rows are `unknown (…
+unreachable …)`: one that cannot be connected to within 5 s (the name, the
+connection, the TLS handshake; for git a TCP connection), or whose curl
+transfer stalls for 5 s before anything from the host answered in the run.
+Once a host answered, a stalled transfer fails only its own request; so does
+a git transfer stalled for 10 s, always.
 
 `--from CONSUMER#MR` reads the consumer MR as `start --from` does (with git),
 then shows a row per `swl.toml` entry at its head and the consumer row. A

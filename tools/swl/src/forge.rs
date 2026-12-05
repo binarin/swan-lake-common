@@ -288,8 +288,9 @@ pub struct Request<'a> {
     /// What the server is, for errors: `forge API`, `GitHub API`.
     pub what: &'a str,
     /// Not sent to a host that could not be reached earlier in the run
-    /// ([`crate::remote_hosts`]), which a failure to reach marks; and given
-    /// up when the transfer stalls for [`STALL_SECONDS`] seconds.
+    /// ([`crate::remote_hosts`]), which a failure marks
+    /// ([`remote_hosts::failed`]); and given up when the transfer stalls
+    /// for [`STALL_SECONDS`] seconds.
     pub skip_unreachable: bool,
 }
 
@@ -300,7 +301,7 @@ pub struct Request<'a> {
 pub fn http(req: &Request) -> Result<(u16, String)> {
     let url = req.url;
     let host = remote_hosts::host_of(url);
-    let _permit = host.as_deref().map(remote_hosts::permit);
+    let permit = host.as_deref().map(remote_hosts::permit);
     if req.skip_unreachable
         && let Some(why) = host.as_deref().and_then(remote_hosts::unreachable)
     {
@@ -320,7 +321,7 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
         "--header",
         &format!("Accept: {}", req.accept),
         "--write-out",
-        "\n%{http_code}",
+        "\n%{http_code} %{num_connects} %{time_appconnect}",
     ]);
     if req.skip_unreachable {
         cmd.args([
@@ -359,19 +360,29 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
     let out = child.wait_with_output();
     crate::logging::finished(&line, started, out.as_ref().map(|o| &o.status));
     let out = out.with_context(|| format!("running {CURL}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body, written) = text.rsplit_once('\n').unwrap_or(("", &text));
+    let mut written = written.split_whitespace();
+    let (code, connects, tls_done) = (written.next(), written.next(), written.next());
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if req.skip_unreachable
             && let Some(host) = &host
         {
-            remote_hosts::mark_unreachable(host, &why);
+            // Past connecting: a TCP connection, and for https its TLS
+            // handshake done.
+            let connected = connects.is_some_and(|n| n != "0")
+                && (url.starts_with("http://")
+                    || tls_done.and_then(|t| t.parse::<f64>().ok()) > Some(0.0));
+            remote_hosts::failed(host, connected, &why);
         }
         bail!("{} unreachable: {} {url}: {why}", req.what, req.method);
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (body, code) = text.rsplit_once('\n').unwrap_or(("", &text));
+    if let Some(permit) = &permit {
+        permit.answered();
+    }
     let code: u16 = code
-        .trim()
+        .unwrap_or("")
         .parse()
         .with_context(|| format!("{} {url}: no HTTP status", req.method))?;
     tracing::debug!(
@@ -921,7 +932,7 @@ impl ForgeReader {
                 });
             }
             if !self.rejected.swap(true, Ordering::SeqCst) {
-                crate::style::tell(
+                crate::style::tell_at_once(
                     "swl",
                     crate::style::Tone::Warn,
                     format!(
@@ -970,7 +981,8 @@ impl PrReader for ForgeReader {
     }
 
     /// With fj's login, as the cancels that follow are asked; anonymously
-    /// without one (a dry run).
+    /// without one (a dry run). Once the forge rejected the token, an
+    /// anonymous 404 is [`LOGIN_REJECTED`]: the repo may be private.
     fn mr_runs(
         &self,
         repo: &str,
@@ -978,7 +990,14 @@ impl PrReader for ForgeReader {
         head: &str,
         workflow: &str,
     ) -> Result<Vec<ActionRun>> {
-        read_mr_runs(&|p| self.get(p), repo, number, head, workflow)
+        let get = |p: &str| {
+            let answer = self.get(p)?;
+            if answer.code == 404 && !answer.authed && self.rejected.load(Ordering::SeqCst) {
+                bail!(LOGIN_REJECTED);
+            }
+            Ok(answer)
+        };
+        read_mr_runs(&get, repo, number, head, workflow)
     }
 
     fn not_found(&self) -> &'static str {
@@ -1391,6 +1410,30 @@ mod tests {
             .expect("ANON_HINT names a topic");
         let text = crate::agent_hooks::document(topic).expect("the topic is bundled");
         assert!(text.contains("public"), "{topic} does not say why");
+    }
+
+    #[test]
+    fn after_a_rejected_login_a_404_of_ci_runs_is_the_rejection() {
+        let (base, seen) = crate::github::tests::serve(vec![
+            ("401 Unauthorized", r#"{"message":"token is required"}"#),
+            ("404 Not Found", "{}"),
+        ]);
+        let reader = ForgeReader {
+            base: format!("{base}/api/v1"),
+            token: Some("fj-secret".into()),
+            rejected: AtomicBool::new(false),
+            answers: None,
+        };
+        let head = "a".repeat(40);
+        let e = reader.mr_runs("swan-lake", 2, &head, "ci.yml").unwrap_err();
+        assert_eq!(format!("{e:#}"), LOGIN_REJECTED);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen[0].ends_with("Authorization: token fj-secret"),
+            "{seen:?}"
+        );
+        assert!(seen[1].ends_with(" -"), "{seen:?}");
     }
 
     #[test]

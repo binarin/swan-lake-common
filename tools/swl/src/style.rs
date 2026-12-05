@@ -131,6 +131,14 @@ pub fn tell(prefix: &str, tone: Tone, msg: impl Display) {
     emit(line(prefix, tone, msg));
 }
 
+/// `<prefix>: <msg>` on stderr at once, also inside [`captured`]: for a
+/// warning about the whole run, told by whichever thread meets it first,
+/// which so comes before the lines that the threads' captures [`replay`]
+/// once they are done.
+pub fn tell_at_once(prefix: &str, tone: Tone, msg: impl Display) {
+    let _ = writeln!(anstream::stderr(), "{}", line(prefix, tone, msg));
+}
+
 /// A line on stderr, or kept by the innermost [`captured`].
 fn emit(text: String) {
     let text = CAPTURED.with(|c| match c.borrow_mut().as_mut() {

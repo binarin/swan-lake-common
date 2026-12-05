@@ -24,6 +24,8 @@ pub struct FakeGitHub {
     pub parents: Arc<Mutex<BTreeMap<String, String>>>,
     /// Writes answer 403, as for a token that may not write.
     pub refuse: Arc<Mutex<bool>>,
+    /// Requests with a token answer 401, as for an expired token.
+    pub bad_credentials: Arc<Mutex<bool>>,
     /// `METHOD path body` of each write.
     pub writes: Arc<Mutex<Vec<String>>>,
     /// `METHOD path` and the Authorization header (`-` without one) of
@@ -105,6 +107,9 @@ impl FakeGitHub {
             parts.next().unwrap_or(""),
             parts.next().unwrap_or(""),
         );
+        if auth.is_some() && *self.bad_credentials.lock().unwrap() {
+            return reply("401 Unauthorized", "Bad credentials");
+        }
         let slug = format!("{owner}/{repo}");
         if !self.root.join(format!("{slug}.git")).is_dir() {
             return reply("404 Not Found", "Not Found");

@@ -1,8 +1,8 @@
 //! Whether the declared source, a GitHub mirror of common, has a merged
 //! change, as `swl status` and `swl ls` ask it: through GitHub's compare API
 //! with a token, from `SWL_GITHUB_TOKEN` or nix's `access-tokens`, which
-//! goes only to the API; without one, one history-only fetch of the
-//! declared branch per run.
+//! goes only to the API; without one, or when GitHub rejects it, one
+//! history-only fetch of the declared branch per run.
 
 mod support;
 
@@ -183,4 +183,49 @@ fn with_a_github_token_the_compare_api_answers_and_only_it_gets_the_token() {
     assert!(stdout(&out).contains("has it"), "{}", text(&out));
     assert_eq!(Mirrored::history_fetches(&log), 1, "{log}");
     assert!(m.github_requests().is_empty());
+}
+
+#[test]
+fn a_github_token_that_github_rejects_is_one_warning_then_git_answers() {
+    let m = Mirrored::new("gh-rejected");
+    *m.gh.bad_credentials.lock().unwrap() = true;
+    let env = [("SWL_GITHUB_TOKEN", "gh-expired-token")];
+    let warning = "swl: warning: GitHub rejected the token (HTTP 401); asking git instead for \
+                   the rest of the run";
+
+    let (out, log) = m.swl(&m.f.root, &["ls"], &env);
+    for name in ["SL-0060-a", "SL-0061-b"] {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with(&format!("  {name}  ")))
+            .unwrap_or_else(|| panic!("no line of {name} in\n{out}"));
+        assert!(line.contains("landed"), "{out}\n{log}");
+    }
+    assert_eq!(log.matches(warning).count(), 1, "{log}");
+    assert_eq!(Mirrored::history_fetches(&log), 1, "{log}");
+    // The workspaces ask side by side: each may have asked GitHub before
+    // the first rejection.
+    let asked = m.github_requests();
+    assert!((1..=2).contains(&asked.len()), "{asked:#?}");
+    assert!(!log.contains("gh-expired-token"), "{log}");
+
+    let (ws, head) = &m.heads[0];
+    let (out, log) = m.swl(ws, &["status"], &env);
+    assert!(
+        out.contains(&format!(
+            "promotion of {}: in current; {} has it",
+            &head[..12],
+            m.mirror_url()
+        )),
+        "{out}\n{log}"
+    );
+    assert_eq!(log.matches(warning).count(), 1, "{log}");
+    assert_eq!(Mirrored::history_fetches(&log), 1, "{log}");
+    assert_eq!(
+        m.github_requests(),
+        [format!(
+            "GET /repos/binarin/swan-lake-common/compare/{head}...current?per_page=1 \
+             token gh-expired-token"
+        )]
+    );
 }

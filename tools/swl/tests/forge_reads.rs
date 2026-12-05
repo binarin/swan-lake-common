@@ -153,8 +153,8 @@ fn a_rejected_login_is_one_warning_then_anonymous_reads() {
         assert!(!authed.is_empty(), "{seen:#?}");
         assert!(authed.values().all(|n| *n == 1), "{authed:#?}");
         assert!(anon.values().all(|n| *n == 1), "{anon:#?}");
-        // The public common is read anonymously; the private consumer is
-        // unknown, as with a rejected login before.
+        // The public common is read anonymously; what the anonymous API
+        // cannot see, the private consumer, is unknown.
         assert!(
             anon.contains_key("/api/v1/repos/binarin/swan-lake-common/pulls/1"),
             "{anon:#?}"
@@ -163,6 +163,22 @@ fn a_rejected_login_is_one_warning_then_anonymous_reads() {
             out.contains("unknown (fj login rejected: run fj auth login)"),
             "{out}"
         );
+    }
+    // In `ls`, whose threads' warnings come in the order of reading one
+    // after another, the warning comes first, whichever thread met the
+    // rejection.
+    for _ in 0..3 {
+        let out = f.swl_env(&f.root, &["ls"], &[("SWL_FJ_KEYS", &bad)]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.lines().next(),
+            Some(
+                "swl: warning: fj login rejected: run fj auth login (HTTP 401); reading the \
+                 forge anonymously"
+            ),
+            "{err}"
+        );
+        assert!(err.lines().count() > 1, "{err}");
     }
     let (out, _) = requests_of(&f, Some(&bad), &["status", "--workspace", &ws_s]);
     let common = out

@@ -131,8 +131,12 @@ impl Fetcher {
             return git(dir, args);
         }
         let url = git(dir, &["remote", "get-url", "--", remote])?;
-        let _turn = remote_hosts::reach(&url).map_err(anyhow::Error::msg)?;
-        git(dir, &[&remote_hosts::GIT_STALL_CONFIG[..], args].concat())
+        let turn = remote_hosts::reach(&url).map_err(anyhow::Error::msg)?;
+        let out = git(dir, &[&remote_hosts::GIT_STALL_CONFIG[..], args].concat())?;
+        if let Some(turn) = &turn {
+            turn.answered();
+        }
+        Ok(out)
     }
 }
 

@@ -7,7 +7,7 @@ use std::{
     process::Stdio,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -150,6 +150,9 @@ pub struct RemoteHistory {
     /// Asks no more of a host that could not be reached
     /// ([`remote_hosts`]).
     skip_unreachable: bool,
+    /// Set when [`RemoteHistory::branch_has`] warned that GitHub rejected
+    /// the token.
+    told_rejected: AtomicBool,
 }
 
 impl RemoteHistory {
@@ -165,6 +168,7 @@ impl RemoteHistory {
             fetching: Mutex::new(()),
             answers: Memo::default(),
             skip_unreachable: false,
+            told_rejected: AtomicBool::new(false),
         }
     }
 
@@ -179,10 +183,11 @@ impl RemoteHistory {
 
     /// Whether `rev` is in the history of `branch` of the repository at
     /// `url`, once per run: through GitHub's compare API for a repo on
-    /// GitHub when there is a GitHub token; otherwise one history-only
-    /// fetch of the branch per `(url, branch)` into the run's scratch
-    /// repository, then asked there. A revision GitHub does not know, or
-    /// outside the branch's history, is not in it.
+    /// GitHub when there is a GitHub token that GitHub does not reject;
+    /// otherwise one history-only fetch of the branch per `(url, branch)`
+    /// into the run's scratch repository, then asked there. A rejected
+    /// token is one warning. A revision GitHub does not know, or outside
+    /// the branch's history, is not in it.
     pub fn branch_has(&self, url: &str, branch: &str, rev: &str) -> Result<bool, String> {
         check_rev(rev)?;
         if !valid_branch(branch) {
@@ -192,11 +197,27 @@ impl RemoteHistory {
         self.answers.get_or(key, || {
             if let Some((owner, repo)) = crate::github::repo_of_git_url(url)
                 && self.github.has_token()
+                && self.github.token_rejected().is_none()
             {
-                return self
-                    .github
-                    .compare_if_known(&owner, &repo, rev, branch)
-                    .map(|c| c.is_some_and(|c| c.contains_base()));
+                let compared = self.github.compare_if_known(&owner, &repo, rev, branch);
+                match (compared, self.github.token_rejected()) {
+                    (Err(why), Some(code)) => {
+                        tracing::debug!(target: "swl::github", %why, "token rejected");
+                        if !self.told_rejected.swap(true, Ordering::SeqCst) {
+                            crate::style::tell_at_once(
+                                "swl",
+                                crate::style::Tone::Warn,
+                                format!(
+                                    "warning: GitHub rejected the token (HTTP {code}); \
+                                     asking git instead for the rest of the run"
+                                ),
+                            );
+                        }
+                    }
+                    (compared, _) => {
+                        return compared.map(|c| c.is_some_and(|c| c.contains_base()));
+                    }
+                }
             }
             let (dir, tip) = self.fetched_branch(url, branch)?;
             if git(&["-C", &dir, "cat-file", "-e", &format!("{rev}^{{commit}}")]).is_err() {
@@ -229,7 +250,7 @@ impl RemoteHistory {
         let refname = self.fetched.get_or(key, || {
             static FETCHES: AtomicU32 = AtomicU32::new(0);
             let refname = format!("refs/swl/{}", FETCHES.fetch_add(1, Ordering::Relaxed));
-            let _turn = match self.skip_unreachable {
+            let turn = match self.skip_unreachable {
                 true => remote_hosts::reach(url)?,
                 false => None,
             };
@@ -252,6 +273,9 @@ impl RemoteHistory {
                 &refspec,
             ]);
             git(&args)?;
+            if let Some(turn) = &turn {
+                turn.answered();
+            }
             Ok(refname)
         })?;
         Ok((dir, refname))

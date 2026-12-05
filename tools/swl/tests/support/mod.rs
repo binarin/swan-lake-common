@@ -154,6 +154,8 @@ pub struct FakeApi {
     /// How long the answer to a GET of a path takes, with
     /// [`FakeApi::delay`].
     pub delays: Arc<Mutex<BTreeMap<String, std::time::Duration>>>,
+    /// The path of each delayed GET, when it came, and its delay.
+    pub delayed: Arc<Mutex<Vec<(String, std::time::Instant, std::time::Duration)>>>,
 }
 
 /// A run of `workflow` for MR `n` at `sha` (event `pull_request`), as
@@ -325,6 +327,10 @@ impl FakeApi {
         });
         let delay = self.delays.lock().unwrap().get(&path).copied();
         if let Some(delay) = delay {
+            self.delayed
+                .lock()
+                .unwrap()
+                .push((path.clone(), std::time::Instant::now(), delay));
             thread::sleep(delay);
         }
         let (status, body) = self.answer(&method, &path, auth.as_deref(), &body);

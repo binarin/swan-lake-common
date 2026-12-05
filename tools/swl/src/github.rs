@@ -5,7 +5,13 @@
 //! either, limited to 60 requests an hour per address. The token goes only
 //! to the API ([`token_allowed`]).
 
-use std::{env, sync::OnceLock};
+use std::{
+    env,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU16, Ordering},
+    },
+};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -127,6 +133,9 @@ pub struct GitHub {
     token: Token,
     /// Asks no more once GitHub could not be reached ([`Request::skip_unreachable`]).
     skip_unreachable: bool,
+    /// The HTTP status (401 or 403) of the first request whose token GitHub
+    /// rejected; 0 before.
+    rejected: AtomicU16,
 }
 
 impl GitHub {
@@ -142,6 +151,7 @@ impl GitHub {
                 base,
                 token: Token::Nix(OnceLock::new()),
                 skip_unreachable: false,
+                rejected: AtomicU16::new(0),
             },
         }
     }
@@ -179,6 +189,7 @@ impl GitHub {
             base,
             token: Token::Given(token),
             skip_unreachable: false,
+            rejected: AtomicU16::new(0),
         }
     }
 
@@ -208,6 +219,11 @@ impl GitHub {
                 .and_then(|v| v.get("message")?.as_str().map(str::to_string))
                 .unwrap_or_default()
         };
+        if token.is_some() && matches!(code, 401 | 403) {
+            let _ = self
+                .rejected
+                .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+        }
         match code {
             200 => serde_json::from_str(&body)
                 .map(Some)
@@ -283,6 +299,15 @@ impl GitHub {
     /// Whether reads have a token to go with.
     pub fn has_token(&self) -> bool {
         self.token().is_some()
+    }
+
+    /// The HTTP status (401 or 403) with which GitHub rejected the token
+    /// earlier in the run, if it did.
+    pub fn token_rejected(&self) -> Option<u16> {
+        match self.rejected.load(Ordering::SeqCst) {
+            0 => None,
+            code => Some(code),
+        }
     }
 
     /// The token for writes: [`TOKEN_ENV`]'s only, never nix's, which is
@@ -417,7 +442,7 @@ pub fn parse_compare(v: &Value) -> Result<Compare> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -451,7 +476,9 @@ mod tests {
 
     /// A server that answers each request with the next `(status, body)`
     /// and records the request line and Authorization header.
-    fn serve(answers: Vec<(&'static str, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn serve(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let seen = Arc::new(Mutex::new(Vec::new()));
