@@ -88,8 +88,11 @@ impl Chain {
         let root = root.canonicalize().unwrap();
         support::write_test_gitconfig(&root.join("home"));
         let base_path = env::var("PATH").unwrap();
+        // No access token of the machine's nix config: swl reads nix's
+        // `github.com` one when there is no SWL_GITHUB_TOKEN.
         let mut nix_config =
-            "experimental-features = nix-command flakes\nflake-registry =\n".to_string();
+            "experimental-features = nix-command flakes\nflake-registry =\naccess-tokens =\n"
+                .to_string();
         if let Ok(store) = env::var("SWL_TEST_NIX_STORE") {
             nix_config.push_str(&format!("store = {store}\n"));
         }
@@ -153,7 +156,13 @@ impl Chain {
             .env("SWL_SHIM_LOG", &self.log);
         // The text checks need swl's plain output, whatever the caller's
         // environment.
-        for var in ["SWL_LOG", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE"] {
+        for var in [
+            "SWL_LOG",
+            "NO_COLOR",
+            "CLICOLOR",
+            "CLICOLOR_FORCE",
+            "SWL_GITHUB_TOKEN",
+        ] {
             c.env_remove(var);
         }
     }

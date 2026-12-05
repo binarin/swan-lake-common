@@ -27,6 +27,7 @@ fn swl(dir: &Path, args: &[&str]) -> Output {
         .env("XDG_CONFIG_HOME", dir)
         .env("SWL_CONFIG", dir.join("no-such-repos.toml"))
         .env("NO_COLOR", "1")
+        .env_remove("SWL_GITHUB_TOKEN")
         .args(args)
         .output()
         .unwrap()

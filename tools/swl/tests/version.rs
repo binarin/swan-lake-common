@@ -5,7 +5,12 @@ use std::process::Command;
 
 fn version(env: &[(&str, &str)]) -> String {
     let mut c = Command::new(env!("CARGO_BIN_EXE_swl"));
-    for var in ["SWL_COMMIT", "SWL_COMMIT_DATE", "SWL_SELF"] {
+    for var in [
+        "SWL_COMMIT",
+        "SWL_COMMIT_DATE",
+        "SWL_SELF",
+        "SWL_GITHUB_TOKEN",
+    ] {
         c.env_remove(var);
     }
     let out = c

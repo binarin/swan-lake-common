@@ -10,6 +10,7 @@ use support::{Forge, failed, find_on_path, stdout};
 #[test]
 fn hook_refuses_a_shell_other_than_zsh_and_bash() {
     let out = Command::new(env!("CARGO_BIN_EXE_swl"))
+        .env_remove("SWL_GITHUB_TOKEN")
         .args(["hook", "fish"])
         .output()
         .unwrap();

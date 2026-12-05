@@ -704,6 +704,7 @@ fn status_shows_the_wrappers_swl_version_and_warns_when_it_differs() {
     };
     let version = stdout(
         &std::process::Command::new(env!("CARGO_BIN_EXE_swl"))
+            .env_remove("SWL_GITHUB_TOKEN")
             .arg("--version")
             .output()
             .unwrap(),
