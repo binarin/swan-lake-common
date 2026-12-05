@@ -1,8 +1,8 @@
 {
   "place": "none",
-  "title": "swl workspace links",
+  "title": "Directory links (cd, new tab)",
   "link_handlers": [
-    { "kind": "file", "pattern": "/workspaces/[^/]+/?(#tab)?$" },
-    { "kind": "url", "pattern": "^file://[^/?#]*/(.*/)?workspaces/[^/?#]+/?(#tab)?$" }
+    { "kind": "url", "pattern": "^file://[^/?#]*/[^?#]*#(cd|tab)$" },
+    { "kind": "url", "pattern": "^file://[^/?#]*/([^?#]*/)?workspaces/[^/?#]+/?$" }
   ]
 }

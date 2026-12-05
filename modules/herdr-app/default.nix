@@ -223,9 +223,10 @@
             every space's tabs, unread agents, numbers while the prefix is open),
             a Ctrl+O prefix with nested keymaps and repeat maps (tmux-prefix,
             last-tab), a fuzzy go-to (host-picker), one list of every key
-            (keys-help), and Ctrl-clicks on swl's workspace links that change
-            the clicked shell into the workspace or open a tab there
-            (swl-links). Switch to it once per instance:
+            (keys-help), and Ctrl-clicks on directory links (`file://` with
+            `#cd` or `#tab`, as swl prints for its workspaces) that change the
+            clicked shell into the directory or open a tab there (swl-links).
+            Switch to it once per instance:
             `herdr-<name> do layout.switch --name main-hosts`
           '';
           checkout = mkOption {
