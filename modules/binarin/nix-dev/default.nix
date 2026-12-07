@@ -15,7 +15,7 @@
 
       programs.nh = {
         enable = true;
-        flake = "${config.users.users.binarin.home}/personal-workspace/swan-lake-umbrella/nixos-config";
+        flake = lib.mkDefault "${config.users.users.binarin.home}/personal-workspace/swan-lake-umbrella/nixos-config";
       };
 
       programs.direnv.enableZshIntegration = lib.mkForce false;

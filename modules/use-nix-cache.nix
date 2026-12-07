@@ -1,4 +1,4 @@
-{ ... }:
+{ self, ... }:
 {
 
   flake.nixosModules.use-nix-cache =
@@ -120,13 +120,19 @@
     {
       key = "swan-lake-common.modules.nixos.use-nix-cache";
 
+      # The upstream probe writes into monitored's textfile collector directory.
+      imports = [ self.nixosModules.monitored ];
+
       options.swanLake.personalNixCache = {
-        useHomeNet =
-          with lib;
-          mkOption {
-            type = types.bool;
-            default = true;
-          };
+        useHomeNet = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Whether the cache on the local network (`homeNetUrl`) is the primary
+            upstream, with the tailnet as the fallback. When false, the tailnet name
+            is the only upstream.
+          '';
+        };
 
         tsnetHost = lib.mkOption {
           type = lib.types.str;
