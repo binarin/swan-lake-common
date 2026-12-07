@@ -35,7 +35,9 @@
         default = { };
         description = ''
           Hosts that get a desktop entry (on a graphical desktop) opening a foot
-          window with a tmux session on the host.
+          window with a tmux session on the host. The entries run
+          `foot-unique-window`, which common's `homeModules.foot` installs: a
+          configuration that sets this option imports that module too.
         '';
       };
 
