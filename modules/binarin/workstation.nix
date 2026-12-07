@@ -1,4 +1,30 @@
 {
+  # binarin's groups on a workstation, and QMK keyboard access.
+  flake.nixosModules.binarin-workstation =
+    { ... }:
+    {
+      key = "swan-lake-common.modules.nixos.binarin-workstation";
+
+      users.users.binarin.extraGroups = [
+        "dialout"
+        "docker"
+        "i2c"
+        "libvirtd"
+        "lxd"
+        "networkmanager"
+        "plugdev" # QMK
+        "transmission"
+        "tss" # for TPM2
+        "users"
+        "vboxusers"
+        "video"
+        "wheel"
+        "wireshark"
+      ];
+
+      hardware.keyboard.qmk.enable = true;
+    };
+
   # binarin's workstation home, the part that is not desktop-specific: the git
   # identity, persisted state and a second ssh agent. It goes with
   # impermanence, git and the CLI modules (ai-tools, direnv, interactive-cli,
