@@ -294,11 +294,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let open = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         assert_eq!(probe(&open), Ok(()));
-        // A port nothing listens on any more.
-        let closed = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("127.0.0.1:{}", l.local_addr().unwrap().port())
-        };
+        // The same port on another loopback address: nothing listens there,
+        // and while `listener` holds the port no other test can bind it.
+        let closed = format!("127.0.0.2:{}", listener.local_addr().unwrap().port());
         if proxied() {
             return;
         }
