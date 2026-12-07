@@ -45,6 +45,19 @@
     zwanenzang.inputs.nixpkgs.follows = "nixpkgs";
     zwanenzang.inputs.nixpkgs-unstable.follows = "nixpkgs-unstable";
     zwanenzang.inputs.import-tree.follows = "import-tree";
+
+    impermanence.url = "github:binarin/impermanence/swan-lake-current";
+    impermanence.inputs.nixpkgs.follows = "nixpkgs";
+    impermanence.inputs.home-manager.follows = "home-manager";
+
+    nixos-hardware.url = "github:binarin/nixos-hardware/swan-lake-current";
+
+    nix-index-database.url = "github:binarin/nix-index-database/swan-lake-current";
+    nix-index-database.inputs.nixpkgs.follows = "nixpkgs";
+
+    stylix.url = "github:binarin/stylix/swan-lake-current/release-26.11";
+    stylix.inputs.nixpkgs.follows = "nixpkgs";
+    stylix.inputs.flake-parts.follows = "flake-parts";
   };
 
   outputs =
