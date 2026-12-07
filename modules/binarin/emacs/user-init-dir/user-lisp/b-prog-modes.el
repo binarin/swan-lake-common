@@ -39,7 +39,8 @@
 
 (use-package paredit
   :ensure t
-  :hook ((emacs-lisp-mode . paredit-mode))
+  :hook ((emacs-lisp-mode . paredit-mode)
+         (lisp-mode . paredit-mode))
   :bind (:map paredit-mode-map
               ("M-s" . nil)
               ("M-?" . nil)

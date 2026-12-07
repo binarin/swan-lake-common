@@ -36,6 +36,7 @@
 (require 'b-direnv)
 (require 'b-prog-modes)
 (require 'b-prolog)
+(require 'b-sly)
 (require 'b-compilation)
 (require 'b-version-control)
 (require 'b-ledger)

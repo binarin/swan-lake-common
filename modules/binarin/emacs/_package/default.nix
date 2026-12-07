@@ -69,6 +69,9 @@ let
         org-caldav
         org-roam
         paredit
+        sly
+        sly-asdf
+        sly-macrostep
         vertico
         ws-butler
         zenburn-theme

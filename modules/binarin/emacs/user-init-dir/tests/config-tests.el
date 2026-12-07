@@ -13,6 +13,27 @@
       (autoload-do-load (symbol-function binding) binding))
     (should (commandp binding))))
 
+(ert-deftest config-test-lisp-mode-paredit ()
+  (require 'b-prog-modes)
+  (with-temp-buffer
+    (lisp-mode)
+    (should (bound-and-true-p paredit-mode))
+    (should (eq (key-binding (kbd "RET")) 'paredit-newline))))
+
+(defvar inferior-lisp-program)
+(declare-function sly-mrepl-mode "sly-mrepl")
+(ert-deftest config-test-sly-mrepl-paredit-keeps-ret ()
+  (require 'b-prog-modes)
+  (require 'b-sly)
+  (require 'sly)
+  (require 'sly-mrepl)
+  (should (equal inferior-lisp-program "sbcl"))
+  (with-temp-buffer
+    (sly-mrepl-mode)
+    (should (bound-and-true-p paredit-mode))
+    (should (eq (key-binding (kbd "RET")) 'sly-mrepl-return))
+    (should (eq (key-binding (kbd "M-D")) 'paredit-splice-sexp))))
+
 (ert-deftest config-test-user-emacs-directory-clean ()
   (recentf-save-list)
   (let (unnecessary-files)
