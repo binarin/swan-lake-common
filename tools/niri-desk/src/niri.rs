@@ -360,8 +360,8 @@ pub mod tests {
     fn description_defaults_missing_serial() {
         let o = output("Unknown", "Unknown", None, 0, 0, 100);
         assert_eq!(description(&o), "Unknown Unknown Unknown");
-        let o = output("Dell Inc.", "DELL U4025QW", Some("J7Q6FP3"), 0, 0, 100);
-        assert_eq!(description(&o), "Dell Inc. DELL U4025QW J7Q6FP3");
+        let o = output("Dell Inc.", "DELL U4025QW", Some("ABC1234"), 0, 0, 100);
+        assert_eq!(description(&o), "Dell Inc. DELL U4025QW ABC1234");
     }
 
     #[test]

@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn slot_preferences_from_before_projects_become_home_ones() {
-        let old = r#"{"7":"Unknown Unknown Unknown","0":"LG Display 0x06B1 0x002127A1"}"#;
+        let old = r#"{"7":"Unknown Unknown Unknown","0":"LG Display 0x06B1 0x0000ABCD"}"#;
         let prefs: Preferences = serde_json::from_str(old).unwrap();
         let slot = |s| Slot::parse(s).unwrap();
         assert_eq!(
@@ -237,11 +237,11 @@ mod tests {
         );
         assert_eq!(
             prefs.get("home", slot("0")),
-            Some("LG Display 0x06B1 0x002127A1")
+            Some("LG Display 0x06B1 0x0000ABCD")
         );
         assert_eq!(
             serde_json::to_string(&prefs).unwrap(),
-            r#"{"home":{"0":"LG Display 0x06B1 0x002127A1","7":"Unknown Unknown Unknown"}}"#
+            r#"{"home":{"0":"LG Display 0x06B1 0x0000ABCD","7":"Unknown Unknown Unknown"}}"#
         );
         // An entry in the new format wins over an old one for the same slot.
         let mixed = r#"{"7":"Old Screen","home":{"7":"New Screen"}}"#;

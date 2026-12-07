@@ -282,7 +282,7 @@ mod tests {
     use crate::niri::tests::{output, workspace};
 
     const DELL: &str = "Invalid Vendor Codename - RTK Display demoset-1";
-    const LAPTOP: &str = "LG Display 0x06B1 0x002127A1";
+    const LAPTOP: &str = "LG Display 0x06B1 0x0000ABCD";
     const PORTABLE: &str = "Unknown Unknown Unknown";
 
     fn screen(connector: &str, description: &str, role: Role) -> Screen {
@@ -504,7 +504,7 @@ mod tests {
         );
         snapshot.outputs.insert(
             "eDP-1".into(),
-            output("LG Display", "0x06B1", Some("0x002127A1"), 0, 0, 1440),
+            output("LG Display", "0x06B1", Some("0x0000ABCD"), 0, 0, 1440),
         );
         let mut main = workspace(1, "home/2", "DP-3", true);
         main.is_focused = true;

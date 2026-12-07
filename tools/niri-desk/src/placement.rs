@@ -364,7 +364,7 @@ mod tests {
     use crate::niri::tests::{output, window, workspace};
 
     const DELL: &str = "Invalid Vendor Codename - RTK Display demoset-1";
-    const LAPTOP: &str = "LG Display 0x06B1 0x002127A1";
+    const LAPTOP: &str = "LG Display 0x06B1 0x0000ABCD";
     const PORTABLE: &str = "Unknown Unknown Unknown";
 
     fn dock_desk() -> Desk {
@@ -375,7 +375,7 @@ mod tests {
         }
     }
 
-    /// furfur on the dock: Dell 4096 wide, portable 1600, laptop 1440; all
+    /// A laptop on the dock: Dell 4096 wide, portable 1600, laptop 1440; all
     /// named workspaces still on the Dell, as after docking.
     fn dock_snapshot() -> Snapshot {
         let mut outputs = HashMap::new();
@@ -392,7 +392,7 @@ mod tests {
         );
         outputs.insert(
             "eDP-1".to_string(),
-            output("LG Display", "0x06B1", Some("0x002127A1"), 2128, 1728, 1440),
+            output("LG Display", "0x06B1", Some("0x0000ABCD"), 2128, 1728, 1440),
         );
         outputs.insert(
             "DP-1".to_string(),
@@ -720,7 +720,7 @@ mod tests {
         snapshot.windows.truncate(1);
         let ws = snapshot.workspace("home/0").unwrap().clone();
         let layouts = Layouts::from_text(
-            r#"output "LG Display 0x06B1 0x002127A1" {
+            r#"output "LG Display 0x06B1 0x0000ABCD" {
                 layout {
                     gaps 6
                     preset-column-widths {

@@ -320,7 +320,7 @@ window-rule {
         std::fs::write(
             dir.join("outputs.kdl"),
             r##"
-output "LG Display 0x06B1 0x002127A1" {
+output "LG Display 0x06B1 0x0000ABCD" {
   layout {
     gaps 6
     tab-indicator {
@@ -346,7 +346,7 @@ output "HDMI-A-1" {
         let layouts = Layouts::load(&dir.join("config.kdl"));
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let laptop = output("LG Display", "0x06B1", Some("0x002127A1"), 0, 0, 1440);
+        let laptop = output("LG Display", "0x06B1", Some("0x0000ABCD"), 0, 0, 1440);
         assert_eq!(
             layouts.for_output("eDP-1", &laptop),
             LayoutSettings {

@@ -234,10 +234,10 @@ mod tests {
     use crate::niri::tests::{output, workspace};
 
     const DELL: &str = "Invalid Vendor Codename - RTK Display demoset-1";
-    const LAPTOP: &str = "LG Display 0x06B1 0x002127A1";
+    const LAPTOP: &str = "LG Display 0x06B1 0x0000ABCD";
     const PORTABLE: &str = "Unknown Unknown Unknown";
 
-    /// furfur on the dock: home/1 focused on the Dell, the laptop showing
+    /// A laptop on the dock: home/1 focused on the Dell, the laptop showing
     /// home/0 with home/7 hidden below it, the portable showing home/9.
     fn dock() -> (Snapshot, DeskOutputs) {
         let outputs = HashMap::from([
@@ -254,7 +254,7 @@ mod tests {
             ),
             (
                 "eDP-1".to_string(),
-                output("LG Display", "0x06B1", Some("0x002127A1"), 2128, 1728, 1440),
+                output("LG Display", "0x06B1", Some("0x0000ABCD"), 2128, 1728, 1440),
             ),
             (
                 "DP-1".to_string(),

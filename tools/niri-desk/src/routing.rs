@@ -170,7 +170,7 @@ mod tests {
     use super::*;
 
     const DELL: &str = "Invalid Vendor Codename - RTK Display demoset-1";
-    const LAPTOP: &str = "LG Display 0x06B1 0x002127A1";
+    const LAPTOP: &str = "LG Display 0x06B1 0x0000ABCD";
     const PORTABLE: &str = "Unknown Unknown Unknown";
 
     fn screen(connector: &str, description: &str, role: Role, shows_empty: bool) -> Screen {
@@ -182,7 +182,7 @@ mod tests {
         }
     }
 
-    /// furfur's `dock` desk; the extra screens show non-empty workspaces.
+    /// A laptop's `dock` desk; the extra screens show non-empty workspaces.
     fn dock() -> Vec<Screen> {
         vec![
             screen("DP-3", DELL, Role::Main, false),
@@ -311,7 +311,7 @@ mod tests {
     fn preference_for_absent_screen_falls_back_to_defaults() {
         // The `dell` desk: Dell and laptop, no portable.
         let screens = vec![
-            screen("DP-3", "Dell Inc. DELL U4025QW J7Q6FP3", Role::Main, false),
+            screen("DP-3", "Dell Inc. DELL U4025QW ABC1234", Role::Main, false),
             screen("eDP-1", LAPTOP, Role::Laptop, false),
         ];
         let mut i = input("7", &screens, "DP-3");
