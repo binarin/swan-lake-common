@@ -111,6 +111,8 @@
       config = {
         programs.herdr-slice.enable = lib.mkDefault true;
 
+        # Without a checkout configured, config.kdl comes from the store.
+        home.localCheckoutLinks.checkouts.swan-lake-common = lib.mkOptionDefault null;
         home.localCheckoutLinks.files."${lib.removePrefix "${config.home.homeDirectory}/" config.xdg.configHome}/niri/config.kdl" =
           {
             checkout = "swan-lake-common";

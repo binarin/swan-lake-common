@@ -16,6 +16,8 @@
         pkgs.wl-kbptr
       ];
 
+      # Without a checkout configured, the config comes from the store.
+      home.localCheckoutLinks.checkouts.swan-lake-common = lib.mkOptionDefault null;
       home.localCheckoutLinks.files."${lib.removePrefix "${config.home.homeDirectory}/" config.xdg.configHome}/wl-kbptr/config" =
         {
           checkout = "swan-lake-common";
