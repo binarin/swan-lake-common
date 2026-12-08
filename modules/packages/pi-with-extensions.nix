@@ -39,6 +39,11 @@ let
       # matches URLs in the visible text, so SGR codes from highlighting do
       # not split them, and leaves text already inside an OSC 8 link alone;
       # the wrapper's AnsiCodeTracker reopens a link on every row.
+      #
+      # In fullscreen a link opens only on Ctrl+click (SL-245): the press that
+      # records pressedUrl must carry Ctrl (SGR mouse button bit 16), so a
+      # plain click on a link is a click on text and double-clicking a URL to
+      # copy it opens nothing. The release still has to land on the same cell.
       piTuiPatches = ''
         substituteInPlace node_modules/@earendil-works/pi-tui/dist/tui-alt-screen.js \
           --replace-fail \
@@ -219,6 +224,9 @@ let
             return { start: segments[first].start, end: segments[last].end };
         }' \
           --replace-fail \
+            ': getOsc8LinkAtColumn(this.previousScreen[' \
+            ': (event.button & 16) === 0 ? undefined : getOsc8LinkAtColumn(this.previousScreen[' \
+          --replace-fail \
             'getWordSelection(point) {
                 const line = stripTerminalSequences(this.getSelectionSourceLine(point));' \
             '/** The word at a point on a soft-wrapped line, followed into every row of that line, or undefined when the point is not on the text of such a row. */
@@ -372,8 +380,8 @@ in
             touch $out
           '';
 
-      # The binary must carry each soft-wrap and URL-link patch point
-      # (SL-245), in its only copy of pi-tui.
+      # The binary must carry each soft-wrap, URL-link and Ctrl+click patch
+      # point (SL-245), in its only copy of pi-tui.
       checks.pi-with-extensions-soft-wrap-rejoin =
         pkgs.runCommand "pi-with-extensions-soft-wrap-rejoin"
           {
@@ -390,7 +398,8 @@ in
               'const softWrapped = this.getSoftWrappedWordSelection(point);' \
               'function getJoinedWordRange(line, column)' \
               'function linkifyPlainUrls(text)' \
-              'text = linkifyPlainUrls(text);'; do
+              'text = linkifyPlainUrls(text);' \
+              '(event.button & 16) === 0'; do
               count=$(grep -a -o -F "$fragment" "$binary" | wc -l)
               echo "$count $fragment"
               if [ "$count" != 1 ]; then
