@@ -23,64 +23,64 @@
   ...
 }:
 let
-  mkEmacsWithPackages =
-    basePackage:
-    (emacsPackagesFor basePackage).emacsWithPackages (
-      e:
-      with e;
-      [
-        # experiments
-        apheleia
-        indent-bars
-        persist-text-scale
-        smartparens
-        dumb-jump
-        gptel
-        gptel-agent
-        ox-hugo
-        (bleedingEmacsPackages.ghostel or ghostel)
-        bufler
-        jinx
-        ace-window
+  # The package set that `emacsWithPackages` passes as `e` below, so
+  # `emacsPackages.sly` is the Sly this Emacs is built with.
+  emacsPackages = emacsPackagesFor emacsBasePackage;
 
-        # Remote curl in TRAMP buffers (SL-122), quoted :select (SL-123).
-        (ob-http.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [ ./ob-http-tramp-and-select.patch ];
-        }))
-        wgrep
-        anki-editor
-        avy
-        bazel
-        consult
-        corfu
-        devicetree-ts-mode
-        direnv
-        eat
-        embark
-        embark-consult
-        haskell-mode
-        hledger-mode
-        kdl-mode
-        magit
-        marginalia
-        markdown-mode # markdown-ts-mode is already included, but this is for eglot/eldoc
-        nix-mode
-        orderless
-        org-caldav
-        org-roam
-        paredit
-        sly
-        sly-asdf
-        sly-macrostep
-        vertico
-        ws-butler
-        zenburn-theme
-        treesit-grammars.with-all-grammars
-      ]
-      ++ emacsPackagesFn e
-    );
+  emacsWithPackages = emacsPackages.emacsWithPackages (
+    e:
+    with e;
+    [
+      # experiments
+      apheleia
+      indent-bars
+      persist-text-scale
+      smartparens
+      dumb-jump
+      gptel
+      gptel-agent
+      ox-hugo
+      (bleedingEmacsPackages.ghostel or ghostel)
+      bufler
+      jinx
+      ace-window
 
-  emacsWithPackages = mkEmacsWithPackages emacsBasePackage;
+      # Remote curl in TRAMP buffers (SL-122), quoted :select (SL-123).
+      (ob-http.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./ob-http-tramp-and-select.patch ];
+      }))
+      wgrep
+      anki-editor
+      avy
+      bazel
+      consult
+      corfu
+      devicetree-ts-mode
+      direnv
+      eat
+      embark
+      embark-consult
+      haskell-mode
+      hledger-mode
+      kdl-mode
+      magit
+      marginalia
+      markdown-mode # markdown-ts-mode is already included, but this is for eglot/eldoc
+      nix-mode
+      orderless
+      org-caldav
+      org-roam
+      paredit
+      sly
+      sly-asdf
+      sly-macrostep
+      vertico
+      ws-butler
+      zenburn-theme
+      treesit-grammars.with-all-grammars
+    ]
+    ++ emacsPackagesFn e
+  );
 
   emacsBinaryWrapper = writeShellApplication {
     name = "emacs-env-aware-wrapper";
@@ -135,6 +135,14 @@ buildEnv {
   postBuild = ''
     ln -sf "${lib.getExe emacsBinaryWrapper}" "$out/bin/emacs"
   '';
+
+  # The Sly package dir (sly.el and slynk/): ~/.local/share/sly points here,
+  # so a standalone slynk (cygnus-wm's nested-river) matches this Emacs's Sly.
+  passthru.slyPackageDir =
+    let
+      inherit (emacsPackages) sly;
+    in
+    "${sly}/share/emacs/site-lisp/elpa/${sly.ename}-${sly.version}";
 
   meta.mainProgram = "emacs";
 }

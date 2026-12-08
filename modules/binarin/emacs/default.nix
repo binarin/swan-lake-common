@@ -155,6 +155,10 @@ in
 
           home.file.".config/emacs/snippets".source = ./_assets/yasnippets;
 
+          # The Sly of the Emacs in use, for a standalone slynk (cygnus-wm's
+          # scripts/nested-river) that this Emacs connects to.
+          home.file.".local/share/sly".source = config.programs.emacs.package.slyPackageDir;
+
           programs.emacs = {
             enable = lib.mkForce false;
             package = lib.mkOverride 90 (
