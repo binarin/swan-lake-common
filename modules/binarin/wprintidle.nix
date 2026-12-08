@@ -1,9 +1,8 @@
 { ... }:
 {
   # wprintidle-c's daemon, which tracks the Wayland idle time. nixpkgs has no
-  # wprintidle-c: the configuration's pkgs provide it (an overlay building
-  # github:devrintalen/wprintidle-c), or the configuration sets `package`.
-  # Without either the module does nothing.
+  # wprintidle-c: the configuration applies overlays.wprintidle-c, or sets
+  # `package`.
   flake.homeModules.wprintidle =
     {
       config,
@@ -19,8 +18,8 @@
 
       options.services.wprintidle-c.package = lib.mkOption {
         type = lib.types.nullOr lib.types.package;
-        default = pkgs.wprintidle-c or null;
-        defaultText = lib.literalExpression "pkgs.wprintidle-c or null";
+        default = pkgs.wprintidle-c;
+        defaultText = lib.literalExpression "pkgs.wprintidle-c";
         description = "wprintidle-c, with bin/wprintidle-c-daemon. null: no daemon.";
       };
 
