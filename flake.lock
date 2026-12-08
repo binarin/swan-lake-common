@@ -334,6 +334,28 @@
         "type": "github"
       }
     },
+    "niks3": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "treefmt-nix": "treefmt-nix"
+      },
+      "locked": {
+        "lastModified": 1789067981,
+        "narHash": "sha256-5uAELLs24viJQllCa6xIkvzJUTP0ySOAz5JJrXkkHfM=",
+        "owner": "binarin",
+        "repo": "niks3",
+        "rev": "2f5fec835903cb1c87c149f06e0898f137423c2f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "binarin",
+        "ref": "swan-lake-current",
+        "repo": "niks3",
+        "type": "github"
+      }
+    },
     "nix-index-database": {
       "inputs": {
         "nixpkgs": [
@@ -472,6 +494,7 @@
         "impermanence": "impermanence",
         "import-tree": "import-tree",
         "llm-agents": "llm-agents",
+        "niks3": "niks3",
         "nix-index-database": "nix-index-database",
         "nixos-hardware": "nixos-hardware",
         "nixpkgs": "nixpkgs_2",
@@ -479,6 +502,7 @@
         "omnidiff": "omnidiff",
         "sops-nix": "sops-nix",
         "stylix": "stylix",
+        "wprintidle-c": "wprintidle-c",
         "zwanenzang": "zwanenzang"
       }
     },
@@ -631,6 +655,44 @@
       "original": {
         "owner": "tinted-theming",
         "repo": "base16-zed",
+        "type": "github"
+      }
+    },
+    "treefmt-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "niks3",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1786901030,
+        "narHash": "sha256-WSFCsDSE5ffgD2MqzkM2CYjeFiKhRF/dJUN8uedb6YE=",
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "rev": "27b3b12a8e6375f28ebe122f07d230ca5459bbfa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "type": "github"
+      }
+    },
+    "wprintidle-c": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1767402236,
+        "narHash": "sha256-xSxv2x4DkqAGzxVV2gwIsqUSgFj9dZmvWivLTg9wthA=",
+        "owner": "binarin",
+        "repo": "wprintidle-c",
+        "rev": "25db7efc3adf6a841ad8436430ce9c066214485e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "binarin",
+        "ref": "swan-lake-current",
+        "repo": "wprintidle-c",
         "type": "github"
       }
     },

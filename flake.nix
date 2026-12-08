@@ -58,6 +58,12 @@
     stylix.url = "github:binarin/stylix/swan-lake-current/release-26.11";
     stylix.inputs.nixpkgs.follows = "nixpkgs";
     stylix.inputs.flake-parts.follows = "flake-parts";
+
+    niks3.url = "github:binarin/niks3/swan-lake-current";
+    niks3.inputs.nixpkgs.follows = "nixpkgs";
+
+    wprintidle-c.url = "github:binarin/wprintidle-c/swan-lake-current";
+    wprintidle-c.flake = false;
   };
 
   outputs =
