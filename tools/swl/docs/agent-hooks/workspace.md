@@ -68,6 +68,10 @@ workspace.
 - `swl ws prune [--dry-run]` removes every workspace whose checkouts hold
   nothing that is not in their bases (`removable` in `swl ls`). It covers
   all workspaces, not only yours.
+- `swl ws clone [<repo>...]` makes missing sources and views from
+  `repos.toml`, and repairs a source's fetch refspec and git config.
+  `start`, `ws add` and `bump` refuse a source set up wrong, naming it as
+  the fix.
 
 ## What `ws remove` does and says
 

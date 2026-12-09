@@ -20,7 +20,7 @@ use crate::{
 const CMD: &str = "swl views";
 
 /// The branch a view is on.
-const VIEW_BRANCH: &str = "master";
+pub(crate) const VIEW_BRANCH: &str = "master";
 
 /// What became of one view.
 #[derive(Debug)]

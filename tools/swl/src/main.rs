@@ -45,6 +45,7 @@ mod workspace;
 mod workspace_link;
 mod workspace_location;
 mod ws_add;
+mod ws_clone;
 mod ws_prune;
 mod ws_remove;
 
@@ -545,6 +546,14 @@ enum WsCommands {
         #[arg(long)]
         no_env: bool,
     },
+    /// Make each repo's missing source and view from the config, and repair a source's fetch refspec and git config
+    #[command(
+        after_help = "Exit status: 0 when every repo's source is set up, 2 on errors (after the other repos are done)."
+    )]
+    Clone {
+        /// Repos of the config [default: all]
+        repos: Vec<String>,
+    },
     /// Remove a workspace: each checkout's worktree, its branch when the branch is pushed or merged rebased, then the directory
     Remove {
         /// Workspace name, ticket ID or path (alternative to --workspace)
@@ -736,6 +745,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &ws_add::Fetcher::new(!no_fetch),
                 reader,
             )?;
+        }
+        Commands::Ws {
+            command: WsCommands::Clone { repos },
+        } => {
+            return ws_clone::run(&Config::load(config_flag)?, &repos);
         }
         Commands::Ws {
             command: WsCommands::Prune { dry_run, no_fetch },
@@ -958,6 +972,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             interval,
         } => {
             let config = Config::load(config_flag)?;
+            ws_clone::check_all(&config)?;
             let opts = bump::Options {
                 land: land::Options {
                     dry_run,

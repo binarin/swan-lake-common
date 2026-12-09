@@ -77,6 +77,7 @@ swl ws add swan-lake --detached           # a checkout only built against: detac
 swl ws add swan-lake-common@common --branch sl-0036-x
 swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed or rebased-landed branches, the directory
 swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with nothing local in it
+swl ws clone [REPO...]                    # each repo's missing source and view made from the config; a source's fetch refspec and git config repaired
 swl env                                   # .envrc.local per consumer, and the wrappers
 swl status [sl-60|swan-lake#12]           # where the change stands, and the next step
 swl ls [--no-fetch]                       # every workspace's stage, and the open MRs in none
@@ -637,6 +638,67 @@ just removed.
   merge that fails; the other views are still done). `land` and `bump` run
   it quietly at the end of a successful run (see [Landing](#landing) and
   [Bump](#bump)).
+- `ws clone [REPO...]` sets up the sources and views of the named repos of
+  the config, or of every one without a name, from the config alone (see
+  [Config](#config)): a machine needs only `repos.toml`. For each repo, in
+  the order of the repo names:
+  - A missing source is cloned from the repo's `remote_url`, with the
+    remote that its `base` names (`origin` for `origin/master`): `git clone
+    --bare`, or, when the source is also the repo's `view`, a checkout on
+    `master`. Then, as for an existing source, the rest of this list. A
+    missing source without `remote_url` is an error.
+  - The source fetches into remote-tracking branches: without the fetch
+    refspec `+refs/heads/*:refs/remotes/origin/*`, it is added. When it was
+    added, the source is new or the base is not known, `git fetch --prune
+    origin` follows, then `git remote set-head origin --auto` (so
+    `origin/HEAD` names the remote's default branch). A new bare source
+    keeps `master` as its only local branch: the other local branches that
+    `git clone --bare` copies are deleted. An existing source's branches
+    are left alone (the workspaces' branches are among them).
+  - Each `git_config` key whose repo-local value differs is set with `git
+    config --local --replace-all`; the worktrees share it.
+  - A missing `view` (not the source itself) is made as a worktree of the
+    source on `master`: the local branch, else a new one at the base.
+
+  An existing view is left as it is (`swl views` keeps it current), and so
+  is a source that needs none of this (`<source> is set up already`). So
+  a second run changes nothing. A section per repo:
+
+  ```
+  swl ws clone: beaking-cove
+  ├─ cloned https://forgejo.lynx-lizard.ts.net/binarin/beaking-cove into /home/binarin/personal-workspace/bare-repos/beaking-cove.git
+  ├─ set remote.origin.fetch +refs/heads/*:refs/remotes/origin/*
+  ├─ fetched origin
+  ├─ kept master as the only local branch, dropped 2 other(s)
+  ├─ set origin/HEAD to origin's default branch
+  ├─ set git config user.email "…"
+  ├─ made the view /home/binarin/personal-workspace/swan-lake-umbrella/beaking-cove, a worktree of the source on master
+  └─ set up /home/binarin/personal-workspace/bare-repos/beaking-cove.git
+  swl ws clone: swan-lake
+  └─ /home/binarin/personal-workspace/bare-repos/swan-lake.git is set up already
+  ```
+
+  Exit status: 0 when every repo's source is set up, 2 on errors (an
+  unknown repo, a clone or fetch that fails, a base not known after the
+  fetch, an existing source that is no repository or lacks the base's
+  remote; the other repos are still done).
+
+  `start` (also with `--from`), `ws add` and `bump` check the sources they
+  use first, and refuse, writing nothing, one that `ws clone` would change
+  or make: missing, not a repository, without the fetch refspec of its
+  base's remote, with its base not known, or with a configured
+  `git_config` value differing from its repo-local one. `start` and `ws
+  add` check the repos of their checkouts (`start --from`, the consumer's
+  first), `bump` every configured repo. Each problem is a line with its
+  fix; the check never repairs, since every workspace shares the source:
+
+  ```
+  swl: beaking-cove: its source /home/binarin/personal-workspace/bare-repos/beaking-cove.git does not fetch origin's branches into remote-tracking branches (remote.origin.fetch has no +refs/heads/*:refs/remotes/origin/*), so its base origin/master does not follow origin; fix: swl ws clone beaking-cove
+  ```
+
+  A `git_config` difference also names the `git -C <source> config <key>
+  <value>` that fixes it alone. A base that names no remote of the source
+  is not checked; the commands say so in their own way.
 - `hook zsh|bash` prints, on stdout, the shell function `swl` for an
   interactive shell, to be loaded with `eval "$(swl hook zsh)"` (or `bash`)
   in its rc file; `homeModules.swl` adds that line to home-manager's zsh and
@@ -750,7 +812,7 @@ git -C <source> branch -D <branch>                                # once no work
 ## Progress output
 
 The multi-step commands (`land`, `bump`, `promote`, `refresh`, `publish`,
-`finalize`, `ws remove`, `ws prune`, `views`) print their progress as a tree, as the run goes on: a section
+`finalize`, `ws remove`, `ws prune`, `ws clone`, `views`) print their progress as a tree, as the run goes on: a section
 per repo, MR or phase, headed `swl <cmd>: <name>`, its steps nested below.
 A `swl bump` that bumps common and opens the consumers' bump MRs:
 
@@ -787,7 +849,7 @@ swl bump: swan-lake
   what it promotes (`swan-lake-common origin/master`); `refresh` one per MR;
   `publish` one per checkout; `finalize` one for `swl.toml`; `ws remove`
   one, `workspace <dir>`, and `ws prune` one per workspace it removes;
-  `views` one per view, and `land` and `bump` one,
+  `ws clone` one per repo; `views` one per view, and `land` and `bump` one,
   `views`, at their end.
 - `├─ ` a step: what swl does (with `--dry-run`, `would …`) or found;
   outcomes (pushed, promoted, merged, committed, an MR opened) bold, in
@@ -1398,6 +1460,15 @@ view = "/home/binarin/personal-workspace/swan-lake-umbrella/zwanenzang"   # opti
 [repos.nixos-config]
 source = "/home/binarin/personal-workspace/bare-repos/nixos-config.git"
 cancel_after_merge = ["fork-pr.yaml"]   # optional
+remote_url = "https://forgejo.lynx-lizard.ts.net/binarin/nixos-config"   # optional, for `swl ws clone`
+
+[repos.beaking-cove]
+source = "/home/binarin/personal-workspace/bare-repos/beaking-cove.git"
+remote_url = "https://forgejo.lynx-lizard.ts.net/binarin/beaking-cove"
+view = "/home/binarin/personal-workspace/swan-lake-umbrella/beaking-cove"
+[repos.beaking-cove.git_config]   # optional: repo-local git config of the source
+user.name = "…"
+user.email = "…"
 
 # Optional: exceptions to what `swl fork set --auto` follows (see Fork).
 [forks."binarin/nixpkgs"]
@@ -1430,21 +1501,27 @@ unknown field), and workspace wrappers run the swl they were made with:
 rerun `swl env` in existing workspaces with a newer swl before adding it.
 
 `source` is the repo that swl makes worktrees from, usually a bare clone.
-A plain `git clone --bare` copies every remote branch as a local branch,
-and those copies go stale: once the remote branch is force-pushed (as the
+A plain `git clone --bare` sets no fetch refspec, so no remote-tracking
+branches exist (`origin/master` is not known) and its local copies of the
+remote's branches go stale: once a remote branch is force-pushed (as the
 bots do with theirs), `start --from` and `land --from` of its MR refuse to
-reset the local branch, whose commit is on no remote branch any more. So
-make a bare source that fetches into remote-tracking branches and keeps
-only `master` as a local branch:
+reset the local branch, whose commit is on no remote branch any more. Make
+a source with `swl ws clone` instead (see [Commands](#commands)), which
+fetches into remote-tracking branches and keeps only `master` as a local
+branch; the commands that need a source refuse one set up otherwise,
+naming the fix.
 
-```sh
-git clone --bare <url> nixos-config.git
-cd nixos-config.git
-git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-git fetch origin
-git for-each-ref --format='delete %(refname)' refs/heads \
-  | grep -v ' refs/heads/master$' | git update-ref --stdin
-```
+`remote_url` is optional: the git URL that `swl ws clone` clones a missing
+source from; only that needs it. `git_config` is optional: repo-local git
+config that `ws clone` sets in the source, where every worktree of it
+reads it (an identity of its own, such as beaking-cove's), and that
+`start`, `ws add` and `bump` require. Its keys are git config keys;
+nested tables flatten into dotted keys, so `user.email = "…"` under it is
+`"user.email" = "…"`, and values are strings, booleans or integers. Other
+repos use the global git config. An swl without `swl ws clone` refuses a
+config with either key (an unknown field), and workspace wrappers run the
+swl they were made with: rerun `swl env` in existing workspaces with a
+newer swl before adding them.
 
 `view` is optional: a read-only checkout of the repo on `master`, which
 `swl views` fast-forwards to the repo's base. It is usually a worktree of
@@ -1458,7 +1535,7 @@ for workspaces outside it.
 
 URLs are compared after lower-casing and after dropping the query, a trailing
 `/` or `.git`, and the user in `scheme://user@host`. So, for example,
-`git+ssh://forgejo@forgejo.lynx-lizard.ts.net/binarin/zwanenzang.git` matches
+`git+https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang` matches
 the default ssh pattern.
 
 ## Overrides: hop derivation

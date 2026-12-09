@@ -762,8 +762,19 @@ pub fn run_new(
     }
     let branch = branch.map_or_else(|| name.to_lowercase(), str::to_string);
     let items = new_items(config, checkouts, &branch)?;
+    check_sources(config, &items)?;
     let root = crate::workspace_location::for_start(config, cwd, name, workspace)?;
     execute(config, &root, &items, &[], fetcher, swl, false)
+}
+
+/// Refuses the sources of the repos of `items` that are not set up as swl
+/// needs ([`crate::ws_clone::check`]).
+fn check_sources(config: &Config, items: &[Item]) -> Result<()> {
+    let repos = items
+        .iter()
+        .map(|i| ws_add::checkout_repo(&i.name))
+        .collect::<Result<Vec<_>>>()?;
+    crate::ws_clone::check(config, repos.iter().map(String::as_str))
 }
 
 /// Refuses, before anything is added, a checkout of `items` to detach at a
@@ -824,6 +835,7 @@ pub fn run_from(
     swl: &Path,
 ) -> Result<Started> {
     let (consumer, n) = parse_from(from)?;
+    crate::ws_clone::check(config, [consumer.as_str()])?;
     let mr = read_consumer_mr(config, &consumer, n, fetcher)?;
     println!(
         "{}: branch {} at {}",
@@ -840,6 +852,7 @@ pub fn run_from(
         let which = MrRef::new(&consumer, n).mention();
         push_item(&mut items, item, &which)?;
     }
+    check_sources(config, &items)?;
     check_detached_revs(config, &consumer, &items, fetcher)?;
     let root = crate::workspace_location::for_start(config, cwd, &mr.branch, workspace)?;
     execute(config, &root, &items, &needed, fetcher, swl, true)

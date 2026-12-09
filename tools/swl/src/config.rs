@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// URL forms that name the repo `{repo}` when a config does not set
 /// `url_patterns`.
@@ -52,12 +52,68 @@ pub struct RepoConfig {
     /// `swl land` and `swl bump` cancel once the MR has landed.
     #[serde(default)]
     pub cancel_after_merge: Vec<String>,
+    /// The git URL that `swl ws clone` clones a missing source from, as the
+    /// remote its base names.
+    pub remote_url: Option<String>,
+    /// Repo-local git config of the source, which its worktrees share, by
+    /// key (`user.email`): `swl ws clone` sets it, and the commands that
+    /// need the source refuse one where it differs. Nested tables flatten
+    /// into dotted keys, so `user.email = "…"` is `"user.email" = "…"`.
+    #[serde(default, deserialize_with = "git_config_entries")]
+    pub git_config: BTreeMap<String, String>,
 }
 
 impl RepoConfig {
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or(DEFAULT_BASE)
     }
+}
+
+/// `git_config` as `key = value` pairs: nested tables flattened into dotted
+/// keys, booleans and integers as git writes them.
+fn git_config_entries<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    let table = toml::Table::deserialize(d)?;
+    let mut entries = BTreeMap::new();
+    flatten_git_config("", &table, &mut entries).map_err(serde::de::Error::custom)?;
+    Ok(entries)
+}
+
+fn flatten_git_config(
+    prefix: &str,
+    table: &toml::Table,
+    entries: &mut BTreeMap<String, String>,
+) -> std::result::Result<(), String> {
+    for (k, v) in table {
+        let key = match prefix {
+            "" => k.clone(),
+            _ => format!("{prefix}.{k}"),
+        };
+        let value = match v {
+            toml::Value::Table(t) => {
+                flatten_git_config(&key, t, entries)?;
+                continue;
+            }
+            toml::Value::String(s) => s.clone(),
+            toml::Value::Boolean(b) => b.to_string(),
+            toml::Value::Integer(i) => i.to_string(),
+            other => {
+                return Err(format!(
+                    "git_config {key:?}: a {} is not a git config value",
+                    other.type_str()
+                ));
+            }
+        };
+        match key.split_once('.') {
+            Some((section, name)) if !section.is_empty() && !name.is_empty() => {}
+            _ => return Err(format!("git_config {key:?} is not <section>.<name>")),
+        }
+        if entries.insert(key.clone(), value).is_some() {
+            return Err(format!("git_config {key:?} is set twice"));
+        }
+    }
+    Ok(())
 }
 
 /// A fork that does not follow its GitHub parent, or whose branches do not
@@ -381,6 +437,55 @@ source = "/srv/sl"
         assert!(
             Config::parse("[repos.x]\nsource = \"/x\"\ncancel_after_merge = \"a.yaml\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn remote_url_and_git_config_flatten_nested_keys() {
+        let c = Config::parse(
+            r#"
+[repos.beaking-cove]
+source = "/srv/bc.git"
+remote_url = "ssh://git@example.org/bc.git"
+[repos.beaking-cove.git_config]
+user.name = "B C"
+"user.email" = "bc@example.org"
+core.autocrlf = false
+url."https://example.org/".insteadOf = "ex:"
+[repos.swan-lake]
+source = "/srv/sl"
+"#,
+        )
+        .unwrap();
+        let bc = c.repo("beaking-cove").unwrap();
+        assert_eq!(
+            bc.remote_url.as_deref(),
+            Some("ssh://git@example.org/bc.git")
+        );
+        let entries: Vec<(&str, &str)> = bc
+            .git_config
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("core.autocrlf", "false"),
+                ("url.https://example.org/.insteadOf", "ex:"),
+                ("user.email", "bc@example.org"),
+                ("user.name", "B C"),
+            ]
+        );
+        let sl = c.repo("swan-lake").unwrap();
+        assert!(sl.remote_url.is_none() && sl.git_config.is_empty());
+        for bad in [
+            "[repos.x.git_config]\nuser = \"x\"\n",
+            "[repos.x.git_config]\n\"user.\" = \"x\"\n",
+            "[repos.x.git_config]\nuser.name = [\"x\"]\n",
+            "[repos.x.git_config]\nuser.name = \"x\"\n\"user.name\" = \"y\"\n",
+        ] {
+            let text = format!("[repos.x]\nsource = \"/x\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

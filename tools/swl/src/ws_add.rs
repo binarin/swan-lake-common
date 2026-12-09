@@ -875,6 +875,7 @@ pub fn run(
     fetcher: &Fetcher,
     swl: Option<&Path>,
 ) -> Result<()> {
+    crate::ws_clone::check(config, [checkout_repo(name)?.as_str()])?;
     // An existing checkout is left to `add`'s refusal, before the branch
     // matters.
     let exists = root.join(name).exists();
