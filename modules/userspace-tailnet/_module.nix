@@ -10,7 +10,12 @@
 # port that speaks both HTTP (CONNECT and plain) and SOCKS5: `HTTPS_PROXY`
 # for CLIs and gRPC clients, a PAC rule for browsers. Its names resolve in
 # tailscaled, through the tailnet's MagicDNS names and extra records.
-# Inbound connections over it do not reach the machine's sockets.
+#
+# The node keeps its shields up (`--shields-up`), so other nodes can open
+# no connection to it. In userspace mode tailscaled forwards a connection
+# to the node's own tailnet address to 127.0.0.1, which would let them
+# reach the machine's loopback services, the proxy among them, and so the
+# machine's networks as the machine.
 #
 # For an instance named NAME: units tailscaled-NAME and
 # tailscaled-NAME-autoconnect, user and group tailscaled-NAME, state in
@@ -40,6 +45,7 @@ let
     "--login-server=${cfg.loginServer}"
     "--auth-key=file:${cfg.authKeyFile}"
     "--timeout=60s"
+    "--shields-up"
   ];
   tagsJSON = builtins.toJSON (lib.sort lib.lessThan cfg.tags);
 in
@@ -81,8 +87,10 @@ in
       description = ''
         The node's tags. They come from its one-time key, made with them:
         Headscale refuses tags that a node advertises when it enrols with a
-        key. Empty: an untagged node of the key's user. The autoconnect
-        service fails, and says so, when the running node's tags differ.
+        key. Empty: an untagged node of the key's user. When the running
+        node's tags differ, the autoconnect service logs it out and fails,
+        and says so; the node is then off the tailnet until it enrols
+        again with a key for these tags.
       '';
     };
 
@@ -207,9 +215,11 @@ in
       stopIfChanged = false;
     };
 
-    # Enrols a logged-out node with the key and checks a running node's
-    # tags; leaves a logged-in node alone otherwise (one starting, waiting
-    # for approval, or stopped by `tailscale-NAME down`).
+    # Enrols a logged-out node with the key. Keeps a logged-in node's
+    # shields up, also for one enrolled before they were part of the
+    # enrolment. Logs out a running node whose tags are not `tags`. Leaves a
+    # logged-in node alone otherwise (one starting, waiting for approval,
+    # or stopped by `tailscale-NAME down`).
     systemd.services."${unit}-autoconnect" = {
       description = "Enrol the userspace Tailscale instance ${cfg.name}";
       after = [ "${unit}.service" ];
@@ -239,15 +249,18 @@ in
               "$tailscale" up ${lib.escapeShellArgs upFlags}
               ;;
             Running)
+              "$tailscale" set --shields-up
               tags=$("$tailscale" status --json --peers=false | jq -c '.Self.Tags // [] | sort')
               if [ "$tags" != "$expected_tags" ]; then
-                echo "The node's tags are $tags, not $expected_tags: enrol it again with a key for those" >&2
+                echo "The node's tags are $tags, not $expected_tags: logging it out; enrol it again with a key for those" >&2
+                "$tailscale" logout
                 exit 1
               fi
               echo "State: $state, tags $tags"
               exit 0
               ;;
             Starting | Stopped | NeedsMachineAuth)
+              "$tailscale" set --shields-up
               echo "State: $state"
               exit 0
               ;;

@@ -2,8 +2,9 @@
 # server that its firewall lets in from tailscale0 only. `client` has
 # services.tailscale (kernel mode, an untagged user node) and the userspace
 # instance `second` (tag:test), both on that one Headscale. The second
-# instance catches a key without its tag, enrols from its key file with
-# one, reaches control by its MagicDNS name through its HTTP and SOCKS5
+# instance logs out a node enrolled without its tag, enrols from its key
+# file with one, reaches control by its MagicDNS name through its HTTP and
+# SOCKS5 proxy, keeps control off the client's loopback services and
 # proxy, and restarting or stopping it leaves the kernel instance's
 # interface, rules and routes alone.
 { pkgs, module }:
@@ -91,7 +92,10 @@ pkgs.testers.runNixOSTest {
           };
         };
       };
-      environment.systemPackages = [ pkgs.headscale ];
+      environment.systemPackages = [
+        pkgs.curl
+        pkgs.headscale
+      ];
 
       systemd.services.tailnet-http = {
         wantedBy = [ "multi-user.target" ];
@@ -114,6 +118,11 @@ pkgs.testers.runNixOSTest {
       pkgs.curl
       pkgs.jq
     ];
+    # A service for the machine only, which the tailnet must not reach.
+    systemd.services.loopback-http = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server 9000 --bind 127.0.0.1 --directory ${served}";
+    };
     swanLake.userspaceTailnet = {
       enable = true;
       name = "second";
@@ -127,7 +136,10 @@ pkgs.testers.runNixOSTest {
     import json
 
     def preauth_key(args):
-        return control.succeed(f"headscale preauthkeys create --expiration 1h {args}").strip().splitlines()[-1]
+        # Retried: right after a node logs out, Headscale can be slow enough
+        # for the CLI's deadline.
+        out = control.wait_until_succeeds(f"headscale preauthkeys create --expiration 1h {args}", timeout=60)
+        return out.strip().splitlines()[-1]
 
     def self_status(command):
         return json.loads(client.succeed(f"{command} status --json --peers=false"))
@@ -144,6 +156,17 @@ pkgs.testers.runNixOSTest {
 
     def write_key(key):
         client.succeed(f"install -m 0400 /dev/null /run/second-key && echo {key} >/run/second-key")
+
+    needs_login = "tailscale-second status --json --peers=false | jq -e '.BackendState == \"NeedsLogin\"'"
+
+    def shields_up():
+        return json.loads(client.succeed("tailscale-second debug prefs"))["ShieldsUp"]
+
+    def shields_hold(second_ip):
+        # From another node, to the second instance's own address: neither
+        # the machine's loopback services nor its proxy.
+        control.fail(f"curl -sSf --max-time 5 http://{second_ip}:9000/hello")
+        control.fail(f"curl -sSf --max-time 5 -x http://{second_ip}:1055 http://control.tailnet.test:8000/hello")
 
     def fetch(proxy_flags):
         out = client.succeed(f"curl -sSf --max-time 20 {proxy_flags} http://control.tailnet.test:8000/hello")
@@ -168,17 +191,18 @@ pkgs.testers.runNixOSTest {
         client.succeed(f"timeout 60 tailscale up --login-server ${controlURL} --auth-key {key} --accept-dns=false")
         client.succeed(f"curl -sSf --max-time 20 http://{control_ip}:8000/hello")
 
-    with subtest("the second instance waits for its key; a key without its tags is caught"):
+    with subtest("the second instance waits for its key; a node without its tags is logged out"):
         client.wait_for_unit("tailscaled-second.service")
         client.fail("test -e /run/second-key")
-        client.wait_until_succeeds("tailscale-second status --json --peers=false | jq -e '.BackendState == \"NeedsLogin\"'")
+        client.wait_until_succeeds(needs_login)
         write_key(preauth_key(f"--user {user['id']}"))
         client.fail("systemctl restart tailscaled-second-autoconnect.service")
         client.succeed(
             "journalctl -u tailscaled-second-autoconnect.service -o cat"
-            " | grep -F \"The node's tags are [], not [\\\"tag:test\\\"]\""
+            " | grep -F \"The node's tags are [], not [\\\"tag:test\\\"]: logging it out\""
         )
-        client.succeed("tailscale-second logout")
+        client.succeed(needs_login)
+        client.fail("curl -sSf --max-time 5 -x http://127.0.0.1:1055 http://control.tailnet.test:8000/hello")
 
     with subtest("with a key for its tags, it enrols"):
         write_key(preauth_key("--tags tag:test"))
@@ -217,6 +241,20 @@ pkgs.testers.runNixOSTest {
         requests = control.succeed("journalctl -u tailnet-http -o cat")
         assert requests.count(f"{second_ip} - - ") >= 3, requests
 
+    with subtest("other nodes reach neither the machine's loopback nor its proxy"):
+        client.succeed("curl -sSf --max-time 5 http://127.0.0.1:9000/hello")
+        assert shields_up() is True
+        shields_hold(second_ip)
+        # Without the shields both go through, which is what they stop.
+        client.succeed("tailscale-second set --shields-up=false")
+        control.wait_until_succeeds(f"curl -sSf --max-time 5 http://{second_ip}:9000/hello", timeout=30)
+        control.succeed(f"curl -sSf --max-time 5 -x http://{second_ip}:1055 http://control.tailnet.test:8000/hello")
+        # The autoconnect service raises them again on a logged-in node.
+        client.succeed("systemctl restart tailscaled-second-autoconnect.service")
+        assert shields_up() is True
+        shields_hold(second_ip)
+        fetch("-x http://127.0.0.1:1055")
+
     with subtest("restarting and stopping the second instance leaves the kernel one alone"):
         before = kernel_state()
         assert "lookup 52" in before[0], before[0]
@@ -234,5 +272,6 @@ pkgs.testers.runNixOSTest {
         client.succeed("systemctl start tailscaled-second.service")
         client.wait_until_succeeds(running("tailscale-second"), timeout=60)
         fetch("-x http://127.0.0.1:1055")
+        shields_hold(second_ip)
   '';
 }

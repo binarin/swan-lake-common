@@ -52,6 +52,7 @@ let
     "--login-server=https://headscale.example.org"
     "--auth-key=file:/run/secrets/sl-key"
     "--timeout=60s"
+    "--shields-up"
   ];
 
   cases = {
@@ -73,6 +74,8 @@ let
           inherit (autoconnect tagged) wantedBy partOf;
           up = upWith tagged baseUpFlags;
           tags = lib.hasInfix "expected_tags='[\"tag:deploy-starter\"]'" (autoconnect tagged).script;
+          shields = lib.hasInfix ''"$tailscale" set --shields-up'' (autoconnect tagged).script;
+          logout = lib.hasInfix ''"$tailscale" logout'' (autoconnect tagged).script;
         };
       };
       expected = {
@@ -104,6 +107,8 @@ let
           partOf = [ "tailscaled-sl.service" ];
           up = true;
           tags = true;
+          shields = true;
+          logout = true;
         };
       };
     };
