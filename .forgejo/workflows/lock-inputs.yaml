@@ -1,0 +1,19 @@
+name: Lock inputs
+on:
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened]
+jobs:
+  no-tailnet-inputs:
+    name: no tailnet inputs
+    runs-on: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Consumers outside the tailnet lock common's inputs too, so none may
+      # be on a tailnet (ts.net) URL (modules/check-no-tailnet-inputs.nix).
+      # --no-write-lock-file: a flake.lock that is out of date with flake.nix
+      # is checked as committed, not as nix would relock it.
+      - run: nix run --no-write-lock-file .#check-no-tailnet-inputs -- flake.lock
