@@ -353,6 +353,10 @@
           (lib.mkIf osConfig.security.pam.services.login.kwallet.enable {
             impermanence.local-directories = [ ".local/share/kwallet" ];
           })
+
+          (lib.mkIf osConfig.services.gnome.gnome-keyring.enable {
+            impermanence.local-directories = [ ".local/share/keyrings" ];
+          })
         ]
       );
     };
