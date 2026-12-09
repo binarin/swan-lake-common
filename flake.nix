@@ -40,7 +40,7 @@
     omnidiff.url = "github:binarin/omnidiff/swan-lake-current";
     omnidiff.flake = false;
 
-    zwanenzang.url = "git+https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang";
+    zwanenzang.url = "github:binarin/zwanenzang";
     zwanenzang.inputs.flake-parts.follows = "flake-parts";
     zwanenzang.inputs.nixpkgs.follows = "nixpkgs";
     zwanenzang.inputs.nixpkgs-unstable.follows = "nixpkgs-unstable";
