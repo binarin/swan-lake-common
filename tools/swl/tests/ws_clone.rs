@@ -1,8 +1,9 @@
 //! `swl ws clone` on a disposable forge: a missing bare source and its view
 //! made from the config, a missing source that is its own view cloned as a
-//! checkout, and a second run that changes nothing; a source without the
-//! fetch refspec, or without the configured git config, stops `start`,
-//! `ws add` and `bump` with the fix, which `ws clone` then makes.
+//! checkout, both with `master` tracking the base, and a second run that
+//! changes nothing; a source without the fetch refspec, or without the
+//! configured git config, stops `start`, `ws add` and `bump` with the fix,
+//! which `ws clone` then makes.
 
 mod support;
 
@@ -82,6 +83,7 @@ fn ws_clone_makes_missing_sources_and_views_then_changes_nothing() {
              ├─ set git config user.email \"sl@example.org\"\n\
              ├─ set git config user.name \"Swan Lake\"\n\
              ├─ made the view {v}, a worktree of the source on master\n\
+             ├─ set the upstream of master to origin/master\n\
              └─ set up {s}\n",
             s = source.display(),
             v = view.display()
@@ -131,12 +133,47 @@ fn ws_clone_makes_missing_sources_and_views_then_changes_nothing() {
     );
     assert_eq!(f.git(&view, &["config", "user.email"]), "sl@example.org");
     assert_eq!(f.git(&view, &["config", "user.name"]), "Swan Lake");
+    assert_eq!(
+        f.git(
+            &view,
+            &["rev-parse", "--symbolic-full-name", "master@{upstream}"]
+        ),
+        "refs/remotes/origin/master"
+    );
     // Zwanenzang, its own view: a checkout on master.
     assert_eq!(f.git(&zw, &["rev-parse", "--is-bare-repository"]), "false");
     assert_eq!(f.git(&zw, &["symbolic-ref", "--short", "HEAD"]), "master");
     assert_eq!(
         f.git(&zw, &["config", "--get-all", "remote.origin.fetch"]),
         REFSPEC
+    );
+    assert_eq!(
+        f.git(
+            &zw,
+            &["rev-parse", "--symbolic-full-name", "master@{upstream}"]
+        ),
+        "refs/remotes/origin/master"
+    );
+
+    // An existing source whose master tracks nothing gets the upstream.
+    let s = source.display();
+    f.git(&source, &["config", "--remove-section", "branch.master"]);
+    let out = stdout(&f.swl(&f.root, &["ws", "clone", "swan-lake"]));
+    assert_eq!(
+        out,
+        format!(
+            "swl ws clone: swan-lake\n\
+             ├─ set the upstream of master to origin/master\n\
+             └─ set up {s}"
+        )
+    );
+    assert_eq!(
+        f.git(&source, &["config", "branch.master.remote"]),
+        "origin"
+    );
+    assert_eq!(
+        f.git(&source, &["config", "branch.master.merge"]),
+        "refs/heads/master"
     );
 
     // Again: every source is set up already, and nothing changes.
@@ -156,6 +193,13 @@ fn ws_clone_makes_missing_sources_and_views_then_changes_nothing() {
         out.contains(&format!("└─ {} is up to date", view.display())),
         "{out}"
     );
+    // And a plain `git pull` in the views follows the forge.
+    let sl_next = f.commit_on_forge("swan-lake", "master", "pulled");
+    f.git(&view, &["pull", "-q"]);
+    assert_eq!(f.git(&view, &["rev-parse", "HEAD"]), sl_next);
+    let zw_next = f.commit_on_forge("zwanenzang", "master", "pulled");
+    f.git(&zw, &["pull", "-q"]);
+    assert_eq!(f.git(&zw, &["rev-parse", "HEAD"]), zw_next);
 
     // Without remote_url, a missing source is an error, after the others.
     let gone = f.root.join("fresh/gone.git");

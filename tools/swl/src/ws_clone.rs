@@ -4,9 +4,9 @@
 //! A source fetches its remote's branches into remote-tracking branches
 //! (`+refs/heads/*:refs/remotes/origin/*`), so that the base
 //! (`origin/master`) is known and follows the remote, and keeps `master`
-//! as its only local branch when made: `git clone --bare` alone sets no
-//! fetch refspec and copies every remote branch as a local one, which goes
-//! stale. The repo's `git_config` is set in the source, which its worktrees
+//! as its only local branch when made, with the base as its upstream:
+//! `git clone --bare` alone sets no fetch refspec or upstream and copies
+//! every remote branch as a local one, which goes stale. The repo's `git_config` is set in the source, which its worktrees
 //! share. The check only reports; `swl ws clone` is the repair, since the
 //! source is shared by every workspace.
 
@@ -335,6 +335,37 @@ fn make_view(rc: &RepoConfig, view: &Path, report: &Report) -> Result<bool> {
     Ok(true)
 }
 
+/// Makes the base (`origin/master`: `branch.master.remote origin`,
+/// `branch.master.merge refs/heads/master`) the upstream of the source's
+/// local [`VIEW_BRANCH`], so that `git pull` works in the view, when it
+/// has none: no `branch.master.merge`, as `git clone --bare` leaves it. A
+/// source without the local branch is left. Whether it changed anything.
+fn track_base(rc: &RepoConfig, remote: &str, branch: &str, report: &Report) -> Result<bool> {
+    let source = &rc.source;
+    if rev_parse(source, &format!("refs/heads/{VIEW_BRANCH}")).is_none()
+        || local_config(source, &format!("branch.{VIEW_BRANCH}.merge")).is_some()
+    {
+        return Ok(false);
+    }
+    git(
+        source,
+        &["config", &format!("branch.{VIEW_BRANCH}.remote"), remote],
+    )?;
+    git(
+        source,
+        &[
+            "config",
+            &format!("branch.{VIEW_BRANCH}.merge"),
+            &format!("refs/heads/{branch}"),
+        ],
+    )?;
+    report.step(format!(
+        "set the upstream of {VIEW_BRANCH} to {}",
+        rc.base()
+    ));
+    Ok(true)
+}
+
 /// Sets up the source of `repo` and its view as [`run`] says. Whether it
 /// changed anything.
 fn set_up(repo: &str, rc: &RepoConfig, report: &Report) -> Result<bool> {
@@ -368,6 +399,9 @@ fn set_up(repo: &str, rc: &RepoConfig, report: &Report) -> Result<bool> {
     if let Some(view) = view.filter(|_| !in_place) {
         changed |= make_view(rc, view, report)?;
     }
+    if let Some((remote, branch)) = rc.base().split_once('/') {
+        changed |= track_base(rc, remote, branch, report)?;
+    }
     Ok(changed)
 }
 
@@ -375,9 +409,10 @@ fn set_up(repo: &str, rc: &RepoConfig, report: &Report) -> Result<bool> {
 /// per repo. A missing source is cloned from `remote_url` (bare, or a
 /// checkout when it is its own view), fetches into remote-tracking
 /// branches, keeps only [`VIEW_BRANCH`] as a local branch, has its
-/// remote's HEAD and the configured git config; a missing view is made.
-/// An existing source gets the fetch refspec (then a fetch) and the git
-/// config it lacks; its branches are left. A repo that fails is an error
+/// remote's HEAD and the configured git config; a missing view is made;
+/// the local [`VIEW_BRANCH`] tracks the base. An existing source gets the
+/// fetch refspec (then a fetch), the git config and the upstream it
+/// lacks; its branches are left. A repo that fails is an error
 /// (exit 2) after the others are done.
 pub fn run(config: &Config, repos: &[String]) -> Result<ExitCode> {
     let selected: Vec<(&str, &RepoConfig)> = match repos.is_empty() {

@@ -77,7 +77,7 @@ swl ws add swan-lake --detached           # a checkout only built against: detac
 swl ws add swan-lake-common@common --branch sl-0036-x
 swl ws remove [sl-60] [--force]           # drop a workspace: its worktrees, pushed or rebased-landed branches, the directory
 swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with nothing local in it
-swl ws clone [REPO...]                    # each repo's missing source and view made from the config; a source's fetch refspec and git config repaired
+swl ws clone [REPO...]                    # each repo's missing source and view made from the config; a source's fetch refspec, git config and master's upstream repaired
 swl env                                   # .envrc.local per consumer, and the wrappers
 swl status [sl-60|swan-lake#12]           # where the change stands, and the next step
 swl ls [--no-fetch]                       # every workspace's stage, and the open MRs in none
@@ -659,6 +659,12 @@ just removed.
     config --local --replace-all`; the worktrees share it.
   - A missing `view` (not the source itself) is made as a worktree of the
     source on `master`: the local branch, else a new one at the base.
+  - A local `master` without an upstream (no `branch.master.merge`, as
+    `git clone --bare` leaves it) gets the base as its upstream
+    (`branch.master.remote origin`, `branch.master.merge
+    refs/heads/master`), so that a plain `git pull` works in the view. One
+    already set is left alone. `start`, `ws add` and `bump` do not check
+    it.
 
   An existing view is left as it is (`swl views` keeps it current), and so
   is a source that needs none of this (`<source> is set up already`). So
@@ -673,6 +679,7 @@ just removed.
   ├─ set origin/HEAD to origin's default branch
   ├─ set git config user.email "…"
   ├─ made the view /home/binarin/personal-workspace/swan-lake-umbrella/beaking-cove, a worktree of the source on master
+  ├─ set the upstream of master to origin/master
   └─ set up /home/binarin/personal-workspace/bare-repos/beaking-cove.git
   swl ws clone: swan-lake
   └─ /home/binarin/personal-workspace/bare-repos/swan-lake.git is set up already

@@ -69,7 +69,8 @@ workspace.
   nothing that is not in their bases (`removable` in `swl ls`). It covers
   all workspaces, not only yours.
 - `swl ws clone [<repo>...]` makes missing sources and views from
-  `repos.toml`, and repairs a source's fetch refspec and git config.
+  `repos.toml`, and repairs a source's fetch refspec, git config and
+  `master`'s upstream (for `git pull` in a view).
   `start`, `ws add` and `bump` refuse a source set up wrong, naming it as
   the fix.
 
