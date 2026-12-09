@@ -18,6 +18,11 @@
 (let ((variables-file (expand-file-name "~/.config/emacs/variables.el")))
   (when (file-exists-p variables-file) (load variables-file nil t)))
 
+;; Libraries from the home configuration (common's swanLake.emacs.extraLisp).
+(let ((extra-lisp-dir (expand-file-name "~/.config/emacs/lisp")))
+  (when (file-directory-p extra-lisp-dir)
+    (add-to-list 'load-path extra-lisp-dir t)))
+
 (global-unset-key (kbd "C-z"))
 (global-unset-key (kbd "C-x C-z"))
 
@@ -188,3 +193,7 @@
 ;;   :config
 ;;   (setf send-mail-function )
 ;;   )
+
+;; Code from the home configuration (common's swanLake.emacs.extraInit), last.
+(let ((extra-init-file (expand-file-name "~/.config/emacs/extra-init.el")))
+  (when (file-exists-p extra-init-file) (load extra-init-file nil t)))

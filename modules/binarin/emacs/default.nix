@@ -164,6 +164,33 @@ in
         '';
       };
 
+      options.swanLake.emacs.extraLisp = lib.mkOption {
+        type = lib.types.attrsOf lib.types.path;
+        default = { };
+        example = lib.literalExpression ''
+          {
+            "my-links" = ./my-links.el;
+          }
+        '';
+        description = ''
+          Emacs Lisp libraries outside the configuration: library name = .el
+          file. Linked into ~/.config/emacs/lisp/NAME.el; init.el adds that
+          directory to load-path before the user-lisp libraries load. Not
+          byte-compiled, and without autoloads: load one with require, for
+          example from extraInit.
+        '';
+      };
+
+      options.swanLake.emacs.extraInit = lib.mkOption {
+        type = lib.types.lines;
+        default = "";
+        example = "(with-eval-after-load 'org (require 'my-links))";
+        description = ''
+          Emacs Lisp to run at the end of init.el. Written to
+          ~/.config/emacs/extra-init.el when not empty.
+        '';
+      };
+
       config = lib.mkMerge [
         {
 
@@ -174,6 +201,10 @@ in
               [ ";;; -*- lexical-binding: t -*-\n" ]
               ++ lib.mapAttrsToList (name: value: "(setq ${name} ${value})\n") cfg.variables
             );
+          };
+
+          home.file.".config/emacs/extra-init.el" = lib.mkIf (cfg.extraInit != "") {
+            text = ";;; -*- lexical-binding: t -*-\n" + cfg.extraInit + "\n";
           };
 
           # The Sly of the Emacs in use, for a standalone slynk (cygnus-wm's
@@ -206,6 +237,12 @@ in
               exec emacsclient -a 'emacs -nw' -nw "$@"
             '')
           ];
+        }
+
+        {
+          home.file = lib.mapAttrs' (
+            name: path: lib.nameValuePair ".config/emacs/lisp/${name}.el" { source = path; }
+          ) cfg.extraLisp;
         }
 
         (lib.optionalAttrs (options ? impermanence) {

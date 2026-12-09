@@ -226,15 +226,22 @@ function properly")
                        name-function)))
 
 
-(defvar b/ripgrep-main-target "/rpc:adb.k.b:/usr/local/git_tree/keep/main-altpayment")
+(defvar b/ripgrep-main-target nil
+  "Directory that `b/ripgrep-main' searches.
+nil: the current buffer's project root, asked for outside a project.
+`b/ripgrep-main-set-target' sets it.")
 
-(defvar b/ripgrep-main-ignore-paths '("config/**/*.manifest")
+(defvar b/ripgrep-main-ignore-paths nil
   "List of paths (globs) to ignore in `b/ripgrep-main'.")
 
 ;;;###autoload
 (defun b/ripgrep-main (needle &rest paths)
+  "Search for NEEDLE in PATHS under `b/ripgrep-main-target'.
+With the target nil, search the current buffer's project root instead,
+without storing it."
   (interactive "sPattern: ")
-  (let ((default-directory b/ripgrep-main-target))
+  (let ((default-directory (or b/ripgrep-main-target
+                               (project-root (project-current t)))))
     (b/ripgrep needle
                :paths paths
                :ignores b/ripgrep-main-ignore-paths

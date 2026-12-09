@@ -476,8 +476,6 @@ selected unflagged frame (tracked again now that the hook exists)."
 (defvar b/murmur-home-path)
 (ert-deftest b-org-test-work-capture-templates ()
   "The \"bl\" and \"bls\" templates exist only with `b/work-org-file' set."
-  ;; b-org loads b-altp, which names /rpc: paths.
-  (require 'tramp-rpc)
   (require 'b-org)
   (should-not (assoc "bl" org-capture-templates))
   (should-not (assoc "bls" org-capture-templates))
@@ -489,6 +487,28 @@ selected unflagged frame (tracked again now that the hook exists)."
                    (nth 3 (assoc "bl" org-capture-templates))))
     (should (equal '(file+headline "/rpc:murmur:~/org/work.org" "Refile")
                    (nth 3 (assoc "bls" org-capture-templates))))))
+
+(defvar b/ripgrep-main-target)
+(defvar b/ripgrep-main-ignore-paths)
+(declare-function b/ripgrep-main "b-ripgrep")
+(ert-deftest b-ripgrep-test-main-without-target-searches-project-root ()
+  "With `b/ripgrep-main-target' nil, `b/ripgrep-main' searches the
+current buffer's project root and leaves the target nil."
+  (require 'b-ripgrep)
+  (let* ((root (file-name-as-directory (make-temp-file "b-ripgrep-ert-" t)))
+         (project-find-functions (list (lambda (_dir) (cons 'transient root))))
+         (b/ripgrep-main-target nil)
+         (b/ripgrep-main-ignore-paths nil)
+         searched-in)
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'compilation-start)
+                     (lambda (&rest _) (setq searched-in default-directory))))
+            (let ((default-directory "/"))
+              (b/ripgrep-main "needle")))
+          (should (equal root searched-in))
+          (should-not b/ripgrep-main-target))
+      (delete-directory root t))))
 
 (ert-deftest b-org-test-wprintidle-socket-path-xdg ()
   "Socket path uses $XDG_RUNTIME_DIR when set."

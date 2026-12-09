@@ -59,7 +59,6 @@
 
 (setf org-default-notes-file (concat org-directory "/notes.org"))
 
-(require 'b-altp)
 (require 'notifications)
 
 
