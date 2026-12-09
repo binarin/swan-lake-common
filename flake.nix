@@ -64,6 +64,16 @@
 
     wprintidle-c.url = "github:binarin/wprintidle-c/swan-lake-current";
     wprintidle-c.flake = false;
+
+    # system-manager for the non-NixOS hosts (flakeModules.system-manager).
+    # No release-26.11 yet; release-26.05 collides with nixpkgs 26.11's
+    # nix.nix (both declare nix.enable).
+    system-manager.url = "github:binarin/system-manager/swan-lake-current";
+    system-manager.inputs.nixpkgs.follows = "nixpkgs";
+
+    # nixGL for the non-NixOS hosts' GPU programs.
+    nixgl.url = "github:binarin/nixgl/swan-lake-current";
+    nixgl.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =

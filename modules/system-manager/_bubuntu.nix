@@ -1,9 +1,8 @@
-# `common` is swan-lake-common's flake: its generic chrome-policies module.
-# `inputs.system-manager` is the consumer's, see ./default.nix.
+# `common` is swan-lake-common's flake: its generic chrome-policies module
+# and its system-manager input.
 common:
 {
   self,
-  inputs,
   ...
 }:
 {
@@ -13,8 +12,8 @@ common:
       key = "swan-lake-common.systemModules.bubuntu";
 
       disabledModules = [
-        "${inputs.system-manager}/nix/modules/upstream/nixpkgs"
-        "${inputs.system-manager}/nix/modules/upstream/nixpkgs/nginx.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/nginx.nix"
         (nixosModulesPath + "/services/web-servers/nginx/")
       ];
 
@@ -29,14 +28,14 @@ common:
           self.systemModules.compat
           common.modules.generic.chrome-policies
 
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/firewall.nix"
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/nix.nix"
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/programs/ssh.nix"
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/security-wrappers.nix"
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/security/sudo.nix"
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/userborn.nix"
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/users-groups.nix"
-          "${inputs.system-manager}/nix/modules/upstream/nixpkgs/openssh.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/firewall.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/nix.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/programs/ssh.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/security-wrappers.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/security/sudo.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/userborn.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/users-groups.nix"
+          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/openssh.nix"
         ]
         ++ map (path: nixosModulesPath + path) [
           "/misc/meta.nix"

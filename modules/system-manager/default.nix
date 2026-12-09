@@ -9,9 +9,8 @@ in
   # baselines and their parts) in the consumer's flake, as `self.systemModules.*`
   # there. Build a configuration with lib/make-system-config.nix.
   #
-  # common does not declare a system-manager input yet, so `bentos` and
-  # `bubuntu` take it from the consumer's `inputs.system-manager`. Everything
-  # else comes from common itself (`common` below is common's flake `self`).
+  # Everything, system-manager included, comes from common itself (`common`
+  # below is common's flake `self`).
   flake.flakeModules.system-manager = {
     key = "swan-lake-common.flakeModules.system-manager";
     imports = [
@@ -27,7 +26,7 @@ in
       (import ./_home-manager.nix common)
       (import ./_sops.nix common)
       (import ./_sshd.nix common)
-      ./_bentos.nix
+      (import ./_bentos.nix common)
       (import ./_bubuntu.nix common)
     ];
   };

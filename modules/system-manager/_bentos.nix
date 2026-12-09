@@ -1,7 +1,7 @@
-# `inputs.system-manager` is the consumer's, see ./default.nix.
+# `common` is swan-lake-common's flake: its system-manager input.
+common:
 {
   self,
-  inputs,
   ...
 }:
 {
@@ -16,7 +16,7 @@
       key = "swan-lake-common.systemModules.bentos";
 
       disabledModules = [
-        "${inputs.system-manager}/nix/modules/upstream/nixpkgs"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs"
       ];
 
       imports = [
@@ -25,8 +25,8 @@
         self.systemModules.compat
         self.systemModules.yum-packages
 
-        "${inputs.system-manager}/nix/modules/upstream/nixpkgs/userborn.nix"
-        "${inputs.system-manager}/nix/modules/upstream/nixpkgs/users-groups.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/userborn.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/users-groups.nix"
 
         (nixosModulesPath + "/misc/meta.nix")
         (nixosModulesPath + "/misc/ids.nix")
