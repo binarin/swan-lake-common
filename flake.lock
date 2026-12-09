@@ -927,15 +927,15 @@
       "locked": {
         "lastModified": 1796290143,
         "narHash": "sha256-5FOMj0nMbiMEQWehGMOvcDmVX0LSsyWvu7UdffC2BsM=",
-        "ref": "refs/heads/master",
+        "owner": "binarin",
+        "repo": "zwanenzang",
         "rev": "febbaf3a111ad066797954f80aac3f9a1012b098",
-        "revCount": 210,
-        "type": "git",
-        "url": "https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang"
+        "type": "github"
       },
       "original": {
-        "type": "git",
-        "url": "https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang"
+        "owner": "binarin",
+        "repo": "zwanenzang",
+        "type": "github"
       }
     }
   },
