@@ -87,8 +87,9 @@
           }
         '';
         description = ''
-          Agent skills by name. Four are predefined and enabled:
-          `grilling`, `hc-handoff`, `clipboard` and `claudy-comment-detector`.
+          Agent skills by name. Five are predefined and enabled:
+          `grilling`, `hc-handoff`, `hc-close-tab`, `clipboard` and
+          `claudy-comment-detector`.
           With `clipboard` enabled, its command `osc-copy` is installed too.
         '';
       };
@@ -97,6 +98,7 @@
         programs.agent-skills.skills = {
           grilling.source = lib.mkDefault ./_skills/grilling;
           hc-handoff.source = lib.mkDefault ./_skills/hc-handoff;
+          hc-close-tab.source = lib.mkDefault ./_skills/hc-close-tab;
           clipboard.source = lib.mkDefault ./_skills/clipboard;
           claudy-comment-detector.source = lib.mkDefault (builtins.fetchurl {
             url = "https://raw.githubusercontent.com/citelao/dotfiles/d804f322eac538576230ddeeeafc780542bd98f3/dotfiles/.chezmoitemplates/skills/claudy-comment-detector/SKILL.md";
