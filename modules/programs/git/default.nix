@@ -1,3 +1,4 @@
+{ self, inputs, ... }:
 {
   flake.homeModules.git =
     {
@@ -34,6 +35,47 @@
             `binarin/` repositories over SSH, and `preferSsh` covers it too.
           '';
         };
+
+        remoteIdentities = lib.mkOption {
+          type = lib.types.listOf (
+            lib.types.submodule {
+              options = {
+                remoteUrl = lib.mkOption {
+                  type = lib.types.str;
+                  example = "**/widgets**";
+                  description = ''
+                    Glob over a repository's remote URLs, as in git's
+                    `hasconfig:remote.*.url:` condition (`**/` matches any
+                    leading directories).
+                  '';
+                };
+                name = lib.mkOption {
+                  type = lib.types.str;
+                  description = "user.name in matching repositories.";
+                };
+                email = lib.mkOption {
+                  type = lib.types.str;
+                  description = "user.email in matching repositories.";
+                };
+              };
+            }
+          );
+          default = [ ];
+          example = [
+            {
+              remoteUrl = "**/widgets**";
+              name = "Jane Doe";
+              email = "jane@example.org";
+            }
+          ];
+          description = ''
+            Commit identities by remote: in a repository with a remote whose URL
+            matches `remoteUrl`, git uses this name and email instead of the
+            default identity. Rendered as `includeIf "hasconfig:remote.*.url:..."`
+            sections after the main settings; a later entry wins over an earlier
+            one that matches too.
+          '';
+        };
       };
 
       config = {
@@ -50,6 +92,10 @@
         programs.git = {
           enable = true;
           package = if osConfig.services.graphical-desktop.enable then pkgs.gitFull else pkgs.git;
+          includes = map (identity: {
+            condition = "hasconfig:remote.*.url:${identity.remoteUrl}";
+            contents.user = { inherit (identity) name email; };
+          }) cfg.remoteIdentities;
           ignores = [
             "AGENTS.override.md"
             ".envrc.local"
@@ -108,6 +154,15 @@
             };
           };
         };
+      };
+    };
+
+  perSystem =
+    { pkgs, ... }:
+    {
+      checks.git-remote-identities = import ./_tests.nix {
+        inherit pkgs inputs;
+        module = self.homeModules.git;
       };
     };
 
