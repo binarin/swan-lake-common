@@ -146,14 +146,35 @@ in
     }:
     let
       emacsPkgs = withMyEmacs pkgs;
+      cfg = config.swanLake.emacs;
     in
     {
       key = "swan-lake-common.modules.home.emacs";
+
+      options.swanLake.emacs.variables = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        example = {
+          "b/work-org-file" = ''"org/work.org"'';
+        };
+        description = ''
+          Emacs Lisp variables to set before the configuration loads: variable
+          name = Lisp expression. Written to ~/.config/emacs/variables.el, which
+          init.el loads before the user-lisp libraries that read them.
+        '';
+      };
 
       config = lib.mkMerge [
         {
 
           home.file.".config/emacs/snippets".source = ./_assets/yasnippets;
+
+          home.file.".config/emacs/variables.el" = lib.mkIf (cfg.variables != { }) {
+            text = lib.concatStrings (
+              [ ";;; -*- lexical-binding: t -*-\n" ]
+              ++ lib.mapAttrsToList (name: value: "(setq ${name} ${value})\n") cfg.variables
+            );
+          };
 
           # The Sly of the Emacs in use, for a standalone slynk (cygnus-wm's
           # scripts/nested-river) that this Emacs connects to.

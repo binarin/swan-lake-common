@@ -138,7 +138,16 @@ With \\[universal-argument] \\[universal-argument] (C-u C-u): edit the full s-ex
             default-form))))
     (org-capture-string captured "bZ")))
 
-(defvar b/murmur-home-path (if (string-match-p (rx bos "LL" (* nonl) "44" eos) (system-name))
+(defvar b/murmur-asset-tag-regexp nil
+  "Regexp matching the other host name that murmur's home is local on.
+nil: only the host named \"murmur\".")
+
+(defvar b/work-org-file nil
+  "Work org file, relative to `b/murmur-home-path'.
+The \"bl\" and \"bls\" capture templates file into it; nil: no such templates.")
+
+(defvar b/murmur-home-path (if (and b/murmur-asset-tag-regexp
+                                    (string-match-p b/murmur-asset-tag-regexp (system-name)))
                                (expand-file-name "~")
                              (pcase (system-name)
                                ("murmur" (expand-file-name "~"))
@@ -228,7 +237,8 @@ With \\[universal-argument] \\[universal-argument] (C-u C-u): edit the full s-ex
            (ignore-errors
              (notifications-notify :title "Note captured"
                                    :body (format "for task: %s" org-clock-heading)))))
-        ("bl" "b.capture link" entry (file+headline ,(file-name-concat b/murmur-home-path "org/bkng.org") "Refile")
+        ,@(when b/work-org-file
+            `(("bl" "b.capture link" entry (file+headline ,(file-name-concat b/murmur-home-path b/work-org-file) "Refile")
 	 ,(b/strip-indentation "
            * %a
              :PROPERTIES:
@@ -247,7 +257,7 @@ With \\[universal-argument] \\[universal-argument] (C-u C-u): edit the full s-ex
 	     (notifications-notify :title "Link captured"
 				   :body (caar org-stored-links)))))
 	("bls" "b.start working on a task from capture" entry
-         (file+headline ,(file-name-concat b/murmur-home-path "org/bkng.org") "Refile")
+         (file+headline ,(file-name-concat b/murmur-home-path b/work-org-file) "Refile")
 	 ,(b/strip-indentation "
            * NEXT %a
              :PROPERTIES:
@@ -268,7 +278,7 @@ With \\[universal-argument] \\[universal-argument] (C-u C-u): edit the full s-ex
 	   (ignore-errors
 	     (notifications-notify :title "Link captured"
 				   :body (caar org-stored-links))))
-	 :after-finalize b/org-capture-fold-after)
+	 :after-finalize b/org-capture-fold-after)))
         ("P" "Capture clipboard contents" entry (file "~/org/refile.org")
          ,(b/strip-indentation "
            * %i

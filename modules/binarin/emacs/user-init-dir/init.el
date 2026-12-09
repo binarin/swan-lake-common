@@ -14,6 +14,10 @@
 (setf custom-file (locate-user-emacs-file "custom.el"))
 (when (file-exists-p custom-file) (load custom-file))
 
+;; Values from the home configuration (common's swanLake.emacs.variables).
+(let ((variables-file (expand-file-name "~/.config/emacs/variables.el")))
+  (when (file-exists-p variables-file) (load variables-file nil t)))
+
 (global-unset-key (kbd "C-z"))
 (global-unset-key (kbd "C-x C-z"))
 

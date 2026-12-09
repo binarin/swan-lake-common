@@ -471,6 +471,25 @@ selected unflagged frame (tracked again now that the hook exists)."
     (should (eq 'a (b/from-dedicated-frame-target 'ded)))
     (should-not (b/from-dedicated-frame-target 'a))))
 
+(defvar org-capture-templates)
+(defvar b/work-org-file)
+(defvar b/murmur-home-path)
+(ert-deftest b-org-test-work-capture-templates ()
+  "The \"bl\" and \"bls\" templates exist only with `b/work-org-file' set."
+  ;; b-org loads b-altp, which names /rpc: paths.
+  (require 'tramp-rpc)
+  (require 'b-org)
+  (should-not (assoc "bl" org-capture-templates))
+  (should-not (assoc "bls" org-capture-templates))
+  (let ((org-capture-templates nil)
+        (b/work-org-file "org/work.org")
+        (b/murmur-home-path "/rpc:murmur:~"))
+    (load "b-org" nil t)
+    (should (equal '(file+headline "/rpc:murmur:~/org/work.org" "Refile")
+                   (nth 3 (assoc "bl" org-capture-templates))))
+    (should (equal '(file+headline "/rpc:murmur:~/org/work.org" "Refile")
+                   (nth 3 (assoc "bls" org-capture-templates))))))
+
 (ert-deftest b-org-test-wprintidle-socket-path-xdg ()
   "Socket path uses $XDG_RUNTIME_DIR when set."
   (let ((process-environment (cons "XDG_RUNTIME_DIR=/run/user/12345"
