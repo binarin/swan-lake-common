@@ -12,7 +12,6 @@
         HighEfficiencyModeEnabled = true;
         URLAllowlist = [
           "org-protocol://*"
-          "bmeeting://*"
         ];
       };
     };

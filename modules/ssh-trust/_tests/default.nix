@@ -397,7 +397,7 @@ let
       let
         cfg = systemManager {
           swanLake.sshTrust.machineName = "murmur";
-          swanLake.sshTrust.accounts.allebedev.extraPrincipals = [ "binarin" ];
+          swanLake.sshTrust.accounts.alice.extraPrincipals = [ "binarin" ];
           swanLake.sshTrust.accounts.binarin = { };
         };
       in
@@ -405,13 +405,13 @@ let
         actual = {
           users = lib.attrNames cfg.users.users;
           root = ssh cfg "root";
-          allebedev = (ssh cfg "allebedev").principals;
+          alice = (ssh cfg "alice").principals;
           ca = cfg.environment.etc."ssh/trusted_user_ca_keys".text;
           manifest = lib.attrNames cfg.swanLake.sshTrust.manifestEntry.accounts;
         };
         expected = {
           users = [
-            "allebedev"
+            "alice"
             "binarin"
             "root"
           ];
@@ -419,13 +419,13 @@ let
             keys = loginLines;
             principals = [ "murmur--root" ];
           };
-          allebedev = [
-            "murmur--allebedev"
+          alice = [
+            "murmur--alice"
             "binarin"
           ];
           ca = lib.concatStringsSep "\n" hsmLines + "\n";
           manifest = [
-            "allebedev"
+            "alice"
             "binarin"
             "root"
           ];
