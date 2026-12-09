@@ -1,8 +1,6 @@
-diff --git a/src/vt.rs b/src/vt.rs
-index 28bf756..29e3c3e 100644
 --- a/src/vt.rs
 +++ b/src/vt.rs
-@@ -522,6 +522,8 @@ pub struct Vt {
+@@ -557,6 +557,8 @@
      press: GhosttySelectionGestureEvent,
      drag: GhosttySelectionGestureEvent,
      release: GhosttySelectionGestureEvent,
@@ -11,7 +9,7 @@ index 28bf756..29e3c3e 100644
      /// The cursor, the kitty images and the colors as last drawn: changes to
      /// them don't mark the render state dirty.
      drawn: (CursorKey, u64, u64),
-@@ -683,6 +685,21 @@ const SCROLLBACK_MAX_BYTES: usize = 10_000_000;
+@@ -725,6 +727,21 @@
  /// Units per pixel for selection gestures (see `select`).
  const SUBPIXEL: f32 = 64.0;
  
@@ -33,15 +31,15 @@ index 28bf756..29e3c3e 100644
  impl Vt {
      pub fn new(cols: u16, rows: u16) -> Vt {
          unsafe {
-@@ -766,6 +783,7 @@ impl Vt {
+@@ -808,6 +825,7 @@
                  press,
                  drag,
                  release,
 +                word_boundaries: None,
                  drawn: Default::default(),
+                 rendered_alt: false,
                  seen: HashMap::new(),
-                 seen_with: (0, 0),
-@@ -773,10 +791,23 @@ impl Vt {
+@@ -816,10 +834,23 @@
                  win32: Default::default(),
              };
              vt.apply_theme();
@@ -65,8 +63,8 @@ index 28bf756..29e3c3e 100644
      /// Switches colors live (settings.json changed).
      pub fn set_theme(&mut self, theme: Theme) {
          if self.theme != theme {
-@@ -1095,7 +1126,13 @@ impl Vt {
-         let result = unsafe {
+@@ -1152,7 +1183,13 @@
+         } else {
              match mode {
                  "word" => {
 -                    let options = GhosttyTerminalSelectWordOptions { size: std::mem::size_of::<GhosttyTerminalSelectWordOptions>(), ref_: reference, ..Default::default() };
@@ -77,14 +75,13 @@ index 28bf756..29e3c3e 100644
 +                        boundary_codepoints_len: boundaries.len(),
 +                        ..Default::default()
 +                    };
-                     ghostty_terminal_select_word(self.term, &options, &mut selection)
+                     unsafe { ghostty_terminal_select_word(self.term, &options, &mut selection) }
                  }
                  "line" => {
-@@ -2334,6 +2371,34 @@ mod tests {
-         }
+@@ -2614,6 +2651,34 @@
      }
  
-+    #[test]
+     #[test]
 +    fn double_click_uses_configured_word_boundaries() {
 +        assert_eq!(parse_word_boundaries("(,("), [0, 9, 32, 40, 44]);
 +        let boundaries: &'static [u32] = Vec::leak(parse_word_boundaries("'\"()"));
@@ -106,12 +103,13 @@ index 28bf756..29e3c3e 100644
 +        vt.set_word_boundaries(Some(boundaries));
 +        assert_eq!(double_click(&mut vt, 6).as_deref(), Some("foo.nix:42"));
 +        assert_eq!(double_click(&mut vt, 20).as_deref(), Some("$HOME"));
-+        vt.select_at(Some(CellPosition { row: 0, col: 13 }), "word").unwrap();
++        vt.select_at(Some(CellPosition { row: 0, col: 13 }), None, "word").unwrap();
 +        assert_eq!(vt.selection_text().as_deref(), Some("foo.nix:42"));
 +        vt.set_word_boundaries(None);
 +        assert_eq!(double_click(&mut vt, 20).as_deref(), Some("HOME"));
 +    }
 +
-     #[test]
++    #[test]
      fn repeated_clicks_select_words_then_lines() {
          let mut vt = Vt::new(30, 3);
+         vt.write(b"hello world\r\nsecond line");
