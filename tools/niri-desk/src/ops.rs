@@ -191,7 +191,8 @@ pub fn move_workspace(direction: Direction, before: &Snapshot, pinned: &[String]
 }
 
 /// Shows the project on every non-pinned screen: the slots it last showed
-/// there, the extra screens first and main last.
+/// there, the extra screens first and main last. Focuses the slot it last
+/// focused if a screen shows it, else main.
 pub fn switch_project(
     project: &str,
     memory: &ProjectMemory,
@@ -219,9 +220,10 @@ pub fn switch_project(
         &prefs,
         &shown_on_pinned,
     );
-    log::info!("project {project}: {targets:?}");
+    let focus = memory.switch_focus(project, &targets, &shown_on_pinned);
+    log::info!("project {project}: {targets:?}, focus {focus:?}");
     let layouts = Layouts::load(&config_path());
-    let actions = plan_switch(project, &targets, snapshot, &layouts, &mut state)?;
+    let actions = plan_switch(project, &targets, focus, snapshot, &layouts, &mut state)?;
     run_actions(&actions, false)?;
     state.save()
 }

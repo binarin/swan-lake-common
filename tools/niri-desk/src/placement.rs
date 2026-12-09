@@ -339,10 +339,12 @@ pub fn plan_create(
 }
 
 /// Shows the project's slot on each output in turn, moving its workspace
-/// there or creating it; focus ends on the last output.
+/// there or creating it; focus ends on the `focus` slot, or without one on
+/// the last output.
 pub fn plan_switch(
     project: &str,
     targets: &[(String, Slot)],
+    focus: Option<Slot>,
     snapshot: &Snapshot,
     layouts: &Layouts,
     state: &mut SessionState,
@@ -354,6 +356,13 @@ pub fn plan_switch(
             Some(ws) => actions.extend(plan_summon(ws, output, snapshot, layouts, state)),
             None => actions.extend(plan_create(&name, output, snapshot, true)?),
         }
+    }
+    if let Some(slot) = focus
+        && targets.last().map(|(_, last)| *last) != Some(slot)
+    {
+        actions.push(DeskAction::FocusWorkspace {
+            workspace: slot.workspace_name(project),
+        });
     }
     Ok(actions)
 }
@@ -541,7 +550,8 @@ mod tests {
         ];
         let mut state = SessionState::default();
         // home/0 and home/7 move from the Dell, home/2 is focused there.
-        let actions = plan_switch("home", &targets, &snapshot, &layouts(), &mut state).unwrap();
+        let actions =
+            plan_switch("home", &targets, None, &snapshot, &layouts(), &mut state).unwrap();
         let mut expected = vec![mv("home/0", "eDP-1")];
         expected.extend(
             actions
@@ -564,7 +574,8 @@ mod tests {
         assert_eq!(actions, expected);
 
         // A fresh project: every slot is created on its screen.
-        let actions = plan_switch("work", &targets, &snapshot, &layouts(), &mut state).unwrap();
+        let actions =
+            plan_switch("work", &targets, None, &snapshot, &layouts(), &mut state).unwrap();
         let create = |output: &str, id, name: &str| {
             vec![
                 DeskAction::FocusMonitor {
@@ -588,6 +599,33 @@ mod tests {
             ]
             .concat()
         );
+    }
+
+    #[test]
+    fn switch_ends_focused_on_the_focus_slot() {
+        let snapshot = dock_snapshot();
+        let slot = |s| Slot::parse(s).unwrap();
+        let targets = vec![
+            ("DP-1".to_string(), slot("9")),
+            ("DP-3".to_string(), slot("1")),
+        ];
+        let focus = |workspace: &str| DeskAction::FocusWorkspace {
+            workspace: workspace.into(),
+        };
+        let plan = |focus| {
+            let mut state = SessionState::default();
+            plan_switch("home", &targets, focus, &snapshot, &layouts(), &mut state).unwrap()
+        };
+        let without = plan(None);
+        assert_eq!(without.last(), Some(&focus("home/1")));
+        // The portable's slot, or home/0 on a pinned laptop: focused last.
+        for (slot, name) in [(slot("9"), "home/9"), (slot("0"), "home/0")] {
+            let actions = plan(Some(slot));
+            assert_eq!(actions[..without.len()], without[..]);
+            assert_eq!(actions[without.len()..], [focus(name)]);
+        }
+        // Main's slot is focused last anyway.
+        assert_eq!(plan(Some(slot("1"))), without);
     }
 
     #[test]

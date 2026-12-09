@@ -111,8 +111,8 @@ impl ProjectList {
     }
 }
 
-/// The current project and the slots each project last showed, kept by the
-/// daemon in memory.
+/// The current project, the slots each project last showed and the one it
+/// last focused, kept by the daemon in memory.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectMemory {
     /// None until set by a switch or taken from the focused workspace.
@@ -122,6 +122,8 @@ pub struct ProjectMemory {
     /// The last slot of 6-0 shown on each screen, by output description, per
     /// project. A slot is on one screen only.
     last_extra: HashMap<String, BTreeMap<String, Slot>>,
+    /// The last slot focused, per project.
+    last_focused: HashMap<String, Slot>,
 }
 
 impl ProjectMemory {
@@ -152,8 +154,15 @@ impl ProjectMemory {
     }
 
     /// Remembers the project slots shown on the outputs; the focused
-    /// workspace last, so that its slot counts as the last-used one.
+    /// workspace last, so that its slot counts as the last-used one. A
+    /// focused project slot is also its project's last focused one.
     pub fn record_snapshot(&mut self, snapshot: &Snapshot) {
+        if let Some((project, slot)) = snapshot
+            .focused_workspace()
+            .and_then(|ws| parse_workspace_name(ws.name.as_deref()?))
+        {
+            self.last_focused.insert(project.to_string(), slot);
+        }
         let mut shown: Vec<&Workspace> = snapshot
             .workspaces
             .iter()
@@ -225,6 +234,21 @@ impl ProjectMemory {
             targets.push((main.connector.clone(), slot));
         }
         targets
+    }
+
+    /// The slot to focus after a switch to the project with these targets:
+    /// the one it focused last, if a screen shows it then, pinned ones
+    /// included. None means main's.
+    pub fn switch_focus(
+        &self,
+        project: &str,
+        targets: &[(String, Slot)],
+        shown_on_pinned: &[Slot],
+    ) -> Option<Slot> {
+        self.last_focused
+            .get(project)
+            .copied()
+            .filter(|slot| shown_on_pinned.contains(slot) || targets.iter().any(|(_, s)| s == slot))
     }
 }
 
@@ -304,6 +328,40 @@ mod tests {
 
     fn laptop() -> Vec<Screen> {
         vec![screen("eDP-1", LAPTOP, Role::Main)]
+    }
+
+    /// The dock's outputs showing these workspaces, as (name, connector),
+    /// the first one focused; an empty name is an unnamed workspace.
+    fn dock_showing(shown: &[(&str, &str)]) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        snapshot.outputs.insert(
+            "DP-3".into(),
+            output(
+                "Invalid Vendor Codename -",
+                "RTK Display",
+                Some("demoset-1"),
+                0,
+                0,
+                4096,
+            ),
+        );
+        snapshot.outputs.insert(
+            "eDP-1".into(),
+            output("LG Display", "0x06B1", Some("0x0000ABCD"), 0, 0, 1440),
+        );
+        snapshot.outputs.insert(
+            "DP-1".into(),
+            output("Unknown", "Unknown", None, 0, 0, 1600),
+        );
+        for (i, (name, connector)) in shown.iter().enumerate() {
+            let mut ws = workspace(i as u64 + 1, name, connector, true);
+            ws.is_focused = i == 0;
+            if name.is_empty() {
+                ws.name = None;
+            }
+            snapshot.workspaces.push(ws);
+        }
+        snapshot
     }
 
     fn targets(list: &[(&str, u8)]) -> Vec<(String, Slot)> {
@@ -521,6 +579,83 @@ mod tests {
         assert_eq!(memory.last_main_slot("work"), slot(1));
         // work/0 is on an output that is gone: not recorded.
         assert!(!memory.last_extra.contains_key("work"));
+    }
+
+    #[test]
+    fn switching_back_focuses_the_slot_focused_last() {
+        let mut memory = ProjectMemory::default();
+        let prefs = Preferences::default();
+        memory.record_snapshot(&dock_showing(&[
+            ("home/7", "eDP-1"),
+            ("home/3", "DP-3"),
+            ("home/9", "DP-1"),
+        ]));
+        memory.record_snapshot(&dock_showing(&[
+            ("work/2", "DP-3"),
+            ("work/0", "eDP-1"),
+            ("work/9", "DP-1"),
+        ]));
+        let shown = memory.switch_targets("home", &dock(), &[], &prefs, &[]);
+        assert_eq!(shown, targets(&[("eDP-1", 7), ("DP-1", 9), ("DP-3", 3)]));
+        assert_eq!(memory.switch_focus("home", &shown, &[]), Some(slot(7)));
+        let shown = memory.switch_targets("work", &dock(), &[], &prefs, &[]);
+        assert_eq!(memory.switch_focus("work", &shown, &[]), Some(slot(2)));
+    }
+
+    #[test]
+    fn first_switch_focuses_main() {
+        let mut memory = ProjectMemory::default();
+        let prefs = Preferences::default();
+        memory.record_snapshot(&dock_showing(&[("home/7", "eDP-1")]));
+        let shown = memory.switch_targets("work", &dock(), &[], &prefs, &[]);
+        assert_eq!(memory.switch_focus("work", &shown, &[]), None);
+    }
+
+    #[test]
+    fn focused_slot_no_screen_shows_after_a_switch_means_main() {
+        let mut memory = ProjectMemory::default();
+        let prefs = Preferences::default();
+        memory.record_snapshot(&dock_showing(&[
+            ("home/9", "DP-1"),
+            ("home/0", "eDP-1"),
+            ("home/3", "DP-3"),
+        ]));
+        // The portable is gone.
+        let without_portable = &dock()[..2];
+        let shown = memory.switch_targets("home", without_portable, &[], &prefs, &[]);
+        assert_eq!(shown, targets(&[("eDP-1", 0), ("DP-3", 3)]));
+        assert_eq!(memory.switch_focus("home", &shown, &[]), None);
+        let shown = memory.switch_targets("home", &laptop(), &[], &prefs, &[]);
+        assert_eq!(memory.switch_focus("home", &shown, &[]), None);
+    }
+
+    #[test]
+    fn focusing_no_slot_of_the_project_keeps_its_focused_slot() {
+        let mut memory = ProjectMemory::default();
+        let prefs = Preferences::default();
+        memory.record_snapshot(&dock_showing(&[("home/7", "eDP-1"), ("home/3", "DP-3")]));
+        // An unnamed workspace, one not of a project, another project's slot.
+        memory.record_snapshot(&dock_showing(&[("", "DP-1"), ("home/3", "DP-3")]));
+        memory.record_snapshot(&dock_showing(&[("scratch", "DP-3")]));
+        memory.record_snapshot(&dock_showing(&[("work/0", "DP-1"), ("home/3", "DP-3")]));
+        let shown = memory.switch_targets("home", &dock(), &[], &prefs, &[]);
+        assert_eq!(memory.switch_focus("home", &shown, &[]), Some(slot(7)));
+    }
+
+    #[test]
+    fn focused_slot_on_a_pinned_screen_is_focused_there() {
+        let mut memory = ProjectMemory::default();
+        let prefs = Preferences::default();
+        memory.record_snapshot(&dock_showing(&[("home/0", "eDP-1"), ("home/3", "DP-3")]));
+        // The laptop is pinned and keeps home/0 while work is shown.
+        memory.record_snapshot(&dock_showing(&[("work/1", "DP-3"), ("home/0", "eDP-1")]));
+        let pinned = vec!["eDP-1".to_string()];
+        let shown = memory.switch_targets("home", &dock(), &pinned, &prefs, &[slot(0)]);
+        assert_eq!(shown, targets(&[("DP-1", 9), ("DP-3", 3)]));
+        assert_eq!(
+            memory.switch_focus("home", &shown, &[slot(0)]),
+            Some(slot(0))
+        );
     }
 
     #[test]
