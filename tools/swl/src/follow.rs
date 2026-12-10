@@ -1,6 +1,12 @@
-//! `swl land --follow`: lands as `swl land` does, but keeps going instead of
-//! stopping where the next step waits for nobody (CI, a mirror, the forge),
-//! up to a deadline (`--timeout`).
+//! `swl land --follow`, and `swl land A B C`: lands as `swl land` does,
+//! but keeps going instead of stopping where the next step waits for
+//! nobody (CI, a mirror, the forge), up to a deadline (`--timeout`).
+//!
+//! Several items land in their order ([`plan::order`]), in lanes, one per
+//! consumer repo: one item after another in a lane, the lanes side by side
+//! on one thread ([`runnable`]); an item that lands an MR of common holds
+//! the later lanes until that is promoted. An item that stops does not
+//! stop the others, but those that need its MR are skipped.
 //!
 //! Land is stateless, so following is running it again in-process: one
 //! run of [`land::land`] (or [`land::land_from`]) per attempt, with its
@@ -32,9 +38,10 @@ use std::{
 use anyhow::Result;
 
 use crate::{
+    behind_promoted,
     bump::COMMON_REPO,
     config::Config,
-    forge::{ForgeWriter, PrReader},
+    forge::{ForgeWriter, PrInfo, PrReader, PrState},
     land::{self, EXIT_NOBODY, Ended, waits_code},
     status::{self, Row, Waits},
     style::{self, Tone},
@@ -183,6 +190,9 @@ pub(crate) trait Driver {
     /// The item's state as `swl status` reads it, as a text that changes
     /// when it does; `None` when it cannot be read.
     fn probe(&mut self, item: &Item) -> Option<String>;
+    /// Whether each MR of common that `item` lands is merged and promoted
+    /// (on the forge's promotion branch); not when that cannot be told.
+    fn common_promoted(&mut self, item: &Item) -> bool;
 }
 
 /// The time, and waiting: the system's, or a test's.
@@ -220,6 +230,68 @@ struct Followed {
     fingerprint: Option<String>,
     /// When its last run began.
     last_run: Option<Instant>,
+    /// Whether what it lands of common is promoted: the other lanes wait
+    /// for that ([`runnable`]). From the start for an item that lands
+    /// nothing of common.
+    common_done: bool,
+}
+
+impl Followed {
+    /// Its lanes: the consumer repos whose MRs it merges; its name for a
+    /// workspace without a consumer (which `land` refuses).
+    fn lanes(&self) -> Vec<&str> {
+        match self.item.consumers.is_empty() {
+            true => vec![self.item.name.as_str()],
+            false => self.item.consumers.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// The first item that is landing an MR of common and has not promoted it:
+/// the barrier, which the items after it wait for.
+fn barrier(items: &[Followed]) -> Option<usize> {
+    items
+        .iter()
+        .position(|f| !f.common_done && !f.state.settled())
+}
+
+/// What an item that may not run waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    /// This item, before it in one of its lanes.
+    Lane(usize),
+    /// This item's promotion of common.
+    Promotion(usize),
+}
+
+/// Why item `i` may not run now; `None` when it may. An item runs when it is the first of each of its
+/// lanes (one lane per consumer repo) that has not settled, and the
+/// barrier ([`barrier`]) is not before it, unless it promoted its own part
+/// of common already: lanes progress side by side, and a landing of common
+/// holds the later ones until it is promoted.
+fn blocked(items: &[Followed], i: usize) -> Option<Blocked> {
+    let f = &items[i];
+    for lane in f.lanes() {
+        if let Some(j) = items[..i]
+            .iter()
+            .position(|g| !g.state.settled() && g.lanes().contains(&lane))
+        {
+            return Some(Blocked::Lane(j));
+        }
+    }
+    match barrier(items) {
+        Some(b) if b < i && !(f.item.lands_common() && f.common_done) => {
+            Some(Blocked::Promotion(b))
+        }
+        _ => None,
+    }
+}
+
+/// The items that may run now ([`blocked`]), in their order.
+fn runnable(items: &[Followed]) -> Vec<usize> {
+    (0..items.len())
+        .filter(|&i| !items[i].state.settled() && blocked(items, i).is_none())
+        .collect()
 }
 
 /// The engine: the items in the order they land.
@@ -246,6 +318,7 @@ impl<'a> Follow<'a> {
             items: items
                 .into_iter()
                 .map(|item| Followed {
+                    common_done: !item.lands_common(),
                     item,
                     state: State::Queued,
                     began: None,
@@ -292,18 +365,22 @@ impl<'a> Follow<'a> {
         exit_code(self.states())
     }
 
-    /// One look at each item that may go on: the first that has not
-    /// settled, in their order. Whether one began or settled, so that the
-    /// next look comes without a wait.
+    /// One look at each item that may go on ([`runnable`]), in their order.
+    /// Whether one began, settled or promoted common, so that the next look
+    /// comes without a wait.
     fn tick(&mut self) -> bool {
-        let Some(i) = self.items.iter().position(|f| !f.state.settled()) else {
-            return false;
-        };
-        self.step(i)
+        let mut moved = false;
+        for i in runnable(&self.items) {
+            if !self.items[i].state.settled() {
+                moved |= self.step(i);
+            }
+        }
+        moved
     }
 
     /// Item `i`: landed when it is new, or when it waits and its status
-    /// changed (or [`RERUN_PERIOD`] passed); whether it began or settled.
+    /// changed (or [`RERUN_PERIOD`] passed); whether it began, settled or
+    /// promoted common.
     fn step(&mut self, i: usize) -> bool {
         let now = self.clock.now();
         let fresh = self.items[i].state == State::Queued;
@@ -348,11 +425,20 @@ impl<'a> Follow<'a> {
         }
         f.last_lines = lines;
         let settled = f.state.settled();
-        if settled && f.state != State::Landed {
+        let promoted = !f.common_done
+            && match &f.state {
+                State::Landed => true,
+                State::Waiting(_) => self.driver.common_promoted(&self.items[i].item),
+                _ => false,
+            };
+        if promoted {
+            self.items[i].common_done = true;
+        }
+        if settled && self.items[i].state != State::Landed {
             self.skip_dependents(i);
         }
         self.show(None);
-        fresh || settled
+        fresh || settled || promoted
     }
 
     /// The items not begun that need the MR of item `i`, which did not
@@ -414,6 +500,18 @@ impl<'a> Follow<'a> {
         self.display.table(&rows, left, self.opts.interval);
     }
 
+    /// What queued item `i` waits for, for its row.
+    fn queued_for(&self, i: usize) -> String {
+        match blocked(&self.items, i) {
+            Some(Blocked::Promotion(j)) => format!(
+                "after the promotion of common by {}",
+                self.items[j].item.name
+            ),
+            Some(Blocked::Lane(j)) => format!("after {}", self.items[j].item.name),
+            None => String::new(),
+        }
+    }
+
     fn rows(&self, now: Instant, running: Option<usize>) -> Vec<TableRow> {
         self.items
             .iter()
@@ -422,7 +520,7 @@ impl<'a> Follow<'a> {
                 let elapsed = f.began.map(|b| f.settled.unwrap_or(now) - b);
                 let (stage, tone, msg) = match &f.state {
                     _ if running == Some(i) => ("running", Tone::Plain, String::new()),
-                    State::Queued => ("queued", Tone::Plain, String::new()),
+                    State::Queued => ("queued", Tone::Plain, self.queued_for(i)),
                     State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
                     State::Landed => (display::LANDED, Tone::Good, String::new()),
                     State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
@@ -433,6 +531,7 @@ impl<'a> Follow<'a> {
                 };
                 TableRow {
                     name: f.item.name.clone(),
+                    lane: f.lanes().join(", "),
                     stage: stage.to_string(),
                     tone,
                     message: msg,
@@ -518,6 +617,53 @@ impl Driver for LandDriver<'_> {
         });
         rows.ok().map(|rows| fingerprint(&rows))
     }
+
+    fn common_promoted(&mut self, item: &Item) -> bool {
+        let numbers: Vec<u64> = item
+            .lands()
+            .filter_map(|m| m.rsplit_once('#'))
+            .filter(|(repo, _)| *repo == COMMON_REPO)
+            .filter_map(|(_, n)| n.parse().ok())
+            .collect();
+        if numbers.is_empty() {
+            return false;
+        }
+        let fetcher = Fetcher::new(true);
+        let (tip, _) =
+            style::captured(|| behind_promoted::promoted_tip(self.config, &fetcher, "swl land"));
+        let Ok(tip) = tip else {
+            return false;
+        };
+        numbers
+            .into_iter()
+            .all(|n| match self.reader.pr(COMMON_REPO, n) {
+                Ok(Some(PrInfo {
+                    state: PrState::Merged { merge_commit },
+                    ..
+                })) => tip.has(&merge_commit),
+                _ => false,
+            })
+    }
+}
+
+/// The repos that landing `items` writes to, which its run locks
+/// ([`crate::run_lock`]): each one's consumers and the repos of its
+/// entries, and common when it lands an MR of common.
+pub(crate) fn repos(items: &[Item]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for item in items {
+        out.extend(item.consumers.iter().cloned());
+        out.extend(
+            item.entries
+                .iter()
+                .filter_map(|e| e.rsplit_once('#'))
+                .map(|(repo, _)| repo.to_string()),
+        );
+        if item.lands_common() {
+            out.insert(COMMON_REPO.to_string());
+        }
+    }
+    out
 }
 
 /// The rows' stages, steps, waits and details, as one text.
@@ -597,6 +743,8 @@ mod tests {
         runs: BTreeMap<String, VecDeque<Result<Ended, String>>>,
         /// Item names in the order of their runs.
         ran: Vec<String>,
+        /// The runs after which an item's part of common is promoted.
+        promoted_after: BTreeMap<String, usize>,
         /// Each item's probes so far.
         probes: BTreeMap<String, usize>,
         changes: BTreeMap<String, usize>,
@@ -612,6 +760,11 @@ mod tests {
             self.changes.insert(name.into(), probes);
             self
         }
+
+        fn promoted_after(mut self, name: &str, runs: usize) -> Self {
+            self.promoted_after.insert(name.into(), runs);
+            self
+        }
     }
 
     impl Driver for Script {
@@ -624,6 +777,13 @@ mod tests {
             };
             let lines = vec![format!("{}: {next:?}", item.name)];
             (next.map_err(|e| anyhow!(e)), lines)
+        }
+
+        fn common_promoted(&mut self, item: &Item) -> bool {
+            let runs = self.ran.iter().filter(|n| **n == item.name).count();
+            self.promoted_after
+                .get(&item.name)
+                .is_some_and(|after| runs >= *after)
         }
 
         fn probe(&mut self, item: &Item) -> Option<String> {
@@ -807,22 +967,81 @@ mod tests {
     }
 
     #[test]
-    fn items_land_one_after_another_in_their_order() {
+    fn items_of_one_lane_land_one_after_another_and_lanes_side_by_side() {
         let mut script = Script::default()
             .with("a#1", vec![nobody("CI"), Ok(Ended::Done)])
             .changes_after("a#1", 1)
-            .with("b#2", vec![Ok(Ended::Done)]);
-        let (code, states, _) = follow(&mut script, &["a#1", "b#2"], 3600);
-        assert_eq!((code, states), (0, vec![State::Landed, State::Landed]));
-        assert_eq!(script.ran, ["a#1", "a#1", "b#2"]);
+            .with("a#2", vec![Ok(Ended::Done)])
+            .with("b#3", vec![nobody("CI"), Ok(Ended::Done)])
+            .changes_after("b#3", 1);
+        let (code, states, _) = follow(&mut script, &["a#1", "a#2", "b#3"], 3600);
+        assert_eq!((code, states), (0, vec![State::Landed; 3]));
+        // b#3 waits beside a#1; a#2 only after a#1, its lane's first.
+        assert_eq!(script.ran, ["a#1", "b#3", "a#1", "b#3", "a#2"]);
+    }
+
+    #[test]
+    fn a_landing_of_common_holds_the_later_lanes_until_it_is_promoted() {
+        let mut script = Script::default()
+            .with(
+                "swan-lake-common#5",
+                vec![nobody("CI"), nobody("mirror"), Ok(Ended::Done)],
+            )
+            .changes_after("swan-lake-common#5", 1)
+            .promoted_after("swan-lake-common#5", 2)
+            .with("nixos-config#20", vec![Ok(Ended::Done)])
+            .with("swan-lake#10", vec![Ok(Ended::Done)]);
+        let items = vec![
+            item("swan-lake-common#5", &[]),
+            item("nixos-config#20", &["swan-lake-common#5"]),
+            item("swan-lake#10", &[]),
+        ];
+        let (code, _, _) = follow_items(&mut script, items, 3600);
+        assert_eq!(code, 0);
+        // Common alone until promoted (its second run); then the next
+        // landing of common beside it; the rest after that one.
+        assert_eq!(
+            script.ran,
+            [
+                "swan-lake-common#5",
+                "swan-lake-common#5",
+                "swan-lake-common#5",
+                "nixos-config#20",
+                "swan-lake#10"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_queued_item_says_what_it_waits_for() {
+        let items: Vec<Followed> = [
+            item("swan-lake-common#5", &[]),
+            item("swan-lake#10", &[]),
+            item("swan-lake#11", &[]),
+        ]
+        .into_iter()
+        .map(|item| Followed {
+            common_done: !item.lands_common(),
+            item,
+            state: State::Queued,
+            began: None,
+            settled: None,
+            last_lines: Vec::new(),
+            fingerprint: None,
+            last_run: None,
+        })
+        .collect();
+        assert_eq!(runnable(&items), [0]);
+        assert_eq!(blocked(&items, 1), Some(Blocked::Promotion(0)));
+        assert_eq!(blocked(&items, 2), Some(Blocked::Lane(1)));
     }
 
     #[test]
     fn the_deadline_times_out_the_items_not_begun_too() {
         let mut script = Script::default()
             .with("a#1", vec![nobody("CI")])
-            .with("b#2", vec![Ok(Ended::Done)]);
-        let (code, states, _) = follow(&mut script, &["a#1", "b#2"], 60);
+            .with("a#2", vec![Ok(Ended::Done)]);
+        let (code, states, _) = follow(&mut script, &["a#1", "a#2"], 60);
         assert_eq!(code, 5);
         assert_eq!(
             states,

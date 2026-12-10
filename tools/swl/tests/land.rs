@@ -3256,19 +3256,21 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
         .find(&format!("swl land: {}\n", mention("nixos-config", 3)))
         .unwrap();
     assert!(common_merged < other_begins, "{log}");
-    let summary: Vec<&str> = log
+    let summary: Vec<String> = log
         .rsplit_once("\nswl land: after ")
         .unwrap()
         .1
         .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
     assert!(summary[0].ends_with(", 2 of 2 landed:"), "{log}");
+    // A row per change, with its lane: the consumer repo it merges in.
     assert!(
-        summary[1].starts_with("  SL-0020-land    landed  "),
+        summary[1].starts_with("SL-0020-land swan-lake landed "),
         "{log}"
     );
     assert!(
-        summary[2].starts_with("  nixos-config#3  landed  "),
+        summary[2].starts_with("nixos-config#3 nixos-config landed "),
         "{log}"
     );
     let forge_other = t.f.forge_repo("nixos-config");
@@ -3324,15 +3326,58 @@ fn land_several_changes_skips_one_that_needs_a_stuck_one_and_lands_the_rest() {
         .collect();
     assert!(summary[0].ends_with(", 1 of 3 landed:"), "{log}");
     assert!(
-        summary[1].starts_with("swan-lake-common#1 waits: owner ")
+        summary[1].starts_with("swan-lake-common#1 swan-lake-common waits: owner ")
             && summary[1].contains("the forge refused: HTTP 405"),
         "{log}"
     );
     assert_eq!(
-        summary[2], "swan-lake#2 skipped it needs swan-lake-common#1, which did not land",
+        summary[2], "swan-lake#2 swan-lake skipped it needs swan-lake-common#1, which did not land",
         "{log}"
     );
-    assert!(summary[3].starts_with("nixos-config#3 landed "), "{log}");
+    assert!(
+        summary[3].starts_with("nixos-config#3 nixos-config landed "),
+        "{log}"
+    );
     let forge_other = t.f.forge_repo("nixos-config");
     assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), other);
+}
+
+#[test]
+fn a_second_land_or_bump_on_the_repos_of_a_running_land_is_refused() {
+    let t = Change::new("land-lock");
+    t.f.api
+        .on_merge("swan-lake-common", 1, &[MergeReply::Schedule]);
+    let ws = t.ws.display().to_string();
+    let mut child = t.f.swl_spawn(
+        &t.f.root,
+        &[
+            "land",
+            "--workspace",
+            &ws,
+            "--follow",
+            "--interval",
+            "1",
+            "--timeout",
+            "60",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    wait_for(&mut child, "common's scheduled merge", || {
+        t.f.api.is_scheduled("swan-lake-common", 1)
+    });
+    let holder = format!("pid {} (swl land --workspace {ws} --follow", child.id());
+    let out = t.land(&[]);
+    failed(&out, 2, "is being landed or bumped by ");
+    assert!(text(&out).contains(&holder), "{}", text(&out));
+    let out =
+        t.f.swl_env(&t.f.root, &["bump"], &[("SWL_FJ_KEYS", &t.keys)]);
+    failed(&out, 2, "swan-lake is being landed or bumped by pid");
+    // A dry run takes no lock.
+    let out = t.land(&["--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Gone with the process.
+    let out = t.land(&[]);
+    assert!(!text(&out).contains("is being landed"), "{}", text(&out));
 }

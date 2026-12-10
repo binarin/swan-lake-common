@@ -1,0 +1,131 @@
+//! The lock that keeps a second `swl land` or `swl bump` off the repos that
+//! a run is landing in or bumping: a file [`LOCK_FILE`] in the git
+//! directory of each repo's configured source, locked (`flock`, through
+//! [`File::try_lock`]) for the whole run, which names the run that holds
+//! it. A second run that needs one of the repos stops before it writes
+//! anything; the lock goes with the process, also when it is killed. Dry
+//! runs take none.
+
+use std::{
+    collections::BTreeSet,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, Write},
+    path::PathBuf,
+};
+
+use anyhow::{Context, Result, bail};
+
+use crate::{config::Config, start::common_dir};
+
+/// The lock file's name, in a source's git directory.
+pub(crate) const LOCK_FILE: &str = "swl-land.lock";
+
+/// The locks of one run; released when dropped.
+#[derive(Debug)]
+pub(crate) struct RunLock {
+    _files: Vec<File>,
+}
+
+/// Where `repo`'s lock is: `None` for a repo not in the config, or whose
+/// source is no git repository yet (the run says what is wrong with it).
+fn lock_path(config: &Config, repo: &str) -> Option<PathBuf> {
+    let rc = config.repo(repo).ok()?;
+    Some(common_dir(&rc.source)?.join(LOCK_FILE))
+}
+
+/// Locks `repos` for the run `what` (its command line, which a refused run
+/// names); in their order, all or none. A repo that another run holds
+/// stops it, naming that run.
+pub(crate) fn acquire(config: &Config, repos: &BTreeSet<String>, what: &str) -> Result<RunLock> {
+    let mut files = Vec::new();
+    for repo in repos {
+        let Some(path) = lock_path(config, repo) else {
+            continue;
+        };
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut holder = String::new();
+                let _ = file.read_to_string(&mut holder);
+                let holder = match holder.trim() {
+                    "" => "another run".to_string(),
+                    h => h.to_string(),
+                };
+                bail!(
+                    "{repo} is being landed or bumped by {holder}: swl land and swl bump take a \
+                     repo one run at a time; wait for it to end, or stop it, then rerun (its lock: \
+                     {})",
+                    path.display()
+                );
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+        }
+        file.set_len(0)
+            .and_then(|()| file.rewind())
+            .and_then(|()| writeln!(file, "pid {} ({what})", std::process::id()))
+            .with_context(|| format!("writing {}", path.display()))?;
+        files.push(file);
+    }
+    Ok(RunLock { _files: files })
+}
+
+/// The command line of this run, as a lock names it.
+pub(crate) fn command_line() -> String {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    format!("swl {}", args.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{git::git, tempdir::TempDir};
+
+    fn config(tmp: &TempDir, repos: &[&str]) -> Config {
+        let mut text = String::new();
+        for r in repos {
+            let source = tmp.path().join(format!("{r}.git"));
+            git(
+                tmp.path(),
+                &["init", "-q", "--bare", &source.display().to_string()],
+            )
+            .unwrap();
+            text.push_str(&format!("[repos.{r}]\nsource = \"{}\"\n", source.display()));
+        }
+        Config::parse(&text).unwrap()
+    }
+
+    fn set(repos: &[&str]) -> BTreeSet<String> {
+        repos.iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn a_second_run_on_a_locked_repo_is_refused_naming_the_first() {
+        let tmp = TempDir::new("swl-run-lock").unwrap();
+        let config = config(&tmp, &["a", "b", "c"]);
+        let first = acquire(&config, &set(&["b", "c"]), "swl land b#1").unwrap();
+        let err = acquire(&config, &set(&["a", "b"]), "swl bump").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(&format!(
+                "b is being landed or bumped by pid {} (swl land b#1): swl land and swl bump take \
+                 a repo one run at a time",
+                std::process::id()
+            )),
+            "{msg}"
+        );
+        // All or none: a, locked before b was refused, is free again; and a
+        // repo not in the config is no matter.
+        drop(acquire(&config, &set(&["a", "nowhere"]), "swl land a#1").unwrap());
+        drop(first);
+        acquire(&config, &set(&["a", "b", "c"]), "swl bump").unwrap();
+    }
+}

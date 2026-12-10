@@ -44,6 +44,13 @@ pub(crate) fn promoted_tip(config: &Config, fetcher: &Fetcher, cmd: &str) -> Res
     })
 }
 
+impl PromotedTip {
+    /// Whether the branch has `commit`; not when common's source lacks it.
+    pub(crate) fn has(&self, commit: &str) -> bool {
+        crate::bump::is_ancestor(&self.source, commit, &self.rev)
+    }
+}
+
 /// For each input of common (not an experiment, `common-next…`) that the
 /// consumer's base lock `base` locks behind `tip`: `<input> locked <rev> is
 /// behind <branch> at <rev> by N`; for one that cannot be compared, `<input>

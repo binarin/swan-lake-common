@@ -35,6 +35,7 @@ mod publish;
 mod refresh;
 mod remote_hosts;
 mod report;
+mod run_lock;
 mod shim;
 mod start;
 mod status;
@@ -158,7 +159,7 @@ enum Commands {
     },
     /// Land the workspace's change, or several changes: merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
-        after_help = "Exit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; with --follow, the deadline came while it waited for nobody), 2 on errors."
+        after_help = "Several changes land in a lane per consumer repo, side by side; a landing of common holds the later lanes until it is promoted. A run (but a dry run) locks the repos it writes to: another land or bump of them stops.\n\nExit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
     )]
     Land {
         /// Print what would be done; write nothing
@@ -215,7 +216,7 @@ enum Commands {
     },
     /// Bump common's inputs forward and push that to its master, promote it, then a bump MR per consumer moving common there, merged
     #[command(
-        after_help = "Exit status: 0 when everything is bumped or there is nothing to bump (and for a dry run), 3 when a step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors."
+        after_help = "Exit status: 0 when everything is bumped or there is nothing to bump (and for a dry run), 3 when a step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors, also when another land or bump holds a repo."
     )]
     Bump {
         /// Print the plan; write nothing
@@ -950,7 +951,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             let code = match items {
                 Some(items) if dry_run => follow::dry_run(&items, &driver, &opts),
-                Some(items) => follow::run(items, &mut driver, follow_opts),
+                Some(items) => {
+                    let _lock = run_lock::acquire(
+                        &config,
+                        &follow::repos(&items),
+                        &run_lock::command_line(),
+                    )?;
+                    follow::run(items, &mut driver, follow_opts)
+                }
                 None => {
                     let (workspace_name, from) = positional_mr(targets.pop(), from)?;
                     if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
@@ -969,19 +977,41 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         workspace
                     };
-                    match (from, follow) {
-                        (from, true) => {
-                            let target = match from {
-                                Some(from) => follow::Target::Mr { from, workspace },
+                    // What it lands, for the lock and to follow it.
+                    let item = match dry_run {
+                        true => None,
+                        false => {
+                            let target = match &from {
+                                Some(from) => follow::Target::Mr {
+                                    from: from.clone(),
+                                    workspace: workspace.clone(),
+                                },
                                 None => follow::Target::Workspace(
-                                    workspace.expect("resolved above without a consumer MR"),
+                                    workspace
+                                        .clone()
+                                        .expect("resolved above without a consumer MR"),
                                 ),
                             };
-                            let item =
-                                follow::plan::item(&config, target, &ws_add::Fetcher::new(true))?;
+                            Some(follow::plan::item(
+                                &config,
+                                target,
+                                &ws_add::Fetcher::new(true),
+                            )?)
+                        }
+                    };
+                    let _lock = match &item {
+                        Some(item) => Some(run_lock::acquire(
+                            &config,
+                            &follow::repos(std::slice::from_ref(item)),
+                            &run_lock::command_line(),
+                        )?),
+                        None => None,
+                    };
+                    match (from, item) {
+                        (_, Some(item)) if follow => {
                             follow::run(vec![item], &mut driver, follow_opts)
                         }
-                        (Some(from), false) => land::run_from(
+                        (Some(from), _) => land::run_from(
                             &config,
                             &cwd,
                             &from,
@@ -991,7 +1021,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             &swl,
                             &opts,
                         )?,
-                        (None, false) => land::run(
+                        (None, _) => land::run(
                             workspace
                                 .as_deref()
                                 .expect("resolved above without a consumer MR"),
@@ -1044,6 +1074,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let config = Config::load(config_flag)?;
             ws_clone::check_all(&config)?;
+            let _lock = match dry_run {
+                true => None,
+                false => Some(run_lock::acquire(
+                    &config,
+                    &config.repos().map(|(name, _)| name.to_string()).collect(),
+                    &run_lock::command_line(),
+                )?),
+            };
             let opts = bump::Options {
                 land: land::Options {
                     dry_run,

@@ -2356,15 +2356,39 @@ and their `swl.toml` entries, an MR's repo and the entries of its head's
 `swl.toml` (none when that cannot be read: a merged MR whose branch is
 gone). They land in swl's order, not the given one: common's own changes
 first, then the changes that land an MR of common, then the rest; a change
-after one whose MR its `swl.toml` names; the given order breaks ties. They
-land one after another. A change that stops (for the owner, for anyone,
-an error) does not stop the others: they go on, but a change whose
+after one whose MR its `swl.toml` names; the given order breaks ties.
+
+They land in lanes, one per consumer repo (common is one for its own
+changes): in a lane one change after another, the lanes side by side,
+waiting for CI at the same time. Each look runs, in their order, every
+change that is the first of each of its lanes not done yet; so a change
+of two consumers waits in both lanes. A landing of common is a barrier: a
+change that lands an MR of common (its own, or a `swl.toml` entry's)
+holds every later lane until that MR is merged and promoted (on the
+forge's `swan-lake-current`, read from common's source), then the lanes
+go on beside it; the next landing of common waits for it the same way.
+The lanes share one process: a long step of one (a fetch, a relock) delays
+the next look at the others. A change that stops (for the owner, for
+anyone, an error) does not stop the others: they go on, but a change whose
 `swl.toml` names its MR is skipped (`skipped: it needs
 swan-lake-common#5, which did not land`). `--direct`, `--force` and
 `--keep` apply to every change; each workspace is removed as its change
-lands, unless `--keep`. The table has a row per change, in their order, and
-the summary says how many landed. With `--dry-run`, a dry run of each in
+lands, unless `--keep`. The table has a row per change, in their order,
+with its lanes (`queued` with what it waits for: `after <change>`, `after
+the promotion of common by <change>`), and the summary says how many
+landed. With `--dry-run`, a dry run of each in
 their order (`dry run of <change>`), exit 0 (2 when one fails).
+
+A run of `land` (but a dry run), with one change or several, and of `swl
+bump` locks the repos it writes to for its whole run: the consumers it
+merges in and the repos of their entries, common when it lands an MR of
+common; every repo of the config for `bump`. The lock is a file
+`swl-land.lock` in the git directory of each repo's configured source,
+locked with `flock` and naming the run (`pid <pid> (<command line>)`); it
+goes with the process, also when killed. A second `land` or `bump` that
+needs one of those repos stops before it writes anything, exit 2: `<repo>
+is being landed or bumped by pid 4242 (swl land …): swl land and swl bump
+take a repo one run at a time; wait for it to end, or stop it, then rerun`.
 
 Exit status: 0 when everything has landed; else the most actionable stop:
 3 (the owner), 4 (anyone), 5 (the deadline came while it waited for
@@ -2551,7 +2575,9 @@ branch locks common: a root input of `swan-lake-common` by both its
 sources, other than the experiment inputs `common-next…`. The branch they
 declare for it (`swan-lake-current`) is the one promoted, and their declared
 source (the GitHub mirror) the one waited for; they must all declare the
-same branch.
+same branch. A run (but a dry run) locks every repo of the config, as
+`land` locks its repos (see [Landing](#landing)): a second `bump`, or a
+`land` of any of them, stops before it writes anything.
 
 1. Common, at its base (`origin/master`): for each root input, the head of
    the ref its lock node's `original` names (the forks' `swan-lake-current`,
@@ -3305,8 +3331,9 @@ not deployed: moving them back is the owner's.
   checkout's, and that no entry names, is listed.
 - `land` follows one change in one workspace, step by step: an MR that waits
   for CI stops the run, also when later MRs could proceed (`--follow`
-  waits in the same process instead; several changes land one after
-  another). It knows a
+  waits in the same process instead; several changes land in a lane per
+  consumer repo, side by side, but in one process, so one lane's long step
+  delays the others' next look). It knows a
   merge's outcome from Forgejo's answer (200 merged, 201 scheduled, 409
   conflict, 403/405 refused, the reasons of a 405, a 500 by git
   ancestry) and messages; a
