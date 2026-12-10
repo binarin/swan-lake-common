@@ -51,6 +51,7 @@
 (require 'b-ledger)
 (require 'b-gptel)
 (require 'b-commands)
+(require 'b-runbook)
 
 (use-package b-org
   :ensure nil

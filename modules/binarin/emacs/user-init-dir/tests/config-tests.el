@@ -714,3 +714,24 @@ returned, so seat-level idle was never reported."
       (when (process-live-p server)
         (delete-process server))
       (delete-directory runtime-dir :recursive))))
+
+(defvar runbook-mode)
+(ert-deftest b-runbook-test-mode-only-where-asked ()
+  "`runbook-mode' is available, turned on by a file's mode cookie only."
+  (require 'b-runbook)
+  (should (commandp 'runbook-mode))
+  (let* ((dir (make-temp-file "b-runbook-ert-" t))
+         (plain (expand-file-name "plain.org" dir))
+         (book (expand-file-name "book.org" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file plain (insert "* TODO Plain\n"))
+          (with-temp-file book
+            (insert "# -*- mode: org; mode: runbook -*-\n* TODO Step\n"))
+          (with-current-buffer (find-file-noselect plain)
+            (unwind-protect (should-not (bound-and-true-p runbook-mode))
+              (kill-buffer)))
+          (with-current-buffer (find-file-noselect book)
+            (unwind-protect (should runbook-mode)
+              (kill-buffer))))
+      (delete-directory dir t))))

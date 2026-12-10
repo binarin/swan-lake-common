@@ -113,6 +113,10 @@ in
               zwanenzang =
                 inputs.zwanenzang.packages.${final.stdenv.hostPlatform.system}.zwanenzang;
             })
+            # The same ghostel the configuration's package list takes.
+            (epkgs.callPackage ../../../tools/runbook/package.nix {
+              ghostel = final.bleeding.emacsPackages.ghostel or epkgs.ghostel;
+            })
           ];
           flakyConfigDir =
             { emacsWithPackages, ... }:

@@ -1,0 +1,111 @@
+# runbook
+
+`runbook-mode` runs a procedure written as an Org file step by step, and
+writes what happened back into the file. The file holds both the procedure
+and its state, so a human in Emacs and an agent reading the file see the
+same thing.
+
+- `runbook.el`: the minor mode, step resolution, preview, results and logs.
+- `runbook-ghostel.el`: the default runner, a fresh interactive
+  [ghostel](https://github.com/dakra/ghostel) terminal per run.
+- `examples/demo.org`: a three-step demo.
+- `test/`: ERT suites, run by `nix build .#checks.x86_64-linux.runbook`.
+
+## Turning it on
+
+It is never on for every Org file. A runbook asks for it in its first line:
+
+```org
+# -*- mode: org; mode: runbook -*-
+```
+
+or `M-x runbook-mode` turns it on in the current buffer. The Emacs
+configuration (`modules/binarin/emacs`) installs the package and autoloads
+the mode (`user-lisp/b-runbook.el`).
+
+## Keys
+
+| Where | Key | Does |
+|---|---|---|
+| on a step's src block | `C-c C-c` | preview the step |
+| preview | `RET` | run it (re-checks the file first) |
+| preview | `e` | jump to the block, or to the `<<ref>>` at point |
+| preview | `q` | cancel |
+| start of a step heading | `n` / `p` | next / previous unfinished step (speed keys) |
+| finished terminal | `q` | close it |
+
+`M-x runbook-pace` folds the file back to its pace: headings shown, the
+current step open, done steps folded with a summary on the heading.
+
+## File format
+
+```org
+#+TODO: TODO RUN FAIL | DONE SKIP
+
+* Phase heading (no keyword: not a step)
+** TODO Imperative step title
+:PROPERTIES:
+:ID: stable-step-id
+:END:
+Why this step exists.
+#+begin_src bash :expect contains "ok" lines ">=1"
+some-command --flag
+#+end_src
+```
+
+- A **step** is a heading with one of the keywords `TODO RUN FAIL DONE
+  SKIP` and a unique `:ID:`. It holds one src block in `sh`, `bash`, `zsh`
+  or `shell` (the latter runs `shell-file-name`). Steps run in document
+  order: a step in `FAIL` or `RUN` blocks every later step until it is
+  re-run, fixed by hand or set to `SKIP`. The mode sets these keywords
+  itself; the `#+TODO` line keeps them for other tools.
+- **Noweb**: `<<name>>` references to named blocks are always expanded,
+  whatever `:noweb` says; the preview shows the expanded command.
+- **Where**: always the Emacs host, never the host of the file (a file
+  opened over TRAMP still runs its blocks locally). The directory is the
+  runbook's own directory, or the home directory when the file is remote.
+- **`:expect`**: checks the output (without terminal escapes) must pass, all
+  of them. A bare string means `contains`. Arguments are Lisp strings, so
+  a regexp backslash is written twice.
+  - `contains "text"`, `not_contains "text"`
+  - `regex "^v[0-9]+"` (an Emacs regexp)
+  - `lines 3`, `lines ">=1"` (non-empty lines; `=`, `<`, `<=`, `>`, `>=`)
+- **`:sensitive t`**: the output is never stored, neither in the file nor
+  in a log; only the exit code and the expect verdict are.
+- Header arguments may also come from `:header-args:` properties.
+
+A run sets the step to `RUN` and bumps `:ATTEMPTS:`. When it ends:
+
+- the keyword becomes `DONE` (exit 0 and every expect passed) or `FAIL`;
+- `:EXIT:` holds the exit status (128+N for a signal), `:VERDICT:` `pass`
+  or `fail: ...` when the step has `:expect`;
+- `#+RESULTS:` holds the last 20 lines of output (`runbook-results-lines`);
+- the full raw output goes to `FILE.d/<id>.log` next to the file (for
+  `deploy.org`, `deploy.d/`); the previous attempt's log is kept as
+  `<id>.N.log`.
+
+The terminal opens in a side window and takes input (PIN prompts, `read`).
+It closes when the step ends `DONE` and stays open after a failure.
+
+The buffer follows its file (`auto-revert-mode`, remote files too), reverts
+before every write a run makes and saves right after. Plain Babel
+evaluation is off in a runbook, so nothing runs where the file lives.
+
+`:where`, `:dir`, `:var` and `:runner` other than `ghostel` are refused for
+now.
+
+## Demo
+
+Runs write into the file and next to it, so work on a copy:
+
+```sh
+cp tools/runbook/examples/demo.org /tmp/demo.org
+emacsclient -n /tmp/demo.org
+```
+
+Run the three steps with `C-c C-c` and `RET`: the first reads a passphrase
+in the terminal, the second passes its `:expect`, the third fails it. Edit
+the third block as its text says and run it again: `:ATTEMPTS:` becomes 2
+and `/tmp/demo.d/wait-ready.1.log` keeps the first attempt. Opening the
+file over TRAMP (`/ssh:HOST:/tmp/demo.org`) still runs the blocks on the
+Emacs host; the second step prints which host that is.
