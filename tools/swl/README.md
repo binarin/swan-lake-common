@@ -90,9 +90,9 @@ swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12] [--dry-run] [--keep]   # merge, promote, finalize, merge, clean up
 swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging
 swl land swan-lake#12 --follow            # the same, waiting in-process for CI, the mirror and the forge, a table on a terminal
-swl land swan-lake-common#5 swan-lake#12 nixos-config#20   # several, common first, following them all
+swl land swan-lake-common#5 swan-lake#12 nixos-config#20   # several, common first, following them all, then swl bump if a consumer is behind
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
-swl bump [--dry-run] [--check]            # common's inputs forward, promoted, a bump MR per consumer
+swl bump [--dry-run] [--check] [--follow] # common's inputs forward, promoted, a bump MR per consumer; --follow waits in-process
 swl promote [<rev>] [--dry-run]           # common's swan-lake-current fast-forwarded to master (or <rev> of it)
 swl fork set <fork> <branch> <upstream-ref>[@rev] [--dry-run]   # a fork branch created or fast-forwarded to an upstream ref
 swl fork set --auto [<fork>...] [--apply] [--dry-run]   # the fork branches common declares fast-forwarded to what they follow upstream
@@ -2009,7 +2009,7 @@ rest has landed. `swl publish` refuses to push a lock change.
 
 ### Landing
 
-`swl land [WORKSPACE|REPO#MR...] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow] [--timeout S] [--interval S]`
+`swl land [WORKSPACE|REPO#MR...] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow [--bump]] [--timeout S] [--interval S]`
 takes the workspace's change to master, and `swl land CONSUMER#MR` (or
 `--from CONSUMER#MR`) does so for a published change: it runs `swl start --from` first (or reuses
 its workspace, `--workspace NAME|TICKET|PATH` or
@@ -2379,6 +2379,20 @@ the promotion of common by <change>`), and the summary says how many
 landed. With `--dry-run`, a dry run of each in
 their order (`dry run of <change>`), exit 0 (2 when one fails).
 
+At the end of a followed run (`--follow`, or several changes), when every
+change has landed, the consumers' bases are read against common's
+promotion branch (as `swl ls` reads them, see [Ls](#ls)): when one locks
+common behind it (a consumer that no change landed common through), a full
+`swl bump` runs in the same process (see [Bump](#bump): common's own
+inputs relocked too, promoted, a bump MR per consumer), followed as the
+changes were, as the last row of the table (`bump`, `done` when finished);
+otherwise it says `no consumer is behind <branch> at <rev>: nothing to
+bump`. `--bump` runs it also when no consumer is behind. When a change did
+not land, the bump is skipped (`not every change landed; swl bump moves
+the consumers once they have`). `--direct` applies to the bump's MRs too.
+The bump takes the lock of every repo (below) when it begins; one that
+another run holds makes it wait for nobody, until the deadline.
+
 A run of `land` (but a dry run), with one change or several, and of `swl
 bump` locks the repos it writes to for its whole run: the consumers it
 merges in and the repos of their entries, common when it lands an MR of
@@ -2564,7 +2578,7 @@ the override URLs) redirect them, for tests.
 
 ## Bump
 
-`swl bump [--dry-run] [--check] [--timeout S] [--interval S]` moves
+`swl bump [--dry-run] [--check] [--follow] [--timeout S] [--interval S]` moves
 common's inputs forward to their declared branches, keeps each running
 experiment level with that, and then moves each consumer's `common` (and
 its experiment inputs) after them. It replaced `scripts/relock-chain.py`. Like
@@ -2577,7 +2591,13 @@ declare for it (`swan-lake-current`) is the one promoted, and their declared
 source (the GitHub mirror) the one waited for; they must all declare the
 same branch. A run (but a dry run) locks every repo of the config, as
 `land` locks its repos (see [Landing](#landing)): a second `bump`, or a
-`land` of any of them, stops before it writes anything.
+`land` of any of them, stops before it writes anything. `--follow` keeps
+going where a step waits for nobody (CI of the bump MRs, the mirror, the
+forge), as `land --follow` does (see [Landing](#landing)): `--timeout` the
+whole run's, 3600 s by default; while it waits, every `--interval` it reads
+common's master and promotion branch on the forge and each consumer's bump
+MR, its head and CI, and runs `bump` again when they changed (and at least
+every minute); a table with the row `bump` on a terminal.
 
 1. Common, at its base (`origin/master`): for each root input, the head of
    the ref its lock node's `original` names (the forks' `swan-lake-current`,

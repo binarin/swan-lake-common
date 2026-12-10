@@ -3131,7 +3131,9 @@ fn land_follow_waits_for_ci_in_process_until_it_has_landed() {
     let log = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(
-        log.starts_with("swl land: following SL-0020-land for up to 2m00s, looking every 1s\n"),
+        log.starts_with(
+            "swl land: following SL-0020-land, then bump, for up to 2m00s, looking every 1s\n"
+        ),
         "{log}"
     );
     // The wait is said once, not at each look.
@@ -3142,13 +3144,17 @@ fn land_follow_waits_for_ci_in_process_until_it_has_landed() {
         "{log}"
     );
     assert!(log.contains("every MR of the change is merged"), "{log}");
-    let summary = log.rsplit_once("\nswl land: after ").unwrap().1;
+    let summary: Vec<&str> = log
+        .rsplit_once("\nswl land: after ")
+        .unwrap()
+        .1
+        .lines()
+        .collect();
+    assert!(summary[1].starts_with("  SL-0020-land  landed  "), "{log}");
+    // The consumer is at the promoted common: no bump.
+    assert!(summary[2].starts_with("  bump          done  "), "{log}");
     assert!(
-        summary
-            .lines()
-            .nth(1)
-            .unwrap()
-            .starts_with("  SL-0020-land  landed  "),
+        log.contains("swl land: no consumer is behind current at "),
         "{log}"
     );
     assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), landing);
@@ -3183,6 +3189,12 @@ fn land_follow_ends_at_its_deadline_while_waiting_for_nobody() {
         "{log}"
     );
     assert!(t.ws.exists());
+    // The bump at the end is a followed run's only.
+    failed(
+        &t.land(&["--bump"]),
+        2,
+        "--bump bumps at the end of a followed run: give --follow, or several changes",
+    );
 }
 
 impl Change {
@@ -3247,7 +3259,8 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(
         log.starts_with(
-            "swl land: following SL-0020-land, nixos-config#3 for up to 2m00s, looking every 1s\n"
+            "swl land: following SL-0020-land, nixos-config#3, then bump, for up to 2m00s, \
+             looking every 1s\n"
         ),
         "{log}"
     );
@@ -3273,10 +3286,30 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
         summary[2].starts_with("nixos-config#3 nixos-config landed "),
         "{log}"
     );
-    let forge_other = t.f.forge_repo("nixos-config");
-    assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), other);
     assert!(!t.ws.exists(), "{log}");
     assert!(!t.f.root.join("work/sl-0030-other").exists(), "{log}");
+    // nixos-config, which nothing landed common through, was behind the
+    // promoted common: the bump moved it there, --direct as the rest.
+    assert!(summary[3].starts_with("bump every repo done "), "{log}");
+    let (_, bump) = log
+        .split_once("swl land: consumers behind current at ")
+        .unwrap();
+    assert!(
+        bump.contains("\n  nixos-config origin/master: lib locked "),
+        "{log}"
+    );
+    assert!(
+        bump.contains("swl bump: done: nixos-config, swan-lake lock common at"),
+        "{log}"
+    );
+    let forge_other = t.f.forge_repo("nixos-config");
+    assert_eq!(
+        t.f.git(&forge_other, &["rev-parse", "master~1"]),
+        other,
+        "the bump on top of nixos-config#3"
+    );
+    let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &[("SWL_FJ_KEYS", &t.keys)]));
+    assert!(!ls.contains("consumers behind"), "{ls}");
 }
 
 #[test]

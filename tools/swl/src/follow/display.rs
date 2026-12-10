@@ -26,6 +26,15 @@ pub(crate) struct TableRow {
     pub(crate) message: String,
     /// Since its first run, until it settled; `None` before.
     pub(crate) elapsed: Option<Duration>,
+    /// A change that lands, which the counts count (the bump is none).
+    pub(crate) change: bool,
+}
+
+/// How many of the changes of `rows` have landed, of how many.
+fn landed(rows: &[TableRow]) -> (usize, usize) {
+    let changes = rows.iter().filter(|r| r.change);
+    let landed = changes.clone().filter(|r| r.stage == LANDED).count();
+    (landed, changes.count())
 }
 
 /// The stage of a row whose item has landed.
@@ -124,13 +133,28 @@ impl Display {
         if !self.live {
             if !self.begun {
                 self.begun = true;
-                let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+                let changes: Vec<&str> = rows
+                    .iter()
+                    .filter(|r| r.change)
+                    .map(|r| r.name.as_str())
+                    .collect();
+                let then: Vec<&str> = rows
+                    .iter()
+                    .filter(|r| !r.change)
+                    .map(|r| r.name.as_str())
+                    .collect();
+                let names = match (changes.is_empty(), then.is_empty()) {
+                    (_, true) => changes.join(", "),
+                    (true, false) => then.join(", "),
+                    (false, false) => {
+                        format!("{}, then {},", changes.join(", "), then.join(", "))
+                    }
+                };
                 let line = style::line(
                     self.cmd,
                     Tone::Plain,
                     format!(
-                        "following {} for up to {}, looking every {}",
-                        names.join(", "),
+                        "following {names} for up to {}, looking every {}",
                         duration_text(left),
                         duration_text(interval)
                     ),
@@ -141,11 +165,13 @@ impl Display {
         }
         let (rows_n, cols) = self.terminal_size();
         let colour = style::stdout_colored();
-        let landed = rows.iter().filter(|r| r.stage == LANDED).count();
         let header = format!(
-            "{}: {landed} of {} landed; deadline in {}, looking every {}",
+            "{}: {}deadline in {}, looking every {}",
             self.cmd,
-            rows.len(),
+            match landed(rows) {
+                (_, 0) => String::new(),
+                (landed, changes) => format!("{landed} of {changes} landed; "),
+            },
             duration_text(left),
             duration_text(interval)
         );
@@ -191,15 +217,14 @@ impl Display {
             let log = std::mem::take(&mut self.log);
             log.iter().for_each(|l| self.emit(l));
         }
-        let landed = rows.iter().filter(|r| r.stage == LANDED).count();
+        let counts = match landed(rows) {
+            (_, 0) => String::new(),
+            (landed, changes) => format!(", {landed} of {changes} landed"),
+        };
         let header = style::line(
             self.cmd,
             Tone::Plain,
-            format!(
-                "after {}, {landed} of {} landed:",
-                duration_text(took),
-                rows.len()
-            ),
+            format!("after {}{counts}:", duration_text(took)),
         );
         self.emit("");
         self.emit(&header);
@@ -257,7 +282,7 @@ pub(crate) fn duration_text(d: Duration) -> String {
 }
 
 /// The table's lines: `  <name>  <lane>  <stage>  <elapsed>  <message>`,
-/// the lane only with several rows, the columns aligned; each cut to
+/// the lane only with several changes, the columns aligned; each cut to
 /// `cols` columns when given (the message shortened), the name bold and
 /// the stage in its tone with `colour`.
 pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) -> Vec<String> {
@@ -270,7 +295,7 @@ pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) 
         .map(|r| r.elapsed.map(duration_text).unwrap_or_default())
         .collect();
     let name_w = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
-    let lanes: Vec<String> = match rows.len() {
+    let lanes: Vec<String> = match rows.iter().filter(|r| r.change).count() {
         0 | 1 => rows.iter().map(|_| String::new()).collect(),
         _ => rows.iter().map(|r| format!("{}  ", r.lane)).collect(),
     };
@@ -331,6 +356,7 @@ mod tests {
             tone: Tone::Plain,
             message: message.into(),
             elapsed: secs.map(Duration::from_secs),
+            change: true,
         }
     }
 

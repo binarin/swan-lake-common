@@ -49,7 +49,7 @@ use crate::{
     experiment::{ExperimentInput, RunningExperiments, START_BRANCH_PREFIX},
     forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, slug},
     git::{base_lock_moved, git, git_ok, is_rev, short, valid_branch},
-    land::{self, Lander, Rejection, Repeated, Step, push_rejection, stop},
+    land::{self, Ended, Lander, Rejection, Repeated, Step, push_rejection, stop},
     lock_change, lock_rules, ls,
     mr_ref::MrRef,
     nix::Nix,
@@ -1050,10 +1050,6 @@ impl Bumper<'_> {
             let _ = self.nix.set(Nix::find()?);
         }
         Ok(self.nix.get().expect("set above"))
-    }
-
-    fn dry_run(&self) -> bool {
-        self.opts.land.dry_run
     }
 
     fn report(&self) -> &Report {
@@ -2171,7 +2167,7 @@ impl Bumper<'_> {
             .collect()
     }
 
-    fn run(&self) -> Result<ExitCode> {
+    fn run(&self) -> Result<Ended> {
         let common_rc = self.config.repo(COMMON_REPO)?;
         let consumers = consumers(self.config, &self.fetcher)?;
         let PromotionTarget {
@@ -2190,17 +2186,17 @@ impl Bumper<'_> {
                     true => String::new(),
                     false => format!("; then level {} with it", experiments.join(", ")),
                 };
-                let code = land::planned(
+                land::planned(
                     self.report(),
                     &format!("{then}{level}; then the bump MRs of {}", names.join(", ")),
                 );
                 self.refresh_hints(&consumers, &promoted);
-                return Ok(code);
+                return Ok(Ended::Planned);
             }
             Common::Stopped(Step::Stop(waits, msg)) => {
                 land::say_waits(self.report(), waits, &msg);
                 self.refresh_hints(&consumers, &promoted);
-                return Ok(self.end(&[waits], &[]));
+                return Ok(self.end(vec![(waits, msg)], &[]));
             }
             Common::Stopped(step) => bail!("common stopped at an unexpected step: {step:?}"),
         };
@@ -2234,7 +2230,7 @@ impl Bumper<'_> {
                 }
                 Step::Stop(waits, msg) => {
                     land::say_waits(self.report(), waits, &msg);
-                    stops.push(waits);
+                    stops.push((waits, msg));
                     Level::Stopped
                 }
                 step => bail!("{branch}: levelling stopped at an unexpected step: {step:?}"),
@@ -2268,7 +2264,7 @@ impl Bumper<'_> {
                 }
                 Step::Stop(waits, msg) => {
                     land::say_waits(self.report(), waits, &msg);
-                    stops.push(waits);
+                    stops.push((waits, msg));
                 }
             }
         }
@@ -2288,9 +2284,12 @@ impl Bumper<'_> {
                 "nothing to bump".to_string()
             };
             self.report().say(Tone::Good, msg);
-            return Ok(ExitCode::SUCCESS);
+            return Ok(Ended::Done);
         }
-        Ok(self.end(&stops, &errors))
+        if stops.is_empty() && errors.is_empty() {
+            return Ok(Ended::Planned);
+        }
+        Ok(self.end(stops, &errors))
     }
 
     /// Step 3 for the running experiment of `branch`, which the consumers'
@@ -2313,20 +2312,20 @@ impl Bumper<'_> {
     }
 
     /// Says which consumers failed, after what each stopped item waits for
-    /// and what a dry run planned, which close their sections. The exit
-    /// status is 2 with a failure, else the most urgent wait's: the owner,
-    /// anyone, then nobody.
-    fn end(&self, stops: &[Waits], errors: &[String]) -> ExitCode {
+    /// and what a dry run planned, which close their sections. How the run
+    /// ended: failed with a failure, else at the most urgent wait: the
+    /// owner, anyone, then nobody (the first of those).
+    fn end(&self, stops: Vec<(Waits, String)>, errors: &[String]) -> Ended {
         self.report().close();
         for e in errors {
             style::tell(CMD, Tone::Error, format!("error: {e}"));
         }
         if !errors.is_empty() {
-            return ExitCode::from(2);
+            return Ended::Failed(errors.join("; "));
         }
-        match stops.iter().map(|w| land::waits_code(*w)).min() {
-            Some(code) if !self.dry_run() => ExitCode::from(code),
-            _ => ExitCode::SUCCESS,
+        match stops.into_iter().min_by_key(|(w, _)| land::waits_code(*w)) {
+            Some((waits, msg)) => Ended::Waits(waits, msg),
+            None => Ended::Planned,
         }
     }
 }
@@ -2339,5 +2338,16 @@ pub fn run(
     history: &dyn History,
     opts: &Options,
 ) -> Result<ExitCode> {
+    Ok(bump(config, reader, writer, history, opts)?.code(opts.land.dry_run))
+}
+
+/// [`run`], saying how it ended.
+pub(crate) fn bump(
+    config: &Config,
+    reader: &dyn PrReader,
+    writer: &dyn ForgeWriter,
+    history: &dyn History,
+    opts: &Options,
+) -> Result<Ended> {
     Bumper::new(CMD, config, reader, writer, history, opts).run()
 }

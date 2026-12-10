@@ -2446,3 +2446,60 @@ fn bump_keeps_an_experiments_input_that_master_left_behind() {
     );
     assert_eq!(t.locked("swan-lake", BRANCH, "common-next"), e2);
 }
+
+#[test]
+fn bump_follow_waits_for_the_bump_mrs_ci_in_process() {
+    let t = Bump::new("bump-follow");
+    t.f.commit_on_forge("zwanenzang", "master", "z2");
+    let mut child = t.f.swl_spawn(
+        &t.f.root,
+        &["bump", "--follow", "--interval", "1", "--timeout", "120"],
+        &[
+            ("SWL_FJ_KEYS", t.keys.as_str()),
+            ("SWL_ALLOW_FILE_URLS", "1"),
+        ],
+    );
+    // Common is bumped and promoted; the bump MRs wait for CI, and the
+    // run with them.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !CONSUMERS.iter().all(|c| t.f.api.is_scheduled(c, 1)) {
+        assert!(child.try_wait().unwrap().is_none(), "swl bump ended early");
+        assert!(std::time::Instant::now() < deadline, "no bump MRs in time");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let bumped = t.rev(COMMON, "master");
+    for c in CONSUMERS {
+        let tip = t.rev(c, BRANCH);
+        t.f.api.set_status(c, &tip, "success");
+    }
+    let out = child.wait_with_output().unwrap();
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(
+        log.starts_with("swl bump: following bump for up to 2m00s, looking every 1s\n"),
+        "{log}"
+    );
+    // Merged on their CI, by the forge or by the next run.
+    let (_, after) = log.rsplit_once("waits for CI, then it merges").unwrap();
+    assert!(
+        after.contains("\nswl bump: nothing to bump\n")
+            || after.contains(&format!(
+                "\nswl bump: done: nixos-config, swan-lake lock common at {}\n",
+                short(&bumped)
+            )),
+        "{log}"
+    );
+    let summary = log.rsplit_once("\nswl bump: after ").unwrap().1;
+    assert!(
+        summary
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("  bump  done  "),
+        "{log}"
+    );
+    for c in CONSUMERS {
+        let master = t.rev(c, "master");
+        assert_eq!(t.locked(c, &master, "lib"), bumped);
+    }
+}

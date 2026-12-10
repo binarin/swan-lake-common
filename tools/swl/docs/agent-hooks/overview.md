@@ -19,8 +19,10 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
   `swl fork`. Never edit `common-sets.toml` by hand. Agents run these with
   `--dry-run` only, and `swl fork set --auto` without `--apply` or forks
   named. Every run that writes is the owner's.
-- Owner only, do not run: `swl land`, `swl bump`, `swl promote`,
-  `swl finalize`, and experiment or fork runs that write.
+- Owner only, do not run: `swl land` (also `--follow`, or with several
+  changes), `swl bump` (also `--follow`), `swl promote`, `swl finalize`,
+  and experiment or fork runs that write. A running `land` or `bump` locks
+  its repos; another one stops, exit 2, naming it.
 - Never push master or `swan-lake-current`; never merge or promote. Your
   work ends with the published MRs, which you report.
 

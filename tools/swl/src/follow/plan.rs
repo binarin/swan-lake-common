@@ -37,6 +37,7 @@ pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result
     let mut item = match &target {
         Target::Workspace(root) => Item::workspace(root),
         Target::Mr { from, workspace } => Item::mr(from, workspace.clone()),
+        Target::Bump { only_if_behind } => Item::bump(*only_if_behind),
     };
     match &target {
         Target::Workspace(root) => {
@@ -61,6 +62,7 @@ pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result
                 ),
             }
         }
+        Target::Bump { .. } => {}
     }
     Ok(item)
 }

@@ -6,7 +6,10 @@
 //! consumer repo: one item after another in a lane, the lanes side by side
 //! on one thread ([`runnable`]); an item that lands an MR of common holds
 //! the later lanes until that is promoted. An item that stops does not
-//! stop the others, but those that need its MR are skipped.
+//! stop the others, but those that need its MR are skipped. Last, the bump
+//! ([`Target::Bump`]): `swl bump`, followed as the items are, once every
+//! item has landed and a consumer locks common behind its promotion branch
+//! (or always, with `--bump`); `swl bump --follow` is that alone.
 //!
 //! Land is stateless, so following is running it again in-process: one
 //! run of [`land::land`] (or [`land::land_from`]) per attempt, with its
@@ -35,18 +38,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::{
+    ancestry::History,
     behind_promoted,
-    bump::COMMON_REPO,
+    bump::{self, COMMON_REPO},
     config::Config,
     forge::{ForgeWriter, PrInfo, PrReader, PrState},
+    git::{git, short},
     land::{self, EXIT_NOBODY, Ended, waits_code},
+    run_lock::RunLock,
     status::{self, Row, Waits},
     style::{self, Tone},
     workspace::Workspace,
     ws_add::Fetcher,
+    ws_add::base_remote,
 };
 
 use display::{Display, TableRow};
@@ -76,6 +83,10 @@ pub(crate) enum Target {
         from: String,
         workspace: Option<PathBuf>,
     },
+    /// `swl bump`, after every other item has landed: the end of a follow
+    /// run of `land`, when `only_if_behind` only for a consumer whose base
+    /// locks common behind its promotion branch; or `swl bump --follow`.
+    Bump { only_if_behind: bool },
 }
 
 /// One thing to land, and what it lands ([`plan::item`]).
@@ -120,6 +131,21 @@ impl Item {
             entries: BTreeSet::new(),
             own: None,
         }
+    }
+
+    /// The item of `swl bump` ([`Target::Bump`]).
+    pub(crate) fn bump(only_if_behind: bool) -> Self {
+        Self {
+            name: "bump".to_string(),
+            target: Target::Bump { only_if_behind },
+            consumers: BTreeSet::new(),
+            entries: BTreeSet::new(),
+            own: None,
+        }
+    }
+
+    fn is_bump(&self) -> bool {
+        matches!(self.target, Target::Bump { .. })
     }
 
     /// The MRs it lands: its own and its entries'.
@@ -258,7 +284,8 @@ fn barrier(items: &[Followed]) -> Option<usize> {
 /// What an item that may not run waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Blocked {
-    /// This item, before it in one of its lanes.
+    /// This item, before it in one of its lanes (or, for the bump, any
+    /// other).
     Lane(usize),
     /// This item's promotion of common.
     Promotion(usize),
@@ -271,6 +298,11 @@ enum Blocked {
 /// holds the later ones until it is promoted.
 fn blocked(items: &[Followed], i: usize) -> Option<Blocked> {
     let f = &items[i];
+    if f.item.is_bump()
+        && let Some(j) = (0..items.len()).find(|&j| j != i && !items[j].state.settled())
+    {
+        return Some(Blocked::Lane(j));
+    }
     for lane in f.lanes() {
         if let Some(j) = items[..i]
             .iter()
@@ -384,6 +416,20 @@ impl<'a> Follow<'a> {
     fn step(&mut self, i: usize) -> bool {
         let now = self.clock.now();
         let fresh = self.items[i].state == State::Queued;
+        if fresh
+            && self.items[i].item.is_bump()
+            && self
+                .items
+                .iter()
+                .any(|f| !f.item.is_bump() && f.state != State::Landed)
+        {
+            let f = &mut self.items[i];
+            f.state = State::Skipped(
+                "not every change landed; swl bump moves the consumers once they have".into(),
+            );
+            f.settled = Some(now);
+            return true;
+        }
         if !fresh {
             let fingerprint = self.driver.probe(&self.items[i].item);
             let f = &mut self.items[i];
@@ -407,6 +453,7 @@ impl<'a> Follow<'a> {
             Ok(Ended::Done | Ended::Planned) => State::Landed,
             Ok(Ended::Waits(Waits::Nobody, msg)) => State::Waiting(msg),
             Ok(Ended::Waits(waits, msg)) => State::Stuck(waits, msg),
+            Ok(Ended::Failed(e)) => State::Failed(e),
             Err(e) => {
                 let e = format!("{e:#}");
                 lines.push(style::line(
@@ -522,6 +569,7 @@ impl<'a> Follow<'a> {
                     _ if running == Some(i) => ("running", Tone::Plain, String::new()),
                     State::Queued => ("queued", Tone::Plain, self.queued_for(i)),
                     State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
+                    State::Landed if f.item.is_bump() => ("done", Tone::Good, String::new()),
                     State::Landed => (display::LANDED, Tone::Good, String::new()),
                     State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
                     State::Stuck(_, msg) => ("waits: anyone", Tone::Warn, msg.clone()),
@@ -531,11 +579,15 @@ impl<'a> Follow<'a> {
                 };
                 TableRow {
                     name: f.item.name.clone(),
-                    lane: f.lanes().join(", "),
+                    lane: match f.item.is_bump() {
+                        true => "every repo".to_string(),
+                        false => f.lanes().join(", "),
+                    },
                     stage: stage.to_string(),
                     tone,
                     message: msg,
                     elapsed,
+                    change: !f.item.is_bump(),
                 }
             })
             .collect()
@@ -565,22 +617,58 @@ pub(crate) fn inner_options(opts: &land::Options) -> land::Options {
 }
 
 /// The [`Driver`] of `swl land`: [`land::land`] for a workspace,
-/// [`land::land_from`] for an MR; the status from [`status::collect`] or
-/// [`status::collect_from`].
+/// [`land::land_from`] for an MR, the status from [`status::collect`] or
+/// [`status::collect_from`]; [`bump::bump`] for the bump.
 pub(crate) struct LandDriver<'a> {
-    pub(crate) config: &'a Config,
-    pub(crate) cwd: &'a Path,
-    pub(crate) reader: &'a dyn PrReader,
-    pub(crate) writer: &'a dyn ForgeWriter,
-    pub(crate) swl: &'a Path,
+    config: &'a Config,
+    cwd: &'a Path,
+    reader: &'a dyn PrReader,
+    writer: &'a dyn ForgeWriter,
+    history: &'a dyn History,
+    swl: &'a Path,
     /// As [`inner_options`] makes them.
-    pub(crate) opts: land::Options,
+    opts: land::Options,
+    /// `bump --check`.
+    pub(crate) check: bool,
+    /// The run's lock, which the bump extends to every repo.
+    pub(crate) lock: Option<RunLock>,
+    /// Whether a run of the bump began: the next ones run it again,
+    /// behind or not.
+    bump_begun: bool,
 }
 
-impl LandDriver<'_> {
+impl<'a> LandDriver<'a> {
+    /// The driver of `swl land` with `opts` ([`inner_options`]); without
+    /// `--check` for the bump, and without a lock.
+    pub(crate) fn new(
+        config: &'a Config,
+        cwd: &'a Path,
+        reader: &'a dyn PrReader,
+        writer: &'a dyn ForgeWriter,
+        history: &'a dyn History,
+        swl: &'a Path,
+        opts: land::Options,
+    ) -> Self {
+        Self {
+            config,
+            cwd,
+            reader,
+            writer,
+            history,
+            swl,
+            opts,
+            check: false,
+            lock: None,
+            bump_begun: false,
+        }
+    }
+
     /// One run of `swl land` for `item`, its lines where they go.
     fn land_now(&self, item: &Item, opts: &land::Options) -> Result<Ended> {
         match &item.target {
+            Target::Bump { .. } => {
+                bail!("the bump is no change to land")
+            }
             Target::Workspace(root) => {
                 land::land(root, self.config, self.reader, self.writer, opts)
             }
@@ -598,10 +686,86 @@ impl LandDriver<'_> {
     }
 }
 
+impl LandDriver<'_> {
+    /// One run of `swl bump`, with every repo locked; when
+    /// `only_if_behind`, none when no consumer is behind.
+    fn bump_now(&mut self, only_if_behind: bool) -> Result<Ended> {
+        if only_if_behind && !self.bump_begun {
+            let (tip, behind) =
+                behind_promoted::consumers_behind(self.config, &Fetcher::new(true), "swl land")?;
+            if behind.is_empty() {
+                style::say(
+                    "swl land",
+                    Tone::Plain,
+                    format!(
+                        "no consumer is behind {} at {}: nothing to bump",
+                        tip.branch,
+                        short(&tip.rev)
+                    ),
+                );
+                return Ok(Ended::Done);
+            }
+            style::say("swl land", Tone::Plain, behind_promoted::heading(&tip));
+            behind.iter().for_each(style::out);
+        }
+        if let Some(lock) = &mut self.lock {
+            let all = self.config.repos().map(|(r, _)| r.to_string()).collect();
+            if let Err(e) = lock.extend(self.config, &all) {
+                return Ok(Ended::Waits(Waits::Nobody, format!("{e:#}")));
+            }
+        }
+        self.bump_begun = true;
+        let opts = bump::Options {
+            land: inner_options(&self.opts),
+            check: self.check,
+        };
+        bump::bump(self.config, self.reader, self.writer, self.history, &opts)
+    }
+
+    /// What the bump waits for, as a text that changes when it does:
+    /// common's master and promotion branch on the forge, and each
+    /// consumer's bump MR, its head and CI.
+    fn bump_probe(&self) -> Option<String> {
+        let fetcher = Fetcher::new(true);
+        let target = bump::promotion_target(self.config, &fetcher, "swl bump").ok()?;
+        let rc = self.config.repo(COMMON_REPO).ok()?;
+        let base = self.config.base_for(COMMON_REPO);
+        let remote = base_remote(&rc.source, base).ok()??;
+        let master = bump::base_branch(base);
+        let tips = git(
+            &rc.source,
+            &[
+                "ls-remote",
+                &remote,
+                &format!("refs/heads/{master}"),
+                &format!("refs/heads/{}", target.branch),
+            ],
+        )
+        .ok()?;
+        let mut out = vec![tips];
+        for (repo, _) in self.config.repos().filter(|(r, _)| *r != COMMON_REPO) {
+            let base = bump::base_branch(self.config.base_for(repo));
+            let mr = match self.reader.pr_of_branch(repo, base, bump::BUMP_BRANCH) {
+                Ok(Some(info)) => {
+                    let ci = self.reader.commit_status(repo, &info.head_sha);
+                    format!("{repo}: {:?} {} {ci:?}", info.state, info.head_sha)
+                }
+                other => format!("{repo}: {:?}", other.map(|_| ())),
+            };
+            out.push(mr);
+        }
+        Some(out.join("\n"))
+    }
+}
+
 impl Driver for LandDriver<'_> {
     fn land(&mut self, item: &Item) -> (Result<Ended>, Vec<String>) {
-        let ((ended, told), mut lines) =
-            style::captured_stdout(|| style::captured(|| self.land_now(item, &self.opts)));
+        let ((ended, told), mut lines) = style::captured_stdout(|| {
+            style::captured(|| match item.target {
+                Target::Bump { only_if_behind } => self.bump_now(only_if_behind),
+                _ => self.land_now(item, &self.opts),
+            })
+        });
         lines.extend(told);
         (ended, lines)
     }
@@ -609,13 +773,17 @@ impl Driver for LandDriver<'_> {
     fn probe(&mut self, item: &Item) -> Option<String> {
         let fetcher = Fetcher::new(true);
         let (rows, _) = style::captured(|| match &item.target {
+            Target::Bump { .. } => Err(anyhow::anyhow!("not a change")),
             Target::Workspace(root) => Workspace::scan(root)
                 .and_then(|ws| status::collect(&ws, self.config, self.reader, &fetcher)),
             Target::Mr { from, .. } => {
                 status::collect_from(self.config, from, self.reader, &fetcher)
             }
         });
-        rows.ok().map(|rows| fingerprint(&rows))
+        match &item.target {
+            Target::Bump { .. } => style::captured(|| self.bump_probe()).0,
+            _ => rows.ok().map(|rows| fingerprint(&rows)),
+        }
     }
 
     fn common_promoted(&mut self, item: &Item) -> bool {
@@ -703,10 +871,15 @@ pub(crate) fn dry_run(items: &[Item], driver: &LandDriver, opts: &land::Options)
     }
 }
 
-/// `swl land --follow`: follows `items` with `driver`, on stdout; the exit
-/// status.
-pub(crate) fn run(items: Vec<Item>, driver: &mut dyn Driver, opts: Options) -> ExitCode {
-    let mut display = Display::stdout("swl land");
+/// `cmd --follow` (`swl land`, `swl bump`): follows `items` with
+/// `driver`, on stdout; the exit status.
+pub(crate) fn run(
+    cmd: &'static str,
+    items: Vec<Item>,
+    driver: &mut dyn Driver,
+    opts: Options,
+) -> ExitCode {
+    let mut display = Display::stdout(cmd);
     let mut clock = SystemClock;
     let code = Follow::new(items, driver, &mut clock, &mut display, opts).run();
     ExitCode::from(code)
@@ -1050,5 +1223,49 @@ mod tests {
                 State::TimedOut("not begun".into())
             ]
         );
+    }
+
+    #[test]
+    fn the_bump_runs_once_every_change_landed_and_is_skipped_else() {
+        let mut script = Script::default()
+            .with("a#1", vec![nobody("CI"), Ok(Ended::Done)])
+            .changes_after("a#1", 1)
+            .with("b#2", vec![Ok(Ended::Done)])
+            .with("bump", vec![nobody("bump MRs' CI"), Ok(Ended::Done)])
+            .changes_after("bump", 1);
+        let items = vec![item("a#1", &[]), item("b#2", &[]), Item::bump(true)];
+        let (code, states, _) = follow_items(&mut script, items, 3600);
+        assert_eq!((code, states), (0, vec![State::Landed; 3]));
+        // In a lane of its own, but after every change.
+        assert_eq!(script.ran, ["a#1", "b#2", "a#1", "bump", "bump"]);
+
+        let mut script = Script::default()
+            .with(
+                "a#1",
+                vec![Ok(Ended::Waits(Waits::Anyone, "rebase".into()))],
+            )
+            .with("b#2", vec![Ok(Ended::Done)]);
+        let items = vec![item("a#1", &[]), item("b#2", &[]), Item::bump(true)];
+        let (code, states, _) = follow_items(&mut script, items, 3600);
+        assert_eq!(code, 4);
+        assert_eq!(
+            states[2],
+            State::Skipped(
+                "not every change landed; swl bump moves the consumers once they have".into()
+            )
+        );
+        assert!(!script.ran.contains(&"bump".to_string()));
+    }
+
+    #[test]
+    fn a_failed_bump_fails_the_run() {
+        let mut script = Script::default().with("a#1", vec![Ok(Ended::Done)]).with(
+            "bump",
+            vec![Ok(Ended::Failed("nixos-config: offline".into()))],
+        );
+        let items = vec![item("a#1", &[]), Item::bump(true)];
+        let (code, states, _) = follow_items(&mut script, items, 3600);
+        assert_eq!(code, 2);
+        assert_eq!(states[1], State::Failed("nixos-config: offline".into()));
     }
 }

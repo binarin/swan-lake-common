@@ -183,9 +183,12 @@ enum Commands {
         /// A published consumer MR, e.g. swan-lake#12: swl start it first (or reuse its workspace); the explicit form of the consumer MR argument
         #[arg(long, value_name = "CONSUMER#MR")]
         from: Option<String>,
-        /// Keep going where the next step waits for nobody (CI, a mirror, the forge), looking again every --interval, until it has landed, a step waits for the owner or anyone, or --timeout; a table on a terminal
+        /// Keep going where the next step waits for nobody (CI, a mirror, the forge), looking again every --interval, until it has landed, a step waits for the owner or anyone, or --timeout; a table on a terminal. At the end, when everything landed and a consumer locks common behind its promotion branch, swl bump, followed too
         #[arg(long)]
         follow: bool,
+        /// Following: swl bump at the end also when no consumer is behind
+        #[arg(long)]
+        bump: bool,
         /// Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
@@ -216,7 +219,7 @@ enum Commands {
     },
     /// Bump common's inputs forward and push that to its master, promote it, then a bump MR per consumer moving common there, merged
     #[command(
-        after_help = "Exit status: 0 when everything is bumped or there is nothing to bump (and for a dry run), 3 when a step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors, also when another land or bump holds a repo."
+        after_help = "Exit status: 0 when everything is bumped or there is nothing to bump (and for a dry run), 3 when a step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; with --follow, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo."
     )]
     Bump {
         /// Print the plan; write nothing
@@ -225,9 +228,12 @@ enum Commands {
         /// Run nix flake check --no-build on each relocked tree before committing it
         #[arg(long)]
         check: bool,
-        /// Seconds to wait for the mirror and the forge
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
-        timeout: u64,
+        /// Keep going where a step waits for nobody (CI, a mirror, the forge), looking again every --interval, until everything is bumped, a step waits for the owner or anyone, or --timeout; a table on a terminal
+        #[arg(long)]
+        follow: bool,
+        /// Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
         /// Seconds between checks while waiting
         #[arg(long, default_value_t = 10, value_name = "SECONDS")]
         interval: u64,
@@ -887,6 +893,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             workspace,
             from,
             follow,
+            bump,
             timeout,
             interval,
         } => {
@@ -903,6 +910,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         "--from {from} cannot be used with several changes: give each as an argument"
                     );
                 }
+            }
+            if bump && !(follow || batch) {
+                bail!(
+                    "--bump bumps at the end of a followed run: give --follow, or several changes"
+                );
             }
             let follow = (follow || batch) && !dry_run;
             let timeout = timeout.unwrap_or(match follow {
@@ -923,15 +935,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
-            let items = if batch {
-                Some(follow::plan::items(
-                    &config,
-                    &cwd,
-                    &targets,
-                    &ws_add::Fetcher::new(true),
-                )?)
-            } else {
-                None
+            let fetcher = ws_add::Fetcher::new(true);
+            // What the changes land, in their order: for the lock, and to
+            // follow them. Not for one change's dry run, which needs neither.
+            let items = match batch {
+                true => follow::plan::items(&config, &cwd, &targets, &fetcher)?,
+                false => Vec::new(),
             };
             let reader = forge::ForgeReader::from_env();
             let writer: Box<dyn forge::ForgeWriter> = if dry_run {
@@ -940,97 +949,93 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Box::new(forge::FjWriter::from_env()?)
             };
             let writer = writer.as_ref();
+            let history = ancestry::RemoteHistory::from_env();
             let swl = swl_exe()?;
-            let mut driver = follow::LandDriver {
-                config: &config,
-                cwd: &cwd,
-                reader: &reader,
+            let mut driver = follow::LandDriver::new(
+                &config,
+                &cwd,
+                &reader,
                 writer,
-                swl: &swl,
-                opts: follow::inner_options(&opts),
-            };
-            let code = match items {
-                Some(items) if dry_run => follow::dry_run(&items, &driver, &opts),
-                Some(items) => {
-                    let _lock = run_lock::acquire(
-                        &config,
-                        &follow::repos(&items),
-                        &run_lock::command_line(),
-                    )?;
-                    follow::run(items, &mut driver, follow_opts)
+                &history,
+                &swl,
+                follow::inner_options(&opts),
+            );
+            let code = if batch && dry_run {
+                follow::dry_run(&items, &driver, &opts)
+            } else if batch {
+                driver.lock = Some(run_lock::acquire(
+                    &config,
+                    &follow::repos(&items),
+                    &run_lock::command_line(),
+                )?);
+                let mut items = items;
+                items.push(follow::Item::bump(!bump));
+                follow::run("swl land", items, &mut driver, follow_opts)
+            } else {
+                let (workspace_name, from) = positional_mr(targets.pop(), from)?;
+                if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
+                    bail!(
+                        "the workspace {} cannot be used with --workspace: give it once",
+                        name.display()
+                    );
                 }
-                None => {
-                    let (workspace_name, from) = positional_mr(targets.pop(), from)?;
-                    if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
-                        bail!(
-                            "the workspace {} cannot be used with --workspace: give it once",
-                            name.display()
-                        );
-                    }
-                    let workspace = workspace.or(workspace_name);
-                    let workspace = if from.is_none() {
-                        Some(workspace_location::resolve(
-                            &config,
-                            &cwd,
-                            workspace.as_deref(),
-                        )?)
-                    } else {
-                        workspace
-                    };
-                    // What it lands, for the lock and to follow it.
-                    let item = match dry_run {
-                        true => None,
-                        false => {
-                            let target = match &from {
-                                Some(from) => follow::Target::Mr {
-                                    from: from.clone(),
-                                    workspace: workspace.clone(),
-                                },
-                                None => follow::Target::Workspace(
-                                    workspace
-                                        .clone()
-                                        .expect("resolved above without a consumer MR"),
-                                ),
-                            };
-                            Some(follow::plan::item(
-                                &config,
-                                target,
-                                &ws_add::Fetcher::new(true),
-                            )?)
-                        }
-                    };
-                    let _lock = match &item {
-                        Some(item) => Some(run_lock::acquire(
-                            &config,
-                            &follow::repos(std::slice::from_ref(item)),
-                            &run_lock::command_line(),
-                        )?),
-                        None => None,
-                    };
-                    match (from, item) {
-                        (_, Some(item)) if follow => {
-                            follow::run(vec![item], &mut driver, follow_opts)
-                        }
-                        (Some(from), _) => land::run_from(
-                            &config,
-                            &cwd,
-                            &from,
-                            workspace.as_deref(),
-                            &reader,
-                            writer,
-                            &swl,
-                            &opts,
-                        )?,
-                        (None, _) => land::run(
+                let workspace = workspace.or(workspace_name);
+                let workspace = if from.is_none() {
+                    Some(workspace_location::resolve(
+                        &config,
+                        &cwd,
+                        workspace.as_deref(),
+                    )?)
+                } else {
+                    workspace
+                };
+                if !dry_run {
+                    let target = match &from {
+                        Some(from) => follow::Target::Mr {
+                            from: from.clone(),
+                            workspace: workspace.clone(),
+                        },
+                        None => follow::Target::Workspace(
                             workspace
-                                .as_deref()
+                                .clone()
                                 .expect("resolved above without a consumer MR"),
-                            &config,
-                            &reader,
-                            writer,
-                            &opts,
-                        )?,
+                        ),
+                    };
+                    let item = follow::plan::item(&config, target, &fetcher)?;
+                    driver.lock = Some(run_lock::acquire(
+                        &config,
+                        &follow::repos(std::slice::from_ref(&item)),
+                        &run_lock::command_line(),
+                    )?);
+                    if follow {
+                        let items = vec![item, follow::Item::bump(!bump)];
+                        let code = follow::run("swl land", items, &mut driver, follow_opts);
+                        if code == ExitCode::SUCCESS {
+                            views::quietly("swl land", &config);
+                        }
+                        return Ok(code);
                     }
+                }
+                match from {
+                    Some(from) => land::run_from(
+                        &config,
+                        &cwd,
+                        &from,
+                        workspace.as_deref(),
+                        &reader,
+                        writer,
+                        &swl,
+                        &opts,
+                    )?,
+                    None => land::run(
+                        workspace
+                            .as_deref()
+                            .expect("resolved above without a consumer MR"),
+                        &config,
+                        &reader,
+                        writer,
+                        &opts,
+                    )?,
                 }
             };
             if code == ExitCode::SUCCESS && !dry_run {
@@ -1069,12 +1074,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Bump {
             dry_run,
             check,
+            follow,
             timeout,
             interval,
         } => {
+            let follow = follow && !dry_run;
+            let timeout = timeout.unwrap_or(match follow {
+                true => FOLLOW_TIMEOUT,
+                false => WAIT_TIMEOUT,
+            });
             let config = Config::load(config_flag)?;
             ws_clone::check_all(&config)?;
-            let _lock = match dry_run {
+            let lock = match dry_run {
                 true => None,
                 false => Some(run_lock::acquire(
                     &config,
@@ -1098,13 +1109,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 Box::new(forge::FjWriter::from_env()?)
             };
-            let code = bump::run(
-                &config,
-                &forge::ForgeReader::from_env(),
-                writer.as_ref(),
-                &ancestry::RemoteHistory::from_env(),
-                &opts,
-            )?;
+            let reader = forge::ForgeReader::from_env();
+            let history = ancestry::RemoteHistory::from_env();
+            let code = match follow {
+                true => {
+                    let cwd = std::env::current_dir().context("current directory")?;
+                    let swl = swl_exe()?;
+                    let mut driver = follow::LandDriver::new(
+                        &config,
+                        &cwd,
+                        &reader,
+                        writer.as_ref(),
+                        &history,
+                        &swl,
+                        follow::inner_options(&opts.land),
+                    );
+                    driver.check = check;
+                    driver.lock = lock;
+                    let follow_opts = follow::Options {
+                        timeout: Duration::from_secs(timeout),
+                        interval: Duration::from_secs(interval),
+                    };
+                    let items = vec![follow::Item::bump(false)];
+                    follow::run("swl bump", items, &mut driver, follow_opts)
+                }
+                false => bump::run(&config, &reader, writer.as_ref(), &history, &opts)?,
+            };
             if code == ExitCode::SUCCESS && !dry_run {
                 views::quietly("swl bump", &config);
             }

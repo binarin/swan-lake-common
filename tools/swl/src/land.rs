@@ -131,12 +131,17 @@ pub(crate) enum Ended {
     Planned,
     /// The next step waits for someone: who, and the message.
     Waits(Waits, String),
+    /// Parts of the run failed, which it said, after the rest of it (`swl
+    /// bump`'s consumers): the errors.
+    Failed(String),
 }
 
 impl Ended {
-    /// The exit status of a run that ended so: success for a dry run.
+    /// The exit status of a run that ended so: success for a dry run, but
+    /// 2 after errors.
     pub(crate) fn code(&self, dry_run: bool) -> ExitCode {
         match self {
+            Ended::Failed(_) => ExitCode::from(2),
             Ended::Waits(waits, _) if !dry_run => ExitCode::from(waits_code(*waits)),
             _ => ExitCode::SUCCESS,
         }

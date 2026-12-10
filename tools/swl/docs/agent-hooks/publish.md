@@ -54,8 +54,8 @@ mr = 7
   promoted, and the entries become a lock commit on the consumer branch
   (`swl finalize`); `swl land --follow` keeps going while CI, the mirror or
   the forge is working, up to `--timeout`, and `swl land A B C` lands
-  several changes so, common first. Not for agents: report the MRs and
-  stop.
+  several changes so, common first, then `swl bump` when a consumer is
+  behind the promoted common. Not for agents: report the MRs and stop.
 
 ## After publishing
 

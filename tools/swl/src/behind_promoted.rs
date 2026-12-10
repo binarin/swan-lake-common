@@ -93,6 +93,20 @@ pub(crate) fn base_lines(
     out
 }
 
+/// Every consumer of the config whose base locks common behind its
+/// promotion branch, as [`base_lines`] says it, after the tip; for the
+/// end of a batch `swl land`, which bumps them. `cmd` names who reads it.
+pub(crate) fn consumers_behind(
+    config: &Config,
+    fetcher: &Fetcher,
+    cmd: &str,
+) -> Result<(PromotedTip, Vec<String>)> {
+    let tip = promoted_tip(config, fetcher, cmd)?;
+    let bases = crate::bump::base_locks_by_repo(config, fetcher);
+    let lines = base_lines(config, &bases, &tip);
+    Ok((tip, lines))
+}
+
 /// The heading of the lines of [`base_lines`].
 pub(crate) fn heading(tip: &PromotedTip) -> String {
     format!(

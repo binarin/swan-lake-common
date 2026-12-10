@@ -23,7 +23,25 @@ pub(crate) const LOCK_FILE: &str = "swl-land.lock";
 /// The locks of one run; released when dropped.
 #[derive(Debug)]
 pub(crate) struct RunLock {
-    _files: Vec<File>,
+    /// The repos locked, and their files.
+    held: Vec<(String, File)>,
+    /// What the files name.
+    what: String,
+}
+
+impl RunLock {
+    /// Locks `repos` too, those not held yet, all or none: a batch `land`
+    /// that bumps at its end.
+    pub(crate) fn extend(&mut self, config: &Config, repos: &BTreeSet<String>) -> Result<()> {
+        let missing: BTreeSet<String> = repos
+            .iter()
+            .filter(|r| !self.held.iter().any(|(h, _)| h == *r))
+            .cloned()
+            .collect();
+        let more = acquire(config, &missing, &self.what)?;
+        self.held.extend(more.held);
+        Ok(())
+    }
 }
 
 /// Where `repo`'s lock is: `None` for a repo not in the config, or whose
@@ -37,7 +55,7 @@ fn lock_path(config: &Config, repo: &str) -> Option<PathBuf> {
 /// names); in their order, all or none. A repo that another run holds
 /// stops it, naming that run.
 pub(crate) fn acquire(config: &Config, repos: &BTreeSet<String>, what: &str) -> Result<RunLock> {
-    let mut files = Vec::new();
+    let mut held = Vec::new();
     for repo in repos {
         let Some(path) = lock_path(config, repo) else {
             continue;
@@ -73,9 +91,12 @@ pub(crate) fn acquire(config: &Config, repos: &BTreeSet<String>, what: &str) -> 
             .and_then(|()| file.rewind())
             .and_then(|()| writeln!(file, "pid {} ({what})", std::process::id()))
             .with_context(|| format!("writing {}", path.display()))?;
-        files.push(file);
+        held.push((repo.clone(), file));
     }
-    Ok(RunLock { _files: files })
+    Ok(RunLock {
+        held,
+        what: what.to_string(),
+    })
 }
 
 /// The command line of this run, as a lock names it.
@@ -126,6 +147,17 @@ mod tests {
         // repo not in the config is no matter.
         drop(acquire(&config, &set(&["a", "nowhere"]), "swl land a#1").unwrap());
         drop(first);
-        acquire(&config, &set(&["a", "b", "c"]), "swl bump").unwrap();
+        // A run that holds some locks takes the rest too, all or none.
+        let mut land = acquire(&config, &set(&["a"]), "swl land a#1").unwrap();
+        let other = acquire(&config, &set(&["c"]), "swl land c#1").unwrap();
+        let err = land.extend(&config, &set(&["a", "b", "c"])).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("c is being landed"),
+            "{err:#}"
+        );
+        drop(acquire(&config, &set(&["b"]), "swl land b#1").unwrap());
+        drop(other);
+        land.extend(&config, &set(&["a", "b", "c"])).unwrap();
+        assert!(acquire(&config, &set(&["b"]), "swl bump").is_err());
     }
 }
