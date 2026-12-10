@@ -76,6 +76,7 @@ let
       sly-macrostep
       vertico
       ws-butler
+      yasnippet
       zenburn-theme
       treesit-grammars.with-all-grammars
     ]
