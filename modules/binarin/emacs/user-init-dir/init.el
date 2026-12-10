@@ -154,6 +154,16 @@
 
 (keymap-global-set "C-g" #'prot/keyboard-quit-dwim)
 
+;; The home configuration links ~/.config/emacs/snippets to the checkout when
+;; there is one, so new and edited snippets are saved there.
+(use-package yasnippet
+  :ensure nil
+  :demand t
+  :config
+  (setf yas-snippet-dirs (list (expand-file-name "~/.config/emacs/snippets")))
+  (b/hide-ml-mode 'yas-minor-mode)
+  (yas-global-mode 1))
+
 (use-package delsel
   :ensure nil
   :config

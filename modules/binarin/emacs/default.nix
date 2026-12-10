@@ -151,6 +151,8 @@ in
     {
       key = "swan-lake-common.modules.home.emacs";
 
+      imports = [ self.homeModules.local-checkout-links ];
+
       options.swanLake.emacs.variables = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
         default = { };
@@ -194,7 +196,17 @@ in
       config = lib.mkMerge [
         {
 
-          home.file.".config/emacs/snippets".source = ./_assets/yasnippets;
+          # yasnippet's snippets are linked from the swan-lake-common checkout, so
+          # snippets created or edited in Emacs are saved into it: the
+          # configuration names that checkout `swan-lake-common` in
+          # home.localCheckoutLinks.checkouts (null: the store copy).
+          home.localCheckoutLinks.checkouts.swan-lake-common = lib.mkOptionDefault null;
+          home.localCheckoutLinks.files.".config/emacs/snippets" = {
+            checkout = "swan-lake-common";
+            source = "modules/binarin/emacs/_assets/yasnippets";
+            fallback = ./_assets/yasnippets;
+            type = "directory-link";
+          };
 
           home.file.".config/emacs/variables.el" = lib.mkIf (cfg.variables != { }) {
             text = lib.concatStrings (
