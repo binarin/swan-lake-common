@@ -229,7 +229,9 @@
             clicked shell into the directory or open a tab there (swl-links),
             and Ctrl-clicks on other file links and paths, handed to the
             `open-file-link` command when common's Emacs module installs it:
-            text files and directories open in Emacs (open-file-link).
+            text files and directories open in Emacs (open-file-link), from a
+            terminal on another machine over TRAMP, when the link points at
+            that machine.
             Switch to it once per instance:
             `herdr-<name> do layout.switch --name main-hosts`
           '';

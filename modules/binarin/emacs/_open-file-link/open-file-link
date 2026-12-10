@@ -1,25 +1,26 @@
 #!/usr/bin/env bash
 
-# open-file-link [--host HOST] [--line N [--column N]] TARGET
+# open-file-link [--tramp-prefix PREFIX] [--line N [--column N]] TARGET
 #
 # Opens a link to a local text file or directory in the running Emacs, through
 # `emacsclient --eval` and `b/open-file-link`, which picks the frame. TARGET is
 # a URL (file://HOST/PATH, file:/PATH) or a path; a path may end in :LINE or
 # :LINE:COLUMN, which is split off only when the path with it does not exist
 # and the path without it does. --line and --column give the position instead
-# (herdr-app's link handler parses it itself). --host names the machine the
-# path is on when TARGET carries no host of its own.
+# (herdr-app's link handler parses it itself).
 #
 # Everything that is not a local text file or directory (other URLs, PDFs,
-# images, missing files) goes to xdg-open unchanged. A file when Emacs is not
-# running gets a notification and opens nothing.
+# images, missing files) goes to xdg-open unchanged. A file: URL whose host is
+# not empty, localhost or this computer's `uname -n` gets a notification and
+# opens nothing, as does a file when Emacs is not running.
 #
-# A file on another host goes to Emacs whatever its type, unchecked, with the
-# host as the fourth argument of b/open-file-link: Emacs opens it over TRAMP
-# when the host is in swanLake.emacs.fileLinkHosts, else answers
-# `unmapped-host', and the notification names the host and that option. Its
-# path must be absolute (or start with ~); a :LINE or :LINE:COLUMN suffix is
-# always split off, since whether the file exists is not known here.
+# With --tramp-prefix, TARGET is a path on the machine PREFIX reaches (e.g.
+# /rpc:build-box:), not a URL: herdr-app's link handler gives it for a terminal
+# on another machine, after checking that the link points at that machine. The
+# file goes to Emacs whatever its type, unchecked, with PREFIX as the fourth
+# argument of b/open-file-link. The path must be absolute (or start with ~); a
+# :LINE or :LINE:COLUMN suffix is always split off, since whether the file
+# exists is not known here.
 #
 # The text types are text/* except text/html, the application/* types in
 # emacs_application_types below and inode/directory. The Emacs desktop entry
@@ -48,12 +49,12 @@ emacs_application_types=(
     application/x-zerosize
 )
 
-host=
+prefix=
 line=
 column=
 while (($# > 0)); do
     case $1 in
-        --host) host=$2; shift 2 ;;
+        --tramp-prefix) prefix=$2; shift 2 ;;
         --line) line=$2; shift 2 ;;
         --column) column=$2; shift 2 ;;
         --) shift; break ;;
@@ -62,7 +63,7 @@ while (($# > 0)); do
     esac
 done
 if (($# != 1)); then
-    echo "usage: open-file-link [--host HOST] [--line N [--column N]] TARGET" >&2
+    echo "usage: open-file-link [--tramp-prefix PREFIX] [--line N [--column N]] TARGET" >&2
     exit 2
 fi
 target=$1
@@ -104,47 +105,52 @@ if [[ ! $line =~ ^[0-9]*$ || ! $column =~ ^[0-9]*$ ]]; then
     echo "open-file-link: --line and --column take numbers" >&2
     exit 2
 fi
-
-if [[ $target =~ ^file:(//([^/?#]*))?(/[^?#]*) ]]; then
-    url_host=$(urldecode "${BASH_REMATCH[2]}")
-    url_path=$(urldecode "${BASH_REMATCH[3]}")
-    if [[ -n $url_host && $url_host != localhost ]]; then
-        host=$url_host
-    fi
-    path=$url_path
-elif [[ $target == /* || -n $host || -e $target ]]; then
-    path=$target
-elif [[ $target =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
-    fallback
-else
-    path=$target
+if [[ -n $prefix && ! $prefix =~ ^/[^/]*:$ ]]; then
+    echo "open-file-link: --tramp-prefix takes a TRAMP prefix such as /rpc:host:" >&2
+    exit 2
 fi
 
-# Host names compare ignoring letter case.
-this_host=$(uname -n)
-if [[ ${host,,} == localhost || ${host,,} == "${this_host,,}" ]]; then
-    host=
-fi
-
-if [[ -n $host ]]; then
-    split_position always
+# The name to show for path in notifications.
+set_name() {
     name=${path##*/}
     name=${name:-$path}
+}
+
+if [[ -n $prefix ]]; then
+    path=$target
+    split_position always
+    set_name
     if [[ $path != /* && $path != '~'* ]]; then
-        notify "Not opening $name" "It is a relative path on $host."
+        notify "Not opening $name" "It is a relative path on $prefix."
         exit 0
     fi
 else
+    if [[ $target =~ ^file:(//([^/?#]*))?(/[^?#]*) ]]; then
+        url_host=$(urldecode "${BASH_REMATCH[2]}")
+        path=$(urldecode "${BASH_REMATCH[3]}")
+        # Host names compare ignoring letter case.
+        this_host=$(uname -n)
+        if [[ -n $url_host && ${url_host,,} != localhost && ${url_host,,} != "${this_host,,}" ]]; then
+            set_name
+            notify "Not opening $name" "The link points at $url_host, but the terminal is on $this_host."
+            exit 0
+        fi
+    elif [[ $target == /* || -e $target ]]; then
+        path=$target
+    elif [[ $target =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+        fallback
+    else
+        path=$target
+    fi
     if [[ $path != /* ]]; then
         path=$PWD/$path
     fi
     split_position if-missing
-    name=${path##*/}
-    name=${name:-$path}
+    set_name
 fi
 
-if [[ -n $host ]]; then
-    # Another host's file: its type is not known here.
+if [[ -n $prefix ]]; then
+    # Another machine's file: its type is not known here.
     :
 elif [[ -d $path ]]; then
     :
@@ -176,19 +182,17 @@ lisp_string() {
     printf '"%s"' "${s//\"/\\\"}"
 }
 
-form="(b/open-file-link $(lisp_string "$path") ${line:-nil} ${column:-nil}${host:+ $(lisp_string "$host")})"
-# Opening another host's file may first connect to it.
+form="(b/open-file-link $(lisp_string "$path") ${line:-nil} ${column:-nil}${prefix:+ $(lisp_string "$prefix")})"
+# Opening another machine's file may first connect to it.
 timeout=10
-if [[ -n $host ]]; then
+if [[ -n $prefix ]]; then
     timeout=60
 fi
 unset ALTERNATE_EDITOR
-if out=$(emacsclient --timeout=$timeout --eval "$form" 2>&1); then
-    if [[ ${out##*$'\n'} == unmapped-host ]]; then
-        notify "Not opening $name" "It is on $host, which is not in swanLake.emacs.fileLinkHosts."
+if ! err=$(emacsclient --timeout=$timeout --eval "$form" 2>&1 >/dev/null); then
+    if [[ $err == *"can't find socket"* || $err == *"No socket"* || $err == *"onnection refused"* ]]; then
+        notify "Not opening $name" "Emacs is not running."
+    else
+        notify "Emacs could not open $name" "$err"
     fi
-elif [[ $out == *"can't find socket"* || $out == *"No socket"* || $out == *"onnection refused"* ]]; then
-    notify "Not opening $name" "Emacs is not running."
-else
-    notify "Emacs could not open $name" "$out"
 fi

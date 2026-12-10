@@ -221,7 +221,7 @@ assert expect (sharedBlock "background runs" [
   "host-agents"
   "host-spaces"
 ]) "the background runs block is the same in every mod that has it";
-pkgs.runCommand "herdr-app-instances" { } ''
+pkgs.runCommand "herdr-app-instances" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
   p=${plain.config.home.path}
   out_=$("$p/bin/herdr-sl")
   [ "$out_" = ${lib.escapeShellArg "/home/tester/.config/herdrs/sl|herdr-sl|sl\n'\"`()[]{}<>,;|│"} ] || { echo "env: $out_"; exit 1; }
@@ -268,6 +268,22 @@ pkgs.runCommand "herdr-app-instances" { } ''
   [ "$(cat "$u/.config/herdrs/bk/window-title.txt")" = "Herdr (BK)" ]
   # The mod that sets the title reads that file.
   grep -q 'const TITLE_FILE = "window-title.txt";' "$u/.config/herdrs/shared/mods/host-spaces/main.js"
+
+  # open-file-link's handleLink, against a stand-in for herdr's module.
+  t=$TMPDIR/open-file-link
+  mkdir -p "$t/node_modules/herdr"
+  cp ${./_ui/mods/open-file-link/link.js} "$t/link.js"
+  cp ${./_open-file-link-test.mjs} "$t/test.mjs"
+  echo '{"type": "module"}' > "$t/package.json"
+  echo '{"type": "module", "main": "index.js"}' > "$t/node_modules/herdr/package.json"
+  cat > "$t/node_modules/herdr/index.js" <<'EOF'
+  const herdr = (globalThis.herdrStub = {});
+  export const checking = () => herdr.checking;
+  export const exec = (...args) => herdr.exec(...args);
+  export const hc = (...args) => herdr.hc(...args);
+  export const notify = (n) => herdr.notes.push(n);
+  EOF
+  node "$t/test.mjs"
 
   # The link mod folder step, in a scratch home: a folder of only links goes,
   # one with a user's file stays, a link or a missing folder is left alone,

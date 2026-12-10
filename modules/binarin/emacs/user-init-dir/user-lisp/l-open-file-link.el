@@ -13,37 +13,6 @@
 (declare-function niri-rpc-workspace-id "niri-rpc" (workspace))
 (declare-function niri-rpc-workspace-name "niri-rpc" (workspace))
 
-(defvar b/open-file-link-hosts nil
-  "Hosts whose file links open over TRAMP: an alist of (HOST . PREFIX).
-HOST is a link's host as the `open-file-link' script passes it (a
-file:// URL's host, or herdr-app's machine name for the clicked
-terminal), compared ignoring letter case.  PREFIX goes before the
-link's path, e.g. \"/rpc:build-box:\".  A link to any other host but
-this computer opens nothing.  `b/open-file-link' sets this from
-`b/open-file-link-hosts-file'.")
-
-(defvar b/open-file-link-hosts-file
-  (expand-file-name "~/.config/emacs/file-link-hosts.el")
-  "File that sets `b/open-file-link-hosts'.
-Common's Emacs home module writes it from swanLake.emacs.fileLinkHosts.
-`b/open-file-link' loads it on every call, so a new home generation
-applies without restarting Emacs.")
-
-(defun b/open-file-link-local-host-p (host)
-  "Return non-nil if HOST names this computer.
-Nil, the empty string, \"localhost\" and `system-name' do."
-  (or (null host)
-      (member (downcase host) (list "" "localhost" (downcase (system-name))))))
-
-(defun b/open-file-link-remote-file (file host)
-  "Return the name to visit FILE on HOST by, or nil if HOST is not mapped.
-On this computer (`b/open-file-link-local-host-p') that is FILE; on a
-host in `b/open-file-link-hosts', FILE after that host's prefix."
-  (if (b/open-file-link-local-host-p host)
-      file
-    (when-let* ((entry (assoc-string host b/open-file-link-hosts t)))
-      (concat (cdr entry) file))))
-
 (defun b/open-file-link-usable-frame-p (frame)
   "Return non-nil if a file link may open in FRAME.
 A live top-level graphical frame that is neither flagged dedicated
@@ -89,28 +58,20 @@ Outside niri: the most recently selected visible frame."
     (niri-rpc-focus-window window-id)))
 
 ;;;###autoload
-(defun b/open-file-link (file &optional line column host)
+(defun b/open-file-link (file &optional line column prefix)
   "Visit FILE from a terminal link, at LINE and COLUMN when given.
-Both are 1-based.  FILE is on HOST, nil for this computer; another
-host's file is visited under its prefix in `b/open-file-link-hosts',
-which is first reloaded from `b/open-file-link-hosts-file'.  The
-frame is `b/open-file-link-frame', or a new one; it gets the focus.
-A directory opens in Dired.
-
-Return nil, or `unmapped-host' when HOST has no prefix: then nothing
-opens, and the caller tells the user."
-  (when (file-exists-p b/open-file-link-hosts-file)
-    (load b/open-file-link-hosts-file nil t t))
-  (if-let* ((name (b/open-file-link-remote-file file host)))
-      (let ((frame (or (b/open-file-link-frame) (make-frame))))
-        (b/open-file-link-focus frame)
-        (find-file name)
-        (when line
-          (goto-char (point-min))
-          (forward-line (1- line))
-          (when column
-            (move-to-column (1- column))))
-        nil)
-    'unmapped-host))
+Both are 1-based.  PREFIX, when given, is a TRAMP prefix such as
+\"/rpc:build-box:\" for a FILE on another machine; it goes before FILE.
+The frame is `b/open-file-link-frame', or a new one; it gets the
+focus.  A directory opens in Dired."
+  (let ((frame (or (b/open-file-link-frame) (make-frame))))
+    (b/open-file-link-focus frame)
+    (find-file (concat prefix file))
+    (when line
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (when column
+        (move-to-column (1- column))))
+    nil))
 
 (provide 'l-open-file-link)

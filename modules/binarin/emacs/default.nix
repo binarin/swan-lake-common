@@ -82,18 +82,6 @@ let
     "application/pgp-keys"
     "application/x-zerosize"
   ];
-
-  # The file that sets b/open-file-link-hosts from swanLake.emacs.fileLinkHosts.
-  fileLinkHostsLisp =
-    hosts:
-    let
-      lispString = s: "\"" + lib.escape [ "\\" "\"" ] s + "\"";
-    in
-    ";;; -*- lexical-binding: t -*-\n(setq b/open-file-link-hosts\n      '("
-    + lib.concatStrings (
-      lib.mapAttrsToList (host: prefix: "\n        (${lispString host} . ${lispString prefix})") hosts
-    )
-    + "))\n";
 in
 {
   flake.overlays.my-emacs =
@@ -194,7 +182,7 @@ in
       };
 
       checks.open-file-link = import ./_open-file-link/tests.nix {
-        inherit pkgs openFileLinkMimeTypes fileLinkHostsLisp;
+        inherit pkgs openFileLinkMimeTypes;
       };
 
       devShells.emacs-test = emacsPkgs.mkShell {
@@ -241,10 +229,10 @@ in
       emacsPkgs = withMyEmacs pkgs;
       cfg = config.swanLake.emacs;
 
-      # Opens links to local text files and directories, and to files on the
-      # hosts in fileLinkHosts, in the running Emacs, the rest with xdg-open:
-      # foot's URL launcher, herdr-app's open-file-link mod and the default
-      # application for the types in openFileLinkMimeTypes.
+      # Opens links to local text files and directories, and to files on
+      # herdr-app's other machines over TRAMP, in the running Emacs, the rest
+      # with xdg-open: foot's URL launcher, herdr-app's open-file-link mod and
+      # the default application for the types in openFileLinkMimeTypes.
       openFileLink = pkgs.writeShellApplication {
         name = "open-file-link";
         runtimeInputs = [
@@ -300,25 +288,6 @@ in
         '';
       };
 
-      options.swanLake.emacs.fileLinkHosts = lib.mkOption {
-        type = lib.types.attrsOf lib.types.str;
-        default = { };
-        example = {
-          "build-box.example.com" = "/rpc:build-box:";
-        };
-        description = ''
-          Hosts whose file links (open-file-link, from foot and herdr-app) open
-          in Emacs over TRAMP: link host = TRAMP prefix, put before the link's
-          path. A link host is a file:// URL's host (the `uname -n` of the
-          machine that printed it) or, for a link without one, herdr-app's
-          machine name for the clicked terminal; letter case does not matter.
-          This computer needs no entry. A link to any other host opens nothing
-          and shows a notification. Written to
-          ~/.config/emacs/file-link-hosts.el, which b/open-file-link loads on
-          every call.
-        '';
-      };
-
       options.swanLake.emacs.extraInit = lib.mkOption {
         type = lib.types.lines;
         default = "";
@@ -350,8 +319,6 @@ in
               ++ lib.mapAttrsToList (name: value: "(setq ${name} ${value})\n") cfg.variables
             );
           };
-
-          home.file.".config/emacs/file-link-hosts.el".text = fileLinkHostsLisp cfg.fileLinkHosts;
 
           home.file.".config/emacs/extra-init.el" = lib.mkIf (cfg.extraInit != "") {
             text = ";;; -*- lexical-binding: t -*-\n" + cfg.extraInit + "\n";

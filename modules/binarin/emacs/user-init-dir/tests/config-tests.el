@@ -627,46 +627,18 @@ never does."
              ,@body)
          (kill-buffer ,buffer)))))
 
-(ert-deftest b/open-file-link-remote-file-maps-hosts ()
-  (let ((b/open-file-link-hosts '(("Remote-1" . "/rpc:r1:")
-                                  ("db.example.com" . "/rpc:db:"))))
-    ;; This computer, by any name, needs no entry.
-    (dolist (host (list nil "" "localhost" "LOCALHOST" (system-name)
-                        (upcase (system-name))))
-      (should (equal "/a/b.txt" (b/open-file-link-remote-file "/a/b.txt" host))))
-    (should (equal "/rpc:r1:/a/b.txt" (b/open-file-link-remote-file "/a/b.txt" "Remote-1")))
-    (should (equal "/rpc:r1:/a/b.txt" (b/open-file-link-remote-file "/a/b.txt" "remote-1")))
-    (should (equal "/rpc:db:~/x" (b/open-file-link-remote-file "~/x" "db.example.com")))
-    (should-not (b/open-file-link-remote-file "/a/b.txt" "db"))
-    (should-not (b/open-file-link-remote-file "/a/b.txt" "other"))))
-
-(ert-deftest b/open-file-link-remote-host-from-hosts-file ()
-  "The hosts file is read on every call; a host it does not list opens nothing."
-  (let* ((hosts-file (make-temp-file "open-file-link-hosts-" nil ".el"))
-         (b/open-file-link-hosts-file hosts-file)
-         (b/open-file-link-hosts nil))
-    (unwind-protect
-        (b/with-fake-file-link-visit visited
-          (with-temp-file hosts-file
-            (insert ";;; -*- lexical-binding: t -*-\n"
-                    "(setq b/open-file-link-hosts '((\"remote-1\" . \"/rpc:r1:\")))\n"))
-          (should-not (b/open-file-link "/src/main.rs" 3 2 "remote-1"))
-          (should (equal "/rpc:r1:/src/main.rs" visited))
-          (should (equal 3 (line-number-at-pos)))
-          (should (equal 1 (current-column)))
-          (setq visited nil)
-          (should (eq 'unmapped-host (b/open-file-link "/src/main.rs" nil nil "remote-2")))
-          (should-not visited)
-          ;; A local file needs no entry.
-          (should-not (b/open-file-link "/src/main.rs" nil nil "localhost"))
-          (should (equal "/src/main.rs" visited))
-          (setq visited nil)
-          (with-temp-file hosts-file
-            (insert ";;; -*- lexical-binding: t -*-\n"
-                    "(setq b/open-file-link-hosts nil)\n"))
-          (should (eq 'unmapped-host (b/open-file-link "/src/main.rs" nil nil "remote-1")))
-          (should-not visited))
-      (delete-file hosts-file))))
+(ert-deftest b/open-file-link-visits-under-tramp-prefix ()
+  "A TRAMP prefix goes before the file; without one the file is visited as is."
+  (b/with-fake-file-link-visit visited
+    (should-not (b/open-file-link "/src/main.rs" 3 2 "/rpc:r1:"))
+    (should (equal "/rpc:r1:/src/main.rs" visited))
+    (should (equal 3 (line-number-at-pos)))
+    (should (equal 1 (current-column)))
+    (b/open-file-link "~/notes.txt" nil nil "/rpc:r1:")
+    (should (equal "/rpc:r1:~/notes.txt" visited))
+    (b/open-file-link "/src/main.rs" 2)
+    (should (equal "/src/main.rs" visited))
+    (should (equal 2 (line-number-at-pos)))))
 
 (defvar org-capture-templates)
 (defvar b/work-org-file)
