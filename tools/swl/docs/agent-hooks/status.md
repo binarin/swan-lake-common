@@ -55,7 +55,10 @@ at origin/master)` (a consumer added with `ws add --detached`),
 login says `run fj auth login`). A misnamed checkout is noted on its row,
 with the fix on stderr.
 
-After the rows, a workspace's status names the running swl and the one its
+After the rows, a consumer of the change whose base locks common behind
+its promotion branch is listed (`consumers behind swan-lake-current …`):
+a landed change of common that `swl bump`, the owner's, has not moved it
+to yet. A workspace's status then names the running swl and the one its
 wrappers exec; when they differ, a warning says to rerun `swl env`.
 
 ## `swl ls [--no-fetch]`, `swl ls --local`
@@ -66,6 +69,9 @@ All work in progress, from anywhere:
   `swl ws prune` would remove (all landed, nothing local);
 - consumers whose locked experiment of common is behind their locked
   common;
+- consumers whose base locks common behind its promotion branch
+  (`swan-lake-current`): promoted, not bumped yet (`swl bump`, the
+  owner's);
 - the forge's open MRs that no workspace holds, grouped by ticket, each
   group with the `swl start --from <consumer>#<MR>` that joins it (the
   same as `swl start <consumer>#<MR>`).

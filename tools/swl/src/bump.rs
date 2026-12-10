@@ -772,20 +772,32 @@ pub(crate) fn base_locks_by_repo(
     config
         .repos()
         .filter(|(name, _)| *name != COMMON_REPO)
-        .map(|(name, rc)| {
-            let read = consumer_at_base(config, fetcher, name, rc)
-                .and_then(|r| r.map_err(anyhow::Error::msg))
-                .map(|c| {
-                    c.map(|c| BaseLock {
-                        repo: c.name,
-                        branch: c.branch,
-                        head: c.head,
-                        lock: c.lock,
-                    })
-                });
-            (name.to_string(), read)
-        })
+        .map(|(name, _)| (name.to_string(), base_lock(config, fetcher, name)))
         .collect()
+}
+
+/// The repo `name`'s base fetched: its base lock when it locks common,
+/// `None` when it is not a consumer (common is none), or why it cannot be
+/// read, as [`base_locks_by_repo`] reads each.
+pub(crate) fn base_lock(
+    config: &Config,
+    fetcher: &Fetcher,
+    name: &str,
+) -> Result<Option<BaseLock>> {
+    if name == COMMON_REPO {
+        return Ok(None);
+    }
+    let rc = config.repo(name)?;
+    consumer_at_base(config, fetcher, name, rc)
+        .and_then(|r| r.map_err(anyhow::Error::msg))
+        .map(|c| {
+            c.map(|c| BaseLock {
+                repo: c.name,
+                branch: c.branch,
+                head: c.head,
+                lock: c.lock,
+            })
+        })
 }
 
 /// The running experiments that the [`consumers`]' base locks run (each

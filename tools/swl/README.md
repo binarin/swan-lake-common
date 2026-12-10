@@ -606,7 +606,8 @@ just removed.
   [Status](#status).
 - `ls [--no-fetch]` shows all work in progress: a line per workspace, the
   consumers whose locked experiment of common (`common-next…`) is behind
-  their locked common, and the forge's open MRs that no workspace holds;
+  their locked common, those whose locked common is behind its promotion
+  branch, and the forge's open MRs that no workspace holds;
   see [Ls](#ls).
 - `views [--no-fetch]` keeps the views current: the read-only checkouts on
   `master` that the config's `view` keys name (see [Config](#config)), such
@@ -1204,6 +1205,18 @@ a git transfer stalled for 10 s, always.
 then shows a row per `swl.toml` entry at its head and the consumer row. A
 cross-repo list of all open changes is `swl ls` (see [Ls](#ls)).
 
+After the rows (and with `--from` too), each consumer of the change whose
+base locks common behind its promotion branch is listed under a heading,
+as `swl ls` lists every consumer (see [Ls](#ls)):
+
+```
+consumers behind swan-lake-current at 9a1c2e4, at their bases (swl bump moves them):
+  swan-lake origin/master: common locked 8327d67 is behind swan-lake-current at 9a1c2e4 by 1
+```
+
+It is a notice: no row changes. Nothing is printed when no consumer is
+behind, or when the branch or its tip cannot be read.
+
 For a workspace, after the rows, `status` names the running swl (at the
 package's wrapper that `SWL_SELF` names, when set) and the one the wrappers
 exec (see [Version](#version)):
@@ -1224,8 +1237,9 @@ line.
 ## Ls
 
 `swl ls [--no-fetch]` shows all work in progress: the workspaces, the
-consumers whose experiment of common is behind common, and what the forge
-has open that no workspace holds. `swl ls --local` (`-l`) lists only the
+consumers whose experiment of common is behind common, those whose common
+is behind its promotion branch, and what the forge has open that no
+workspace holds. `swl ls --local` (`-l`) lists only the
 workspaces' checkouts, from local git (see the end of this section).
 
 ```
@@ -1238,6 +1252,9 @@ workspaces in /home/binarin/personal-workspace/swan-lake-umbrella/workspaces:
 
 experiments behind common, at the consumers' bases:
   swan-lake origin/master: common-next locked f1e12d5 is behind common locked 8327d67 by 3
+
+consumers behind swan-lake-current at 9a1c2e4, at their bases (swl bump moves them):
+  nixos-config origin/master: common locked 8327d67 is behind swan-lake-current at 9a1c2e4 by 1
 
 open on the forge, in no workspace:
   SL-0042
@@ -1325,6 +1342,19 @@ not known) is a line `<repo>: unknown (<reason>)`, and the others are read;
 a repo that does not lock common is left out. The section is left out when
 it has no line. It is a notice: it changes no workspace's line, and no
 open MR's `experiment` label.
+
+Then the same base locks against common's promotion branch (the one the
+consumers declare for common, `swan-lake-current`, as `swl bump` promotes
+it), its tip as fetched into common's source: each input of common (not
+an experiment) locked behind the tip is a line `<consumer> <base>: <input>
+locked <rev> is behind <branch> at <rev> by N` (a rev not in common's
+source, `<input> locked <rev> against <branch> at <rev>: unknown (…)`),
+under a heading that names the tip. That is a change of common landed and
+promoted that `swl bump` has not moved the consumer to yet; `swl land`
+with several MRs or `--follow` runs that bump at its end (see
+[Landing](#landing)). The section is left out when no consumer is behind,
+and when the branch or its tip cannot be read (no consumer, or with
+`--no-fetch` a branch not fetched yet).
 
 Then the open MRs (drafts too, by anyone) of every repo of the config,
 from `GET /repos/{owner}/{repo}/pulls?state=open` (read as `status` reads

@@ -943,3 +943,35 @@ fn ls_local_lists_the_checkouts_from_local_git_only() {
     let out = stdout(&f.swl(&f.root, &["ls", "--local"]));
     assert_eq!(out, format!("no workspaces in {}", work.display()));
 }
+
+#[test]
+fn ls_says_when_a_consumer_base_locks_common_behind_its_promotion_branch() {
+    let f = Forge::new("ls-promoted");
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    assert!(!out.contains("consumers behind"), "{out}");
+    // Common lands c2 and promotes it to `current`; swan-lake still locks
+    // the old common until a bump.
+    let forge_common = f.forge_repo("swan-lake-common");
+    let lib = f.git(&forge_common, &["rev-parse", "current"]);
+    let c2 = f.commit_on_forge("swan-lake-common", "master", "c2");
+    f.git(&forge_common, &["update-ref", "refs/heads/current", &c2]);
+    let short = |r: &str| r[..7].to_string();
+    let section = format!(
+        "\n\nconsumers behind current at {}, at their bases (swl bump moves them):\n  swan-lake \
+         origin/master: lib locked {} is behind current at {} by 1\n",
+        short(&c2),
+        short(&lib),
+        short(&c2)
+    );
+    // Not fetched yet: --no-fetch reads the refs already known.
+    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
+    assert!(!out.contains("consumers behind"), "{out}");
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    assert!(out.contains(&section), "{out}");
+    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
+    assert!(out.contains(&section), "{out}");
+    // Bumped: nobody behind.
+    f.bump_common(&["c3"]);
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    assert!(!out.contains("consumers behind"), "{out}");
+}

@@ -4,7 +4,9 @@
 //! below it the workspace's open MRs, those that wait for the owner marked;
 //! then the
 //! consumers whose base locks an experiment of common (`common-next…`)
-//! behind their locked common; then the forge's open MRs that no workspace
+//! behind their locked common; then those whose base locks common behind
+//! its promotion branch (`swan-lake-current`), which `swl bump` moves
+//! ([`behind_promoted`]); then the forge's open MRs that no workspace
 //! holds, grouped by change, each group with the `swl start --from` that
 //! joins it; common's MR of a running experiment is marked so.
 //!
@@ -23,6 +25,7 @@ use std::{
 use anyhow::{Result, bail};
 
 use crate::{
+    behind_promoted,
     bump::{BaseLock, base_locks_by_repo, consumer_names, running_experiments},
     common_next::{self, CommonLocks},
     config::Config,
@@ -393,6 +396,32 @@ fn next_behind_lines(
     out
 }
 
+/// The consumers whose base locks common behind its promotion branch
+/// ([`behind_promoted`]): the heading and a line per input behind; `None`
+/// when the branch or its tip cannot be read (no consumer, not fetched
+/// yet), which the other sections say.
+fn promoted_behind_lines(
+    config: &Config,
+    fetcher: &Fetcher,
+    bases: &[(String, Result<Option<BaseLock>>)],
+) -> Option<(String, Vec<String>)> {
+    let tip = match behind_promoted::promoted_tip(config, fetcher, "swl ls") {
+        Ok(tip) => tip,
+        Err(e) => {
+            tracing::debug!(
+                target: "swl::ls",
+                error = %format!("{e:#}"),
+                "no consumer is shown behind the promoted common"
+            );
+            return None;
+        }
+    };
+    Some((
+        behind_promoted::heading(&tip),
+        behind_promoted::base_lines(config, bases, &tip),
+    ))
+}
+
 /// Joins a thread of [`thread::scope`], passing on its panic.
 fn joined<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
     handle
@@ -416,12 +445,13 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
         None => &Offline,
     };
     let dirs = directories(&root)?;
-    let (read, bases_told, (behind, behind_told), listing) = thread::scope(|s| {
+    let (read, bases_told, (behind, behind_told), promoted, listing) = thread::scope(|s| {
         let fetcher = &fetcher;
         let bases = s.spawn(move || {
             let (bases, told) = style::captured(|| base_locks_by_repo(config, fetcher));
             let behind = style::captured(|| next_behind_lines(config, fetcher, &bases));
-            (told, behind)
+            let promoted = promoted_behind_lines(config, fetcher, &bases);
+            (told, behind, promoted)
         });
         let listing = forge
             .as_ref()
@@ -433,8 +463,8 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
                 (line, held)
             })
         });
-        let (bases_told, behind) = joined(bases);
-        (read, bases_told, behind, listing.map(joined))
+        let (bases_told, behind, promoted) = joined(bases);
+        (read, bases_told, behind, promoted, listing.map(joined))
     });
     let mut held = Held::default();
     let mut lines = Vec::new();
@@ -463,6 +493,14 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
             "\nexperiments behind common, at the consumers' bases:"
         );
         for l in behind {
+            let _ = writeln!(stdout, "{l}");
+        }
+    }
+    if let Some((heading, lines)) = promoted
+        && !lines.is_empty()
+    {
+        let _ = writeln!(stdout, "\n{heading}");
+        for l in lines {
             let _ = writeln!(stdout, "{l}");
         }
     }

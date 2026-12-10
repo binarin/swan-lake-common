@@ -9,7 +9,9 @@
 //! is `obsolete`, and common's MR of a running experiment (its branch locked
 //! as `common-next…` by a consumer's base, [`RunningExperiments`]) is
 //! `experiment`, which `swl experiment promote` lands. Facts that cannot be
-//! read make a row `unknown (<reason>)`, never an error.
+//! read make a row `unknown (<reason>)`, never an error. After the rows, the
+//! change's consumers whose base locks common behind its promotion branch
+//! ([`behind_promoted`]).
 
 use std::{
     cell::OnceCell,
@@ -23,7 +25,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::{
-    ancestry,
+    ancestry, behind_promoted,
     bump::{COMMON_REPO, promotion_target, running_experiments},
     check::lock_at,
     common_next::{self, CommonLocks},
@@ -2457,8 +2459,42 @@ pub fn run(
     if let Some(why) = holds_no_change(ws, &rows) {
         let _ = writeln!(anstream::stdout(), "\n{why}");
     }
+    let consumers: Vec<&str> = ws
+        .checkouts
+        .iter()
+        .filter(|c| c.is_consumer())
+        .map(|c| c.name.as_str())
+        .collect();
+    print_behind_promoted(config, fetcher, &consumers);
     print_versions(ws);
     Ok(())
+}
+
+/// After the rows: the consumers `repos` of the change whose base locks
+/// common behind its promotion branch ([`behind_promoted`]), under a
+/// heading. Nothing when none is, or when that cannot be read: the rows
+/// say what cannot.
+fn print_behind_promoted(config: &Config, fetcher: &Fetcher, repos: &[&str]) {
+    let tip = match behind_promoted::promoted_tip(config, fetcher, "swl status") {
+        Ok(tip) => tip,
+        Err(e) => {
+            tracing::debug!(error = %format!("{e:#}"), "no consumer is shown behind the promoted common");
+            return;
+        }
+    };
+    let bases: Vec<_> = repos
+        .iter()
+        .map(|r| (r.to_string(), crate::bump::base_lock(config, fetcher, r)))
+        .collect();
+    let lines = behind_promoted::base_lines(config, &bases, &tip);
+    if lines.is_empty() {
+        return;
+    }
+    let mut stdout = anstream::stdout();
+    let _ = writeln!(stdout, "\n{}", behind_promoted::heading(&tip));
+    for l in lines {
+        let _ = writeln!(stdout, "{l}");
+    }
 }
 
 /// When no consumer checkout of the workspace holds a change, why: each is
@@ -2585,6 +2621,8 @@ pub fn run_from(
     fetcher: &Fetcher,
 ) -> Result<()> {
     crate::status_tree::print(&collect_from(config, from, reader, fetcher)?);
+    let (consumer, _) = parse_from(from)?;
+    print_behind_promoted(config, fetcher, &[consumer.as_str()]);
     Ok(())
 }
 

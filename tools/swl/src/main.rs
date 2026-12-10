@@ -1,5 +1,6 @@
 mod agent_hooks;
 mod ancestry;
+mod behind_promoted;
 mod bump;
 mod check;
 mod ci;
@@ -145,9 +146,9 @@ enum Commands {
         #[arg(long)]
         no_fetch: bool,
     },
-    /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, and the forge's open MRs that no workspace holds; with --local, each workspace's checkouts from local git only
+    /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, those whose locked common is behind its promotion branch (swl bump moves them), and the forge's open MRs that no workspace holds; with --local, each workspace's checkouts from local git only
     Ls {
-        /// Do not fetch or ask the forge: the workspaces and the experiments behind common only, from the refs already known
+        /// Do not fetch or ask the forge: the workspaces and the consumers behind common only, from the refs already known
         #[arg(long)]
         no_fetch: bool,
         /// Each workspace's checkouts from local git only: repo, branch, commits not on origin (+N) and uncommitted changes (dirty); no forge, no network, no stage

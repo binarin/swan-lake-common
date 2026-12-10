@@ -1815,3 +1815,41 @@ fn status_compares_common_next_with_the_locked_common() {
         )
     );
 }
+
+#[test]
+fn status_says_when_the_change_s_consumer_locks_common_behind_its_promotion_branch() {
+    let f = Forge::new("status-promoted");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0021-behind", "swan-lake"]));
+    let ws = work.join("SL-0021-behind");
+    let t = Change {
+        consumer: ws.join("swan-lake"),
+        common: ws.join("swan-lake-common@lib"),
+        ws,
+        f,
+        keys,
+    };
+    let out = t.status(true);
+    assert!(!out.contains("consumers behind"), "{out}");
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    let lib = t.f.git(&forge_common, &["rev-parse", "current"]);
+    let c2 = t.f.commit_on_forge("swan-lake-common", "master", "c2");
+    t.f.git(&forge_common, &["update-ref", "refs/heads/current", &c2]);
+    let short = |r: &str| r[..7].to_string();
+    let out = t.status(true);
+    assert!(
+        out.contains(&format!(
+            "\nconsumers behind current at {}, at their bases (swl bump moves them):\n  swan-lake \
+             origin/master: lib locked {} is behind current at {} by 1\n",
+            short(&c2),
+            short(&lib),
+            short(&c2)
+        )),
+        "{out}"
+    );
+    t.f.bump_common(&["c3"]);
+    let out = t.status(true);
+    assert!(!out.contains("consumers behind"), "{out}");
+}
