@@ -1,5 +1,58 @@
 { self, ... }:
+let
+  # The .xpi in home-manager's extensions.packages layout. The icon is the Org
+  # mode unicorn from orgmode.org's sources (GNU FDL 1.3), fetched rather than
+  # committed.
+  orgCaptureExtensionFn =
+    {
+      lib,
+      stdenvNoCC,
+      fetchurl,
+      zip,
+    }:
+    let
+      addonId = "org-capture-dev@binarin";
+      manifest = lib.importJSON ./org-capture-extension/manifest.json;
+      icon = fetchurl {
+        url = "https://git.sr.ht/~bzg/orgweb/blob/25e338ad55149a2fc6b995c3ee4efa72bd6eb980/resources/img/org-mode-unicorn-borderless-icon.svg";
+        hash = "sha256-hIiy8OwzABnm1ZlXSahftO1g7F9AvkLfae8DLGYiVmY=";
+      };
+    in
+    stdenvNoCC.mkDerivation {
+      pname = "org-capture-extension";
+      inherit (manifest) version;
+      src = ./org-capture-extension;
+      nativeBuildInputs = [ zip ];
+
+      buildPhase = ''
+        runHook preBuild
+        mkdir -p icons
+        cp ${icon} icons/org-mode-unicorn.svg
+        find . -type f -exec chmod 644 {} +
+        TZ=UTC find . -exec touch -h -t 198001010000 {} +
+        find . -type f | sed 's|^\./||' | LC_ALL=C sort > "$NIX_BUILD_TOP/files"
+        TZ=UTC zip -X -D "$NIX_BUILD_TOP/extension.xpi" -@ < "$NIX_BUILD_TOP/files"
+        runHook postBuild
+      '';
+
+      installPhase = ''
+        runHook preInstall
+        dir=$out/share/mozilla/extensions/{ec8030f7-c20a-464f-9b0e-13a3a9e97384}
+        mkdir -p "$dir"
+        cp "$NIX_BUILD_TOP/extension.xpi" "$dir/${addonId}.xpi"
+        runHook postInstall
+      '';
+
+      passthru = { inherit addonId; };
+    };
+in
 {
+  perSystem =
+    { pkgs, ... }:
+    {
+      packages.org-capture-extension = pkgs.callPackage orgCaptureExtensionFn { };
+    };
+
   flake.nixosModules.firefox =
     {
       pkgs,
@@ -64,6 +117,10 @@
 
             userContent = "";
 
+            extensions.packages = [
+              self.packages.${pkgs.stdenv.hostPlatform.system}.org-capture-extension
+            ];
+
             settings = {
               "xpinstall.signatures.required" = false;
               "browser.aboutConfig.showWarning" = false;
@@ -79,6 +136,7 @@
               "devtools.debugger.prompt-connection" = false;
               "devtools.debugger.remote-enabled" = true;
               "extensions.activeThemeID" = "default-theme@mozilla.org";
+              "extensions.autoDisableScopes" = 0;
               "ui.systemUsesDarkTheme" = true;
               "font.minimum-size.x-western" = lib.mkForce 16;
               "font.size.monospace.x-western" = lib.mkForce 16;
