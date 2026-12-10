@@ -89,6 +89,7 @@ swl ci env                                # CI: nix wrapper with the MR override
 swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12] [--dry-run] [--keep]   # merge, promote, finalize, merge, clean up
 swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging
+swl land swan-lake#12 --follow            # the same, waiting in-process for CI, the mirror and the forge, a table on a terminal
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
 swl bump [--dry-run] [--check]            # common's inputs forward, promoted, a bump MR per consumer
 swl promote [<rev>] [--dry-run]           # common's swan-lake-current fast-forwarded to master (or <rev> of it)
@@ -2007,7 +2008,7 @@ rest has landed. `swl publish` refuses to push a lock change.
 
 ### Landing
 
-`swl land [WORKSPACE] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--timeout S] [--interval S]`
+`swl land [WORKSPACE] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow] [--timeout S] [--interval S]`
 takes the workspace's change to master, and `swl land CONSUMER#MR` (or
 `--from CONSUMER#MR`) does so for a published change: it runs `swl start --from` first (or reuses
 its workspace, `--workspace NAME|TICKET|PATH` or
@@ -2316,6 +2317,40 @@ base branch requires; with none required, either can merge before `swl
 check` has run (Forgejo refuses a direct merge only while a required check
 is not green). Each repo's master protection must therefore require the
 `swl check` status (and CI) for `land` to be safe.
+
+#### Following: `--follow`
+
+`swl land --follow` lands as `land` does, but instead of stopping where the
+next step waits for nobody (CI, the mirror, the forge; exit 5) it keeps
+going in the same process until the change has landed, a step waits for
+the owner or for anyone, or the deadline comes: `--timeout` is the whole
+run's then, 3600 s by default. Land being stateless, following is running
+it again: one run per look, each with its own waits for the mirror and the
+forge cut to a single look, so that the waiting is the follow run's. While
+it waits, every `--interval` (10 s) it reads the change as `swl status`
+does (the forge's MR states and CI, the promotion and the mirror, the
+checkouts), and runs `land` again when that changed, and at least every
+minute also when it did not; a write repeated across runs (a merge already
+scheduled) is answered as when rerun by hand. A stop that waits for the
+owner (approval, a refused merge) or for anyone (a rebase that conflicts,
+failing CI) ends it: reported, never prompted.
+
+On a terminal it shows a table redrawn in place, a row per change: its
+stage (`queued`, `running`, `waits: nobody`, `waits: owner`, `waits:
+anyone`, `landed`, `error`, `timed out`), how long it has taken, and what
+it waits on, with the last lines of the runs under it; the cursor moves
+are plain ANSI, the size is `stty size`'s. Elsewhere (a pipe, `TERM=dumb`)
+it prints `following <change> for up to <timeout>, looking every
+<interval>`, then the runs' lines as they come, each run's only when they
+differ from the run before (a wait is said once, not at each look). At the
+end both print every line, then `after <time>:` and the final table, which
+stays as the summary.
+
+Exit status: 0 when everything has landed; else the most actionable stop:
+3 (the owner), 4 (anyone), 5 (the deadline came while it waited for
+nobody); 2 on errors. With `--dry-run`, `--follow` does nothing more: one
+pass, as without. Ctrl-C just stops: rerunning the same command line goes
+on from where the change stands; nothing is kept between runs.
 
 Writes are only those: the title and merge requests through fj's login (see
 [Forge access](#forge-access)), with `--direct` the cancels and markings

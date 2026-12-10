@@ -189,7 +189,7 @@ fn is_generated(path: &Path) -> Result<bool> {
 }
 
 pub fn run(ws: &Workspace, config: &Config, swl: &Path, force: bool) -> Result<()> {
-    run_to(ws, config, swl, force, |line| println!("{line}"))
+    run_to(ws, config, swl, force, |line| crate::style::out(line))
 }
 
 /// [`run`], with its per-checkout lines (`<checkout>: <overrides>`) given to

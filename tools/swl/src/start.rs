@@ -5,7 +5,6 @@
 
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -608,10 +607,10 @@ fn direnv_allow(consumers: &[PathBuf]) {
     }
     let Ok(direnv) = find_real_tool("direnv", None) else {
         let dirs: Vec<String> = consumers.iter().map(|d| d.display().to_string()).collect();
-        println!(
+        style::out(format!(
             "direnv is not on PATH; run `direnv allow` in {}",
             dirs.join(", ")
-        );
+        ));
         return;
     };
     for dir in consumers {
@@ -622,7 +621,7 @@ fn direnv_allow(consumers: &[PathBuf]) {
                 .stdin(Stdio::null()),
         );
         match status {
-            Ok(s) if s.success() => println!("direnv allow {}", dir.display()),
+            Ok(s) if s.success() => style::out(format!("direnv allow {}", dir.display())),
             Ok(s) => style::tell(
                 "swl start",
                 Tone::Warn,
@@ -694,7 +693,7 @@ pub fn execute(
                 fetcher.fetch(&rc.source, r)?;
             }
             let how = keep(&dest, &rc.source, remote.as_deref(), &item.target, joining)?;
-            println!("{}: {how}", dest.display());
+            style::out(format!("{}: {how}", dest.display()));
         } else {
             ws_add::add(
                 config,
@@ -705,7 +704,7 @@ pub fn execute(
                 &report,
             )?;
             if let Some(note) = &item.note {
-                println!("  {note}");
+                style::out(format!("  {note}"));
             }
         }
         let (branch, head) = describe_head(&dest)?;
@@ -724,15 +723,14 @@ pub fn execute(
         .iter()
         .map(|(n, at)| format!("{}{}  {at}", paint(BOLD, n), pad(name_w, width(n))))
         .collect();
-    let mut stdout = anstream::stdout();
-    let _ = writeln!(stdout);
+    style::out("");
     let title = format!("workspace {}:", workspace_link::path(&root));
     for line in report::tree(title, &children) {
-        let _ = writeln!(stdout, "{line}");
+        style::out(line);
     }
     let cd = consumers.into_iter().next();
     if let Some(first) = &cd {
-        println!("cd {}", first.display());
+        style::out(format!("cd {}", first.display()));
     }
     Ok(Started { root, cd })
 }
@@ -837,12 +835,12 @@ pub fn run_from(
     let (consumer, n) = parse_from(from)?;
     crate::ws_clone::check(config, [consumer.as_str()])?;
     let mr = read_consumer_mr(config, &consumer, n, fetcher)?;
-    println!(
+    style::out(format!(
         "{}: branch {} at {}",
         MrRef::new(&consumer, n).mention(),
         mr.branch,
         short(&mr.head)
-    );
+    ));
     let mut items = from_items(&consumer, &mr, reader)?;
     for item in &items[1..] {
         config.repo(&ws_add::checkout_repo(&item.name)?)?;

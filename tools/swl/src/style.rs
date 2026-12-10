@@ -111,18 +111,48 @@ pub fn pad(w: usize, used: usize) -> String {
     " ".repeat(w.saturating_sub(used))
 }
 
-fn line(prefix: &str, tone: Tone, msg: impl Display) -> String {
+/// `<prefix>: <msg>`, the message in `tone`.
+pub fn line(prefix: &str, tone: Tone, msg: impl Display) -> String {
     format!("{}: {}", paint(PREFIX, prefix), paint(tone.style(), msg))
 }
 
-/// `<prefix>: <msg>` on stdout, the message in `tone`.
+/// `<prefix>: <msg>` on stdout ([`out`]), the message in `tone`.
 pub fn say(prefix: &str, tone: Tone, msg: impl Display) {
-    let _ = writeln!(anstream::stdout(), "{}", line(prefix, tone, msg));
+    out(line(prefix, tone, msg));
 }
 
 thread_local! {
     /// The lines [`tell`] keeps on this thread, inside [`captured`].
     static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    /// The lines [`out`] keeps on this thread, inside [`captured_stdout`].
+    static CAPTURED_STDOUT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// A line of progress on stdout, or kept by the innermost
+/// [`captured_stdout`]: the lines of the multi-step commands
+/// ([`crate::report::Report`]) and of the steps they share (`start`, `env`),
+/// which `swl land --follow` shows in its own display.
+pub fn out(line: impl Display) {
+    let line = line.to_string();
+    let line = CAPTURED_STDOUT.with(|c| match c.borrow_mut().as_mut() {
+        Some(lines) => {
+            lines.push(line);
+            None
+        }
+        None => Some(line),
+    });
+    if let Some(line) = line {
+        let _ = writeln!(anstream::stdout(), "{line}");
+    }
+}
+
+/// `f`'s answer and the lines it writes with [`out`] on this thread, kept
+/// rather than written.
+pub fn captured_stdout<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let outer = CAPTURED_STDOUT.with(|c| c.borrow_mut().replace(Vec::new()));
+    let answer = f();
+    let lines = CAPTURED_STDOUT.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer));
+    (answer, lines.unwrap_or_default())
 }
 
 /// `<prefix>: <msg>` on stderr, the message in `tone`; kept instead inside
@@ -185,6 +215,21 @@ mod tests {
         );
         assert_eq!(paint(Style::new(), "x"), "x");
         assert_eq!(paint(PREFIX, ""), "");
+    }
+
+    #[test]
+    fn stdout_lines_are_kept_inside_a_capture() {
+        let ((), lines) = captured_stdout(|| {
+            out("one");
+            let ((), inner) = captured_stdout(|| out("two"));
+            assert_eq!(inner, ["two"]);
+            say("swl", Tone::Plain, "three");
+        });
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| anstream::adapter::strip_str(l).to_string())
+            .collect();
+        assert_eq!(plain, ["one", "swl: three"]);
     }
 
     #[test]

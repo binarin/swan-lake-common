@@ -10,6 +10,7 @@ mod env;
 mod experiment;
 mod finalize;
 mod flake_text;
+mod follow;
 mod forge;
 mod fork;
 mod git;
@@ -157,7 +158,7 @@ enum Commands {
     },
     /// Land the workspace's change: merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
-        after_help = "Exit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors."
+        after_help = "Exit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; with --follow, the deadline came while it waited for nobody), 2 on errors."
     )]
     Land {
         /// Print what would be done; write nothing
@@ -181,9 +182,12 @@ enum Commands {
         /// A published consumer MR, e.g. swan-lake#12: swl start it first (or reuse its workspace); the explicit form of the consumer MR argument
         #[arg(long, value_name = "CONSUMER#MR")]
         from: Option<String>,
-        /// Seconds to wait for the mirror and the forge
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
-        timeout: u64,
+        /// Keep going where the next step waits for nobody (CI, a mirror, the forge), looking again every --interval, until it has landed, a step waits for the owner or anyone, or --timeout; a table on a terminal
+        #[arg(long)]
+        follow: bool,
+        /// Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
         /// Seconds between checks while waiting
         #[arg(long, default_value_t = 10, value_name = "SECONDS")]
         interval: u64,
@@ -615,6 +619,11 @@ fn positional_mr<T: AsRef<OsStr>>(
     }
 }
 
+/// `--timeout` of `land`: for the mirror and the forge.
+const WAIT_TIMEOUT: u64 = 300;
+/// `--timeout` of `land --follow`: for the whole run.
+const FOLLOW_TIMEOUT: u64 = 3600;
+
 fn workspace_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
     match flag {
         Some(dir) => Ok(dir),
@@ -876,9 +885,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force,
             workspace,
             from,
+            follow,
             timeout,
             interval,
         } => {
+            let follow = follow && !dry_run;
+            let timeout = timeout.unwrap_or(match follow {
+                true => FOLLOW_TIMEOUT,
+                false => WAIT_TIMEOUT,
+            });
             let (workspace_name, from) = positional_mr(workspace_name, from)?;
             if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
                 bail!(
@@ -912,8 +927,33 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Box::new(forge::FjWriter::from_env()?)
             };
             let writer = writer.as_ref();
-            let code = match from {
-                Some(from) => land::run_from(
+            let cwd = std::env::current_dir().context("current directory")?;
+            let code = match (from, follow) {
+                (from, true) => {
+                    let item = match from {
+                        Some(from) => follow::Item::mr(&from, workspace),
+                        None => follow::Item::workspace(
+                            workspace
+                                .as_deref()
+                                .expect("resolved above without a consumer MR"),
+                        ),
+                    };
+                    let swl = swl_exe()?;
+                    let mut driver = follow::LandDriver {
+                        config: &config,
+                        cwd: &cwd,
+                        reader: &reader,
+                        writer,
+                        swl: &swl,
+                        opts: follow::inner_options(&opts),
+                    };
+                    let follow_opts = follow::Options {
+                        timeout: Duration::from_secs(timeout),
+                        interval: Duration::from_secs(interval),
+                    };
+                    Ok(follow::run(vec![item], &mut driver, follow_opts))
+                }
+                (Some(from), false) => land::run_from(
                     &config,
                     &std::env::current_dir().context("current directory")?,
                     &from,
@@ -923,7 +963,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     &swl_exe()?,
                     &opts,
                 ),
-                None => land::run(
+                (None, false) => land::run(
                     workspace
                         .as_deref()
                         .expect("resolved above without a consumer MR"),

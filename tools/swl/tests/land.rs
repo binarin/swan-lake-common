@@ -3076,3 +3076,111 @@ fn land_refuses_commons_own_experiment_mr_in_its_workspace() {
         "{status}"
     );
 }
+
+/// Waits up to a minute for `cond`; fails with the output of `child` when
+/// it ends first.
+fn wait_for(child: &mut std::process::Child, what: &str, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !cond() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut out = String::new();
+            use std::io::Read;
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            panic!("swl ended ({status}) before {what}:\n{out}");
+        }
+        assert!(std::time::Instant::now() < deadline, "no {what} in time");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn land_follow_waits_for_ci_in_process_until_it_has_landed() {
+    let t = Change::new("land-follow");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    let ws = t.ws.display().to_string();
+    let mut child = t.f.swl_spawn(
+        &t.f.root,
+        &[
+            "land",
+            "--workspace",
+            &ws,
+            "--follow",
+            "--interval",
+            "1",
+            "--timeout",
+            "120",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    // Common merges at once; the consumer's landing waits for its CI, which
+    // the run waits for instead of stopping.
+    wait_for(&mut child, "the consumer's scheduled merge", || {
+        t.f.api.is_scheduled("swan-lake", 2)
+    });
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    let landing = t.f.git(&forge_consumer, &["rev-parse", "sl-0020-land"]);
+    t.f.api.set_status("swan-lake", &landing, "success");
+    let out = child.wait_with_output().unwrap();
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(
+        log.starts_with("swl land: following SL-0020-land for up to 2m00s, looking every 1s\n"),
+        "{log}"
+    );
+    // The wait is said once, not at each look.
+    assert_eq!(
+        log.matches("swan-lake#2 waits for CI, then it merges")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    let summary = log.rsplit_once("\nswl land: after ").unwrap().1;
+    assert!(
+        summary
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("  SL-0020-land  landed  "),
+        "{log}"
+    );
+    assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), landing);
+    assert!(!t.ws.exists(), "{log}");
+}
+
+#[test]
+fn land_follow_ends_at_its_deadline_while_waiting_for_nobody() {
+    let t = Change::new("land-follow-deadline");
+    let ws = t.ws.display().to_string();
+    t.f.api
+        .on_merge("swan-lake-common", 1, &[MergeReply::Schedule]);
+    let out = t.f.swl_env(
+        &t.f.root,
+        &[
+            "land",
+            "--workspace",
+            &ws,
+            "--follow",
+            "--interval",
+            "1",
+            "--timeout",
+            "2",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(5), "{log}{}", text(&out));
+    assert!(
+        log.contains("  SL-0020-land  timed out  ")
+            && log.contains("swan-lake-common#1 waits for CI, then it merges"),
+        "{log}"
+    );
+    assert!(t.ws.exists());
+}

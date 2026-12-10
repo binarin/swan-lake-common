@@ -27,7 +27,7 @@
 //! `NO_COLOR`), as `status` draws its tree; colour comes through
 //! [`crate::style`] and is stripped where there is none.
 
-use std::{cell::RefCell, fmt::Display, io::Write, path::Path};
+use std::{cell::RefCell, fmt::Display, path::Path};
 
 use anstyle::Style;
 
@@ -150,9 +150,7 @@ impl Report {
 
     fn write(&self, line: String) {
         match &self.sink {
-            Sink::Stdout => {
-                let _ = writeln!(anstream::stdout(), "{line}");
-            }
+            Sink::Stdout => crate::style::out(line),
             #[cfg(test)]
             Sink::Lines(l) => l.borrow_mut().push(line),
         }

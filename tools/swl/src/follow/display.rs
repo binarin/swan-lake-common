@@ -1,0 +1,382 @@
+//! What a follow run shows. On a terminal (stdout one, `TERM` not `dumb`):
+//! a table with a row per item (its stage, what it waits on, how long it
+//! has taken), with the last lines of the runs under it, redrawn in place
+//! with plain ANSI cursor moves (no terminal library). Elsewhere: the
+//! lines of the runs as they come. At the end, both: every line, then the
+//! table as the summary, which stays.
+
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use crate::style::{self, BOLD, DIM, Tone, pad, paint};
+
+/// One row of the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableRow {
+    pub(crate) name: String,
+    /// `queued`, `running`, `waits: nobody`, `landed`, …
+    pub(crate) stage: String,
+    pub(crate) tone: Tone,
+    /// What it waits on, or why it stopped.
+    pub(crate) message: String,
+    /// Since its first run, until it settled; `None` before.
+    pub(crate) elapsed: Option<Duration>,
+}
+
+/// How often the terminal's size is asked again.
+const SIZE_EVERY: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+enum Out {
+    Stdout,
+    #[cfg(test)]
+    Captured(Vec<String>),
+}
+
+/// The display of one follow run of `cmd`.
+#[derive(Debug)]
+pub(crate) struct Display {
+    cmd: &'static str,
+    /// The table redrawn in place.
+    live: bool,
+    out: Out,
+    /// Every line of the runs so far.
+    log: Vec<String>,
+    /// The lines of the frame drawn last, to go back over.
+    drawn: usize,
+    /// The terminal's rows and columns, and when they were asked.
+    size: Option<((usize, usize), Instant)>,
+    /// Whether the plain display said what it follows.
+    begun: bool,
+}
+
+impl Display {
+    /// On stdout: live on a terminal.
+    pub(crate) fn stdout(cmd: &'static str) -> Self {
+        use std::io::IsTerminal;
+        let live =
+            std::io::stdout().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb");
+        Self {
+            cmd,
+            live,
+            out: Out::Stdout,
+            log: Vec::new(),
+            drawn: 0,
+            size: None,
+            begun: false,
+        }
+    }
+
+    /// A plain display that keeps its lines, without styles, for tests.
+    #[cfg(test)]
+    pub(crate) fn captured() -> Self {
+        Self {
+            cmd: "swl land",
+            live: false,
+            out: Out::Captured(Vec::new()),
+            log: Vec::new(),
+            drawn: 0,
+            size: None,
+            begun: false,
+        }
+    }
+
+    /// The lines so far, for tests.
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> Vec<String> {
+        match &self.out {
+            Out::Captured(lines) => lines.clone(),
+            Out::Stdout => Vec::new(),
+        }
+    }
+
+    /// A line, styled, where the run's own lines go.
+    fn emit(&mut self, line: &str) {
+        match &mut self.out {
+            Out::Stdout => {
+                let _ = writeln!(anstream::stdout(), "{line}");
+            }
+            #[cfg(test)]
+            Out::Captured(lines) => lines.push(anstream::adapter::strip_str(line).to_string()),
+        }
+    }
+
+    /// The lines of a run; plain, at once.
+    pub(crate) fn log(&mut self, lines: &[String]) {
+        self.log.extend(lines.iter().cloned());
+        if !self.live {
+            lines.iter().for_each(|l| self.emit(l));
+        }
+    }
+
+    /// The table, `left` before the deadline, looking every `interval`:
+    /// live, redrawn with the last lines under it; plain, once, what it
+    /// follows.
+    pub(crate) fn table(&mut self, rows: &[TableRow], left: Duration, interval: Duration) {
+        if !self.live {
+            if !self.begun {
+                self.begun = true;
+                let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+                let line = style::line(
+                    self.cmd,
+                    Tone::Plain,
+                    format!(
+                        "following {} for up to {}, looking every {}",
+                        names.join(", "),
+                        duration_text(left),
+                        duration_text(interval)
+                    ),
+                );
+                self.emit(&line);
+            }
+            return;
+        }
+        let (rows_n, cols) = self.terminal_size();
+        let colour = style::stdout_colored();
+        let landed = rows.iter().filter(|r| r.stage == "landed").count();
+        let header = format!(
+            "{}: {landed} of {} landed; deadline in {}, looking every {}",
+            self.cmd,
+            rows.len(),
+            duration_text(left),
+            duration_text(interval)
+        );
+        let mut frame = vec![fit(&header, cols)];
+        frame.extend(table_lines(rows, Some(cols), colour));
+        let room = rows_n.saturating_sub(frame.len() + 2);
+        let tail = &self.log[self.log.len().saturating_sub(room)..];
+        if !tail.is_empty() {
+            frame.push(String::new());
+            frame.extend(tail.iter().map(|l| {
+                let l = fit(l, cols);
+                match colour {
+                    true => paint(DIM, l),
+                    false => l,
+                }
+            }));
+        }
+        self.draw(&frame);
+    }
+
+    /// Replaces the frame drawn last with `frame`.
+    fn draw(&mut self, frame: &[String]) {
+        let mut text = String::new();
+        if self.drawn > 0 {
+            text.push_str(&format!("\r\x1b[{}A", self.drawn));
+        }
+        text.push_str("\x1b[J");
+        for l in frame {
+            text.push_str(l);
+            text.push('\n');
+        }
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(text.as_bytes());
+        let _ = stdout.flush();
+        self.drawn = frame.len();
+    }
+
+    /// The end, `took` after the start: live, the frame gives way to every
+    /// line of the runs; then the table as the summary.
+    pub(crate) fn finish(&mut self, rows: &[TableRow], took: Duration) {
+        if self.live {
+            self.draw(&[]);
+            let log = std::mem::take(&mut self.log);
+            log.iter().for_each(|l| self.emit(l));
+        }
+        let header = style::line(
+            self.cmd,
+            Tone::Plain,
+            format!("after {}:", duration_text(took)),
+        );
+        self.emit("");
+        self.emit(&header);
+        for l in table_lines(rows, None, true) {
+            self.emit(&l);
+        }
+    }
+
+    /// The terminal's rows and columns, asked again every [`SIZE_EVERY`].
+    fn terminal_size(&mut self) -> (usize, usize) {
+        let now = Instant::now();
+        match self.size {
+            Some((size, at)) if now - at < SIZE_EVERY => size,
+            _ => {
+                let size = terminal_size().unwrap_or((24, 80));
+                self.size = Some((size, now));
+                size
+            }
+        }
+    }
+}
+
+/// The rows and columns of the controlling terminal, as `stty size` says.
+fn terminal_size() -> Option<(usize, usize)> {
+    let tty = std::fs::File::open("/dev/tty").ok()?;
+    let out = Command::new("stty")
+        .arg("size")
+        .stdin(tty)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut it = text.split_whitespace().map(str::parse::<usize>);
+    match (it.next(), it.next()) {
+        (Some(Ok(rows)), Some(Ok(cols))) if rows > 0 && cols > 0 => Some((rows, cols)),
+        _ => None,
+    }
+}
+
+/// `line` without styles, cut to fit in `cols` columns (one left free, so
+/// that the terminal does not wrap it).
+fn fit(line: &str, cols: usize) -> String {
+    let plain = anstream::adapter::strip_str(line).to_string();
+    plain.chars().take(cols.saturating_sub(1)).collect()
+}
+
+/// `45s`, `3m05s`, `1h02m`.
+pub(crate) fn duration_text(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The table's lines: `  <name>  <stage>  <elapsed>  <message>`, the
+/// columns aligned; each cut to `cols` columns when given (the message
+/// shortened), the name bold and the stage in its tone with `colour`.
+pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) -> Vec<String> {
+    let names: Vec<String> = rows
+        .iter()
+        .map(|r| anstream::adapter::strip_str(&r.name).to_string())
+        .collect();
+    let times: Vec<String> = rows
+        .iter()
+        .map(|r| r.elapsed.map(duration_text).unwrap_or_default())
+        .collect();
+    let name_w = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let stage_w = rows.iter().map(|r| r.stage.len()).max().unwrap_or(0);
+    let time_w = times.iter().map(String::len).max().unwrap_or(0);
+    let paint_if = |style, text: &str| match colour {
+        true => paint(style, text),
+        false => text.to_string(),
+    };
+    rows.iter()
+        .zip(names.iter().zip(&times))
+        .map(|(r, (name, time))| {
+            let lead_w = 2 + name_w + 2 + stage_w + 2 + time_w;
+            let message = anstream::adapter::strip_str(&r.message).to_string();
+            let mut message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Some(cols) = cols {
+                let room = cols.saturating_sub(1 + lead_w + 2);
+                if message.chars().count() > room {
+                    message = message.chars().take(room.saturating_sub(1)).collect();
+                    message.push('…');
+                }
+            }
+            let stage_style = match r.tone {
+                Tone::Plain => DIM,
+                t => t.style(),
+            };
+            let line = format!(
+                "  {}{}  {}{}  {}{time}  {message}",
+                paint_if(BOLD, name),
+                pad(name_w, name.chars().count()),
+                paint_if(stage_style, &r.stage),
+                pad(stage_w, r.stage.len()),
+                pad(time_w, time.len()),
+            );
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str, stage: &str, message: &str, secs: Option<u64>) -> TableRow {
+        TableRow {
+            name: name.into(),
+            stage: stage.into(),
+            tone: Tone::Plain,
+            message: message.into(),
+            elapsed: secs.map(Duration::from_secs),
+        }
+    }
+
+    #[test]
+    fn durations_read_as_seconds_minutes_or_hours() {
+        assert_eq!(duration_text(Duration::from_secs(45)), "45s");
+        assert_eq!(duration_text(Duration::from_secs(185)), "3m05s");
+        assert_eq!(duration_text(Duration::from_secs(3720)), "1h02m");
+    }
+
+    #[test]
+    fn the_table_aligns_its_columns_and_cuts_to_the_terminal() {
+        let rows = [
+            row("swan-lake-common#5", "landed", "", Some(192)),
+            row(
+                "swan-lake#10",
+                "waits: nobody",
+                "swan-lake#10 waits for CI",
+                Some(62),
+            ),
+            row("SL-0123-x", "queued", "", None),
+        ];
+        assert_eq!(
+            table_lines(&rows, None, false),
+            [
+                "  swan-lake-common#5  landed         3m12s",
+                "  swan-lake#10        waits: nobody  1m02s  swan-lake#10 waits for CI",
+                "  SL-0123-x           queued",
+            ]
+        );
+        let cut = table_lines(&rows, Some(60), false);
+        assert_eq!(
+            cut[1],
+            "  swan-lake#10        waits: nobody  1m02s  swan-lake#10 w…"
+        );
+        assert!(cut.iter().all(|l| l.chars().count() < 60), "{cut:?}");
+    }
+
+    #[test]
+    fn coloured_rows_strip_to_the_plain_ones() {
+        let mut r = row("a#1", "waits: owner", "approve a#1", Some(3));
+        r.tone = Tone::Owner;
+        let coloured = table_lines(std::slice::from_ref(&r), None, true);
+        assert_ne!(coloured, table_lines(std::slice::from_ref(&r), None, false));
+        assert_eq!(
+            anstream::adapter::strip_str(&coloured[0]).to_string(),
+            "  a#1  waits: owner  3s  approve a#1"
+        );
+    }
+
+    #[test]
+    fn a_plain_display_says_what_it_follows_then_the_lines_then_the_summary() {
+        let mut d = Display::captured();
+        let rows = [row("a#1", "queued", "", None)];
+        d.table(&rows, Duration::from_secs(3600), Duration::from_secs(10));
+        d.table(&rows, Duration::from_secs(3590), Duration::from_secs(10));
+        d.log(&["swl land: a#1".into(), "└─ waits for nobody: CI".into()]);
+        d.finish(
+            &[row("a#1", "landed", "", Some(70))],
+            Duration::from_secs(80),
+        );
+        assert_eq!(
+            d.lines(),
+            [
+                "swl land: following a#1 for up to 1h00m, looking every 10s",
+                "swl land: a#1",
+                "└─ waits for nobody: CI",
+                "",
+                "swl land: after 1m20s:",
+                "  a#1  landed  1m10s",
+            ]
+        );
+    }
+}

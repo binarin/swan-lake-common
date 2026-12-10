@@ -1821,6 +1821,28 @@ impl Forge {
         c.current_dir(dir).args(args).output().unwrap()
     }
 
+    /// [`Forge::swl_env`] started, not waited for: its stdout and stderr
+    /// piped.
+    pub fn swl_spawn(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Child {
+        let path = format!("{}:{}", self.root.join("fakebin").display(), self.base_path);
+        let mut c = Command::new(env!("CARGO_BIN_EXE_swl"));
+        self.env(&mut c, &path);
+        for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        c.current_dir(dir)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
     /// A PATH with git, nix and curl (those found) only: no direnv.
     pub fn path_without_direnv(&self) -> String {
         let bin = self.root.join("toolbin");

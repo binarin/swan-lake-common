@@ -52,7 +52,9 @@ mr = 7
   heads, and `swl check` gates it.
 - The owner lands the change (`swl land`): the shared MRs merge, common is
   promoted, and the entries become a lock commit on the consumer branch
-  (`swl finalize`). Not for agents: report the MRs and stop.
+  (`swl finalize`); `swl land --follow` keeps going while CI, the mirror or
+  the forge is working, up to `--timeout`. Not for agents: report the MRs
+  and stop.
 
 ## After publishing
 

@@ -122,6 +122,27 @@ pub(crate) enum Step {
     Stop(Waits, String),
 }
 
+/// How a run of `land` ended, after it said so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Everything landed, or there is nothing to land.
+    Done,
+    /// A dry run reached a write.
+    Planned,
+    /// The next step waits for someone: who, and the message.
+    Waits(Waits, String),
+}
+
+impl Ended {
+    /// The exit status of a run that ended so: success for a dry run.
+    pub(crate) fn code(&self, dry_run: bool) -> ExitCode {
+        match self {
+            Ended::Waits(waits, _) if !dry_run => ExitCode::from(waits_code(*waits)),
+            _ => ExitCode::SUCCESS,
+        }
+    }
+}
+
 pub(crate) fn stop(waits: Waits, msg: impl Into<String>) -> Result<Step> {
     Ok(Step::Stop(waits, msg.into()))
 }
@@ -2065,6 +2086,18 @@ pub(crate) fn exit(report: &Report, waits: Waits, msg: &str, dry_run: bool) -> E
     ExitCode::from(waits_code(waits))
 }
 
+/// [`exit`] as an [`Ended`].
+fn ended(report: &Report, waits: Waits, msg: &str) -> Ended {
+    say_waits(report, waits, msg);
+    Ended::Waits(waits, msg.to_string())
+}
+
+/// [`planned`] as an [`Ended`].
+fn ended_planned(report: &Report, then: &str) -> Ended {
+    planned(report, then);
+    Ended::Planned
+}
+
 /// The end of a dry run that reached a write.
 pub(crate) fn planned(report: &Report, then: &str) -> ExitCode {
     report.end(
@@ -2126,6 +2159,17 @@ pub fn run(
     writer: &dyn ForgeWriter,
     opts: &Options,
 ) -> Result<ExitCode> {
+    Ok(land(root, config, reader, writer, opts)?.code(opts.dry_run))
+}
+
+/// [`run`], saying how it ended.
+pub(crate) fn land(
+    root: &Path,
+    config: &Config,
+    reader: &dyn PrReader,
+    writer: &dyn ForgeWriter,
+    opts: &Options,
+) -> Result<Ended> {
     let lander = Lander::new(CMD, config, reader, writer, opts);
     let report = &lander.report;
     for pass in 0..MAX_STEPS {
@@ -2159,7 +2203,7 @@ pub fn run(
                 None => msg,
             };
             report.leave();
-            return Ok(exit(report, v.waits, &msg, opts.dry_run));
+            return Ok(ended(report, v.waits, &msg));
         }
         if step == Step::Done
             && let Some(why) = status::holds_no_change(&ws, &rows)
@@ -2169,12 +2213,12 @@ pub fn run(
                  published change with swl land --from <consumer>#<MR>"
             );
             report.leave();
-            return Ok(exit(report, Waits::Anyone, &msg, opts.dry_run));
+            return Ok(ended(report, Waits::Anyone, &msg));
         }
         match step {
             Step::Progress => continue,
-            Step::Planned(then) => return Ok(planned(report, &then)),
-            Step::Stop(waits, msg) => return Ok(exit(report, waits, &msg, opts.dry_run)),
+            Step::Planned(then) => return Ok(ended_planned(report, &then)),
+            Step::Stop(waits, msg) => return Ok(ended(report, waits, &msg)),
             Step::Done if !lander.landed_by_merge(&ws, &rows)? => {
                 report.say(
                     Tone::Plain,
@@ -2184,7 +2228,7 @@ pub fn run(
                         workspace_link::path(&ws.root)
                     ),
                 );
-                return Ok(ExitCode::SUCCESS);
+                return Ok(Ended::Done);
             }
             Step::Done => {
                 report.say(Tone::Good, "every MR of the change is merged");
@@ -2199,16 +2243,15 @@ pub fn run(
                 } else {
                     remove_workspace(report, &ws, config, reader, opts.dry_run)?;
                 }
-                return Ok(ExitCode::SUCCESS);
+                return Ok(Ended::Done);
             }
         }
     }
     report.leave();
-    Ok(exit(
+    Ok(ended(
         report,
         Waits::Nobody,
         &format!("too many steps in one run; rerun {}", lander.rerun()),
-        opts.dry_run,
     ))
 }
 
@@ -2228,6 +2271,21 @@ pub fn run_from(
     swl: &Path,
     opts: &Options,
 ) -> Result<ExitCode> {
+    Ok(land_from(config, cwd, from, workspace, reader, writer, swl, opts)?.code(opts.dry_run))
+}
+
+/// [`run_from`], saying how it ended.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn land_from(
+    config: &Config,
+    cwd: &Path,
+    from: &str,
+    workspace: Option<&Path>,
+    reader: &dyn PrReader,
+    writer: &dyn ForgeWriter,
+    swl: &Path,
+    opts: &Options,
+) -> Result<Ended> {
     let (consumer, n) = start::parse_from(from)?;
     let from_mr = MrRef::new(&consumer, n);
     let fetcher = Fetcher::new(true);
@@ -2239,7 +2297,7 @@ pub fn run_from(
         if let Some(Step::Stop(waits, msg)) = refuse_experiment(&mr.link(), row, None) {
             let report = Report::new(CMD);
             report.section_mr(&mr, &[]);
-            return Ok(exit(&report, waits, &msg, opts.dry_run));
+            return Ok(ended(&report, waits, &msg));
         }
     }
     let row = rows
@@ -2270,14 +2328,14 @@ pub fn run_from(
     };
     if promoting && !landed {
         return match resolved()?.as_deref().filter(|w| w.exists()) {
-            Some(ws) => run(ws, config, reader, writer, opts),
+            Some(ws) => land(ws, config, reader, writer, opts),
             None => promote_from(config, from, rows, reader, writer, opts),
         };
     }
     if landed {
         let workspace = resolved()?;
         return match workspace.as_deref().filter(|w| w.exists()) {
-            Some(ws) => run(ws, config, reader, writer, opts),
+            Some(ws) => land(ws, config, reader, writer, opts),
             None => {
                 let lander = Lander::new(CMD, config, reader, writer, opts);
                 lander.cancel_merged_rows(&rows);
@@ -2285,7 +2343,7 @@ pub fn run_from(
                     Tone::Good,
                     format!("{} has landed: nothing left to do", from_mr.mention()),
                 );
-                Ok(ExitCode::SUCCESS)
+                Ok(Ended::Done)
             }
         };
     }
@@ -2293,7 +2351,7 @@ pub fn run_from(
         let mr = start::read_consumer_mr(config, &consumer, n, &fetcher)?;
         let dir = crate::workspace_location::for_land_from(config, cwd, &mr.branch, workspace)?;
         if dir.exists() {
-            return run(&dir, config, reader, writer, opts);
+            return land(&dir, config, reader, writer, opts);
         }
         let lander = Lander::new(CMD, config, reader, writer, opts);
         let report = &lander.report;
@@ -2309,8 +2367,8 @@ pub fn run_from(
             match lander.shared(&rows, None, &mr)? {
                 Step::Done => {}
                 Step::Progress => unreachable!("a dry run writes nothing"),
-                Step::Planned(then) => return Ok(planned(report, &then)),
-                Step::Stop(waits, msg) => return Ok(exit(report, waits, &msg, true)),
+                Step::Planned(then) => return Ok(ended_planned(report, &then)),
+                Step::Stop(waits, msg) => return Ok(ended(report, waits, &msg)),
             }
         }
         report.say(
@@ -2320,12 +2378,12 @@ pub fn run_from(
                 from_mr.mention()
             ),
         );
-        return Ok(ExitCode::SUCCESS);
+        return Ok(Ended::Done);
     }
     let mr = start::read_consumer_mr(config, &consumer, n, &fetcher)?;
     let dir = crate::workspace_location::for_land_from(config, cwd, &mr.branch, workspace)?;
     let root = start::run_from(config, cwd, from, Some(&dir), &fetcher, reader, swl)?.root;
-    run(&root, config, reader, writer, opts)
+    land(&root, config, reader, writer, opts)
 }
 
 /// `land --from` common's merged MR without a workspace: its promotion,
@@ -2337,7 +2395,7 @@ fn promote_from(
     reader: &dyn PrReader,
     writer: &dyn ForgeWriter,
     opts: &Options,
-) -> Result<ExitCode> {
+) -> Result<Ended> {
     let lander = Lander::new(CMD, config, reader, writer, opts);
     let report = &lander.report;
     lander.cancel_merged_rows(&rows);
@@ -2370,23 +2428,22 @@ fn promote_from(
         };
         match step {
             Step::Progress => continue,
-            Step::Planned(then) => return Ok(planned(report, &then)),
-            Step::Stop(waits, msg) => return Ok(exit(report, waits, &msg, opts.dry_run)),
+            Step::Planned(then) => return Ok(ended_planned(report, &then)),
+            Step::Stop(waits, msg) => return Ok(ended(report, waits, &msg)),
             Step::Done => {
                 report.end(
                     Tone::Good,
                     format!("{} has landed: nothing left to do", from_mr.link()),
                 );
-                return Ok(ExitCode::SUCCESS);
+                return Ok(Ended::Done);
             }
         }
     }
     report.leave();
-    Ok(exit(
+    Ok(ended(
         report,
         Waits::Nobody,
         &format!("too many steps in one run; rerun {}", lander.rerun()),
-        opts.dry_run,
     ))
 }
 

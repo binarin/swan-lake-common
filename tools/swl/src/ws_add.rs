@@ -692,7 +692,7 @@ pub fn add(
         }
     };
     let head = git(&dest, &["rev-parse", "--short", "HEAD"])?;
-    println!("{}: {how} ({head})", dest.display());
+    crate::style::out(format!("{}: {how} ({head})", dest.display()));
     if let Start::Branch(b) = start
         && parse_shared_name(name)?.is_some()
         && let Some(w) = behind_warning(b, &dest, base)
@@ -826,10 +826,10 @@ pub fn checkout_repo(name: &str) -> Result<String> {
 pub fn env_after_add(config: &Config, root: &Path, swl: &Path, what: &str) -> Result<()> {
     let ws = Workspace::scan(root)?;
     if !ws.checkouts.iter().any(|c| c.is_consumer()) {
-        println!(
+        crate::style::out(format!(
             "no consumer checkout in {} yet; swl env runs once one is added",
             workspace_link::path(&ws.root)
-        );
+        ));
         return Ok(());
     }
     env::run(&ws, config, swl, false).with_context(|| {
@@ -910,7 +910,7 @@ pub fn run(
     match swl {
         Some(swl) => env_after_add(config, root, swl, &dest.display().to_string()),
         None => {
-            println!("run `swl env` to update the overrides");
+            crate::style::out("run `swl env` to update the overrides");
             Ok(())
         }
     }
