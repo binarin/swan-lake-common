@@ -158,11 +158,11 @@
 ;; there is one, so new and edited snippets are saved there.
 (use-package yasnippet
   :ensure nil
-  :demand t
+  :hook (after-init . yas-global-mode)
+  :custom
+  (yas-snippet-dirs (list (expand-file-name "~/.config/emacs/snippets")))
   :config
-  (setf yas-snippet-dirs (list (expand-file-name "~/.config/emacs/snippets")))
-  (b/hide-ml-mode 'yas-minor-mode)
-  (yas-global-mode 1))
+  (b/hide-ml-mode 'yas-minor-mode))
 
 (use-package delsel
   :ensure nil
