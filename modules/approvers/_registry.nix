@@ -14,8 +14,11 @@
 #
 #     # Exactly one of `webauthn` and `sshKey`.
 #
-#     # A WebAuthn credential, as the approval UI's /register page shows
-#     # it. Both values are base64url without padding.
+#     # A WebAuthn credential under approve.binarin.info, made on the key
+#     # with libfido2's `fido2-cred -M` and printed as this entry by
+#     # swan-lake's `deploy-statement approver-entry` (swan-lake's
+#     # docs/deploy-gitops.md, "Adding a key"). Both values are base64url
+#     # without padding.
 #     webauthn = {
 #       credentialId = "...";
 #       # The credential's public key, a COSE_Key.
