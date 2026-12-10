@@ -1,13 +1,15 @@
 {
   pkgs,
   openFileLinkMimeTypes,
+  fileLinkHostsLisp,
 }:
 let
   inherit (pkgs) lib;
 
   # The commands open-file-link runs, as stubs that log their arguments, one
   # call per line, to $LOG/<name>. emacsclient fails with $STUB_EMACSCLIENT_ERR
-  # on stderr when that is set; xdg-mime reports every file as $STUB_TYPE
+  # on stderr when that is set, else prints $STUB_EMACSCLIENT_OUT (default
+  # nil), as Emacs prints the value; xdg-mime reports every file as $STUB_TYPE
   # (default text/plain); this computer is `testhost`.
   stubs = pkgs.runCommand "open-file-link-stubs" { } ''
     mkdir -p $out/bin
@@ -20,7 +22,8 @@ let
       if [ -n "''${STUB_EMACSCLIENT_ERR:-}" ]; then
         printf "%s\n" "$STUB_EMACSCLIENT_ERR" >&2
         exit 1
-      fi'
+      fi
+      printf "%s\n" "''${STUB_EMACSCLIENT_OUT:-nil}"'
     stub xdg-open 'printf "%s\n" "$*" >> "$LOG/xdg-open"'
     stub notify-send 'printf "%s\n" "$*" >> "$LOG/notify-send"'
     stub xdg-mime '[ "$1 $2" = "query filetype" ] || exit 1; echo "''${STUB_TYPE:-text/plain}"'
@@ -51,9 +54,10 @@ pkgs.runCommand "open-file-link-tests"
       for f in "$LOG"/*; do echo "$f:"; cat "$f"; done
       exit 1
     }
-    # The one emacsclient call is an --eval of FORM; nothing else ran.
+    # The one emacsclient call is an --eval of FORM (with a timeout of
+    # TIMEOUT seconds, default 10); nothing else ran.
     expect_emacs() {
-      [ "$(cat "$LOG/emacsclient" 2>/dev/null)" = "--timeout=10 --eval $1" ] || fail "emacsclient: want $1"
+      [ "$(cat "$LOG/emacsclient" 2>/dev/null)" = "--timeout=''${2:-10} --eval $1" ] || fail "emacsclient: want $1"
       [ ! -e "$LOG/xdg-open" ] && [ ! -e "$LOG/notify-send" ] || fail "only emacsclient: $1"
     }
     # xdg-open (started in the background) got TARGET; Emacs was not asked.
@@ -131,22 +135,63 @@ pkgs.runCommand "open-file-link-tests"
     run "$d/missing.txt"
     expect_xdg_open "$d/missing.txt"
 
-    # Another host: a notification, nothing opened.
-    run "file://otherhost$d/a.txt"
-    expect_notify "It is on otherhost"
-    run --host db3 "src/main.rs"
-    expect_notify "Not opening main.rs It is on db3"
-    run --host db3 "file://$d/a.txt"
-    expect_notify "It is on db3"
+    # Another host: to Emacs with the host, whatever the type and whether or
+    # not the path exists here; :line[:column] is always split off.
+    STUB_TYPE=application/pdf run "file://otherhost/srv/a.pdf"
+    expect_emacs "(b/open-file-link \"/srv/a.pdf\" nil nil \"otherhost\")" 60
+    run "file://other%2Dhost/srv/sp%20ace/a.txt:10"
+    expect_emacs "(b/open-file-link \"/srv/sp ace/a.txt\" 10 nil \"other-host\")" 60
+    run --host db3 "/srv/main.rs:10:4"
+    expect_emacs "(b/open-file-link \"/srv/main.rs\" 10 4 \"db3\")" 60
+    run --host db3 "~/main.rs"
+    expect_emacs "(b/open-file-link \"~/main.rs\" nil nil \"db3\")" 60
+    run --host db3 --line 7 "/srv/main.rs:10"
+    expect_emacs "(b/open-file-link \"/srv/main.rs:10\" 7 nil \"db3\")" 60
+    run --host db3 "file://$d/b.txt:5"
+    expect_emacs "(b/open-file-link \"$d/b.txt\" 5 nil \"db3\")" 60
+    run --host "a\"b" "/srv/x"
+    expect_emacs "(b/open-file-link \"/srv/x\" nil nil \"a\\\"b\")" 60
     # The URL's own host wins over --host.
     run --host db3 "file://testhost$d/a.txt"
     expect_emacs "(b/open-file-link \"$d/a.txt\" nil nil)"
+    run --host db3 "file://otherhost/srv/a.txt"
+    expect_emacs "(b/open-file-link \"/srv/a.txt\" nil nil \"otherhost\")" 60
+    # --host naming this computer: a local file.
+    run --host testhost "$d/a.txt"
+    expect_emacs "(b/open-file-link \"$d/a.txt\" nil nil)"
+    run "file://TestHost$d/a.txt"
+    expect_emacs "(b/open-file-link \"$d/a.txt\" nil nil)"
+    # A host Emacs has no prefix for: a notification naming it and the option.
+    STUB_EMACSCLIENT_OUT=unmapped-host run "file://otherhost/srv/a.txt:3"
+    expect_notify "Not opening a.txt It is on otherhost, which is not in swanLake.emacs.fileLinkHosts."
+    # A relative path on another host has no directory to resolve against.
+    run --host db3 "src/main.rs"
+    expect_notify "Not opening main.rs It is a relative path on db3."
+    [ ! -e "$LOG/emacsclient" ] || fail "relative remote path went to Emacs"
 
     # Emacs not running, or failing.
     STUB_EMACSCLIENT_ERR="emacsclient: can't find socket; have you started the server?" run "$d/a.txt"
     expect_notify "Not opening a.txt Emacs is not running."
     STUB_EMACSCLIENT_ERR="*ERROR*: Opening input file: Permission denied" run "$d/a.txt"
     expect_notify "Emacs could not open a.txt \*ERROR\*: Opening input file"
+
+    # The hosts file the home module writes sets the alist, strings quoted.
+    cat > "$TMPDIR/hosts.el" <<'EOF'
+    ${fileLinkHostsLisp {
+      "remote-1" = "/rpc:r1:";
+      "q\"b\\s" = "/rpc:q:";
+    }}
+    EOF
+    want='(("q\"b\\s" . "/rpc:q:") ("remote-1" . "/rpc:r1:"))'
+    got=$(HOME=$TMPDIR ${pkgs.emacs-nox}/bin/emacs --batch --load "$TMPDIR/hosts.el" \
+      --eval '(princ (prin1-to-string b/open-file-link-hosts))')
+    [ "$got" = "$want" ] || fail "hosts file: got $got"
+    cat > "$TMPDIR/empty.el" <<'EOF'
+    ${fileLinkHostsLisp { }}
+    EOF
+    got=$(HOME=$TMPDIR ${pkgs.emacs-nox}/bin/emacs --batch --eval '(setq b/open-file-link-hosts t)' \
+      --load "$TMPDIR/empty.el" --eval '(princ (prin1-to-string b/open-file-link-hosts))')
+    [ "$got" = nil ] || fail "empty hosts file: got $got"
 
     # Bad arguments.
     if run --line x "$d/a.txt" 2>/dev/null; then fail "--line x accepted"; fi

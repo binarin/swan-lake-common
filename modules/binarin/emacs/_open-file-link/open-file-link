@@ -11,8 +11,15 @@
 # path is on when TARGET carries no host of its own.
 #
 # Everything that is not a local text file or directory (other URLs, PDFs,
-# images, missing files) goes to xdg-open unchanged. A link to another host,
-# or a file when Emacs is not running, gets a notification and opens nothing.
+# images, missing files) goes to xdg-open unchanged. A file when Emacs is not
+# running gets a notification and opens nothing.
+#
+# A file on another host goes to Emacs whatever its type, unchecked, with the
+# host as the fourth argument of b/open-file-link: Emacs opens it over TRAMP
+# when the host is in swanLake.emacs.fileLinkHosts, else answers
+# `unmapped-host', and the notification names the host and that option. Its
+# path must be absolute (or start with ~); a :LINE or :LINE:COLUMN suffix is
+# always split off, since whether the file exists is not known here.
 #
 # The text types are text/* except text/html, the application/* types in
 # emacs_application_types below and inode/directory. The Emacs desktop entry
@@ -77,16 +84,18 @@ urldecode() {
     printf '%b' "${s//%/\\x}"
 }
 
-# Sets path, and line and column unless given, from the absolute path $1 and
-# its :LINE[:COLUMN] suffix.
+# Splits a :LINE[:COLUMN] suffix off path into line and column, unless the
+# position is given already. With $1 "if-missing", only when path does not
+# exist and path without the suffix does; with "always", whenever there is
+# one.
 split_position() {
-    path=$1
-    if [[ -n $line || -e $path ]]; then
+    local check=$1
+    if [[ -n $line ]] || [[ $check == if-missing && -e $path ]]; then
         return
     fi
-    if [[ $path =~ ^(.+):([0-9]+):([0-9]+)$ ]] && [[ -e ${BASH_REMATCH[1]} ]]; then
+    if [[ $path =~ ^(.+):([0-9]+):([0-9]+)$ ]] && [[ $check == always || -e ${BASH_REMATCH[1]} ]]; then
         path=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]} column=${BASH_REMATCH[3]}
-    elif [[ $path =~ ^(.+):([0-9]+)$ ]] && [[ -e ${BASH_REMATCH[1]} ]]; then
+    elif [[ $path =~ ^(.+):([0-9]+)$ ]] && [[ $check == always || -e ${BASH_REMATCH[1]} ]]; then
         path=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]}
     fi
 }
@@ -102,26 +111,42 @@ if [[ $target =~ ^file:(//([^/?#]*))?(/[^?#]*) ]]; then
     if [[ -n $url_host && $url_host != localhost ]]; then
         host=$url_host
     fi
-    split_position "$url_path"
-elif [[ $target == /* ]]; then
-    split_position "$target"
-elif [[ -n $host || -e $target ]]; then
-    split_position "$PWD/$target"
+    path=$url_path
+elif [[ $target == /* || -n $host || -e $target ]]; then
+    path=$target
 elif [[ $target =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
     fallback
 else
-    split_position "$PWD/$target"
+    path=$target
 fi
 
-name=${path##*/}
-name=${name:-$path}
-
-if [[ -n $host && $host != localhost && $host != "$(uname -n)" ]]; then
-    notify "Not opening $name" "It is on $host, and only files on this computer open in Emacs."
-    exit 0
+# Host names compare ignoring letter case.
+this_host=$(uname -n)
+if [[ ${host,,} == localhost || ${host,,} == "${this_host,,}" ]]; then
+    host=
 fi
 
-if [[ -d $path ]]; then
+if [[ -n $host ]]; then
+    split_position always
+    name=${path##*/}
+    name=${name:-$path}
+    if [[ $path != /* && $path != '~'* ]]; then
+        notify "Not opening $name" "It is a relative path on $host."
+        exit 0
+    fi
+else
+    if [[ $path != /* ]]; then
+        path=$PWD/$path
+    fi
+    split_position if-missing
+    name=${path##*/}
+    name=${name:-$path}
+fi
+
+if [[ -n $host ]]; then
+    # Another host's file: its type is not known here.
+    :
+elif [[ -d $path ]]; then
     :
 elif [[ -e $path ]]; then
     type=$(xdg-mime query filetype "$path" 2>/dev/null || true)
@@ -151,12 +176,19 @@ lisp_string() {
     printf '"%s"' "${s//\"/\\\"}"
 }
 
-form="(b/open-file-link $(lisp_string "$path") ${line:-nil} ${column:-nil})"
+form="(b/open-file-link $(lisp_string "$path") ${line:-nil} ${column:-nil}${host:+ $(lisp_string "$host")})"
+# Opening another host's file may first connect to it.
+timeout=10
+if [[ -n $host ]]; then
+    timeout=60
+fi
 unset ALTERNATE_EDITOR
-if ! err=$(emacsclient --timeout=10 --eval "$form" 2>&1 >/dev/null); then
-    if [[ $err == *"can't find socket"* || $err == *"No socket"* || $err == *"onnection refused"* ]]; then
-        notify "Not opening $name" "Emacs is not running."
-    else
-        notify "Emacs could not open $name" "$err"
+if out=$(emacsclient --timeout=$timeout --eval "$form" 2>&1); then
+    if [[ ${out##*$'\n'} == unmapped-host ]]; then
+        notify "Not opening $name" "It is on $host, which is not in swanLake.emacs.fileLinkHosts."
     fi
+elif [[ $out == *"can't find socket"* || $out == *"No socket"* || $out == *"onnection refused"* ]]; then
+    notify "Not opening $name" "Emacs is not running."
+else
+    notify "Emacs could not open $name" "$out"
 fi

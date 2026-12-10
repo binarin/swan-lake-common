@@ -606,6 +606,68 @@ never does."
           (kill-buffer buffer)))
       (delete-directory dir t))))
 
+;; Runs BODY with `find-file' recording the name it gets in VISITED and
+;; making current a buffer of four lines, and with frame choice stubbed out.
+(defmacro b/with-fake-file-link-visit (visited &rest body)
+  (declare (indent 1))
+  (let ((buffer (make-symbol "buffer")))
+    `(let ((,visited nil)
+           (,buffer (generate-new-buffer " *open-file-link-ert*")))
+       (unwind-protect
+           (cl-letf (((symbol-function 'b/open-file-link-frame) (lambda () nil))
+                     ((symbol-function 'make-frame)
+                      (lambda (&optional _p) (selected-frame)))
+                     ((symbol-function 'b/open-file-link-focus) #'ignore)
+                     ((symbol-function 'find-file)
+                      (lambda (name &optional _wildcards)
+                        (setq ,visited name)
+                        (set-buffer ,buffer)
+                        (erase-buffer)
+                        (insert "one\ntwo\nthree\nfour\n"))))
+             ,@body)
+         (kill-buffer ,buffer)))))
+
+(ert-deftest b/open-file-link-remote-file-maps-hosts ()
+  (let ((b/open-file-link-hosts '(("Remote-1" . "/rpc:r1:")
+                                  ("db.example.com" . "/rpc:db:"))))
+    ;; This computer, by any name, needs no entry.
+    (dolist (host (list nil "" "localhost" "LOCALHOST" (system-name)
+                        (upcase (system-name))))
+      (should (equal "/a/b.txt" (b/open-file-link-remote-file "/a/b.txt" host))))
+    (should (equal "/rpc:r1:/a/b.txt" (b/open-file-link-remote-file "/a/b.txt" "Remote-1")))
+    (should (equal "/rpc:r1:/a/b.txt" (b/open-file-link-remote-file "/a/b.txt" "remote-1")))
+    (should (equal "/rpc:db:~/x" (b/open-file-link-remote-file "~/x" "db.example.com")))
+    (should-not (b/open-file-link-remote-file "/a/b.txt" "db"))
+    (should-not (b/open-file-link-remote-file "/a/b.txt" "other"))))
+
+(ert-deftest b/open-file-link-remote-host-from-hosts-file ()
+  "The hosts file is read on every call; a host it does not list opens nothing."
+  (let* ((hosts-file (make-temp-file "open-file-link-hosts-" nil ".el"))
+         (b/open-file-link-hosts-file hosts-file)
+         (b/open-file-link-hosts nil))
+    (unwind-protect
+        (b/with-fake-file-link-visit visited
+          (with-temp-file hosts-file
+            (insert ";;; -*- lexical-binding: t -*-\n"
+                    "(setq b/open-file-link-hosts '((\"remote-1\" . \"/rpc:r1:\")))\n"))
+          (should-not (b/open-file-link "/src/main.rs" 3 2 "remote-1"))
+          (should (equal "/rpc:r1:/src/main.rs" visited))
+          (should (equal 3 (line-number-at-pos)))
+          (should (equal 1 (current-column)))
+          (setq visited nil)
+          (should (eq 'unmapped-host (b/open-file-link "/src/main.rs" nil nil "remote-2")))
+          (should-not visited)
+          ;; A local file needs no entry.
+          (should-not (b/open-file-link "/src/main.rs" nil nil "localhost"))
+          (should (equal "/src/main.rs" visited))
+          (setq visited nil)
+          (with-temp-file hosts-file
+            (insert ";;; -*- lexical-binding: t -*-\n"
+                    "(setq b/open-file-link-hosts nil)\n"))
+          (should (eq 'unmapped-host (b/open-file-link "/src/main.rs" nil nil "remote-1")))
+          (should-not visited))
+      (delete-file hosts-file))))
+
 (defvar org-capture-templates)
 (defvar b/work-org-file)
 (defvar b/murmur-home-path)
