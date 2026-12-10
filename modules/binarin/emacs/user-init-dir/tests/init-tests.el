@@ -29,12 +29,11 @@ the command with its reference expanded."
                   (goto-char (point-min))
                   (search-forward "<<report-host>>")
                   (switch-to-buffer (current-buffer))
-                  ;; C-c C-c goes to the preview, not to Babel, and the
-                  ;; runbook keeps the focus.
-                  (let ((window (selected-window)))
-                    (save-current-buffer (org-ctrl-c-ctrl-c))
-                    (should (eq (selected-window) window))
-                    (should (get-buffer-window runbook-buffer-name 'visible)))
+                  ;; C-c C-c goes to the preview, not to Babel; shown on
+                  ;; this frame, the preview gets the focus.
+                  (save-current-buffer (org-ctrl-c-ctrl-c))
+                  (should (eq (window-buffer (selected-window))
+                              (get-buffer runbook-buffer-name)))
                   (with-current-buffer runbook-buffer-name
                     (let ((text (buffer-string)))
                       (should (string-match-p
@@ -43,7 +42,7 @@ the command with its reference expanded."
                                        "$")
                                text))
                       (should (string-match-p
-                               "^    expanded from <<report-host>> (Library, line [0-9]+)$"
+                               "^      expanded  from <<report-host>> (Library, line [0-9]+)$"
                                text)))))
               (set-buffer-modified-p nil)
               (kill-buffer))))

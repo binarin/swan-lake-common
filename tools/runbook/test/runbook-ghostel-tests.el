@@ -267,11 +267,11 @@ echo not-reached
                        "Step passes is still running"))
         (runbook-ghostel-test-wait (runbook--file-key) "passes")
         ;; The next preview takes the finished terminal's place.
-        (runbook-preview)
+        (save-current-buffer (runbook-preview))
         (should (eq (get-buffer-window runbook-buffer-name) window))
         (with-current-buffer runbook-buffer-name
           (should (derived-mode-p 'runbook-preview-mode))
-          (should (string-match-p "^Step +fails" (buffer-string))))))))
+          (should (string-match-p "^fails — Fails" (buffer-string))))))))
 
 (ert-deftest runbook-ghostel-test-display-follows-alist-and-focus-moves ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-book
@@ -283,7 +283,9 @@ echo not-reached
             (runbook-test-displays nil)
             (book (current-buffer)))
         (runbook-test-goto-block "passes")
-        (runbook-preview)
+        ;; Shown on another frame, the preview leaves the focus here.
+        (runbook-test-as-if-other-frame
+          (runbook-preview))
         (should (eq (selected-window) book-window))
         (should (eq (window-buffer other-window) (get-buffer runbook-buffer-name)))
         ;; RET in the runbook runs the previewed step.

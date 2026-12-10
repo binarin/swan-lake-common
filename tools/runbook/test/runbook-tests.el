@@ -636,31 +636,43 @@ echo <<nowhere>>
 
 ;;; Preview
 
+(defun runbook-test-visible-text ()
+  "Return the text of the current buffer that is not hidden."
+  (let ((pos (point-min)) parts)
+    (while (< pos (point-max))
+      (let ((next (next-single-char-property-change pos 'invisible)))
+        (unless (invisible-p pos)
+          (push (buffer-substring-no-properties pos next) parts))
+        (setq pos next)))
+    (apply #'concat (nreverse parts))))
+
 (ert-deftest runbook-test-ctrl-c-ctrl-c-opens-preview ()
   (runbook-test-with-book runbook-test-book
     (runbook-test-goto-block "first")
     (should (save-current-buffer (runbook--ctrl-c-ctrl-c)))
     (with-current-buffer "*runbook*"
+      ;; What runs, and where; the defaults are left out.
+      (should (equal (runbook-test-visible-text)
+                     (concat "first — First step    attempt 1\n"
+                             "on " (system-name) ":" dir "\n"
+                             "  ▸ details\n"
+                             "\n"
+                             "    echo hello\n"
+                             "  ▸ details\n")))
+      (should (string-match-p "RET: run.*TAB: details.*q: cancel" header-line-format))
+      ;; The rest is in the folded details.
       (let ((text (buffer-string)))
-        (should (string-match-p "^Step +first  First step$" text))
-        (should (string-match-p "^Status +TODO, attempt 1$" text))
-        (should (string-match-p "^Runner +ghostel" text))
-        (should (string-match-p (concat "^Host +" (regexp-quote (system-name))) text))
-        (should (string-match-p (concat "^Directory " (regexp-quote dir)) text))
-        (should (string-match-p "^Expect +contains \"hello\"$" text))
-        (should (string-match-p "^Sensitive no$" text))
-        (should (string-match-p "^Errexit +set -eu$" text))
-        (should (string-match-p "^Runs +its one block$" text))
-        (should (string-match-p
-                 "^Block 1 of 1 (sh, run by sh)\n    echo hello\n    expanded from <<greeting>> (Library, line [0-9]+)\n"
-                 text))
-        (should (string-match-p "^RET: run" text)))
-      ;; The command stands out; where it came from does not.
+        (should (string-match-p "^      directory default: the runbook's directory on the Emacs host$" text))
+        (should (string-match-p "^      runner    ghostel, one fresh interactive terminal; its one block$" text))
+        (should (string-match-p "^      expect    contains \"hello\"$" text))
+        (should (string-match-p "^      latest    TODO (block [0-9a-f]\\{8\\})$" text))
+        (should (string-match-p "^      shell     sh, set -eu$" text))
+        (should (string-match-p "^      expanded  from <<greeting>> (Library, line [0-9]+)$" text)))
+      ;; The command stands out.
       (goto-char (point-min))
       (search-forward "echo hello")
       (should (memq 'org-block (ensure-list (get-text-property (1- (point)) 'face))))
       (search-forward "<<greeting>>")
-      (should (eq (get-text-property (1- (point)) 'face) 'shadow))
       (should (equal (get-text-property (1- (point)) 'runbook-noweb) "greeting")))
     (goto-char (point-min))
     (should-not (runbook--ctrl-c-ctrl-c))))
@@ -680,8 +692,12 @@ echo <<nowhere>>
     (runbook-test-run "first" "nope\n" 0)
     (runbook-test-preview "second")
     (with-current-buffer "*runbook*"
-      (should (string-match-p "^Refused +blocked by step first" (buffer-string)))
-      (should (string-match-p "^Sensitive yes" (buffer-string)))
+      (let ((text (runbook-test-visible-text)))
+        ;; Refusals and what blocks the step are never folded.
+        (should (string-match-p "^✗ blocked by step first (FAIL)" text))
+        ;; Non-defaults show in one line under the command.
+        (should (string-match-p "^    read -r -s secret; echo \"\\$secret\"\n    ⚠ sensitive\n" text)))
+      (should (string-match-p "This cannot run" header-line-format))
       (should-error (runbook-preview-run) :type 'user-error))
     (should (equal (runbook-test-status "second") "TODO"))))
 
@@ -877,18 +893,19 @@ echo three
     (goto-char (runbook-find-step "multi"))
     (should (save-current-buffer (runbook--ctrl-c-ctrl-c)))
     (with-current-buffer "*runbook*"
-      (let ((text (buffer-string)))
-        (should (string-match-p "^Runs +all 3 blocks in order, stopping at the first that fails$" text))
-        (should (string-match-p "^Block 1 of 3 (sh, run by sh)$" text))
-        (should (string-match-p "^Block 2 of 3 (bash, run by bash)$" text))
-        (should (string-match-p "^Errexit +off (:errexit no)$" text))
-        (should (string-match-p "^Sensitive yes" text))))
+      (let ((text (runbook-test-visible-text)))
+        (should (string-match-p "^multi — Several blocks    attempt 1$" text))
+        (should (string-match-p "\nblock 1\n    echo one\n  ▸ details\n" text))
+        (should (string-match-p "\nblock 2\n    echo two\n    ⚠ errexit off\n  ▸ details\n" text))
+        (should (string-match-p "\nblock 3\n    echo three\n    ⚠ sensitive\n  ▸ details\n" text)))
+      (should (string-match-p "all 3 blocks in order, stopping at the first that fails"
+                              (buffer-string))))
     (set-buffer (get-file-buffer file))
     (runbook-test-preview-block "multi" 2)
     (with-current-buffer "*runbook*"
-      (let ((text (buffer-string)))
-        (should (string-match-p "^Runs +block 2 of 3 only$" text))
-        (should-not (string-match-p "^Block 1" text))
+      (let ((text (runbook-test-visible-text)))
+        (should (string-match-p "^multi — Several blocks    attempt 1, block 2 of 3 only$" text))
+        (should-not (string-match-p "^block 1" text))
         (should (string-match-p "^    echo two$" text)))
       (let ((runbook-run-function (runbook-test-runner (cons "two\n" 0))))
         (runbook-preview-run)))
@@ -952,7 +969,7 @@ echo three
     (should (equal (runbook-test-block-states "multi") "DONE TODO DONE DONE"))
     (runbook-test-preview-block "multi" 2)
     (with-current-buffer "*runbook*"
-      (should (string-match-p "^Latest +TODO (block [0-9a-f]\\{8\\})$" (buffer-string))))
+      (should (string-match-p "^      latest    TODO (block [0-9a-f]\\{8\\})$" (buffer-string))))
     (runbook-test-run-blocks "multi" 2 '("new\n" . 0))
     (should (equal (runbook-test-block-states "multi") "DONE DONE DONE DONE"))
     (should (equal (runbook-test-block-results "multi" 2) ": new\n"))
@@ -1016,36 +1033,63 @@ It records ALIST and `display-buffer-overriding-action'."
       (let ((display-buffer-alist '(("\\`\\*runbook\\*\\'" (runbook-test-display-in-other-window))))
             (runbook-test-displays nil))
         (runbook-test-goto-block "first")
-        (runbook-preview)
+        (save-current-buffer (runbook-preview))
         (should runbook-test-displays)
         (should (equal (nth 1 (car runbook-test-displays)) '(nil)))
         (should (eq (window-buffer other-window) (get-buffer runbook-buffer-name)))
-        ;; The human goes on reading the runbook.
-        (should (eq (selected-window) book-window))
         (should (eq (window-buffer book-window) (current-buffer)))))))
+
+(defmacro runbook-test-as-if-other-frame (&rest body)
+  "Run BODY as if the preview landed on another frame.
+Batch Emacs has one frame, so the frame test is replaced."
+  (declare (indent 0) (debug t))
+  `(cl-letf (((symbol-function 'runbook--same-frame-p) #'ignore))
+     ,@body))
+
+(ert-deftest runbook-test-preview-focus-depends-on-its-frame ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-with-windows
+      (let ((book (current-buffer)))
+        ;; On the runbook's frame the preview gets the focus, so its keys work.
+        (runbook-test-goto-block "first")
+        (runbook-preview)
+        (should (eq (selected-window) (get-buffer-window runbook-buffer-name)))
+        (should (eq (key-binding "q") 'runbook-preview-cancel))
+        ;; q closes it and goes back to the runbook.
+        (runbook-preview-cancel)
+        (should (eq (selected-window) book-window))
+        (should (eq (current-buffer) book))
+        (should-not (get-buffer runbook-buffer-name))
+        ;; On another frame the focus stays in the runbook.
+        (runbook-test-goto-block "first")
+        (runbook-test-as-if-other-frame
+          (runbook-preview))
+        (should (eq (selected-window) book-window))
+        (should (get-buffer-window runbook-buffer-name))))))
 
 (ert-deftest runbook-test-preview-reuses-the-runbook-window ()
   (runbook-test-with-book runbook-test-book
     (runbook-test-with-windows
       (set-window-buffer other-window (get-buffer-create runbook-buffer-name))
       (runbook-test-goto-block "first")
-      (runbook-preview)
+      (save-current-buffer (runbook-preview))
       (should (= (length (window-list)) 2))
       (should (eq (window-buffer other-window) (get-buffer runbook-buffer-name)))
-      (should (eq (selected-window) book-window))
       ;; The default pops up a window when none shows the buffer.
+      (select-window book-window)
       (set-window-buffer other-window (get-buffer "*scratch*"))
       (runbook-test-goto-block "second")
-      (runbook-preview)
-      (should (get-buffer-window runbook-buffer-name))
-      (should (eq (selected-window) book-window)))))
+      (save-current-buffer (runbook-preview))
+      (should (get-buffer-window runbook-buffer-name)))))
 
 (ert-deftest runbook-test-ret-in-the-runbook-runs-the-previewed-step ()
   (runbook-test-with-book runbook-test-book
     (runbook-test-with-windows
       (runbook-test-goto-block "first")
       (should (eq (key-binding (kbd "RET")) 'org-return))
-      (runbook-preview)
+      ;; For a preview on another frame, RET in the runbook runs it.
+      (runbook-test-as-if-other-frame
+        (runbook-preview))
       (should (eq (key-binding (kbd "RET")) 'runbook-run-previewed))
       ;; Only in the previewed step.
       (save-excursion
@@ -1092,6 +1136,36 @@ It records ALIST and `display-buffer-overriding-action'."
           (runbook-terminal-close))
         (should (eq (selected-window) book-window))
         (should-not (get-buffer runbook-buffer-name))))))
+
+(ert-deftest runbook-test-preview-details-toggle ()
+  (runbook-test-with-book runbook-test-multi-book
+    (goto-char (runbook-find-step "multi"))
+    (runbook-preview)
+    (with-current-buffer "*runbook*"
+      (should (= (length (runbook--details-overlays)) 4))
+      (should (cl-every (lambda (overlay) (overlay-get overlay 'invisible))
+                        (runbook--details-overlays)))
+      ;; TAB on a block shows its details only.
+      (goto-char (point-min))
+      (search-forward "echo two")
+      (runbook-preview-toggle-details)
+      (let ((text (runbook-test-visible-text)))
+        (should (string-match-p "^  ▾ details\n      expect    contains \"two\"$" text))
+        (should-not (string-match-p "expect    (none)" text)))
+      ;; TAB on the details line hides them again.
+      (search-forward "details")
+      (runbook-preview-toggle-details)
+      (should-not (string-match-p "expect" (runbook-test-visible-text)))
+      ;; S-TAB shows all, then hides all.
+      (runbook-preview-toggle-all-details)
+      (should (cl-notany (lambda (overlay) (overlay-get overlay 'invisible))
+                         (runbook--details-overlays)))
+      (should-not (string-match-p "▸" (runbook-test-visible-text)))
+      (runbook-preview-toggle-all-details)
+      (should (cl-every (lambda (overlay) (overlay-get overlay 'invisible))
+                        (runbook--details-overlays)))
+      (should (eq (key-binding (kbd "TAB")) 'runbook-preview-toggle-details))
+      (should (eq (key-binding (kbd "<backtab>")) 'runbook-preview-toggle-all-details)))))
 
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

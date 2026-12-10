@@ -30,10 +30,11 @@ the mode (`user-lisp/b-runbook.el`).
 | on a step's src block | `C-c C-c` | preview running only that block |
 | on a step's heading | `C-c C-c` | preview running all its blocks in order |
 | preview | `RET` | run it (re-checks the file first) |
-| in the step, while its preview shows | `RET` | run it, as `RET` in the preview does |
-| preview, on `expanded from <<ref>>` | `RET` / `e` | jump to that block |
+| in the step, while its preview shows on another frame | `RET` | run it, as `RET` in the preview does |
+| preview, on `<<ref>>` in the details | `RET` / `e` | jump to that block |
 | preview | `e` | jump to the block at point |
-| preview | `q` | cancel |
+| preview | `TAB` / `S-TAB` | show or hide the details at point / all details |
+| preview | `q` | cancel, back to the runbook |
 | start of a step heading | `n` / `p` | next / previous unfinished step (speed keys) |
 | finished terminal | `n` | back to the runbook, on to the next unfinished step |
 | finished terminal | `q` | close it, back to the runbook |
@@ -45,16 +46,36 @@ default reuses a window already showing `*runbook*` on any visible frame,
 else pops up a window. The owner's configuration (`b-runbook.el`) sends it
 where `*compilation*` goes: the dedicated output frame.
 
-Focus: the preview shows without taking it, so you keep reading the
-runbook; `RET` there (anywhere in the previewed step, while the preview is
-visible; elsewhere `RET` stays Org's) or in the preview starts the run.
-The terminal then gets the input focus, on whatever frame it is. When the
-run ends nothing moves; `n` or `q` in the terminal give the focus back to
-the runbook's window and frame.
+Focus depends on where the preview lands. On the runbook's own frame its
+window is selected, so `RET`, `e`, `TAB` and `q` reach it; `q` closes it and
+goes back to the runbook. On another frame (such as the output frame) the
+focus stays in the runbook, where `RET` (anywhere in the previewed step,
+while the preview is visible; elsewhere `RET` stays Org's) runs it too.
+Either way the terminal gets the input focus when the run starts, on
+whatever frame it is. When the run ends nothing moves; `n` or `q` in the
+terminal give the focus back to the runbook's window and frame.
 
-The preview shows each block's command as it runs (references expanded)
-first; a dim `expanded from <<name>> (heading, line N)` line under it says
-where references came from. A run puts its terminal where the preview was;
+The preview shows what runs and where, and little else:
+
+```
+check-host — Check where commands run    attempt 2
+on myhost:/tmp/
+  ▸ details
+
+    printf 'running on %s in %s\n' "$(uname -n)" "$PWD"
+  ▸ details
+```
+
+With several blocks each command has a `block N` line above it. Defaults
+are not shown (errexit on, not sensitive, the ghostel runner, the shell
+of the block's language); a block that differs gets one line such as
+`⚠ errexit off · sensitive` under its command. Reasons the run is refused,
+such as a failed earlier step that blocks it, are always shown (`✗ ...`).
+The rest is folded under `▸ details`: for the step, where the directory
+came from, the runner and earlier steps not yet done; for each block, its
+`:expect`, its latest state and hash, its shell and errexit line, and
+`expanded from <<name>> (heading, line N)` for its references. A run puts
+its terminal where the preview was;
 a new preview or run replaces an old terminal (its output is in
 `#+RESULTS:` and the log). While a step runs, `C-c C-c` is refused.
 

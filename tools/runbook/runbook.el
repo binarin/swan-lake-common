@@ -1141,13 +1141,18 @@ The step left behind folds when it is done or skipped."
   :parent special-mode-map
   "RET" #'runbook-preview-run
   "e" #'runbook-preview-jump
+  "TAB" #'runbook-preview-toggle-details
+  "<backtab>" #'runbook-preview-toggle-all-details
   "q" #'runbook-preview-cancel)
 
 (define-derived-mode runbook-preview-mode special-mode "Runbook-Preview"
   "Shows what running a runbook step would do.
-\\<runbook-preview-mode-map>\\[runbook-preview-run] runs it, \\[runbook-preview-jump] \
-jumps to the source at point, \\[runbook-preview-cancel] cancels."
-  (setq truncate-lines t))
+\\<runbook-preview-mode-map>
+\\[runbook-preview-run] runs it, \\[runbook-preview-jump] jumps to the source at point,
+\\[runbook-preview-toggle-details] shows or hides the details at point,
+\\[runbook-preview-toggle-all-details] all of them, \\[runbook-preview-cancel] cancels."
+  (setq truncate-lines t)
+  (add-to-invisibility-spec 'runbook-details))
 
 (defun runbook--block-index-at-point (heading-pos)
   "Return the 1-based index of the src block at point in the step at HEADING-POS.
@@ -1175,28 +1180,32 @@ blocks run in order."
 (defun runbook--show-preview (source resolution)
   "Display RESOLUTION of a step of the runbook buffer SOURCE.
 The preview takes `runbook-buffer-name', replacing the terminal of an
-earlier run, in its window.  The selected window and frame stay, so
-the human goes on reading the runbook; RET there runs the step too."
+earlier run, in its window.  On the runbook's own frame the preview's
+window is selected; on another frame the focus stays in the runbook,
+where RET runs the step too."
   (let ((buffer (get-buffer-create runbook-buffer-name)))
     (with-current-buffer buffer
       (runbook-preview-mode)
       (setq runbook-preview--buffer source
             runbook-preview--resolution resolution
             ;; The keys stay in sight when the window is short.
-            header-line-format (if (plist-get resolution :problems)
-                                   "This cannot run.  e: jump to source   q: cancel"
-                                 "RET: run   e: jump to source   q: cancel"))
+            header-line-format
+            (concat (if (plist-get resolution :problems)
+                        "This cannot run.  "
+                      "RET: run   ")
+                    "e: jump to source   TAB: details   q: cancel"))
       (let ((inhibit-read-only t))
         (erase-buffer)
         (runbook--insert-preview resolution source)
         (goto-char (point-min))))
-    (runbook--show-buffer buffer)))
+    (let ((window (runbook--show-buffer buffer)))
+      (when (runbook--same-frame-p window)
+        (select-window window))
+      window)))
 
-(defun runbook--preview-field (label value &optional face)
-  "Insert a preview line with LABEL and VALUE."
-  (insert (propertize (format "%-10s" label) 'face 'bold)
-          (if face (propertize value 'face face) value)
-          "\n"))
+(defun runbook--same-frame-p (window)
+  "Return non-nil if WINDOW is on the selected frame."
+  (eq (window-frame window) (selected-frame)))
 
 (defun runbook--describe-scope (resolution)
   "Return which blocks of the step RESOLUTION runs, as text."
@@ -1221,70 +1230,126 @@ the human goes on reading the runbook; RET there runs the step too."
                    (line-number-at-pos pos)))
        "not a named block in this file"))))
 
+(defun runbook--block-flags (block)
+  "Return what BLOCK does differently from the defaults, as one line, or nil.
+The defaults are errexit on, not sensitive, and the ghostel runner."
+  (let ((flags (delq nil (list (and (null (plist-get block :errexit)) "errexit off")
+                               (and (plist-get block :sensitive) "sensitive")))))
+    (and flags (string-join flags " · "))))
+
+(defun runbook--insert-details (fields)
+  "Insert a folded details section holding FIELDS, (LABEL . VALUE) pairs.
+A VALUE may carry text properties, such as a jump target for `e'."
+  (when fields
+    (let ((header-start (point)))
+      (insert (propertize "  ▸ details" 'face 'shadow) "\n")
+      (let ((start (point)))
+        (pcase-dolist (`(,label . ,value) fields)
+          (insert (propertize (format "      %-9s " label) 'face 'shadow) value "\n"))
+        (let ((overlay (make-overlay start (point))))
+          (overlay-put overlay 'runbook-details t)
+          (overlay-put overlay 'invisible 'runbook-details)
+          (put-text-property header-start start 'runbook-details overlay))))))
+
 (defun runbook--insert-preview (resolution source)
-  "Insert the preview text of RESOLUTION of a step of SOURCE here."
-  (let ((where (plist-get resolution :where))
-        (problems (plist-get resolution :problems))
-        (count (plist-get resolution :block-count)))
-    (runbook--preview-field "Step" (format "%s  %s" (or (plist-get resolution :id) "(no id)")
-                                           (plist-get resolution :title)))
-    (runbook--preview-field "Status" (format "%s, attempt %d" (plist-get resolution :status)
-                                             (plist-get resolution :attempt)))
-    (runbook--preview-field "Runs" (runbook--describe-scope resolution))
-    (runbook--preview-field "Runner" (format "%s (fresh interactive terminal)"
-                                             (plist-get resolution :runner)))
-    (runbook--preview-field "Host" (format "%s (Emacs host)" (plist-get where :host)))
-    (runbook--preview-field "Directory" (plist-get where :directory))
-    (runbook--preview-field "" (plist-get where :source) 'shadow)
-    (when-let* ((pending (plist-get resolution :pending)))
-      (runbook--preview-field "Pending" (format "earlier steps not done: %s"
-                                                (string-join pending ", "))
-                              'warning))
-    (dolist (problem problems)
-      (runbook--preview-field "Refused" problem 'error))
-    (dolist (block (plist-get resolution :blocks))
+  "Insert the preview text of RESOLUTION of a step of SOURCE here.
+What runs comes first; defaults are left out; the rest is in folded
+details, except reasons the run is refused."
+  (let* ((where (plist-get resolution :where))
+         (count (plist-get resolution :block-count))
+         (blocks (plist-get resolution :blocks)))
+    (insert (propertize (format "%s — %s" (or (plist-get resolution :id) "(no id)")
+                                (plist-get resolution :title))
+                        'face 'bold)
+            (format "    attempt %d" (plist-get resolution :attempt))
+            (if (and (integerp (plist-get resolution :scope)) (> count 1))
+                (format ", %s" (runbook--describe-scope resolution))
+              "")
+            "\n"
+            (format "on %s:%s\n" (plist-get where :host) (plist-get where :directory)))
+    (dolist (problem (plist-get resolution :problems))
+      (insert (propertize (concat "✗ " problem) 'face 'error) "\n"))
+    (runbook--insert-details
+     (delq nil (list (cons "directory" (plist-get where :source))
+                     (cons "runner" (format "%s, one fresh interactive terminal; %s"
+                                            (plist-get resolution :runner)
+                                            (runbook--describe-scope resolution)))
+                     (when-let* ((pending (plist-get resolution :pending)))
+                       (cons "pending" (format "earlier steps not done: %s"
+                                               (string-join pending ", ")))))))
+    (dolist (block blocks)
       (let ((start (point))
             (lang (plist-get block :lang)))
-        (insert "\n" (propertize (format "Block %d of %d (%s%s)" (plist-get block :index) count
-                                         (or lang "?")
-                                         (if-let* ((shell (plist-get block :shell)))
-                                             (format ", run by %s" shell)
-                                           ""))
-                                 'face 'bold)
-                "\n")
-        ;; The command comes first and stands out; where its references
-        ;; came from is one dim line under it.
+        (insert "\n")
+        (when (> count 1)
+          (insert (propertize (format "block %d" (plist-get block :index)) 'face 'bold) "\n"))
         (let ((command-start (point)))
           (insert (runbook--fontify lang (or (plist-get block :command) "")) "\n")
           (indent-rigidly command-start (point) 4)
           (add-face-text-property command-start (point) 'org-block t))
-        (when-let* ((names (plist-get block :noweb)))
-          (insert (propertize "    expanded from " 'face 'shadow)
-                  (mapconcat (lambda (name)
-                               (concat (propertize (format "<<%s>>" name)
-                                                   'runbook-noweb name
-                                                   'face 'shadow
-                                                   'mouse-face 'highlight
-                                                   'help-echo "e or RET: jump to this block")
-                                       (propertize (format " (%s)" (runbook--noweb-source source name))
-                                                   'face 'shadow)))
-                             names
-                             (propertize ", " 'face 'shadow))
-                  "\n"))
-        (runbook--preview-field "Expect" (if-let* ((expect (plist-get block :expect)))
-                                             (runbook-describe-expect expect)
-                                           "(none)"))
-        (runbook--preview-field "Sensitive" (if (plist-get block :sensitive)
-                                                "yes: output is not stored"
-                                              "no"))
-        (runbook--preview-field "Errexit" (or (plist-get block :errexit) "off (:errexit no)"))
-        (runbook--preview-field "Latest" (format "%s (block %s)" (plist-get block :state)
-                                                 (plist-get block :hash)))
-        (put-text-property start (point) 'runbook-block (plist-get block :index))))
-    (insert "\n" (if problems
-                     (propertize "This cannot run.  e: jump to source   q: cancel" 'face 'error)
-                   "RET: run   e: jump to source   q: cancel")
-            "\n")))
+        (when-let* ((flags (runbook--block-flags block)))
+          (insert (propertize (concat "    ⚠ " flags) 'face 'warning) "\n"))
+        (runbook--insert-details
+         (delq nil
+               (list (cons "expect" (if-let* ((expect (plist-get block :expect)))
+                                        (runbook-describe-expect expect)
+                                      "(none)"))
+                     (cons "latest" (format "%s (block %s)" (plist-get block :state)
+                                            (plist-get block :hash)))
+                     (cons "shell" (format "%s, %s" (or (plist-get block :shell) shell-file-name)
+                                           (or (plist-get block :errexit) "errexit off")))
+                     (when-let* ((names (plist-get block :noweb)))
+                       (cons "expanded"
+                             (mapconcat
+                              (lambda (name)
+                                (concat "from "
+                                        (propertize (format "<<%s>>" name)
+                                                    'runbook-noweb name
+                                                    'mouse-face 'highlight
+                                                    'help-echo "e or RET: jump to this block")
+                                        (format " (%s)" (runbook--noweb-source source name))))
+                              names ", "))))))
+        (put-text-property start (point) 'runbook-block (plist-get block :index))))))
+
+(defun runbook--details-overlays ()
+  "Return the details overlays of the preview."
+  (cl-remove-if-not (lambda (overlay) (overlay-get overlay 'runbook-details))
+                    (overlays-in (point-min) (point-max))))
+
+(defun runbook--set-details-shown (overlay shown)
+  "Show the details in OVERLAY when SHOWN, else hide them."
+  (overlay-put overlay 'invisible (if shown nil 'runbook-details))
+  (let ((inhibit-read-only t)
+        (header (save-excursion (goto-char (overlay-start overlay))
+                                (forward-line -1)
+                                (point))))
+    (save-excursion
+      (goto-char header)
+      (when (looking-at "  \\([▸▾]\\)")
+        (replace-match (if shown "▾" "▸") t t nil 1)))))
+
+(defun runbook-preview-toggle-details ()
+  "Show or hide the details at point: on a details line, or of the block at point."
+  (interactive)
+  (let ((overlay (or (get-text-property (point) 'runbook-details)
+                     (cl-find-if (lambda (overlay) (<= (overlay-start overlay) (point) (overlay-end overlay)))
+                                 (runbook--details-overlays))
+                     (save-excursion
+                       (let ((index (get-text-property (point) 'runbook-block)))
+                         (cl-find-if (lambda (overlay)
+                                       (equal (get-text-property (overlay-start overlay) 'runbook-block)
+                                              index))
+                                     (runbook--details-overlays)))))))
+    (unless overlay (user-error "No details here"))
+    (runbook--set-details-shown overlay (overlay-get overlay 'invisible))))
+
+(defun runbook-preview-toggle-all-details ()
+  "Show all details of the preview, or hide them all when all are shown."
+  (interactive)
+  (let* ((overlays (runbook--details-overlays))
+         (show (cl-some (lambda (overlay) (overlay-get overlay 'invisible)) overlays)))
+    (dolist (overlay overlays)
+      (runbook--set-details-shown overlay show))))
 
 (defun runbook--fontify (lang code)
   "Return CODE with the faces the major mode of LANG gives it."
@@ -1386,9 +1451,12 @@ whose section point is in, else the first block that runs."
     (org-fold-show-entry t)))
 
 (defun runbook-preview-cancel ()
-  "Close the preview without running anything."
+  "Close the preview without running anything, back to the runbook."
   (interactive)
-  (quit-window t))
+  (let ((source runbook-preview--buffer))
+    (quit-window t)
+    (when-let* ((window (and (buffer-live-p source) (get-buffer-window source 'visible))))
+      (runbook--select-window window))))
 
 
 ;;; Mode
