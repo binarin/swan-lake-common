@@ -30,18 +30,32 @@ the mode (`user-lisp/b-runbook.el`).
 | on a step's src block | `C-c C-c` | preview running only that block |
 | on a step's heading | `C-c C-c` | preview running all its blocks in order |
 | preview | `RET` | run it (re-checks the file first) |
-| preview | `e` | jump to the block at point, or to the `<<ref>>` at point |
+| preview, on `expanded from <<ref>>` | `RET` / `e` | jump to that block |
+| preview | `e` | jump to the block at point |
 | preview | `q` | cancel |
 | start of a step heading | `n` / `p` | next / previous unfinished step (speed keys) |
+| finished terminal | `n` | next unfinished step in the runbook |
 | finished terminal | `q` | close it |
 
-`M-x runbook-pace` folds the file back to its pace: headings shown, the
-current step open, done steps folded with a summary on the heading.
+Preview and terminal share one buffer, `*runbook*`, in one side window. The
+preview shows each block's command as it runs (references expanded) first;
+a dim `expanded from <<name>> (heading, line N)` line under it says where
+references came from. `RET` replaces the preview with the run's terminal in
+the same window; a new preview or run replaces an old terminal (its output
+is in `#+RESULTS:` and the log). While a step runs, `C-c C-c` is refused.
+
+Nothing moves on its own. When a run ends the terminal stays open with a
+footer such as `DONE · exit 0 · expect pass  —  n: next step, q: close`;
+the step's keyword, properties, results and heading summary update, but
+point and folding in the runbook stay as they are. A done step folds when
+you leave it: `n` (in the terminal or at its heading), or running another
+step. Opening a runbook folds it to its pace once: headings shown, the
+current step open; `M-x runbook-pace` does that again.
 
 ## File format
 
 ```org
-#+TODO: TODO RUN FAIL | DONE SKIP
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
 
 * Phase heading (no keyword: not a step)
 ** TODO Imperative step title
@@ -54,13 +68,16 @@ some-command --flag
 #+end_src
 ```
 
-- A **step** is a heading with one of the keywords `TODO RUN FAIL DONE
-  SKIP` and a unique `:ID:`. It holds one or more src blocks, its commands
-  in order, in `sh`, `bash`, `zsh` or `shell` (the latter runs
-  `shell-file-name`). Steps run in document order: a step in `FAIL` or
-  `RUN` blocks every later step until it is re-run, fixed by hand or set
-  to `SKIP`. The mode sets these keywords itself; the `#+TODO` line keeps
-  them for other tools.
+- A **step** is a heading with a status keyword and a unique `:ID:`. The
+  keywords are those of the Emacs configuration: `TODO` not started,
+  `NEXT` the current step (running, or some of its blocks done), `FAIL`
+  failed, `AGNT` waiting on the agent at a review point (reserved for
+  review points), `DONE` done, `CNCL` skipped. A step holds one or more
+  src blocks, its commands in order, in `sh`, `bash`, `zsh` or `shell`
+  (the latter runs `shell-file-name`). Steps run in document order: a step
+  in `FAIL` or `AGNT` blocks every later step until it is re-run, fixed by
+  hand or set to `CNCL`. The mode sets these keywords itself; the `#+TODO`
+  line keeps them for other tools.
 - **Errexit**: each block runs in its own shell with `set -euo pipefail`
   (bash, zsh, ksh) or `set -eu` (other shells, such as `sh`) before it, so
   it stops at its first failing command or unset variable. `:errexit no`
@@ -83,24 +100,27 @@ some-command --flag
 A run covers all blocks of a step, or one of them. All blocks run in one
 terminal, in order, and the run stops at the first block that fails: one
 that exits non-zero, or whose `:expect` does not hold. A run sets the step
-to `RUN` and bumps `:ATTEMPTS:` (once per run, whatever it covers). When
+to `NEXT` and bumps `:ATTEMPTS:` (once per run, whatever it covers). When
 it ends:
 
 - every block that ran gets its own `#+RESULTS:`: the last 20 lines of its
   output (`runbook-results-lines`), or a note for a sensitive block; a
   whole-step run removes the results of blocks it did not reach;
-- with several blocks, `:BLOCKS:` holds each block's latest state, `DONE`,
+- `:BLOCKS:` holds each block's latest state, `DONE`,
   `FAIL` or `TODO`, keyed by a short hash of what the block runs: its
   command after noweb expansion, its language (which picks the shell) and
   its errexit line (`3f2a1b9c=DONE 9d0e11aa=FAIL`). A block edited since
   its last run, a new one, or one a whole-step run did not reach reads as
   `TODO`; reordered blocks keep their states; states of blocks no longer
   in the step are dropped at the next write. Identical blocks share a
-  state. The preview shows each block's hash and latest state;
+  state. A one-block step without `:BLOCKS:` (run before it was kept for
+  one block) takes its block's state from its keyword. The preview shows
+  each block's hash and latest state;
 - the keyword becomes `FAIL` if the run failed or any block's latest state
-  is `FAIL`, `DONE` once every block's latest state is `DONE`, and `TODO`
-  otherwise. So a step can be finished block by block: running only its
-  second block leaves it `TODO` until the others are done too. The
+  is `FAIL`, `DONE` once every block's latest state is `DONE`, `NEXT` when
+  some are, and `TODO` otherwise. So a step can be finished block by
+  block: running only its second block leaves it `NEXT` until the others
+  are done too. The
   keyword is recomputed only when a run ends, so editing a block of a
   `DONE` step leaves it `DONE` until its next run;
 - `:EXIT:` holds the exit status of the last block that ran (128+N for a
@@ -111,9 +131,7 @@ it ends:
   shell, exit, verdict and command; the previous attempt's log is kept as
   `<id>.N.log`. A run of sensitive blocks only writes no log.
 
-The terminal opens in a side window and takes input (PIN prompts, `read`).
-It closes when every block of the run passed and stays open otherwise.
-Between blocks the terminal waits for Emacs to judge the block that ended
+The terminal takes input (PIN prompts, `read`). Between blocks the terminal waits for Emacs to judge the block that ended
 and type a go or stop token, which the terminal does not echo.
 
 The buffer follows its file (`auto-revert-mode`, remote files too), reverts
@@ -132,8 +150,10 @@ cp tools/runbook/examples/demo.org /tmp/demo.org
 emacsclient -n /tmp/demo.org
 ```
 
-Run the steps with `C-c C-c` and `RET`: the first reads a passphrase in the
-terminal, the second passes its `:expect`. The third has three blocks: run
+Run the steps with `C-c C-c` and `RET`, and go on with `n` in the terminal
+once a run has ended: the first reads a passphrase in the terminal, the
+second passes its `:expect` (its preview shows the command with
+`<<report-host>>` expanded, and a dim line saying where that came from). The third has three blocks: run
 it from its heading and it stops at the second block; fix it as its text
 says and run it again. The fourth fails its `:expect`; edit it as its text
 says and run it again: `:ATTEMPTS:` becomes 2 and

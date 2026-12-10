@@ -96,8 +96,8 @@ the driver does, it goes on to the next block only when told go-NONCE."
        (when (buffer-live-p buffer)
          (with-current-buffer buffer (set-buffer-modified-p nil))
          (kill-buffer buffer))
-       (when (get-buffer "*runbook preview*")
-         (kill-buffer "*runbook preview*"))
+       (when (get-buffer "*runbook*")
+         (kill-buffer "*runbook*"))
        (delete-directory dir t))))
 
 (defun runbook-test-run (id output exit)
@@ -189,9 +189,9 @@ BLOCKS are as for `runbook-test-runner'."
 (ert-deftest runbook-test-mode-sets-status-keywords ()
   (runbook-test-with-book
       (concat runbook-test-book
-              "* RUN Running\n* FAIL Failed\n* SKIP Skipped\n* DONE Done\n")
+              "* NEXT Current\n* FAIL Failed\n* AGNT Waiting\n* CNCL Skipped\n* DONE Done\n")
     (should (equal (mapcar (lambda (step) (plist-get step :status)) (runbook-steps))
-                   '("TODO" "TODO" "RUN" "FAIL" "SKIP" "DONE")))
+                   '("TODO" "TODO" "NEXT" "FAIL" "AGNT" "CNCL" "DONE")))
     (should (equal (cdr (assq :eval org-babel-default-header-args)) "never"))
     (runbook-mode -1)
     (should-not (member "FAIL" org-todo-keywords-1))))
@@ -338,7 +338,7 @@ echo <<nowhere>>
     (should-error (runbook-test-run "second" "x" 0) :type 'user-error)
     (should (equal (runbook-test-status "second") "TODO"))
     (goto-char (runbook-find-step "first"))
-    (runbook--set-status "SKIP")
+    (runbook--set-status "CNCL")
     (should-not (plist-get (runbook-resolve-step "second") :problems))
     (runbook--set-status "FAIL")
     (runbook-test-run "first" "hello\n" 0)
@@ -470,10 +470,17 @@ echo <<nowhere>>
   (runbook-test-with-book runbook-test-book
     (let ((runbook-run-function #'runbook-test-deferred-runner))
       (runbook--start (current-buffer) (runbook-resolve-step "first"))
-      (should (equal (runbook-test-status "first") "RUN"))
-      (should (string-match-p "^\\*\\* RUN First" (runbook-test-disk-text file)))
-      (should-error (runbook--start (current-buffer) (runbook-resolve-step "first"))
+      (should (equal (runbook-test-status "first") "NEXT"))
+      (should (string-match-p "^\\*\\* NEXT First" (runbook-test-disk-text file)))
+      (should (equal (cadr (should-error (runbook--start (current-buffer) (runbook-resolve-step "first"))
+                                         :type 'user-error))
+                     "Step first is still running"))
+      ;; Nothing else runs, or previews, while a step runs.
+      (should-error (runbook--start (current-buffer) (runbook-resolve-step "second"))
                     :type 'user-error)
+      (runbook-test-goto-block "second")
+      (should (equal (cadr (should-error (runbook-preview) :type 'user-error))
+                     "Step first is still running"))
       (runbook-run-finish (car runbook-test-runs) 0)
       (should (equal (runbook-test-status "first") "FAIL")))))
 
@@ -528,21 +535,88 @@ echo <<nowhere>>
 
 ;;; Pacing
 
-(ert-deftest runbook-test-pacing-folds-done-steps ()
+(defun runbook-test-heading-summary (id)
+  "Return the summary shown on the heading of step ID."
+  (save-excursion
+    (goto-char (runbook-find-step id))
+    (cl-some (lambda (overlay) (and (overlay-get overlay 'runbook-summary)
+                                    (overlay-get overlay 'display)))
+             (overlays-in (1- (line-end-position)) (line-end-position)))))
+
+(ert-deftest runbook-test-mode-opens-the-current-step ()
   (runbook-test-with-book runbook-test-book
-    (runbook-test-run "first" "hello\n" 0)
     (goto-char (runbook-find-step "first"))
-    (forward-line 1)
-    (should (org-invisible-p))
-    (goto-char (runbook-find-step "second"))
     (re-search-forward "^#\\+begin_src")
     (should-not (org-invisible-p))
+    (goto-char (runbook-find-step "second"))
+    (forward-line 1)
+    (should (org-invisible-p))))
+
+(ert-deftest runbook-test-run-leaves-point-and-folding ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-goto-block "first")
+    (should (looking-at "echo <<greeting>>$"))
+    (progn
+      (runbook-test-run "first" "hello\n" 0)
+      ;; Point stays on the same text; the property drawer above it grew.
+      (should (looking-at "echo <<greeting>>$"))
+      (should-not (org-invisible-p))
+      (should (equal (runbook-test-status "first") "DONE"))
+      (should (equal (substring-no-properties (runbook-test-heading-summary "first"))
+                     "p  exit 0, expect pass"))
+      ;; The second step stays folded: nothing jumps ahead.
+      (goto-char (runbook-find-step "second"))
+      (forward-line 1)
+      (should (org-invisible-p))
+      ;; Leaving the done step with n folds it.
+      (goto-char (runbook-find-step "first"))
+      (runbook-next-unfinished)
+      (should (equal (org-entry-get nil "ID") "second"))
+      (goto-char (runbook-find-step "first"))
+      (forward-line 1)
+      (should (org-invisible-p)))))
+
+(ert-deftest runbook-test-running-another-step-folds-the-done-one ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-goto-block "first")
+    (runbook-test-run "first" "hello\n" 0)
     (forward-line 1)
     (should-not (org-invisible-p))
+    (runbook-test-run "second" "x\n" 0)
     (goto-char (runbook-find-step "first"))
-    (let ((summary (cl-some (lambda (overlay) (overlay-get overlay 'after-string))
-                            (overlays-in (line-end-position) (line-end-position)))))
-      (should (string-match-p "exit 0, expect pass" summary)))))
+    (forward-line 1)
+    (should (org-invisible-p))))
+
+(ert-deftest runbook-test-terminal-footer-and-keys ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-goto-block "first")
+    (runbook-test-run "first" "hello\n" 0)
+    (let ((run (car runbook-test-runs))
+          (book (current-buffer))
+          (terminal (get-buffer-create runbook-buffer-name)))
+      (should (equal (runbook-run-footer run)
+                     "DONE · exit 0 · expect pass  —  n: next step, q: close"))
+      (runbook-terminal-finished run terminal)
+      (with-current-buffer terminal
+        (should runbook-terminal-mode)
+        (should (string-match-p "DONE · exit 0 · expect pass  —  n: next step, q: close\n\\'"
+                                (buffer-string)))
+        (should (eq (key-binding "n") 'runbook-terminal-next))
+        (should (eq (key-binding "q") 'runbook-terminal-close))
+        (should-error (runbook-terminal-no-rerun) :type 'user-error)
+        (runbook-terminal-next))
+      (should (eq (current-buffer) book))
+      (should (equal (org-entry-get nil "ID") "second"))
+      (save-excursion
+        (goto-char (runbook-find-step "first"))
+        (forward-line 1)
+        (should (org-invisible-p))))))
+
+(ert-deftest runbook-test-footer-of-a-failed-run ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-run "first" "nope\n" 3)
+    (should (equal (runbook-run-footer (car runbook-test-runs))
+                   "FAIL · exit 3 · expect fail: missing \"hello\"  —  n: next step, q: close"))))
 
 (ert-deftest runbook-test-next-and-previous-unfinished ()
   (runbook-test-with-book (concat runbook-test-book "* TODO Third\n:PROPERTIES:\n:ID: third\n:END:\n")
@@ -566,7 +640,7 @@ echo <<nowhere>>
   (runbook-test-with-book runbook-test-book
     (runbook-test-goto-block "first")
     (should (save-current-buffer (runbook--ctrl-c-ctrl-c)))
-    (with-current-buffer "*runbook preview*"
+    (with-current-buffer "*runbook*"
       (let ((text (buffer-string)))
         (should (string-match-p "^Step +first  First step$" text))
         (should (string-match-p "^Status +TODO, attempt 1$" text))
@@ -577,9 +651,17 @@ echo <<nowhere>>
         (should (string-match-p "^Sensitive no$" text))
         (should (string-match-p "^Errexit +set -eu$" text))
         (should (string-match-p "^Runs +its one block$" text))
-        (should (string-match-p "^    echo hello$" text))
-        (should (string-match-p "<<greeting>>" text))
-        (should (string-match-p "^RET: run" text))))
+        (should (string-match-p
+                 "^Block 1 of 1 (sh, run by sh)\n    echo hello\n    expanded from <<greeting>> (Library, line [0-9]+)\n"
+                 text))
+        (should (string-match-p "^RET: run" text)))
+      ;; The command stands out; where it came from does not.
+      (goto-char (point-min))
+      (search-forward "echo hello")
+      (should (memq 'org-block (ensure-list (get-text-property (1- (point)) 'face))))
+      (search-forward "<<greeting>>")
+      (should (eq (get-text-property (1- (point)) 'face) 'shadow))
+      (should (equal (get-text-property (1- (point)) 'runbook-noweb) "greeting")))
     (goto-char (point-min))
     (should-not (runbook--ctrl-c-ctrl-c))))
 
@@ -587,16 +669,17 @@ echo <<nowhere>>
   (runbook-test-with-book runbook-test-book
     (runbook-test-preview "first")
     (let ((runbook-run-function (runbook-test-runner (cons "hello\n" 0))))
-      (with-current-buffer "*runbook preview*"
+      (with-current-buffer "*runbook*"
         (runbook-preview-run)))
     (should (equal (runbook-test-status "first") "DONE"))
-    (should-not (get-buffer "*runbook preview*"))))
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "Starting\\.\\.\\.\n\\'" (buffer-string))))))
 
 (ert-deftest runbook-test-preview-shows-refusal ()
   (runbook-test-with-book runbook-test-book
     (runbook-test-run "first" "nope\n" 0)
     (runbook-test-preview "second")
-    (with-current-buffer "*runbook preview*"
+    (with-current-buffer "*runbook*"
       (should (string-match-p "^Refused +blocked by step first" (buffer-string)))
       (should (string-match-p "^Sensitive yes" (buffer-string)))
       (should-error (runbook-preview-run) :type 'user-error))
@@ -610,25 +693,34 @@ echo <<nowhere>>
         (insert (replace-regexp-in-string "echo <<greeting>>" "echo changed" text t t))))
     (runbook-test-touch-later file)
     (let ((runbook-run-function (runbook-test-runner (cons "hello\n" 0))))
-      (with-current-buffer "*runbook preview*"
+      (with-current-buffer "*runbook*"
         (runbook-preview-run)))
     (should-not runbook-test-runs)
     (should (equal (runbook-test-status "first") "TODO"))
-    (with-current-buffer "*runbook preview*"
+    (with-current-buffer "*runbook*"
       (should (string-match-p "^    echo changed$" (buffer-string))))))
 
 (ert-deftest runbook-test-preview-jump ()
   (runbook-test-with-book runbook-test-book
     (runbook-test-preview "first")
-    (set-buffer "*runbook preview*")
+    (set-buffer "*runbook*")
     (runbook-preview-jump)
     (should (eq (current-buffer) (get-file-buffer file)))
     (should (looking-at "#\\+begin_src sh :expect"))
-    (set-buffer "*runbook preview*")
+    (set-buffer "*runbook*")
     (goto-char (point-min))
     (search-forward "<<greeting>>")
     (backward-char 3)
     (runbook-preview-jump)
+    (should (eq (current-buffer) (get-file-buffer file)))
+    (should (looking-at "#\\+\\(?:name: greeting\\|begin_src sh$\\)"))
+    ;; RET on the reference jumps too, rather than running the step.
+    (set-buffer "*runbook*")
+    (goto-char (point-min))
+    (search-forward "<<greeting>>")
+    (backward-char 3)
+    (runbook-preview-run)
+    (should-not runbook-test-runs)
     (should (eq (current-buffer) (get-file-buffer file)))
     (should (looking-at "#\\+\\(?:name: greeting\\|begin_src sh$\\)"))))
 
@@ -722,14 +814,14 @@ echo three
 (ert-deftest runbook-test-single-block-runs-complete-a-step ()
   (runbook-test-with-book runbook-test-multi-book
     (runbook-test-run-blocks "multi" 1 '("one\n" . 0))
-    (should (equal (runbook-test-status "multi") "TODO"))
+    (should (equal (runbook-test-status "multi") "NEXT"))
     (should (equal (runbook-test-block-states "multi") "DONE TODO TODO"))
     (should-not (runbook-test-block-results "multi" 2))
     (runbook-test-run-blocks "multi" 2 '("nope\n" . 0))
     (should (equal (runbook-test-status "multi") "FAIL"))
     (should (equal (runbook-test-block-states "multi") "DONE FAIL TODO"))
     (runbook-test-run-blocks "multi" 2 '("two\n" . 0))
-    (should (equal (runbook-test-status "multi") "TODO"))
+    (should (equal (runbook-test-status "multi") "NEXT"))
     (runbook-test-run-blocks "multi" 3 '("three\n" . 0))
     (should (equal (runbook-test-status "multi") "DONE"))
     (should (equal (runbook-test-block-states "multi") "DONE DONE DONE"))
@@ -784,7 +876,7 @@ echo three
   (runbook-test-with-book runbook-test-multi-book
     (goto-char (runbook-find-step "multi"))
     (should (save-current-buffer (runbook--ctrl-c-ctrl-c)))
-    (with-current-buffer "*runbook preview*"
+    (with-current-buffer "*runbook*"
       (let ((text (buffer-string)))
         (should (string-match-p "^Runs +all 3 blocks in order, stopping at the first that fails$" text))
         (should (string-match-p "^Block 1 of 3 (sh, run by sh)$" text))
@@ -793,7 +885,7 @@ echo three
         (should (string-match-p "^Sensitive yes" text))))
     (set-buffer (get-file-buffer file))
     (runbook-test-preview-block "multi" 2)
-    (with-current-buffer "*runbook preview*"
+    (with-current-buffer "*runbook*"
       (let ((text (buffer-string)))
         (should (string-match-p "^Runs +block 2 of 3 only$" text))
         (should-not (string-match-p "^Block 1" text))
@@ -831,7 +923,7 @@ echo three
       ;; The next write drops the state of the old text.
       (runbook-test-run-blocks "multi" 1 '("one\n" . 0))
       (should-not (string-search old-hash (runbook-test-property "multi" "BLOCKS"))))
-    (should (equal (runbook-test-status "multi") "TODO"))
+    (should (equal (runbook-test-status "multi") "NEXT"))
     (runbook-test-run-blocks "multi" 2 '("two again\n" . 0))
     (should (equal (runbook-test-status "multi") "DONE"))))
 
@@ -850,7 +942,7 @@ echo three
     (runbook-test-run-blocks "multi" 1 '("two\n" . 0))
     (should (equal (runbook-test-block-states "multi") "DONE DONE TODO"))
     (should (equal (runbook-test-block-results "multi" 1) ": two\n"))
-    (should (equal (runbook-test-status "multi") "TODO"))))
+    (should (equal (runbook-test-status "multi") "NEXT"))))
 
 (ert-deftest runbook-test-inserted-block-reads-as-todo ()
   (runbook-test-with-book runbook-test-multi-book
@@ -859,12 +951,40 @@ echo three
                                   "Some text between the blocks.\n#+begin_src sh\necho new\n#+end_src\n")
     (should (equal (runbook-test-block-states "multi") "DONE TODO DONE DONE"))
     (runbook-test-preview-block "multi" 2)
-    (with-current-buffer "*runbook preview*"
+    (with-current-buffer "*runbook*"
       (should (string-match-p "^Latest +TODO (block [0-9a-f]\\{8\\})$" (buffer-string))))
     (runbook-test-run-blocks "multi" 2 '("new\n" . 0))
     (should (equal (runbook-test-block-states "multi") "DONE DONE DONE DONE"))
     (should (equal (runbook-test-block-results "multi" 2) ": new\n"))
     (should (equal (runbook-test-status "multi") "DONE"))))
+
+(ert-deftest runbook-test-one-block-step-states ()
+  (runbook-test-with-book runbook-test-book
+    ;; A step run before :BLOCKS: was kept for one block takes its state
+    ;; from the step.
+    (goto-char (runbook-find-step "first"))
+    (runbook--set-status "DONE")
+    (org-entry-put nil "ATTEMPTS" "1")
+    (should (equal (runbook-test-block-states "first") "DONE"))
+    (should (equal (plist-get (car (plist-get (runbook-resolve-step "first") :blocks)) :state) "DONE"))
+    (runbook--set-status "FAIL")
+    (should (equal (runbook-test-block-states "first") "FAIL"))
+    (runbook--set-status "TODO")
+    (should (equal (runbook-test-block-states "first") "TODO"))
+    ;; A run stores it, so a block added later starts as TODO beside it.
+    (runbook-test-run "first" "hello\n" 0)
+    (should (string-match-p "\\`[0-9a-f]\\{8\\}=DONE\\'" (runbook-test-property "first" "BLOCKS")))
+    (runbook-test-replace-in-book "echo <<greeting>>\n#+end_src\n"
+                                  "echo <<greeting>>\n#+end_src\n#+begin_src sh\necho more\n#+end_src\n")
+    (should (equal (runbook-test-block-states "first") "DONE TODO"))
+    (runbook-test-run-blocks "first" 2 '("more\n" . 0))
+    (should (equal (runbook-test-status "first") "DONE"))))
+
+(ert-deftest runbook-test-partly-done-step-is-next ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" 1 '("one\n" . 0))
+    (should (equal (runbook-test-status "multi") "NEXT"))
+    (should-not (plist-get (runbook-resolve-step "multi") :problems))))
 
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

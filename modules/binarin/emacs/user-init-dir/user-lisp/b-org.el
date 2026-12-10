@@ -42,7 +42,10 @@
 	  ("WAIT" . ,zenburn-orange)
 	  ("AGNT" . ,zenburn-blue)
 	  ("REVW" . ,zenburn-magenta)
-	  ("CNCL" . ,zenburn-fg-05))))
+	  ("CNCL" . ,zenburn-fg-05)
+	  ;; Runbook steps (swan-lake-common tools/runbook) that failed: red
+	  ;; like TODO, but inverted, so a failure is told apart at a glance.
+	  ("FAIL" . (:foreground ,zenburn-bg :background ,zenburn-red+1 :weight bold)))))
 
 (setf org-fast-tag-selection-single-key t
       org-tag-alist '(("PROJ" . ?p)))

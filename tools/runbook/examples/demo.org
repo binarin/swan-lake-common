@@ -1,9 +1,12 @@
 # -*- mode: org; mode: runbook -*-
 #+TITLE: Runbook demo
-#+TODO: TODO RUN FAIL | DONE SKIP
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
 
 Run a step with =C-c C-c= on its heading (all its blocks) or on one
-block (only that block), then =RET= in the preview.
+block (only that block), then =RET= in the preview.  The preview and
+then the terminal share one side window, =*runbook*=; when the run ends
+the terminal stays with a summary line.  =n= there (or at the start of
+a step heading) goes on to the next unfinished step, =q= closes it.
 
 * Try the runner
 Interactive input, a check that passes, a step of several blocks that

@@ -56,16 +56,30 @@ types a string into the terminal, passes every chunk of raw output to
 status when the command ends."
   :type 'function)
 
-(defconst runbook-todo-keywords '("TODO" "RUN" "FAIL" "|" "DONE" "SKIP")
-  "The TODO keyword sequence of a runbook; the keyword is a step's status.")
+(defconst runbook-todo-keywords '("TODO" "NEXT" "FAIL" "AGNT" "|" "DONE" "CNCL")
+  "The TODO keyword sequence of a runbook; the keyword is a step's status.
+TODO: not started.  NEXT: the current step: running, or partly done.
+FAIL: failed.  AGNT: waiting on the agent at a review point.  DONE:
+done.  CNCL: skipped.")
 
 (defconst runbook--statuses (remove "|" runbook-todo-keywords))
 
-(defconst runbook--finished-statuses '("DONE" "SKIP")
+(defconst runbook--finished-statuses '("DONE" "CNCL")
   "Statuses of steps that are out of the way of the following steps.")
 
-(defconst runbook--blocking-statuses '("FAIL" "RUN")
+(defconst runbook--blocking-statuses '("FAIL" "AGNT")
   "Statuses of steps that stop the following steps from running.")
+
+(defconst runbook-buffer-name "*runbook*"
+  "The buffer that shows the preview, then the terminal of the run.")
+
+(defcustom runbook-display-action
+  '((display-buffer-reuse-window display-buffer-in-side-window)
+    (side . bottom)
+    (slot . 0)
+    (window-height . 0.35))
+  "How `runbook-buffer-name' is displayed: one side window."
+  :type 'sexp)
 
 (defconst runbook--shells
   '(("sh" . "sh") ("bash" . "bash") ("zsh" . "zsh") ("shell" . nil))
@@ -319,12 +333,18 @@ after noweb expansion, so a change to any of them gives a new hash."
                                              "\0"))
              0 8))
 
-(defun runbook--stored-block-states ()
-  "Return the :BLOCKS: of the heading at point as an alist (HASH . STATE)."
-  (delq nil (mapcar (lambda (entry)
-                      (when (string-match "\\`\\([0-9a-f]+\\)=\\([A-Z]+\\)\\'" entry)
-                        (cons (match-string 1 entry) (match-string 2 entry))))
-                    (split-string (or (org-entry-get nil "BLOCKS") "")))))
+(defun runbook--stored-block-states (hashes)
+  "Return the block states of the step at point as an alist (HASH . STATE).
+They come from its :BLOCKS:.  A step with one block, HASHES, and no
+:BLOCKS: yet, takes the block's state from the step's own status."
+  (if-let* ((value (org-entry-get nil "BLOCKS")))
+      (delq nil (mapcar (lambda (entry)
+                          (when (string-match "\\`\\([0-9a-f]+\\)=\\([A-Z]+\\)\\'" entry)
+                            (cons (match-string 1 entry) (match-string 2 entry))))
+                        (split-string value)))
+    (let ((status (org-get-todo-state)))
+      (when (and (= (length hashes) 1) (member status '("DONE" "FAIL")))
+        (list (cons (car hashes) status))))))
 
 (defun runbook--current-block-hashes ()
   "Return the hash of each src block of the step at point, in order."
@@ -335,9 +355,9 @@ after noweb expansion, so a change to any of them gives a new hash."
   "Return the latest state of each src block of the step at point, in order.
 States are kept by block hash, so a block edited since its last run, or
 one never run, is TODO."
-  (let ((stored (runbook--stored-block-states)))
-    (mapcar (lambda (hash) (or (cdr (assoc hash stored)) "TODO"))
-            (runbook--current-block-hashes))))
+  (let* ((hashes (runbook--current-block-hashes))
+         (stored (runbook--stored-block-states hashes)))
+    (mapcar (lambda (hash) (or (cdr (assoc hash stored)) "TODO")) hashes)))
 
 (defun runbook-resolve-step-at (pos &optional block)
   "Return what running the step whose heading is at POS would do.
@@ -373,7 +393,7 @@ Nothing in the buffer or elsewhere is changed."
    (let* ((id (org-entry-get nil "ID"))
           (heading-pos (point))
           (positions (runbook--entry-src-blocks))
-          (stored (runbook--stored-block-states))
+          (stored (runbook--stored-block-states (runbook--current-block-hashes)))
           (count (length positions))
           problems blocks pending)
      (unless (and id (not (string-blank-p id)))
@@ -401,7 +421,7 @@ Nothing in the buffer or elsewhere is changed."
          (let ((status (plist-get step :status))
                (name (or (plist-get step :id) (plist-get step :title))))
            (cond ((member status runbook--blocking-statuses)
-                  (push (format "blocked by step %s (%s): fix and re-run it, or mark it SKIP"
+                  (push (format "blocked by step %s (%s): fix and re-run it, or mark it CNCL"
                                 name status)
                         problems))
                  ((not (member status runbook--finished-statuses))
@@ -529,7 +549,7 @@ buffer is left unsaved and a warning is shown."
   "One attempt at running a step, or one block of it."
   file buffer id attempt scope block-count blocks directory
   command shell environment nonce pending current send-function
-  started finished terminal)
+  started finished terminal step-status verdict exit)
 
 (defvar runbook--live-runs nil
   "Runs started in this Emacs that have not finished.")
@@ -598,6 +618,24 @@ a failing command does."
                              nonce))))))
       blocks ""))))
 
+(defvar-local runbook--open-step nil
+  "Id of the step last run in this runbook; it stays open until left.")
+
+(defun runbook--refuse-while-running ()
+  "Signal a `user-error' while a step runs anywhere in this Emacs."
+  (when-let* ((run (car runbook--live-runs)))
+    (user-error "Step %s is still running" (runbook-run-id run))))
+
+(defun runbook--leave-step (id)
+  "Fold step ID when it is done or skipped; the human has left it."
+  (when id
+    (save-excursion
+      (when-let* ((step (cl-find id (runbook-steps)
+                                 :key (lambda (step) (plist-get step :id)) :test #'equal)))
+        (when (member (plist-get step :status) runbook--finished-statuses)
+          (goto-char (plist-get step :pos))
+          (org-fold-hide-subtree))))))
+
 (defun runbook--start (buffer resolution)
   "Start the run that RESOLUTION describes in BUFFER; return the run."
   (with-current-buffer buffer
@@ -606,8 +644,7 @@ a failing command does."
            (directory (plist-get (plist-get resolution :where) :directory)))
       (when-let* ((problems (plist-get resolution :problems)))
         (user-error "Step %s cannot run: %s" id (string-join problems "; ")))
-      (when (runbook--live-run file id)
-        (user-error "Step %s is already running" id))
+      (runbook--refuse-while-running)
       (when (and (runbook--file-changed-p) (buffer-modified-p))
         (user-error "%s changed on disk and has unsaved changes; save or revert it first"
                     (buffer-name)))
@@ -641,10 +678,13 @@ a failing command does."
               (user-error "No %s on this host" shell))))
         (setf (runbook-run-environment run)
               (list (concat "RUNBOOK_DRIVER=" (runbook--driver-script run))))
+        (unless (equal runbook--open-step id)
+          (runbook--leave-step runbook--open-step))
+        (setq runbook--open-step id)
         (runbook--write-step
          buffer id
          (lambda ()
-           (runbook--set-status "RUN")
+           (runbook--set-status "NEXT")
            (org-entry-put nil "ATTEMPTS" (number-to-string (runbook-run-attempt run)))
            (org-entry-delete nil "EXIT")
            (org-entry-delete nil "VERDICT")))
@@ -728,9 +768,11 @@ Write the outcome into the runbook and return the run's outcome,
   (runbook--finish run exit nil))
 
 (defun runbook--step-status (run-passed states)
-  "Return a step's status from whether its run passed and its block STATES."
+  "Return a step's status from whether its run passed and its block STATES.
+A step some of whose blocks are done, but not all, is NEXT."
   (cond ((or (not run-passed) (member "FAIL" states)) "FAIL")
         ((cl-every (lambda (state) (equal state "DONE")) states) "DONE")
+        ((member "DONE" states) "NEXT")
         (t "TODO")))
 
 (defun runbook--verdict (run error-message)
@@ -783,8 +825,8 @@ ERROR-MESSAGE is set when the runner failed to start."
           (runbook--write-step
            buffer id
            (lambda ()
-             (let ((hashes (runbook--current-block-hashes))
-                   (stored (runbook--stored-block-states)))
+             (let* ((hashes (runbook--current-block-hashes))
+                    (stored (runbook--stored-block-states hashes)))
                ;; A block the run did not reach has no state: it reads as TODO.
                (dolist (block blocks)
                  (setf (alist-get (runbook-block-run-hash block) stored nil 'remove #'equal)
@@ -795,12 +837,12 @@ ERROR-MESSAGE is set when the runner failed to start."
                  (setq status (runbook--step-status passed states))
                  (runbook--set-status status)
                  ;; Only states of blocks still in the step are written back.
-                 (if (> (length hashes) 1)
-                     (org-entry-put nil "BLOCKS"
-                                    (mapconcat (lambda (hash) (format "%s=%s" hash (or (cdr (assoc hash stored)) "TODO")))
-                                               (delete-dups (copy-sequence hashes))
-                                               " "))
-                   (org-entry-delete nil "BLOCKS")))
+                 ;; Also for one block, so a block added later starts as
+                 ;; TODO next to it.
+                 (org-entry-put nil "BLOCKS"
+                                (mapconcat (lambda (hash) (format "%s=%s" hash (or (cdr (assoc hash stored)) "TODO")))
+                                           (delete-dups (copy-sequence hashes))
+                                           " ")))
                (if last-exit
                    (org-entry-put nil "EXIT" (number-to-string last-exit))
                  (org-entry-delete nil "EXIT"))
@@ -828,9 +870,12 @@ ERROR-MESSAGE is set when the runner failed to start."
         (user-error
          (display-warning 'runbook (format "Step %s finished, but the runbook was not updated: %s"
                                            id (error-message-string err)))))
+      (setf (runbook-run-step-status run) (or status (if passed "DONE" "FAIL"))
+            (runbook-run-verdict run) verdict
+            (runbook-run-exit run) last-exit)
       (with-current-buffer buffer
-        (when runbook-mode (runbook-pace)))
-      (message "Runbook step %s: %s%s" id (or status (if passed "DONE" "FAIL"))
+        (when runbook-mode (runbook--refresh-summaries)))
+      (message "Runbook step %s: %s%s" id (runbook-run-step-status run)
                (if verdict (format " (%s)" verdict) ""))
       (if passed "DONE" "FAIL"))))
 
@@ -901,6 +946,71 @@ The log of the previous attempt is kept under its attempt number."
       (string-to-number (match-string 1)))))
 
 
+;;; Terminal after a run
+
+(defvar-local runbook-terminal--run nil
+  "The run whose output this terminal shows.")
+
+(defvar-keymap runbook-terminal-mode-map
+  "n" #'runbook-terminal-next
+  "q" #'runbook-terminal-close
+  "g" #'runbook-terminal-no-rerun)
+
+(define-minor-mode runbook-terminal-mode
+  "Keys of the runbook terminal once its run has ended.
+\\<runbook-terminal-mode-map>\\[runbook-terminal-next] goes to the next unfinished \
+step, \\[runbook-terminal-close] closes the terminal."
+  :keymap runbook-terminal-mode-map)
+
+(defun runbook-run-footer (run)
+  "Return the line a terminal shows once RUN has ended."
+  (let ((status (runbook-run-step-status run))
+        (exit (runbook-run-exit run))
+        (verdict (runbook-run-verdict run)))
+    (concat (propertize (string-join (delq nil (list status
+                                                     (and exit (format "exit %d" exit))
+                                                     (and verdict (concat "expect " verdict))))
+                                     " · ")
+                        'face (if (equal status "FAIL") 'error 'success))
+            "  —  n: next step, q: close")))
+
+(defun runbook-terminal-finished (run terminal)
+  "Show in TERMINAL how RUN ended, and give it `runbook-terminal-mode'.
+The terminal stays open; nothing else moves."
+  (when (buffer-live-p terminal)
+    (with-current-buffer terminal
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char (point-max))
+          (unless (bolp) (insert "\n"))
+          (insert "\n" (runbook-run-footer run) "\n")))
+      (setq runbook-terminal--run run)
+      (runbook-terminal-mode 1)
+      (dolist (window (get-buffer-window-list terminal nil t))
+        (set-window-point window (point-max))))))
+
+(defun runbook-terminal-next ()
+  "Go to the runbook, leave the step this terminal ran, on to the next one.
+The step left behind folds when it is done or skipped."
+  (interactive)
+  (let* ((run runbook-terminal--run)
+         (buffer (and run (runbook-run-buffer run))))
+    (unless (buffer-live-p buffer) (user-error "The runbook buffer is gone"))
+    (select-window (or (get-buffer-window buffer) (display-buffer buffer)))
+    (goto-char (runbook-find-step (runbook-run-id run)))
+    (runbook-next-unfinished)))
+
+(defun runbook-terminal-close ()
+  "Close the runbook terminal; its output is in the runbook and the log."
+  (interactive)
+  (quit-window t))
+
+(defun runbook-terminal-no-rerun ()
+  "Refuse to run the terminal's command again outside the runbook."
+  (interactive)
+  (user-error "Run steps from the runbook with C-c C-c"))
+
+
 ;;; Pacing
 
 (defun runbook--current-step (steps)
@@ -933,7 +1043,8 @@ Done and skipped steps show a one-line summary on their heading."
   "Return the one-line summary of the step at point, or nil before any run."
   (let ((exit (org-entry-get nil "EXIT"))
         (verdict (org-entry-get nil "VERDICT"))
-        (blocks (and (org-entry-get nil "BLOCKS") (runbook-step-block-states)))
+        (blocks (let ((states (and (org-entry-get nil "BLOCKS") (runbook-step-block-states))))
+                  (and (cdr states) states)))
         (attempts (runbook--attempts)))
     (when (or exit verdict)
       (string-join (delq nil (list (and exit (concat "exit " exit))
@@ -951,11 +1062,17 @@ Done and skipped steps show a one-line summary on their heading."
   (org-with-wide-buffer
    (dolist (step (runbook-steps))
      (goto-char (plist-get step :pos))
+     ;; Shown with the heading's last character: a string after it would
+     ;; sit where the folded body starts and be hidden with it.
      (when-let* ((summary (runbook-step-summary))
-                 (overlay (make-overlay (line-end-position) (line-end-position))))
+                 (end (line-end-position))
+                 (overlay (make-overlay (1- end) end)))
+       (when font-lock-mode
+         (font-lock-ensure (line-beginning-position) end))
        (overlay-put overlay 'runbook-summary t)
-       (overlay-put overlay 'after-string
-                    (propertize (concat "  " summary) 'face 'shadow))))))
+       (overlay-put overlay 'display
+                    (concat (buffer-substring (1- end) end)
+                            (propertize (concat "  " summary) 'face 'shadow)))))))
 
 (defun runbook--unfinished-step-positions ()
   "Return heading positions of steps not yet done or skipped."
@@ -963,17 +1080,26 @@ Done and skipped steps show a one-line summary on their heading."
           (cl-remove-if (lambda (step) (member (plist-get step :status) runbook--finished-statuses))
                         (runbook-steps))))
 
+(defun runbook--leave-step-at-point ()
+  "Fold the step around point if it is done or skipped."
+  (when-let* ((pos (runbook--step-heading-at-point)))
+    (runbook--leave-step (org-entry-get pos "ID"))))
+
 (defun runbook-next-unfinished ()
-  "Move to the next step that is not done or skipped."
+  "Move to the next step that is not done or skipped.
+The step left behind folds when it is done or skipped."
   (interactive)
+  (runbook--leave-step-at-point)
   (let ((here (line-beginning-position)))
     (if-let* ((pos (cl-find-if (lambda (pos) (> pos here)) (runbook--unfinished-step-positions))))
         (progn (goto-char pos) (runbook--show-step pos))
       (user-error "No unfinished step after this one"))))
 
 (defun runbook-previous-unfinished ()
-  "Move to the previous step that is not done or skipped."
+  "Move to the previous step that is not done or skipped.
+The step left behind folds when it is done or skipped."
   (interactive)
+  (runbook--leave-step-at-point)
   (let ((here (line-beginning-position)))
     (if-let* ((pos (cl-find-if (lambda (pos) (< pos here))
                                (reverse (runbook--unfinished-step-positions)))))
@@ -1017,6 +1143,7 @@ Return nil when point is not on one of the step's src blocks."
 On a src block only that block runs; elsewhere in the step all its
 blocks run in order."
   (interactive)
+  (runbook--refuse-while-running)
   (let ((pos (or (runbook--step-heading-at-point)
                  (user-error "Not in a runbook step (a heading with %s)"
                              (string-join runbook--statuses "/")))))
@@ -1024,17 +1151,23 @@ blocks run in order."
                            (runbook-resolve-step-at pos (runbook--block-index-at-point pos)))))
 
 (defun runbook--show-preview (source resolution)
-  "Display RESOLUTION of a step of the runbook buffer SOURCE."
-  (let ((buffer (get-buffer-create "*runbook preview*")))
+  "Display RESOLUTION of a step of the runbook buffer SOURCE.
+The preview takes `runbook-buffer-name', replacing the terminal of an
+earlier run, in its side window."
+  (let ((buffer (get-buffer-create runbook-buffer-name)))
     (with-current-buffer buffer
       (runbook-preview-mode)
       (setq runbook-preview--buffer source
-            runbook-preview--resolution resolution)
+            runbook-preview--resolution resolution
+            ;; The keys stay in sight when the side window is short.
+            header-line-format (if (plist-get resolution :problems)
+                                   "This cannot run.  e: jump to source   q: cancel"
+                                 "RET: run   e: jump to source   q: cancel"))
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (runbook--insert-preview resolution)
+        (runbook--insert-preview resolution source)
         (goto-char (point-min))))
-    (pop-to-buffer buffer)))
+    (select-window (display-buffer buffer runbook-display-action))))
 
 (defun runbook--preview-field (label value &optional face)
   "Insert a preview line with LABEL and VALUE."
@@ -1050,8 +1183,23 @@ blocks run in order."
           ((integerp scope) (format "block %d of %d only" scope count))
           (t (format "all %d blocks in order, stopping at the first that fails" count)))))
 
-(defun runbook--insert-preview (resolution)
-  "Insert the preview text of RESOLUTION into the current buffer."
+(defun runbook--noweb-source (source name)
+  "Describe where the block NAME is in the runbook buffer SOURCE."
+  (with-current-buffer source
+    (org-with-wide-buffer
+     (if-let* ((pos (org-babel-find-named-block name)))
+         (progn
+           (goto-char pos)
+           (format "%s, line %d"
+                   (if (org-before-first-heading-p)
+                       "file header"
+                     (save-excursion (org-back-to-heading t)
+                                     (org-get-heading t t t t)))
+                   (line-number-at-pos pos)))
+       "not a named block in this file"))))
+
+(defun runbook--insert-preview (resolution source)
+  "Insert the preview text of RESOLUTION of a step of SOURCE here."
   (let ((where (plist-get resolution :where))
         (problems (plist-get resolution :problems))
         (count (plist-get resolution :block-count)))
@@ -1081,6 +1229,25 @@ blocks run in order."
                                            ""))
                                  'face 'bold)
                 "\n")
+        ;; The command comes first and stands out; where its references
+        ;; came from is one dim line under it.
+        (let ((command-start (point)))
+          (insert (runbook--fontify lang (or (plist-get block :command) "")) "\n")
+          (indent-rigidly command-start (point) 4)
+          (add-face-text-property command-start (point) 'org-block t))
+        (when-let* ((names (plist-get block :noweb)))
+          (insert (propertize "    expanded from " 'face 'shadow)
+                  (mapconcat (lambda (name)
+                               (concat (propertize (format "<<%s>>" name)
+                                                   'runbook-noweb name
+                                                   'face 'shadow
+                                                   'mouse-face 'highlight
+                                                   'help-echo "e or RET: jump to this block")
+                                       (propertize (format " (%s)" (runbook--noweb-source source name))
+                                                   'face 'shadow)))
+                             names
+                             (propertize ", " 'face 'shadow))
+                  "\n"))
         (runbook--preview-field "Expect" (if-let* ((expect (plist-get block :expect)))
                                              (runbook-describe-expect expect)
                                            "(none)"))
@@ -1090,13 +1257,6 @@ blocks run in order."
         (runbook--preview-field "Errexit" (or (plist-get block :errexit) "off (:errexit no)"))
         (runbook--preview-field "Latest" (format "%s (block %s)" (plist-get block :state)
                                                  (plist-get block :hash)))
-        (let ((command-start (point)))
-          (insert (runbook--fontify lang (or (plist-get block :command) "")) "\n")
-          (indent-rigidly command-start (point) 4))
-        (when-let* ((names (plist-get block :noweb)))
-          (insert "Uses:\n")
-          (dolist (name names)
-            (insert "    " (propertize (format "<<%s>>" name) 'runbook-noweb name 'face 'link) "\n")))
         (put-text-property start (point) 'runbook-block (plist-get block :index))))
     (insert "\n" (if problems
                      (propertize "This cannot run.  e: jump to source   q: cancel" 'face 'error)
@@ -1115,8 +1275,15 @@ blocks run in order."
         (buffer-string)))))
 
 (defun runbook-preview-run ()
-  "Run what the preview shows, unless the step changed since it was shown."
+  "Run what the preview shows, unless the step changed since it was shown.
+On an `expanded from <<name>>' reference, jump to that block instead."
   (interactive)
+  (if (get-text-property (point) 'runbook-noweb)
+      (runbook-preview-jump)
+    (runbook--preview-run)))
+
+(defun runbook--preview-run ()
+  "Run what the preview shows, unless the step changed since it was shown."
   (let* ((preview (current-buffer))
          (source runbook-preview--buffer)
          (shown runbook-preview--resolution)
@@ -1134,9 +1301,10 @@ blocks run in order."
           (progn
             (runbook--show-preview source current)
             (message "The step changed since the preview; check it and press RET again"))
-        (if-let* ((window (get-buffer-window preview)))
-            (quit-window t window)
-          (kill-buffer preview))
+        (with-current-buffer preview
+          (let ((inhibit-read-only t))
+            (goto-char (point-max))
+            (insert "\nStarting...\n")))
         (runbook--start source current)))))
 
 (defun runbook-preview-jump ()
@@ -1180,8 +1348,9 @@ Return nil elsewhere, so Org handles the key."
     t))
 
 (defun runbook--after-revert ()
-  "Restore the runbook's pacing after the file was reloaded."
-  (runbook-pace))
+  "Show the step summaries again after the file was reloaded.
+Folding and point are left as they are."
+  (runbook--refresh-summaries))
 
 (defvar-local runbook--enabled-auto-revert nil
   "Non-nil when `runbook-mode' turned on `auto-revert-mode'.")
@@ -1190,8 +1359,9 @@ Return nil elsewhere, so Org handles the key."
   "Make the runbook statuses the TODO keywords of the current buffer.
 A #+TODO line in the file still takes precedence."
   (setq-local org-todo-keyword-faces
-              (append '(("RUN" . warning) ("FAIL" . error) ("SKIP" . shadow))
-                      org-todo-keyword-faces))
+              ;; Faces the configuration gives these keywords come first.
+              (append org-todo-keyword-faces
+                      '(("NEXT" . warning) ("FAIL" . error) ("AGNT" . warning) ("CNCL" . shadow))))
   ;; Org reads the default value of `org-todo-keywords', so it is bound
   ;; rather than made buffer-local; the keywords it derives are local.
   (let ((org-todo-keywords (list (cons 'sequence runbook-todo-keywords))))
