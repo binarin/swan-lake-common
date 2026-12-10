@@ -1216,8 +1216,11 @@ consumers behind swan-lake-current at 9a1c2e4, at their bases (swl bump moves th
   swan-lake origin/master: common locked 8327d67 is behind swan-lake-current at 9a1c2e4 by 1
 ```
 
-It is a notice: no row changes. Nothing is printed when no consumer is
-behind, or when the branch or its tip cannot be read.
+It is a notice: no row changes. The promotion branch is read from the
+change's own consumers, so that status fetches no other consumer, only
+common besides them. Nothing is printed when no consumer is behind, when
+the change has no consumer of common, or when the branch or its tip
+cannot be read.
 
 For a workspace, after the rows, `status` names the running swl (at the
 package's wrapper that `SWL_SELF` names, when set) and the one the wrappers

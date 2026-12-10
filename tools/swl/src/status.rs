@@ -2472,10 +2472,19 @@ pub fn run(
 
 /// After the rows: the consumers `repos` of the change whose base locks
 /// common behind its promotion branch ([`behind_promoted`]), under a
-/// heading. Nothing when none is, or when that cannot be read: the rows
-/// say what cannot.
+/// heading, the branch read from them alone, so that no other consumer is
+/// fetched. Nothing when none is, when the change has no consumer of
+/// common, or when that cannot be read: the rows say what cannot.
 fn print_behind_promoted(config: &Config, fetcher: &Fetcher, repos: &[&str]) {
-    let tip = match behind_promoted::promoted_tip(config, fetcher, "swl status") {
+    let repos: Vec<&str> = repos
+        .iter()
+        .copied()
+        .filter(|r| *r != COMMON_REPO)
+        .collect();
+    if repos.is_empty() {
+        return;
+    }
+    let tip = match behind_promoted::promoted_tip_of(config, fetcher, &repos, "swl status") {
         Ok(tip) => tip,
         Err(e) => {
             tracing::debug!(error = %format!("{e:#}"), "no consumer is shown behind the promoted common");

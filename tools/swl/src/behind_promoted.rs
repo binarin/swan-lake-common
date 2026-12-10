@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use crate::{
-    bump::{BaseLock, COMMON_REPO, promotion_target, rev_parse},
+    bump::{
+        BaseLock, COMMON_REPO, PromotionTarget, promotion_target, promotion_target_of, rev_parse,
+    },
     common_next::{CommonLocks, Lag, common_source, lag},
     config::Config,
     style::{BOLD, paint},
@@ -29,7 +31,27 @@ pub(crate) struct PromotedTip {
 /// ([`promotion_target`]), in common's source after `fetcher` fetched it;
 /// `cmd` names who reads it.
 pub(crate) fn promoted_tip(config: &Config, fetcher: &Fetcher, cmd: &str) -> Result<PromotedTip> {
-    let target = promotion_target(config, fetcher, cmd)?;
+    tip_of(config, fetcher, promotion_target(config, fetcher, cmd)?)
+}
+
+/// [`promoted_tip`], the branch read from the consumers among `repos`
+/// alone ([`promotion_target_of`]): only they and common are fetched.
+pub(crate) fn promoted_tip_of(
+    config: &Config,
+    fetcher: &Fetcher,
+    repos: &[&str],
+    cmd: &str,
+) -> Result<PromotedTip> {
+    tip_of(
+        config,
+        fetcher,
+        promotion_target_of(config, fetcher, repos, cmd)?,
+    )
+}
+
+/// The tip of `target`'s branch, in common's source after `fetcher`
+/// fetched it.
+fn tip_of(config: &Config, fetcher: &Fetcher, target: PromotionTarget) -> Result<PromotedTip> {
     let source = common_source(config, fetcher)?;
     let base = config.base_for(COMMON_REPO);
     let remote = base_remote(&source, base)?

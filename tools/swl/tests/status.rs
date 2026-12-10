@@ -1853,3 +1853,36 @@ fn status_says_when_the_change_s_consumer_locks_common_behind_its_promotion_bran
     let out = t.status(true);
     assert!(!out.contains("consumers behind"), "{out}");
 }
+
+#[test]
+fn status_reads_the_promoted_common_from_the_change_s_consumers_alone() {
+    let f = Forge::new("status-promoted-own");
+    f.add_consumer("nixos-config");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0022-behind", "swan-lake"]));
+    // Another consumer that cannot be fetched: status does not fetch it.
+    f.git(
+        &f.source("nixos-config"),
+        &["remote", "set-url", "origin", "/nonexistent/nixos-config"],
+    );
+    let forge_common = f.forge_repo("swan-lake-common");
+    let c2 = f.commit_on_forge("swan-lake-common", "master", "c2");
+    f.git(&forge_common, &["update-ref", "refs/heads/current", &c2]);
+    let ws = work.join("SL-0022-behind").display().to_string();
+    let text = stdout(&f.swl_env(
+        &f.root,
+        &["status", "--workspace", &ws],
+        &[("SWL_FJ_KEYS", &keys)],
+    ));
+    assert!(
+        text.contains(&format!(
+            "\nconsumers behind current at {}, at their bases (swl bump moves them):\n  swan-lake \
+             origin/master:",
+            &c2[..7]
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("nixos-config"), "{text}");
+}

@@ -890,6 +890,25 @@ pub(crate) fn promotion_target(
     target_of(config, &consumers(config, fetcher)?, cmd)
 }
 
+/// Common's promotion target as [`promotion_target`] reads it, but from
+/// the consumers among `repos` alone, each fetched: for `swl status`,
+/// which reads one change and fetches no other consumer.
+pub(crate) fn promotion_target_of(
+    config: &Config,
+    fetcher: &Fetcher,
+    repos: &[&str],
+    cmd: &str,
+) -> Result<PromotionTarget> {
+    let mut consumers = Vec::new();
+    for name in repos.iter().filter(|r| **r != COMMON_REPO) {
+        let rc = config.repo(name)?;
+        if let Ok(Some(c)) = consumer_at_base(config, fetcher, name, rc)? {
+            consumers.push(c);
+        }
+    }
+    target_of(config, &consumers, cmd)
+}
+
 /// What the consumers' bump MRs move their inputs of common to.
 struct Targets<'a> {
     /// The promoted rev, for `common` and the idle slot.
