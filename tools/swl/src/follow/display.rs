@@ -30,15 +30,21 @@ pub(crate) struct TableRow {
     pub(crate) change: bool,
 }
 
-/// How many of the changes of `rows` have landed, of how many.
+/// How many of the changes of `rows` have landed, of how many; one with
+/// nothing to land is neither.
 fn landed(rows: &[TableRow]) -> (usize, usize) {
-    let changes = rows.iter().filter(|r| r.change);
+    let changes = rows
+        .iter()
+        .filter(|r| r.change && r.stage != NOTHING_TO_LAND);
     let landed = changes.clone().filter(|r| r.stage == LANDED).count();
     (landed, changes.count())
 }
 
 /// The stage of a row whose item has landed.
 pub(crate) const LANDED: &str = "landed";
+
+/// The stage of a row whose item's run found nothing to land.
+pub(crate) const NOTHING_TO_LAND: &str = "nothing to land";
 
 /// How often the terminal's size is asked again.
 const SIZE_EVERY: Duration = Duration::from_secs(5);
@@ -118,6 +124,12 @@ impl Display {
         }
     }
 
+    /// A line of the run about item `name`: `<cmd>: <name>: <text>`, the
+    /// text in `tone`.
+    pub(crate) fn note_line(&self, name: &str, tone: Tone, text: &str) -> String {
+        style::line(&format!("{}: {name}", self.cmd), tone, text)
+    }
+
     /// The lines of a run; plain, at once.
     pub(crate) fn log(&mut self, lines: &[String]) {
         self.log.extend(lines.iter().cloned());
@@ -163,8 +175,24 @@ impl Display {
             }
             return;
         }
-        let (rows_n, cols) = self.terminal_size();
-        let colour = style::stdout_colored();
+        let size = self.terminal_size();
+        let frame = self.frame(rows, left, interval, size, style::stdout_colored());
+        self.draw(&frame);
+    }
+
+    /// The live frame for a terminal of `rows_n` rows and `cols` columns:
+    /// a header, the table, then the last lines of the runs that fit; a
+    /// line shorter than the terminal, so that going back over it reaches
+    /// its top. A table taller than that is cut, saying how many rows are
+    /// not shown.
+    fn frame(
+        &self,
+        rows: &[TableRow],
+        left: Duration,
+        interval: Duration,
+        (rows_n, cols): (usize, usize),
+        colour: bool,
+    ) -> Vec<String> {
         let header = format!(
             "{}: {}deadline in {}, looking every {}",
             self.cmd,
@@ -176,7 +204,17 @@ impl Display {
             duration_text(interval)
         );
         let mut frame = vec![fit(&header, cols)];
-        frame.extend(table_lines(rows, Some(cols), colour));
+        let mut table = table_lines(rows, Some(cols), colour);
+        let fits = rows_n.saturating_sub(2);
+        if table.len() > fits {
+            let shown = fits.saturating_sub(1);
+            let more = format!("  … {} more", table.len() - shown);
+            table.truncate(shown);
+            if fits > 0 {
+                table.push(fit(&more, cols));
+            }
+        }
+        frame.extend(table);
         let room = rows_n.saturating_sub(frame.len() + 2);
         let tail = &self.log[self.log.len().saturating_sub(room)..];
         if !tail.is_empty() {
@@ -189,20 +227,23 @@ impl Display {
                 }
             }));
         }
-        self.draw(&frame);
+        frame
     }
 
-    /// Replaces the frame drawn last with `frame`.
+    /// Replaces the frame drawn last with `frame`. Without the terminal's
+    /// line wrap while drawing, so that a line wider than [`fit`] reckons
+    /// (wide characters) is cut there rather than taking two lines.
     fn draw(&mut self, frame: &[String]) {
         let mut text = String::new();
         if self.drawn > 0 {
             text.push_str(&format!("\r\x1b[{}A", self.drawn));
         }
-        text.push_str("\x1b[J");
+        text.push_str("\x1b[?7l\x1b[J");
         for l in frame {
             text.push_str(l);
             text.push('\n');
         }
+        text.push_str("\x1b[?7h");
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(text.as_bytes());
         let _ = stdout.flush();
@@ -265,10 +306,18 @@ fn terminal_size() -> Option<(usize, usize)> {
 }
 
 /// `line` without styles, cut to fit in `cols` columns (one left free, so
-/// that the terminal does not wrap it).
+/// that the terminal does not wrap it), as [`width`] measures them.
 fn fit(line: &str, cols: usize) -> String {
     let plain = anstream::adapter::strip_str(line).to_string();
-    plain.chars().take(cols.saturating_sub(1)).collect()
+    let room = cols.saturating_sub(1);
+    let mut used = 0;
+    plain
+        .chars()
+        .take_while(|c| {
+            used += width(c.encode_utf8(&mut [0; 4]));
+            used <= room
+        })
+        .collect()
 }
 
 /// `45s`, `3m05s`, `1h02m`.
@@ -294,12 +343,12 @@ pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) 
         .iter()
         .map(|r| r.elapsed.map(duration_text).unwrap_or_default())
         .collect();
-    let name_w = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let name_w = names.iter().map(|n| width(n)).max().unwrap_or(0);
     let lanes: Vec<String> = match rows.iter().filter(|r| r.change).count() {
         0 | 1 => rows.iter().map(|_| String::new()).collect(),
         _ => rows.iter().map(|r| format!("{}  ", r.lane)).collect(),
     };
-    let lane_w = lanes.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let lane_w = lanes.iter().map(|l| width(l)).max().unwrap_or(0);
     let stage_w = rows.iter().map(|r| r.stage.len()).max().unwrap_or(0);
     let time_w = times.iter().map(String::len).max().unwrap_or(0);
     let paint_if = |style, text: &str| match colour {
@@ -314,8 +363,8 @@ pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) 
             let mut message = message.split_whitespace().collect::<Vec<_>>().join(" ");
             if let Some(cols) = cols {
                 let room = cols.saturating_sub(1 + lead_w + 2);
-                if message.chars().count() > room {
-                    message = message.chars().take(room.saturating_sub(1)).collect();
+                if width(&message) > room {
+                    message = fit(&message, room);
                     if !message.is_empty() {
                         message.push('…');
                     }
@@ -328,8 +377,8 @@ pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) 
             let line = format!(
                 "  {}{}  {lane}{}{}{}  {}{time}  {message}",
                 paint_if(BOLD, name),
-                pad(name_w, name.chars().count()),
-                pad(lane_w, lane.chars().count()),
+                pad(name_w, width(name)),
+                pad(lane_w, width(lane)),
                 paint_if(stage_style, &r.stage),
                 pad(stage_w, r.stage.len()),
                 pad(time_w, time.len()),
@@ -414,6 +463,32 @@ mod tests {
             anstream::adapter::strip_str(&coloured[0]).to_string(),
             "  a#1  waits: owner  3s  approve a#1"
         );
+    }
+
+    #[test]
+    fn the_live_frame_stays_shorter_than_the_terminal() {
+        let mut d = Display::captured();
+        let rows: Vec<TableRow> = (1..=10)
+            .map(|n| row(&format!("a#{n}"), "queued", "", None))
+            .collect();
+        d.log(&["swl land: a#1".into(), "└─ waits for nobody: CI".into()]);
+        let (left, every) = (Duration::from_secs(60), Duration::from_secs(10));
+        let frame = d.frame(&rows, left, every, (6, 80), false);
+        assert_eq!(
+            frame,
+            [
+                "swl land: 0 of 10 landed; deadline in 1m00s, looking every 10s",
+                "  a#1   a  queued",
+                "  a#2   a  queued",
+                "  a#3   a  queued",
+                "  … 7 more",
+            ]
+        );
+        // Room left: the last lines of the runs under the table.
+        let frame = d.frame(&rows[..2], left, every, (6, 80), false);
+        assert_eq!(frame.len(), 5, "{frame:?}");
+        assert_eq!(frame[4], "└─ waits for nobody: CI");
+        assert!(d.frame(&rows, left, every, (1, 80), false).len() < 2);
     }
 
     #[test]

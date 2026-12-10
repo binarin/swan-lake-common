@@ -14,7 +14,8 @@ use super::{Item, Target};
 
 /// The target that `arg` names: an MR, `<repo>#<N>` (a consumer's, or
 /// common's alone), or a workspace (a name, a ticket, a path), resolved as
-/// `swl land` resolves it.
+/// `swl land` resolves it; [`Target::Gone`] for a workspace that is not
+/// there, which a landing removed: rerunning a batch goes on past it.
 pub(crate) fn target(config: &Config, cwd: &Path, arg: &str) -> Result<Target> {
     if start::parse_from(arg).is_ok() {
         return Ok(Target::Mr {
@@ -22,11 +23,12 @@ pub(crate) fn target(config: &Config, cwd: &Path, arg: &str) -> Result<Target> {
             workspace: None,
         });
     }
-    Ok(Target::Workspace(workspace_location::resolve(
-        config,
-        cwd,
-        Some(Path::new(arg)),
-    )?))
+    Ok(
+        match workspace_location::find(config, cwd, Path::new(arg))? {
+            Some(root) => Target::Workspace(root),
+            None => Target::Gone(arg.to_string()),
+        },
+    )
 }
 
 /// The item of `target`, with what it lands: a workspace's consumer
@@ -38,6 +40,7 @@ pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result
         Target::Workspace(root) => Item::workspace(root),
         Target::Mr { from, workspace } => Item::mr(from, workspace.clone()),
         Target::Bump { only_if_behind } => Item::bump(*only_if_behind),
+        Target::Gone(arg) => Item::gone(arg),
     };
     match &target {
         Target::Workspace(root) => {
@@ -62,7 +65,7 @@ pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result
                 ),
             }
         }
-        Target::Bump { .. } => {}
+        Target::Bump { .. } | Target::Gone(_) => {}
     }
     Ok(item)
 }

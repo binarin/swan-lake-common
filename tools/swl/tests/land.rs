@@ -3136,11 +3136,12 @@ fn land_follow_waits_for_ci_in_process_until_it_has_landed() {
         ),
         "{log}"
     );
-    // The wait is said once, not at each look.
-    assert_eq!(
+    // The wait is said once, not at each look; not at all when CI turned
+    // green as the merge was scheduled.
+    assert!(
         log.matches("swan-lake#2 waits for CI, then it merges")
-            .count(),
-        1,
+            .count()
+            <= 1,
         "{log}"
     );
     assert!(log.contains("every MR of the change is merged"), "{log}");
@@ -3194,6 +3195,12 @@ fn land_follow_ends_at_its_deadline_while_waiting_for_nobody() {
         &t.land(&["--bump"]),
         2,
         "--bump bumps at the end of a followed run: give --follow, or several changes",
+    );
+    // A dry run does not reach it.
+    failed(
+        &t.land(&["--bump", "--follow", "--dry-run"]),
+        2,
+        "--bump with --dry-run: a dry run of land stops before the bump; swl bump --dry-run shows it",
     );
 }
 
@@ -3310,6 +3317,50 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     );
     let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &[("SWL_FJ_KEYS", &t.keys)]));
     assert!(!ls.contains("consumers behind"), "{ls}");
+
+    // The same command line again: the workspace that landed is gone,
+    // which counts as landed; the MR has landed. Nothing more to do.
+    let out = land(&["--direct", "--interval", "1", "--timeout", "120"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(
+        log.contains(
+            "swl land: SL-0020-land: landed: no workspace SL-0020-land: taken as landed, as \
+             landing removes it\n"
+        ),
+        "{log}"
+    );
+    let summary: Vec<String> = log
+        .rsplit_once("\nswl land: after ")
+        .unwrap()
+        .1
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert!(summary[0].ends_with(", 2 of 2 landed:"), "{log}");
+    // Gone, it lands nothing of common: in the given order now.
+    assert!(
+        summary[1].starts_with("nixos-config#3 nixos-config landed "),
+        "{log}"
+    );
+    assert_eq!(
+        summary[2],
+        "SL-0020-land SL-0020-land landed no workspace SL-0020-land: taken as landed, as \
+         landing removes it",
+        "{log}"
+    );
+    assert!(summary[3].starts_with("bump every repo done "), "{log}");
+    // A dry run of it says so too.
+    let out = land(&["--dry-run"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(
+        log.ends_with(
+            "\nswl land: SL-0020-land: landed: no workspace SL-0020-land: taken as landed, as \
+             landing removes it\n"
+        ),
+        "{log}"
+    );
 }
 
 #[test]

@@ -139,12 +139,8 @@ pub fn resolve(config: &Config, cwd: &Path, selector: Option<&Path>) -> Result<P
     }
     let root = config.workspaces()?;
     if let Some(selector) = selector {
-        if let Some(path) = lookup(&root, &selector.to_string_lossy(), matches_selector)? {
+        if let Some(path) = find(config, cwd, selector)? {
             return Ok(path);
-        }
-        let legacy = cwd.join(selector);
-        if legacy.is_dir() {
-            return Ok(legacy);
         }
         bail!(
             "no workspace {:?} in {} (use an explicit path such as ./{} for a local directory)",
@@ -176,6 +172,23 @@ pub fn resolve(config: &Config, cwd: &Path, selector: Option<&Path>) -> Result<P
         return Ok(parent.to_path_buf());
     }
     Ok(cwd)
+}
+
+/// The workspace that `selector` names, as [`resolve`] finds it; `None`
+/// when it names none that exists: an explicit path that is not there, or
+/// a name or ticket that no directory below the configured root (nor a
+/// legacy one below `cwd`) has.
+pub fn find(config: &Config, cwd: &Path, selector: &Path) -> Result<Option<PathBuf>> {
+    if explicit_path(selector) {
+        let path = cwd.join(expand_home(selector)?);
+        return Ok(path.exists().then_some(path));
+    }
+    let root = config.workspaces()?;
+    if let Some(path) = lookup(&root, &selector.to_string_lossy(), matches_selector)? {
+        return Ok(Some(path));
+    }
+    let legacy = cwd.join(selector);
+    Ok(legacy.is_dir().then_some(legacy))
 }
 
 /// Preserve exact-name reruns, but never create a second spelling of a name.

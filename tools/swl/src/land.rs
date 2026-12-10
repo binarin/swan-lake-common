@@ -125,8 +125,10 @@ pub(crate) enum Step {
 /// How a run of `land` ended, after it said so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
-    /// Everything landed, or there is nothing to land.
+    /// Everything landed.
     Done,
+    /// There is nothing to land: why, as the run said it.
+    NothingToLand(String),
     /// A dry run reached a write.
     Planned,
     /// The next step waits for someone: who, and the message.
@@ -2225,15 +2227,12 @@ pub(crate) fn land(
             Step::Planned(then) => return Ok(ended_planned(report, &then)),
             Step::Stop(waits, msg) => return Ok(ended(report, waits, &msg)),
             Step::Done if !lander.landed_by_merge(&ws, &rows)? => {
-                report.say(
-                    Tone::Plain,
-                    format!(
-                        "nothing to land: no consumer of {} has a merged MR; the workspace \
-                     stays",
-                        workspace_link::path(&ws.root)
-                    ),
+                let why = format!(
+                    "no consumer of {} has a merged MR; the workspace stays",
+                    workspace_link::path(&ws.root)
                 );
-                return Ok(Ended::Done);
+                report.say(Tone::Plain, format!("nothing to land: {why}"));
+                return Ok(Ended::NothingToLand(why));
             }
             Step::Done => {
                 report.say(Tone::Good, "every MR of the change is merged");

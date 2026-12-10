@@ -2337,18 +2337,31 @@ checkouts), and runs `land` again when that changed, and at least every
 minute also when it did not; a write repeated across runs (a merge already
 scheduled) is answered as when rerun by hand. A stop that waits for the
 owner (approval, a refused merge) or for anyone (a rebase that conflicts,
-failing CI) ends it: reported, never prompted.
+failing CI) ends it: reported, never prompted. A run that fails (a fetch,
+`ls-remote`, the forge: a network blip) waits for nobody too, its row
+`waits: nobody` with `error: …`, the line `<change>: error: … (1 of 3 in a
+row; tries again in 10s)`, and runs again at the next `--interval`: the
+change fails (`error`, exit 2) after 3 failed runs in a row, or when the
+deadline comes while its last run failed; a run that does not fail starts
+the count over. `--interval` is at least 1 s when following (0 is taken as
+1).
 
 On a terminal it shows a table redrawn in place, a row per change: its
 stage (`queued`, `running`, `waits: nobody`, `waits: owner`, `waits:
-anyone`, `landed`, `error`, `timed out`), how long it has taken, and what
-it waits on, with the last lines of the runs under it; the cursor moves
-are plain ANSI, the size is `stty size`'s. Elsewhere (a pipe, `TERM=dumb`)
+anyone`, `landed`, `nothing to land`, `error`, `timed out`, `skipped`), how
+long it has taken, and what it waits on, with the last lines of the runs
+under it; the cursor moves are plain ANSI, the size is `stty size`'s. The
+frame stays a line shorter than the terminal: a table taller than that
+shows its first rows and `… N more`, and lines are cut to the width
+(drawn with the terminal's line wrap off). Elsewhere (a pipe, `TERM=dumb`)
 it prints `following <change> for up to <timeout>, looking every
 <interval>`, then the runs' lines as they come, each run's only when they
-differ from the run before (a wait is said once, not at each look). At the
-end both print every line, then `after <time>:` and the final table, which
-stays as the summary.
+differ from the run before (a wait is said once, not at each look), and a
+line for each change that fails a run, is skipped or times out
+(`<change>: skipped: …`, `<change>: timed out: …`). At the end both print
+every line, then `after <time>:` and the final table, which stays as the
+summary. A change whose run finds nothing to land (no consumer has a
+merged MR) is `nothing to land`, not counted as landed.
 
 Several arguments, `swl land A B C`, each anything `land` takes (a
 workspace's name, ticket or path, a consumer MR `swan-lake#12`, or common's
@@ -2376,11 +2389,16 @@ anyone, an error) does not stop the others: they go on, but a change whose
 `swl.toml` names its MR is skipped (`skipped: it needs
 swan-lake-common#5, which did not land`). `--direct`, `--force` and
 `--keep` apply to every change; each workspace is removed as its change
-lands, unless `--keep`. The table has a row per change, in their order,
-with its lanes (`queued` with what it waits for: `after <change>`, `after
+lands, unless `--keep`. A workspace argument (a name, ticket or path)
+that names no workspace any more counts as landed, since landing removes
+the workspace: its row is `landed` with `no workspace <arg>: taken as
+landed, as landing removes it`, so that rerunning the same command line
+resumes (an MR argument is read from the forge instead). The table has a
+row per change, in their order, with its lanes (`queued` with what it waits for: `after <change>`, `after
 the promotion of common by <change>`), and the summary says how many
 landed. With `--dry-run`, a dry run of each in
-their order (`dry run of <change>`), exit 0 (2 when one fails).
+their order (`dry run of <change>`), exit 0 (2 when one fails); a workspace
+argument that is gone is said so.
 
 At the end of a followed run (`--follow`, or several changes), when every
 change has landed, the consumers' bases are read against common's
@@ -2390,8 +2408,9 @@ common behind it (a consumer that no change landed common through), a full
 inputs relocked too, promoted, a bump MR per consumer), followed as the
 changes were, as the last row of the table (`bump`, `done` when finished);
 otherwise it says `no consumer is behind <branch> at <rev>: nothing to
-bump`. `--bump` runs it also when no consumer is behind. When a change did
-not land, the bump is skipped (`not every change landed; swl bump moves
+bump`. `--bump` runs it also when no consumer is behind (refused with
+`--dry-run`, which stops before the bump: `swl bump --dry-run` shows it).
+When a change did not land, the bump is skipped (`not every change landed; swl bump moves
 the consumers once they have`). `--direct` applies to the bump's MRs too.
 The bump takes the lock of every repo (below) when it begins; one that
 another run holds makes it wait for nobody, until the deadline.
@@ -2409,7 +2428,8 @@ take a repo one run at a time; wait for it to end, or stop it, then rerun`.
 
 Exit status: 0 when everything has landed; else the most actionable stop:
 3 (the owner), 4 (anyone), 5 (the deadline came while it waited for
-nobody); 2 on errors, also one change's. A skipped change counts through
+nobody); 2 on errors, also one change's (after 3 failed runs in a row, or
+one at the deadline). A skipped change counts through
 the one it needs. With `--dry-run`, `--follow` does nothing more: one
 pass, as without. Ctrl-C just stops: rerunning the same command line goes
 on from where the changes stand; nothing is kept between runs.
@@ -2600,7 +2620,10 @@ forge), as `land --follow` does (see [Landing](#landing)): `--timeout` the
 whole run's, 3600 s by default; while it waits, every `--interval` it reads
 common's master and promotion branch on the forge and each consumer's bump
 MR, its head and CI, and runs `bump` again when they changed (and at least
-every minute); a table with the row `bump` on a terminal.
+every minute); a table with the row `bump` on a terminal. A run that fails
+(one of its consumers, a fetch) is tried again at the next `--interval`,
+as `land --follow` tries one again: the bump fails after 3 in a row, or at
+the deadline.
 
 1. Common, at its base (`origin/master`): for each root input, the head of
    the ref its lock node's `original` names (the forks' `swan-lake-current`,

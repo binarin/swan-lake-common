@@ -159,7 +159,7 @@ enum Commands {
     },
     /// Land the workspace's change, or several changes: merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
-        after_help = "Several changes land in a lane per consumer repo, side by side; a landing of common holds the later lanes until it is promoted. A run (but a dry run) locks the repos it writes to: another land or bump of them stops.\n\nExit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
+        after_help = "Several changes land in a lane per consumer repo, side by side; a landing of common holds the later lanes until it is promoted. A run (but a dry run) locks the repos it writes to: another land or bump of them stops. Following, a run that fails (a fetch, the forge) is tried again at the next --interval; the change fails after 3 failures in a row, or when the deadline comes while it fails. With several changes, an argument naming a workspace that is gone counts as landed (landing removes it), so that rerunning the same command line resumes.\n\nExit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
     )]
     Land {
         /// Print what would be done; write nothing
@@ -186,13 +186,13 @@ enum Commands {
         /// Keep going where the next step waits for nobody (CI, a mirror, the forge), looking again every --interval, until it has landed, a step waits for the owner or anyone, or --timeout; a table on a terminal. At the end, when everything landed and a consumer locks common behind its promotion branch, swl bump, followed too
         #[arg(long)]
         follow: bool,
-        /// Following: swl bump at the end also when no consumer is behind
+        /// Following: swl bump at the end also when no consumer is behind; not with --dry-run
         #[arg(long)]
         bump: bool,
         /// Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
-        /// Seconds between checks while waiting
+        /// Seconds between checks while waiting; at least 1 when following
         #[arg(long, default_value_t = 10, value_name = "SECONDS")]
         interval: u64,
     },
@@ -219,7 +219,7 @@ enum Commands {
     },
     /// Bump common's inputs forward and push that to its master, promote it, then a bump MR per consumer moving common there, merged
     #[command(
-        after_help = "Exit status: 0 when everything is bumped or there is nothing to bump (and for a dry run), 3 when a step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; with --follow, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo."
+        after_help = "Exit status: 0 when everything is bumped or there is nothing to bump (and for a dry run), 3 when a step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; with --follow, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. With --follow, a run that fails (a fetch, the forge) is tried again at the next --interval; it fails after 3 failures in a row, or when the deadline comes while it fails."
     )]
     Bump {
         /// Print the plan; write nothing
@@ -234,7 +234,7 @@ enum Commands {
         /// Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
-        /// Seconds between checks while waiting
+        /// Seconds between checks while waiting; at least 1 with --follow
         #[arg(long, default_value_t = 10, value_name = "SECONDS")]
         interval: u64,
     },
@@ -910,6 +910,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         "--from {from} cannot be used with several changes: give each as an argument"
                     );
                 }
+            }
+            if bump && dry_run {
+                bail!(
+                    "--bump with --dry-run: a dry run of land stops before the bump; swl bump --dry-run shows it"
+                );
             }
             if bump && !(follow || batch) {
                 bail!(

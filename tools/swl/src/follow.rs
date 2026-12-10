@@ -6,7 +6,9 @@
 //! consumer repo: one item after another in a lane, the lanes side by side
 //! on one thread ([`runnable`]); an item that lands an MR of common holds
 //! the later lanes until that is promoted. An item that stops does not
-//! stop the others, but those that need its MR are skipped. Last, the bump
+//! stop the others, but those not begun yet that need its MR are skipped
+//! (one already running in another lane goes on, and stops at that MR
+//! itself if it must). Last, the bump
 //! ([`Target::Bump`]): `swl bump`, followed as the items are, once every
 //! item has landed and a consumer locks common behind its promotion branch
 //! (or always, with `--bump`); `swl bump --follow` is that alone.
@@ -19,6 +21,14 @@
 //! reads it ([`Driver::probe`]); land runs again when that changed, and at
 //! least every [`RERUN_PERIOD`] also when it did not. A stop that waits for
 //! the owner or for anyone ends the item: it is reported, never prompted.
+//! A run that fails (a fetch, the forge) waits for nobody too, and runs
+//! again at the next `--interval`: the item fails after
+//! [`ERRORS_TO_FAIL`] failed runs in a row, or when the deadline comes
+//! while it fails; a run that does not fail starts the count over.
+//!
+//! An argument whose workspace is gone ([`Target::Gone`]) is taken as
+//! landed: a landing removes the workspace, and rerunning the same command
+//! line resumes.
 //!
 //! What it shows ([`display`]): on a terminal a table redrawn in place,
 //! with the lines of the runs under it; else the lines as they come. Then
@@ -64,6 +74,13 @@ use display::{Display, TableRow};
 /// deadline.
 const RERUN_PERIOD: Duration = Duration::from_secs(60);
 
+/// An item whose runs fail this many times in a row fails ([`State::Failed`]);
+/// before that, each failure waits for nobody.
+const ERRORS_TO_FAIL: u32 = 3;
+
+/// The shortest `--interval` of a follow run, so that it never spins.
+const MIN_INTERVAL: Duration = Duration::from_secs(1);
+
 /// What a follow run waits for, and how often it looks.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
@@ -87,6 +104,10 @@ pub(crate) enum Target {
     /// run of `land`, when `only_if_behind` only for a consumer whose base
     /// locks common behind its promotion branch; or `swl bump --follow`.
     Bump { only_if_behind: bool },
+    /// The argument, a workspace name, ticket or path, names no workspace
+    /// that exists: taken as landed, which removed it, so that rerunning a
+    /// batch goes on past it. Nothing runs for it.
+    Gone(String),
 }
 
 /// One thing to land, and what it lands ([`plan::item`]).
@@ -144,6 +165,18 @@ impl Item {
         }
     }
 
+    /// The item of the argument `arg`, whose workspace is gone
+    /// ([`Target::Gone`]).
+    pub(crate) fn gone(arg: &str) -> Self {
+        Self {
+            name: arg.to_string(),
+            target: Target::Gone(arg.to_string()),
+            consumers: BTreeSet::new(),
+            entries: BTreeSet::new(),
+            own: None,
+        }
+    }
+
     fn is_bump(&self) -> bool {
         matches!(self.target, Target::Bump { .. })
     }
@@ -170,6 +203,11 @@ pub(crate) enum State {
     /// Its next step waits for nobody: the message of its last run.
     Waiting(String),
     Landed,
+    /// Not run: its workspace is gone ([`Target::Gone`]); why it counts as
+    /// landed.
+    LandedBefore(String),
+    /// Its run found nothing to land: why.
+    NothingToLand(String),
     /// Its next step waits for the owner or for anyone: it ends here.
     Stuck(Waits, String),
     /// Its run failed: the error.
@@ -185,6 +223,15 @@ impl State {
     fn settled(&self) -> bool {
         !matches!(self, State::Queued | State::Waiting(_))
     }
+
+    /// Whether the item is through: landed, before or now, or with nothing
+    /// to land.
+    fn through(&self) -> bool {
+        matches!(
+            self,
+            State::Landed | State::LandedBefore(_) | State::NothingToLand(_)
+        )
+    }
 }
 
 /// The exit status of a follow run whose items ended in `states`: 2 when
@@ -198,8 +245,11 @@ pub(crate) fn exit_code<'a>(states: impl IntoIterator<Item = &'a State>) -> u8 {
             State::Failed(_) => return 2,
             State::Stuck(waits, _) => waits_code(*waits),
             State::TimedOut(_) | State::Queued | State::Waiting(_) => EXIT_NOBODY,
-            // Its cause counts.
-            State::Landed | State::Skipped(_) => continue,
+            // A skipped one's cause counts.
+            State::Skipped(_)
+            | State::Landed
+            | State::LandedBefore(_)
+            | State::NothingToLand(_) => continue,
         };
         if code == 0 || c < code {
             code = c;
@@ -260,6 +310,9 @@ struct Followed {
     /// for that ([`runnable`]). From the start for an item that lands
     /// nothing of common.
     common_done: bool,
+    /// Its runs that failed in a row, and the last one's error; `None`
+    /// after one that did not.
+    failing: Option<(u32, String)>,
 }
 
 impl Followed {
@@ -346,18 +399,29 @@ impl<'a> Follow<'a> {
         opts: Options,
     ) -> Self {
         let began = clock.now();
+        let opts = Options {
+            interval: opts.interval.max(MIN_INTERVAL),
+            ..opts
+        };
         Self {
             items: items
                 .into_iter()
-                .map(|item| Followed {
-                    common_done: !item.lands_common(),
-                    item,
-                    state: State::Queued,
-                    began: None,
-                    settled: None,
-                    last_lines: Vec::new(),
-                    fingerprint: None,
-                    last_run: None,
+                .map(|item| {
+                    let (state, settled) = match &item.target {
+                        Target::Gone(arg) => (State::LandedBefore(gone(arg)), Some(began)),
+                        _ => (State::Queued, None),
+                    };
+                    Followed {
+                        common_done: !item.lands_common(),
+                        item,
+                        state,
+                        began: None,
+                        settled,
+                        last_lines: Vec::new(),
+                        fingerprint: None,
+                        last_run: None,
+                        failing: None,
+                    }
                 })
                 .collect(),
             driver,
@@ -378,6 +442,12 @@ impl<'a> Follow<'a> {
     pub(crate) fn run(&mut self) -> u8 {
         let deadline = self.began + self.opts.timeout;
         self.show(None);
+        for i in 0..self.items.len() {
+            if let State::LandedBefore(why) = &self.items[i].state {
+                let why = why.clone();
+                self.note(i, Tone::Good, &format!("landed: {why}"));
+            }
+        }
         loop {
             let moved = self.tick();
             if self.items.iter().all(|f| f.state.settled()) {
@@ -410,9 +480,9 @@ impl<'a> Follow<'a> {
         moved
     }
 
-    /// Item `i`: landed when it is new, or when it waits and its status
-    /// changed (or [`RERUN_PERIOD`] passed); whether it began, settled or
-    /// promoted common.
+    /// Item `i`: landed when it is new, when its last run failed, or when
+    /// it waits and its status changed (or [`RERUN_PERIOD`] passed);
+    /// whether it began (and did not fail), settled or promoted common.
     fn step(&mut self, i: usize) -> bool {
         let now = self.clock.now();
         let fresh = self.items[i].state == State::Queued;
@@ -421,16 +491,18 @@ impl<'a> Follow<'a> {
             && self
                 .items
                 .iter()
-                .any(|f| !f.item.is_bump() && f.state != State::Landed)
+                .any(|f| !f.item.is_bump() && !f.state.through())
         {
+            let why = "not every change landed; swl bump moves the consumers once they have";
             let f = &mut self.items[i];
-            f.state = State::Skipped(
-                "not every change landed; swl bump moves the consumers once they have".into(),
-            );
+            f.state = State::Skipped(why.into());
             f.settled = Some(now);
+            self.note(i, Tone::Warn, &format!("skipped: {why}"));
             return true;
         }
-        if !fresh {
+        if !fresh && self.items[i].failing.is_some() {
+            self.items[i].fingerprint = None;
+        } else if !fresh {
             let fingerprint = self.driver.probe(&self.items[i].item);
             let f = &mut self.items[i];
             let quiet = fingerprint.is_some()
@@ -445,25 +517,25 @@ impl<'a> Follow<'a> {
         f.began.get_or_insert(now);
         f.last_run = Some(now);
         self.show(Some(i));
-        let (ended, lines) = self.driver.land(&self.items[i].item);
+        let (ended, mut lines) = self.driver.land(&self.items[i].item);
         let now = self.clock.now();
-        let f = &mut self.items[i];
-        let mut lines = lines;
-        f.state = match ended {
-            Ok(Ended::Done | Ended::Planned) => State::Landed,
-            Ok(Ended::Waits(Waits::Nobody, msg)) => State::Waiting(msg),
-            Ok(Ended::Waits(waits, msg)) => State::Stuck(waits, msg),
-            Ok(Ended::Failed(e)) => State::Failed(e),
-            Err(e) => {
-                let e = format!("{e:#}");
-                lines.push(style::line(
-                    &format!("swl land: {}", f.item.name),
-                    Tone::Error,
-                    format!("error: {e}"),
-                ));
-                State::Failed(e)
-            }
+        let (state, failed) = match ended {
+            Ok(Ended::Done | Ended::Planned) => (State::Landed, false),
+            Ok(Ended::NothingToLand(why)) => (State::NothingToLand(why), false),
+            Ok(Ended::Waits(Waits::Nobody, msg)) => (State::Waiting(msg), false),
+            Ok(Ended::Waits(waits, msg)) => (State::Stuck(waits, msg), false),
+            // The bump said its errors.
+            Ok(Ended::Failed(e)) => (self.failed_run(i, e, true, &mut lines), true),
+            Err(e) => (
+                self.failed_run(i, format!("{e:#}"), false, &mut lines),
+                true,
+            ),
         };
+        let f = &mut self.items[i];
+        f.state = state;
+        if !failed {
+            f.failing = None;
+        }
         if f.state.settled() {
             f.settled = Some(now);
         }
@@ -474,18 +546,48 @@ impl<'a> Follow<'a> {
         let settled = f.state.settled();
         let promoted = !f.common_done
             && match &f.state {
-                State::Landed => true,
-                State::Waiting(_) => self.driver.common_promoted(&self.items[i].item),
+                s if s.through() => true,
+                State::Waiting(_) if !failed => self.driver.common_promoted(&self.items[i].item),
                 _ => false,
             };
         if promoted {
             self.items[i].common_done = true;
         }
-        if settled && self.items[i].state != State::Landed {
+        if settled && !self.items[i].state.through() {
             self.skip_dependents(i);
         }
         self.show(None);
-        fresh || settled || promoted
+        // A failed run is tried again after a wait, as one that waits.
+        (fresh && !failed) || settled || promoted
+    }
+
+    /// Item `i`'s run failed with `e`, which it `said` or not: counted, and
+    /// said in a line added to `lines`. Its state: failed after
+    /// [`ERRORS_TO_FAIL`] in a row, else a wait for nobody, until the next
+    /// `--interval`.
+    fn failed_run(&mut self, i: usize, e: String, said: bool, lines: &mut Vec<String>) -> State {
+        let f = &mut self.items[i];
+        let n = f.failing.as_ref().map_or(0, |(n, _)| *n) + 1;
+        f.failing = Some((n, e.clone()));
+        let what = match said {
+            true => "failed".to_string(),
+            false => format!("error: {e}"),
+        };
+        let then = match n >= ERRORS_TO_FAIL {
+            true => format!("{n} in a row: it fails"),
+            false => format!(
+                "{n} of {ERRORS_TO_FAIL} in a row; tries again in {}",
+                display::duration_text(self.opts.interval)
+            ),
+        };
+        lines.push(
+            self.display
+                .note_line(&f.item.name, Tone::Error, &format!("{what} ({then})")),
+        );
+        match n >= ERRORS_TO_FAIL {
+            true => State::Failed(e),
+            false => State::Waiting(format!("error: {e}")),
+        }
     }
 
     /// The items not begun that need the MR of item `i`, which did not
@@ -504,6 +606,7 @@ impl<'a> Follow<'a> {
                 true => format!("it needs {mr}, which did not land"),
                 false => format!("it needs {mr}, which did not land with {}", items[i].name),
             };
+            self.note(j, Tone::Warn, &format!("skipped: {why}"));
             self.items[j].state = State::Skipped(why);
             self.items[j].settled = Some(now);
             self.skip_dependents(j);
@@ -523,18 +626,41 @@ impl<'a> Follow<'a> {
         }
     }
 
-    /// The deadline: each item that has not settled timed out.
+    /// The deadline: each item that has not settled timed out; one whose
+    /// last run failed fails.
     fn time_out(&mut self) {
         let now = self.clock.now();
-        for f in &mut self.items {
-            let msg = match &f.state {
-                State::Waiting(msg) => msg.clone(),
-                State::Queued => "not begun".to_string(),
+        for i in 0..self.items.len() {
+            let f = &self.items[i];
+            let (state, tone, note) = match (&f.state, &f.failing) {
+                (State::Waiting(_), Some((_, e))) => (
+                    State::Failed(e.clone()),
+                    Tone::Error,
+                    format!("error: {e} (still at the deadline: it fails)"),
+                ),
+                (State::Waiting(msg), None) => (
+                    State::TimedOut(msg.clone()),
+                    Tone::Nobody,
+                    format!("timed out: {msg}"),
+                ),
+                (State::Queued, _) => (
+                    State::TimedOut("not begun".to_string()),
+                    Tone::Nobody,
+                    "timed out: not begun".to_string(),
+                ),
                 _ => continue,
             };
-            f.state = State::TimedOut(msg);
+            self.note(i, tone, &note);
+            let f = &mut self.items[i];
+            f.state = state;
             f.settled = Some(now);
         }
+    }
+
+    /// A line of the run about item `i`, logged.
+    fn note(&mut self, i: usize, tone: Tone, text: &str) {
+        let line = self.display.note_line(&self.items[i].item.name, tone, text);
+        self.display.log(&[line]);
     }
 
     /// Redraws the table, item `running` (if any) as running now.
@@ -571,6 +697,10 @@ impl<'a> Follow<'a> {
                     State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
                     State::Landed if f.item.is_bump() => ("done", Tone::Good, String::new()),
                     State::Landed => (display::LANDED, Tone::Good, String::new()),
+                    State::LandedBefore(why) => (display::LANDED, Tone::Good, why.clone()),
+                    State::NothingToLand(why) => {
+                        (display::NOTHING_TO_LAND, Tone::Plain, why.clone())
+                    }
                     State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
                     State::Stuck(_, msg) => ("waits: anyone", Tone::Warn, msg.clone()),
                     State::Failed(e) => ("error", Tone::Error, e.clone()),
@@ -669,6 +799,7 @@ impl<'a> LandDriver<'a> {
             Target::Bump { .. } => {
                 bail!("the bump is no change to land")
             }
+            Target::Gone(arg) => bail!("no workspace {arg}: nothing to land"),
             Target::Workspace(root) => {
                 land::land(root, self.config, self.reader, self.writer, opts)
             }
@@ -773,7 +904,7 @@ impl Driver for LandDriver<'_> {
     fn probe(&mut self, item: &Item) -> Option<String> {
         let fetcher = Fetcher::new(true);
         let (rows, _) = style::captured(|| match &item.target {
-            Target::Bump { .. } => Err(anyhow::anyhow!("not a change")),
+            Target::Bump { .. } | Target::Gone(_) => Err(anyhow::anyhow!("not a change")),
             Target::Workspace(root) => Workspace::scan(root)
                 .and_then(|ws| status::collect(&ws, self.config, self.reader, &fetcher)),
             Target::Mr { from, .. } => {
@@ -834,6 +965,11 @@ pub(crate) fn repos(items: &[Item]) -> BTreeSet<String> {
     out
 }
 
+/// Why the argument `arg`, whose workspace is gone, counts as landed.
+fn gone(arg: &str) -> String {
+    format!("no workspace {arg}: taken as landed, as landing removes it")
+}
+
 /// The rows' stages, steps, waits and details, as one text.
 fn fingerprint(rows: &[Row]) -> String {
     rows.iter()
@@ -859,6 +995,14 @@ fn fingerprint(rows: &[Row]) -> String {
 pub(crate) fn dry_run(items: &[Item], driver: &LandDriver, opts: &land::Options) -> ExitCode {
     let mut failed = false;
     for item in items {
+        if let Target::Gone(arg) = &item.target {
+            style::say(
+                &format!("swl land: {arg}"),
+                Tone::Good,
+                format!("landed: {}", gone(arg)),
+            );
+            continue;
+        }
         style::say("swl land", Tone::Plain, format!("dry run of {}", item.name));
         if let Err(e) = driver.land_now(item, opts) {
             style::tell("swl land", Tone::Error, format!("{}: {e:#}", item.name));
@@ -992,6 +1136,18 @@ mod tests {
         items: Vec<Item>,
         timeout: u64,
     ) -> (u8, Vec<State>, Duration) {
+        let (code, states, took, _) = follow_lines(script, items, timeout, 10);
+        (code, states, took)
+    }
+
+    /// [`follow_items`], looking every `interval` seconds, with the lines
+    /// it showed.
+    fn follow_lines(
+        script: &mut Script,
+        items: Vec<Item>,
+        timeout: u64,
+        interval: u64,
+    ) -> (u8, Vec<State>, Duration, Vec<String>) {
         let mut clock = FakeClock {
             now: Instant::now(),
         };
@@ -999,14 +1155,14 @@ mod tests {
         let mut display = Display::captured();
         let opts = Options {
             timeout: Duration::from_secs(timeout),
-            interval: Duration::from_secs(10),
+            interval: Duration::from_secs(interval),
         };
         let (code, states) = {
             let mut f = Follow::new(items, script, &mut clock, &mut display, opts);
             let code = f.run();
             (code, f.states().into_iter().cloned().collect())
         };
-        (code, states, clock.now - began)
+        (code, states, clock.now - began, display.lines())
     }
 
     #[test]
@@ -1101,10 +1257,135 @@ mod tests {
         assert_eq!(code, 3);
         assert_eq!(states, [State::Stuck(Waits::Owner, "approve it".into())]);
         assert_eq!(took, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_failing_run_is_tried_again_and_fails_the_third_time_in_a_row() {
         let mut script = Script::default().with("a#1", vec![Err("offline".into())]);
+        let (code, states, took, lines) = follow_lines(
+            &mut script,
+            vec![item("a#1", &[]), item("a#2", &["a#1"])],
+            3600,
+            10,
+        );
+        assert_eq!(code, 2);
+        assert_eq!(
+            states,
+            [
+                State::Failed("offline".into()),
+                State::Skipped("it needs a#1, which did not land".into())
+            ]
+        );
+        // At each interval, not at once.
+        assert_eq!(script.ran, ["a#1", "a#1", "a#1"]);
+        assert_eq!(took, Duration::from_secs(20));
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("swl land: ") && !l.starts_with("swl land: after "))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "swl land: following a#1, a#2 for up to 1h00m, looking every 10s",
+                "swl land: a#1: error: offline (1 of 3 in a row; tries again in 10s)",
+                "swl land: a#1: error: offline (2 of 3 in a row; tries again in 10s)",
+                "swl land: a#1: error: offline (3 in a row: it fails)",
+                "swl land: a#2: skipped: it needs a#1, which did not land",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_that_does_not_fail_starts_the_count_of_failures_over() {
+        let mut script = Script::default().with(
+            "a#1",
+            vec![
+                Err("offline".into()),
+                Err("offline".into()),
+                nobody("CI"),
+                Err("forge down".into()),
+                Err("forge down".into()),
+                Ok(Ended::Done),
+            ],
+        );
         let (code, states, _) = follow(&mut script, &["a#1"], 3600);
+        assert_eq!((code, states), (0, vec![State::Landed]));
+        assert_eq!(script.ran.len(), 6);
+    }
+
+    #[test]
+    fn a_run_that_still_fails_at_the_deadline_fails() {
+        let mut script = Script::default().with("a#1", vec![Err("offline".into())]);
+        let (code, states, took, lines) = follow_lines(&mut script, vec![item("a#1", &[])], 5, 10);
         assert_eq!(code, 2);
         assert_eq!(states, [State::Failed("offline".into())]);
+        // Twice: at the start, and when the deadline came.
+        assert_eq!(script.ran.len(), 2);
+        assert_eq!(took, Duration::from_secs(5));
+        assert!(
+            lines.contains(
+                &"swl land: a#1: error: offline (still at the deadline: it fails)".into()
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_follow_run_looks_every_second_at_most() {
+        let mut script = Script::default().with("a#1", vec![nobody("CI")]);
+        let (code, _, took, lines) = follow_lines(&mut script, vec![item("a#1", &[])], 5, 0);
+        assert_eq!(code, 5);
+        assert_eq!(took, Duration::from_secs(5));
+        assert!(lines[0].ends_with("looking every 1s"), "{lines:?}");
+        // The first run, one after its own writes, then a look each second:
+        // the status never changes, so the probes alone.
+        assert_eq!(script.ran.len(), 2);
+        assert_eq!(script.probes["a#1"], 6);
+    }
+
+    #[test]
+    fn an_argument_whose_workspace_is_gone_counts_as_landed() {
+        let mut script = Script::default()
+            .with("a#1", vec![Ok(Ended::Done)])
+            .with("bump", vec![Ok(Ended::Done)]);
+        let items = vec![Item::gone("SL-1-x"), item("a#1", &[]), Item::bump(true)];
+        let (code, states, _, lines) = follow_lines(&mut script, items, 3600, 10);
+        assert_eq!(code, 0);
+        let why = "no workspace SL-1-x: taken as landed, as landing removes it";
+        assert_eq!(
+            states,
+            [
+                State::LandedBefore(why.into()),
+                State::Landed,
+                State::Landed
+            ]
+        );
+        // Never run; the bump runs after the rest.
+        assert_eq!(script.ran, ["a#1", "bump"]);
+        assert!(
+            lines.contains(&format!("swl land: SL-1-x: landed: {why}")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&format!("  SL-1-x  SL-1-x      landed      {why}")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_to_land_is_no_landing() {
+        let mut script =
+            Script::default().with("a#1", vec![Ok(Ended::NothingToLand("no merged MR".into()))]);
+        let (code, states, _, lines) = follow_lines(&mut script, vec![item("a#1", &[])], 3600, 10);
+        assert_eq!(code, 0);
+        assert_eq!(states, [State::NothingToLand("no merged MR".into())]);
+        assert_eq!(
+            lines[lines.len() - 2..],
+            [
+                "swl land: after 0s:",
+                "  a#1  nothing to land  0s  no merged MR"
+            ]
+        );
     }
 
     #[test]
@@ -1202,6 +1483,7 @@ mod tests {
             last_lines: Vec::new(),
             fingerprint: None,
             last_run: None,
+            failing: None,
         })
         .collect();
         assert_eq!(runnable(&items), [0]);
@@ -1258,14 +1540,50 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_bump_fails_the_run() {
+    fn a_bump_that_fails_three_times_in_a_row_fails_the_run() {
         let mut script = Script::default().with("a#1", vec![Ok(Ended::Done)]).with(
             "bump",
             vec![Ok(Ended::Failed("nixos-config: offline".into()))],
         );
         let items = vec![item("a#1", &[]), Item::bump(true)];
-        let (code, states, _) = follow_items(&mut script, items, 3600);
+        let (code, states, _, lines) = follow_lines(&mut script, items, 3600, 10);
         assert_eq!(code, 2);
         assert_eq!(states[1], State::Failed("nixos-config: offline".into()));
+        assert_eq!(script.ran, ["a#1", "bump", "bump", "bump"]);
+        // Its own lines said the error.
+        assert!(
+            lines.contains(&"swl land: bump: failed (1 of 3 in a row; tries again in 10s)".into()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_plain_display_says_each_skip_and_time_out() {
+        let mut script = Script::default()
+            .with(
+                "a#1",
+                vec![Ok(Ended::Waits(Waits::Anyone, "rebase".into()))],
+            )
+            .with("b#2", vec![nobody("CI")]);
+        let items = vec![
+            item("a#1", &[]),
+            item("b#2", &[]),
+            item("a#3", &["a#1"]),
+            Item::bump(true),
+        ];
+        let (code, _, _, lines) = follow_lines(&mut script, items, 30, 10);
+        assert_eq!(code, 4);
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains(": skipped: ") || l.contains(": timed out: "))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "swl land: a#3: skipped: it needs a#1, which did not land",
+                "swl land: b#2: timed out: CI",
+                "swl land: bump: timed out: not begun",
+            ]
+        );
     }
 }
