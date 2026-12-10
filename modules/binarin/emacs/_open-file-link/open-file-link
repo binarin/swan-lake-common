@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+
+# open-file-link [--host HOST] [--line N [--column N]] TARGET
+#
+# Opens a link to a local text file or directory in the running Emacs, through
+# `emacsclient --eval` and `b/open-file-link`, which picks the frame. TARGET is
+# a URL (file://HOST/PATH, file:/PATH) or a path; a path may end in :LINE or
+# :LINE:COLUMN, which is split off only when the path with it does not exist
+# and the path without it does. --line and --column give the position instead
+# (herdr-app's link handler parses it itself). --host names the machine the
+# path is on when TARGET carries no host of its own.
+#
+# Everything that is not a local text file or directory (other URLs, PDFs,
+# images, missing files) goes to xdg-open unchanged. A link to another host,
+# or a file when Emacs is not running, gets a notification and opens nothing.
+#
+# The text types are text/* except text/html, the application/* types in
+# emacs_application_types below and inode/directory. The Emacs desktop entry
+# claims only types from that set, so a file xdg-open hands to it never comes
+# back to xdg-open.
+
+set -euo pipefail
+
+emacs_application_types=(
+    application/json
+    application/ld+json
+    application/xml
+    application/yaml
+    application/x-yaml
+    application/toml
+    application/javascript
+    application/x-shellscript
+    application/x-fishscript
+    application/x-perl
+    application/x-ruby
+    application/x-php
+    application/sql
+    application/x-desktop
+    application/x-wine-extension-ini
+    application/pgp-keys
+    application/x-zerosize
+)
+
+host=
+line=
+column=
+while (($# > 0)); do
+    case $1 in
+        --host) host=$2; shift 2 ;;
+        --line) line=$2; shift 2 ;;
+        --column) column=$2; shift 2 ;;
+        --) shift; break ;;
+        -*) echo "open-file-link: unknown option $1" >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+if (($# != 1)); then
+    echo "usage: open-file-link [--host HOST] [--line N [--column N]] TARGET" >&2
+    exit 2
+fi
+target=$1
+
+notify() {
+    notify-send --app-name=open-file-link "$1" "$2" || true
+}
+
+# xdg-open waits for some applications to exit; a terminal or herdr-app
+# waiting on this script should not.
+fallback() {
+    xdg-open "$target" </dev/null >/dev/null 2>&1 &
+    exit 0
+}
+
+# Percent-decodes $1: each %XX becomes that byte.
+urldecode() {
+    local s=${1//\\/\\\\}
+    printf '%b' "${s//%/\\x}"
+}
+
+# Sets path, and line and column unless given, from the absolute path $1 and
+# its :LINE[:COLUMN] suffix.
+split_position() {
+    path=$1
+    if [[ -n $line || -e $path ]]; then
+        return
+    fi
+    if [[ $path =~ ^(.+):([0-9]+):([0-9]+)$ ]] && [[ -e ${BASH_REMATCH[1]} ]]; then
+        path=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]} column=${BASH_REMATCH[3]}
+    elif [[ $path =~ ^(.+):([0-9]+)$ ]] && [[ -e ${BASH_REMATCH[1]} ]]; then
+        path=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]}
+    fi
+}
+
+if [[ ! $line =~ ^[0-9]*$ || ! $column =~ ^[0-9]*$ ]]; then
+    echo "open-file-link: --line and --column take numbers" >&2
+    exit 2
+fi
+
+if [[ $target =~ ^file:(//([^/?#]*))?(/[^?#]*) ]]; then
+    url_host=$(urldecode "${BASH_REMATCH[2]}")
+    url_path=$(urldecode "${BASH_REMATCH[3]}")
+    if [[ -n $url_host && $url_host != localhost ]]; then
+        host=$url_host
+    fi
+    split_position "$url_path"
+elif [[ $target == /* ]]; then
+    split_position "$target"
+elif [[ -n $host || -e $target ]]; then
+    split_position "$PWD/$target"
+elif [[ $target =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+    fallback
+else
+    split_position "$PWD/$target"
+fi
+
+name=${path##*/}
+name=${name:-$path}
+
+if [[ -n $host && $host != localhost && $host != "$(uname -n)" ]]; then
+    notify "Not opening $name" "It is on $host, and only files on this computer open in Emacs."
+    exit 0
+fi
+
+if [[ -d $path ]]; then
+    :
+elif [[ -e $path ]]; then
+    type=$(xdg-mime query filetype "$path" 2>/dev/null || true)
+    type=${type%%;*}
+    case $type in
+        text/html) fallback ;;
+        text/*) ;;
+        *)
+            emacs_type=
+            for t in "${emacs_application_types[@]}"; do
+                if [[ $type == "$t" ]]; then
+                    emacs_type=1
+                fi
+            done
+            if [[ -z $emacs_type ]]; then
+                fallback
+            fi
+            ;;
+    esac
+else
+    fallback
+fi
+
+# An Emacs Lisp string literal for $1.
+lisp_string() {
+    local s=${1//\\/\\\\}
+    printf '"%s"' "${s//\"/\\\"}"
+}
+
+form="(b/open-file-link $(lisp_string "$path") ${line:-nil} ${column:-nil})"
+unset ALTERNATE_EDITOR
+if ! err=$(emacsclient --timeout=10 --eval "$form" 2>&1 >/dev/null); then
+    if [[ $err == *"can't find socket"* || $err == *"No socket"* || $err == *"onnection refused"* ]]; then
+        notify "Not opening $name" "Emacs is not running."
+    else
+        notify "Emacs could not open $name" "$err"
+    fi
+fi

@@ -181,7 +181,8 @@
   },
   "titlebar": "none",
   "link_handlers": [
-    "swl-links"
+    "swl-links",
+    "open-file-link"
   ],
   "traffic_lights": [
     12,

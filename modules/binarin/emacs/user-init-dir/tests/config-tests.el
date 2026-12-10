@@ -471,6 +471,141 @@ selected unflagged frame (tracked again now that the hook exists)."
     (should (eq 'a (b/from-dedicated-frame-target 'ded)))
     (should-not (b/from-dedicated-frame-target 'a))))
 
+(require 'l-open-file-link)
+
+(defmacro b/with-fake-niri-workspaces (spec &rest body)
+  "Run BODY inside `b/with-fake-projects' with niri workspaces from SPEC.
+SPEC is the `b/with-fake-projects' spec plus :workspaces ((FRAME . ID)...),
+:names ((ID . NAME)...) and :focused ID (nil: outside niri).  Workspaces
+are (ws ID) lists.  Every frame is graphical."
+  (declare (indent 1))
+  `(let* ((niri-spec (list ,@spec))
+          (workspaces (plist-get niri-spec :workspaces))
+          (names (plist-get niri-spec :names))
+          (focused (plist-get niri-spec :focused)))
+     (b/with-fake-projects (:frames (plist-get niri-spec :frames)
+                            :projects (plist-get niri-spec :projects)
+                            :active (plist-get niri-spec :active)
+                            :flagged (plist-get niri-spec :flagged)
+                            :selected-frame (plist-get niri-spec :selected-frame))
+       (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+                 ((symbol-function 'b/niri-frames-available-p) (lambda () (and focused t)))
+                 ((symbol-function 'niri-rpc-focused-workspace)
+                  (lambda () (list 'ws focused)))
+                 ((symbol-function 'niri-rpc-workspace-id) #'cadr)
+                 ((symbol-function 'niri-rpc-workspace-name)
+                  (lambda (ws) (cdr (assq (cadr ws) names))))
+                 ((symbol-function 'b/frame-niri-workspace)
+                  (lambda (f) (when-let* ((id (cdr (assq f workspaces))))
+                                (list 'ws id)))))
+         ,@body))))
+
+(ert-deftest b/open-file-link-frame-most-recent-on-focused-workspace ()
+  (b/with-fake-niri-workspaces (:frames '(a b c)
+                                :workspaces '((a . 1) (b . 2) (c . 1))
+                                :names '((1 . "home/1") (2 . "home/2"))
+                                :projects '((a . "home") (b . "home") (c . "home"))
+                                :active '(a b c)
+                                :focused 1
+                                :selected-frame 'b)
+    (b/fake-select-frame 'c)
+    (b/fake-select-frame 'b)
+    (b/fake-select-frame 'a)
+    (should (eq 'a (b/open-file-link-frame)))
+    (b/fake-select-frame 'c)
+    (b/fake-select-frame 'b)
+    ;; b was selected last, but is on another workspace.
+    (should (eq 'c (b/open-file-link-frame)))))
+
+(ert-deftest b/open-file-link-frame-falls-back-to-project-frame ()
+  "The only frame on the focused workspace is dedicated: a frame of the
+same project on another active workspace wins; one of another project
+never does."
+  (b/with-fake-niri-workspaces (:frames '(ded other mine)
+                                :workspaces '((ded . 1) (other . 3) (mine . 2))
+                                :names '((1 . "home/1") (2 . "home/2") (3 . "work/1"))
+                                :projects '((ded . "home") (mine . "home") (other . "work"))
+                                :active '(ded other mine)
+                                :flagged '(ded)
+                                :focused 1
+                                :selected-frame 'other)
+    (b/fake-select-frame 'mine)
+    (b/fake-select-frame 'other)
+    (should (eq 'mine (b/open-file-link-frame)))
+    ;; Not on an active workspace: a new frame.
+    (setq active '(ded other))
+    (should-not (b/open-file-link-frame))))
+
+(ert-deftest b/open-file-link-frame-skips-output-frame-and-other-projects ()
+  (b/with-fake-niri-workspaces (:frames '(out other)
+                                :workspaces '((out . 1) (other . 3))
+                                :names '((1 . "home/1") (3 . "work/1"))
+                                :projects '((out . "home") (other . "work"))
+                                :active '(out other)
+                                :focused 1
+                                :selected-frame 'out)
+    (b/fake-select-frame 'other)
+    (b/fake-select-frame 'out)
+    (should (eq 'out (b/open-file-link-frame)))
+    (puthash "home" 'out b/project-output-frames)
+    (should-not (b/open-file-link-frame))))
+
+(ert-deftest b/open-file-link-frame-workspace-without-project ()
+  "A focused workspace named without `PROJECT/' has no project to fall back to."
+  (b/with-fake-niri-workspaces (:frames '(a b)
+                                :workspaces '((a . 2) (b . 3))
+                                :names '((1 . "1") (2 . "home/2") (3 . "3"))
+                                :projects '((a . "home"))
+                                :active '(a b)
+                                :focused 1
+                                :selected-frame 'a)
+    (should-not (b/open-file-link-frame))))
+
+(ert-deftest b/open-file-link-frame-outside-niri ()
+  "Outside niri: the most recently selected visible frame that is not dedicated."
+  (b/with-fake-niri-workspaces (:frames '(a b ded hidden)
+                                :active '(a b ded)
+                                :flagged '(ded)
+                                :focused nil
+                                :selected-frame 'a)
+    (b/fake-select-frame 'hidden)
+    (b/fake-select-frame 'b)
+    (b/fake-select-frame 'ded)
+    (should (eq 'b (b/open-file-link-frame)))
+    (setq active '(ded))
+    (should-not (b/open-file-link-frame))))
+
+(ert-deftest b/open-file-link-visits-at-line-and-column ()
+  (let* ((dir (make-temp-file "open-file-link-ert-" t))
+         (file (expand-file-name "f.txt" dir))
+         focused made)
+    (with-temp-file file (insert "one\ntwo\nthree three\n"))
+    (unwind-protect
+        (cl-letf (((symbol-function 'b/open-file-link-frame) (lambda () nil))
+                  ((symbol-function 'make-frame)
+                   (lambda (&optional _p) (setq made t) (selected-frame)))
+                  ((symbol-function 'b/open-file-link-focus)
+                   (lambda (f) (setq focused f))))
+          (should-not (b/open-file-link file 3 7))
+          (should made)
+          (should (eq focused (selected-frame)))
+          (should (equal file (buffer-file-name)))
+          (should (equal 3 (line-number-at-pos)))
+          (should (equal 6 (current-column)))
+          (b/open-file-link file 2)
+          (should (equal 2 (line-number-at-pos)))
+          (should (equal 0 (current-column)))
+          (b/open-file-link dir)
+          (should (derived-mode-p 'dired-mode))
+          (should (equal (file-name-as-directory dir) default-directory)))
+      (dolist (buffer (buffer-list))
+        (when (or (equal (buffer-file-name buffer) file)
+                  (with-current-buffer buffer
+                    (and (derived-mode-p 'dired-mode)
+                         (equal default-directory (file-name-as-directory dir)))))
+          (kill-buffer buffer)))
+      (delete-directory dir t))))
+
 (defvar org-capture-templates)
 (defvar b/work-org-file)
 (defvar b/murmur-home-path)

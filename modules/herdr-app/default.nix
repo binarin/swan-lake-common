@@ -76,6 +76,7 @@
         "host-picker"
         "keys-help"
         "swl-links"
+        "open-file-link"
       ];
       # Mods with terminal link rules (mod.json link_handlers, code in link.js).
       # herdr-app imports link.js through a module resolver that refuses files
@@ -225,7 +226,10 @@
             last-tab), a fuzzy go-to (host-picker), one list of every key
             (keys-help), and Ctrl-clicks on directory links (`file://` with
             `#cd` or `#tab`, as swl prints for its workspaces) that change the
-            clicked shell into the directory or open a tab there (swl-links).
+            clicked shell into the directory or open a tab there (swl-links),
+            and Ctrl-clicks on other file links and paths, handed to the
+            `open-file-link` command when common's Emacs module installs it:
+            text files and directories open in Emacs (open-file-link).
             Switch to it once per instance:
             `herdr-<name> do layout.switch --name main-hosts`
           '';

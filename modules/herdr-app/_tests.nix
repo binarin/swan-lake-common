@@ -175,6 +175,9 @@ assert expect (
   && lib.all (m: (modJson m).link_handlers != [ ]) linkMods
 ) "the layout turns on every mod with link rules (swl-links among them), each with a link.js";
 assert expect (
+  lib.elem "open-file-link" linkMods && lib.last layoutLinkMods == "open-file-link"
+) "open-file-link, which takes every file link, is the layout's last link handler";
+assert expect (
   builtins.fromJSON uiFiles.".config/herdrs/sl/host-tags.json".text == {
     hosts = {
       local = {

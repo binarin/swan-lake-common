@@ -9,6 +9,79 @@ let
   # The overlay needs `bleeding` from common's configured-pkgs. A consumer that
   # already applied an overlay providing my-emacs keeps its own package set.
   withMyEmacs = pkgs: if pkgs ? my-emacs then pkgs else pkgs.extend self.overlays.my-emacs;
+
+  # The types the open-file-link desktop entry claims and is the default
+  # application for. Each must be one open-file-link sends to Emacs (text/*
+  # but text/html, its application/* list, inode/directory), or xdg-open and
+  # the script would hand the file back and forth; checks.open-file-link
+  # tests that.
+  openFileLinkMimeTypes = [
+    "inode/directory"
+    "text/plain"
+    "text/markdown"
+    "text/x-markdown"
+    "text/org"
+    "text/x-org"
+    "text/x-log"
+    "text/csv"
+    "text/tab-separated-values"
+    "text/x-patch"
+    "text/x-diff"
+    "text/css"
+    "text/x-scss"
+    "text/javascript"
+    "text/x-python"
+    "text/x-python3"
+    "text/x-csrc"
+    "text/x-chdr"
+    "text/x-c++src"
+    "text/x-c++hdr"
+    "text/x-java"
+    "text/x-go"
+    "text/rust"
+    "text/x-rust"
+    "text/x-haskell"
+    "text/x-lua"
+    "text/x-nix"
+    "text/x-shellscript"
+    "text/x-makefile"
+    "text/x-cmake"
+    "text/x-dockerfile"
+    "text/x-tex"
+    "text/x-bibtex"
+    "text/x-emacs-lisp"
+    "text/x-common-lisp"
+    "text/x-scheme"
+    "text/x-erlang"
+    "text/x-elixir"
+    "text/x-ocaml"
+    "text/x-kotlin"
+    "text/x-scala"
+    "text/julia"
+    "text/x-rst"
+    "text/x-todo-txt"
+    "text/x-dbus-service"
+    "text/xml"
+    "text/yaml"
+    "text/x-yaml"
+    "application/json"
+    "application/ld+json"
+    "application/xml"
+    "application/yaml"
+    "application/x-yaml"
+    "application/toml"
+    "application/javascript"
+    "application/x-shellscript"
+    "application/x-fishscript"
+    "application/x-perl"
+    "application/x-ruby"
+    "application/x-php"
+    "application/sql"
+    "application/x-desktop"
+    "application/x-wine-extension-ini"
+    "application/pgp-keys"
+    "application/x-zerosize"
+  ];
 in
 {
   flake.overlays.my-emacs =
@@ -104,6 +177,10 @@ in
           ;
       };
 
+      checks.open-file-link = import ./_open-file-link/tests.nix {
+        inherit pkgs openFileLinkMimeTypes;
+      };
+
       devShells.emacs-test = emacsPkgs.mkShell {
         name = "emacs-test-devshell";
         packages = with emacsPkgs; [
@@ -147,6 +224,30 @@ in
     let
       emacsPkgs = withMyEmacs pkgs;
       cfg = config.swanLake.emacs;
+
+      # Opens links to local text files and directories in the running
+      # Emacs, the rest with xdg-open: foot's URL launcher, herdr-app's
+      # open-file-link mod and the default application for the types in
+      # openFileLinkMimeTypes.
+      openFileLink = pkgs.writeShellApplication {
+        name = "open-file-link";
+        runtimeInputs = [
+          config.programs.emacs.package
+          pkgs.libnotify
+          pkgs.xdg-utils
+        ];
+        text = builtins.readFile ./_open-file-link/open-file-link;
+      };
+      openFileLinkDesktopItem = pkgs.makeDesktopItem {
+        name = "open-file-link";
+        desktopName = "Emacs (file links)";
+        comment = "Open text files and directories in the running Emacs";
+        exec = "${lib.getExe openFileLink} %u";
+        icon = "emacs";
+        terminal = false;
+        noDisplay = true;
+        mimeTypes = openFileLinkMimeTypes;
+      };
     in
     {
       key = "swan-lake-common.modules.home.emacs";
@@ -275,9 +376,17 @@ in
           xdg.configFile."autostart/emacs.desktop".source =
             "${config.programs.emacs.package}/share/applications/emacs.desktop";
 
-          xdg.mimeApps.defaultApplications = lib.mkIf pkgs.stdenv.isLinux {
-            "x-scheme-handler/org-protocol" = "org-protocol.desktop";
-          };
+          xdg.mimeApps.defaultApplications = lib.mkIf pkgs.stdenv.isLinux (
+            {
+              "x-scheme-handler/org-protocol" = "org-protocol.desktop";
+            }
+            // lib.genAttrs openFileLinkMimeTypes (_: "open-file-link.desktop")
+          );
+
+          home.packages = [ openFileLink ];
+          xdg.dataFile."applications/open-file-link.desktop".source =
+            "${openFileLinkDesktopItem}/share/applications/open-file-link.desktop";
+          programs.foot.settings.url.launch = "${lib.getExe openFileLink} \${url}";
 
           xdg.dataFile."icons/emacs/org.svg".source = ./_assets/org.svg;
 
