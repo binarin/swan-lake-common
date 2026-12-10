@@ -44,6 +44,23 @@ let
       # records pressedUrl must carry Ctrl (SGR mouse button bit 16), so a
       # plain click on a link is a click on text and double-clicking a URL to
       # copy it opens nothing. The release still has to land on the same cell.
+      #
+      # In fullscreen every code block's opening fence row ends in a `copy`
+      # label (SL-323): the fence, three spaces, a zero-width APC marker
+      # \x1b_pi:copy;<base64 code>\x07 and "copy" in the fence's style. The
+      # marker carries the block's code, so any row that shows the label knows
+      # what it copies, through scrolling, scroll views and cached renders. The
+      # code keeps its tabs: Markdown turns tabs into spaces before lexing, so
+      # setCodeCopyTexts takes each block's code from a second lex of the
+      # untouched text. A plain left click on the label copies the code, without
+      # a trailing newline, through copyTextToClipboard (the selection's
+      # clipboard path) and flashes "Copied N lines"; it selects nothing, opens
+      # nothing and reaches no component, and a double-click copies the code
+      # again rather than the word. A selection copies a fence row only up to
+      # its label, so a drag-copied block still reads ```lang. Only TuiAltScreen
+      # with the mouse on shows the labels (setCodeCopyLabelsShown, invalidating
+      # rendered components on a change), so the main screen and the exit output
+      # have none; ProcessTerminal.write strips the markers.
       piTuiPatches = ''
         substituteInPlace node_modules/@earendil-works/pi-tui/dist/tui-alt-screen.js \
           --replace-fail \
@@ -285,6 +302,163 @@ let
             'write(data) {
                 data = stripSoftWrapMarkers(data);
                 process.stdout.write(data);'
+
+        substituteInPlace node_modules/@earendil-works/pi-tui/dist/utils.js \
+          --replace-fail \
+            'export function stripTerminalSequences(str) {' \
+            '/** Copy label on opening code fences (patched in by pi-with-extensions, SL-323). */
+        const CODE_COPY_MARKER_PREFIX = "\x1b_pi:copy;";
+        const CODE_COPY_MARKER_REGEX = /\x1b_pi:copy;([A-Za-z0-9+\/]*={0,2})\x07/g;
+        const CODE_COPY_LABEL = "copy";
+        let codeCopyLabelsShown = false;
+        /** Show or hide the copy labels of code blocks; returns whether that changed, so rendered blocks need invalidating. */
+        export function setCodeCopyLabelsShown(shown) {
+            const changed = codeCopyLabelsShown !== shown;
+            codeCopyLabelsShown = shown;
+            return changed;
+        }
+        /** What follows an opening fence while labels are shown: a gap, a zero-width marker carrying the code, and the styled label. */
+        export function codeCopyLabel(code, style) {
+            if (!codeCopyLabelsShown)
+                return "";
+            return "   " + CODE_COPY_MARKER_PREFIX + Buffer.from(code, "utf8").toString("base64") + "\x07" + style(CODE_COPY_LABEL);
+        }
+        export function stripCodeCopyMarkers(str) {
+            return str.includes(CODE_COPY_MARKER_PREFIX) ? str.replace(CODE_COPY_MARKER_REGEX, "") : str;
+        }
+        /** The copy labels of a row that show their label right after the marker: the label column and the encoded code. */
+        function findCodeCopyLabels(row) {
+            if (!row.includes(CODE_COPY_MARKER_PREFIX))
+                return [];
+            const labels = [];
+            for (const match of row.matchAll(CODE_COPY_MARKER_REGEX)) {
+                const column = visibleWidth(row.slice(0, match.index));
+                if (stripTerminalSequences(sliceByColumn(row, column, CODE_COPY_LABEL.length)) === CODE_COPY_LABEL)
+                    labels.push({ column, encoded: match[1] });
+            }
+            return labels;
+        }
+        /** The code that the copy label under a column of a row copies, or undefined when no label is there. */
+        export function getCodeCopyLabelAt(row, column) {
+            const label = findCodeCopyLabels(row).find((l) => column >= l.column && column < l.column + CODE_COPY_LABEL.length);
+            return label && Buffer.from(label.encoded, "base64").toString("utf8");
+        }
+        /** The column of the first copy label of a row, if it has one. */
+        export function getCodeCopyLabelColumn(row) {
+            return findCodeCopyLabels(row)[0]?.column;
+        }
+        export function stripTerminalSequences(str) {'
+
+        substituteInPlace node_modules/@earendil-works/pi-tui/dist/components/markdown.js \
+          --replace-fail \
+            'flattenLines, stripSoftWrapMarkers,' \
+            'codeCopyLabel, flattenLines, stripSoftWrapMarkers,' \
+          --replace-fail \
+            'const markdownParser = new Marked();' \
+            '/** The code tokens of a token tree in document order, in lists and blockquotes too. */
+        function collectCodeTokens(tokens, found = []) {
+            for (const token of tokens) {
+                if (token.type === "code")
+                    found.push(token);
+                else if (token.type === "list")
+                    for (const item of token.items)
+                        collectCodeTokens(item.tokens ?? [], found);
+                else if (token.type === "blockquote")
+                    collectCodeTokens(token.tokens ?? [], found);
+            }
+            return found;
+        }
+        /**
+         * Set codeCopyText on each code token of tokens, which were lexed from text with its tabs made spaces, to the code as
+         * text has it, tabs and all (patched in by pi-with-extensions, SL-323). A block whose code differs in more than its
+         * tabs keeps the code it renders.
+         */
+        function setCodeCopyTexts(tokens, text) {
+            const codeTokens = collectCodeTokens(tokens);
+            if (codeTokens.length === 0)
+                return;
+            const sourceTokens = markdownParser.lexer(text);
+            trimPartialClosingFences(sourceTokens);
+            const sourceCodeTokens = collectCodeTokens(sourceTokens);
+            if (sourceCodeTokens.length !== codeTokens.length)
+                return;
+            codeTokens.forEach((token, index) => {
+                const source = sourceCodeTokens[index].text;
+                if (source.replace(/\t/g, "   ") === token.text)
+                    token.codeCopyText = source;
+            });
+        }
+        const markdownParser = new Marked();' \
+          --replace-fail \
+            'removeHtmlCommentBlocks(tokens);' \
+            'removeHtmlCommentBlocks(tokens);
+                    if (normalizedText !== text)
+                        setCodeCopyTexts(tokens, text);' \
+          --replace-fail \
+            'lines.push(this.theme.codeBlockBorder(`\`\`\`''${token.lang || ""}`));' \
+            'lines.push(this.theme.codeBlockBorder(`\`\`\`''${token.lang || ""}`) + codeCopyLabel(token.codeCopyText ?? token.text, this.theme.codeBlockBorder));'
+
+        substituteInPlace node_modules/@earendil-works/pi-tui/dist/tui-alt-screen.js \
+          --replace-fail \
+            'findSoftWrapMarker, getGraphemeCellRange,' \
+            'findSoftWrapMarker, getCodeCopyLabelAt, getCodeCopyLabelColumn, getGraphemeCellRange, setCodeCopyLabelsShown,' \
+          --replace-fail \
+            '    pressedUrl;' \
+            '    pressedUrl;
+            /** The code of the copy label that the last plain left press landed on (SL-323); copied when its release is a click. */
+            pressedCodeCopy;' \
+          --replace-fail \
+            'beforeTerminalStart() {' \
+            'beforeTerminalStart() {
+                if (setCodeCopyLabelsShown(this.mouseEnabled))
+                    this.invalidate();' \
+          --replace-fail \
+            'afterTerminalStop(options) {' \
+            'afterTerminalStop(options) {
+                if (setCodeCopyLabelsShown(false))
+                    this.invalidate();' \
+          --replace-fail \
+            'const clickedUrl = isClick ? this.pressedUrl : undefined;' \
+            'const clickedCodeCopy = isClick ? this.pressedCodeCopy : undefined;
+                    this.pressedCodeCopy = undefined;
+                    const clickedUrl = isClick ? this.pressedUrl : undefined;' \
+          --replace-fail \
+            'if (clickedUrl && this.openUrl) {' \
+            'if (clickedCodeCopy !== undefined) {
+                        this.selectionAnchor = undefined;
+                        this.selectionFocus = undefined;
+                        const lineCount = clickedCodeCopy === "" ? 0 : clickedCodeCopy.split("\n").length;
+                        void this.copyTextToClipboard(clickedCodeCopy, `Copied ''${lineCount} line''${lineCount === 1 ? "" : "s"}`);
+                        this.requestRender();
+                        return;
+                    }
+                    if (clickedUrl && this.openUrl) {' \
+          --replace-fail \
+            'const range = clickCount === 2 ? word : clickCount === 3 ? this.getLineSelection(anchor) : undefined;' \
+            '// A plain left press on a copy label copies on release, also as the second press of a double-click (SL-323).
+                this.pressedCodeCopy = (event.button & 28) === 0 ? getCodeCopyLabelAt(this.getSelectionSourceLine(anchor), anchor.col) : undefined;
+                const range = this.pressedCodeCopy !== undefined ? undefined : clickCount === 2 ? word : clickCount === 3 ? this.getLineSelection(anchor) : undefined;' \
+          --replace-fail \
+            'const columns = this.getSelectionColumns(line, row, selection, softWrap?.column ?? 0);' \
+            'const columns = this.getSelectionColumns(line, row, selection, softWrap?.column ?? 0, getCodeCopyLabelColumn(line));' \
+          --replace-fail \
+            'async copyTextToClipboard(text) {' \
+            'async copyTextToClipboard(text, copiedMessage = "Copied!") {' \
+          --replace-fail \
+            'this.flash(ok ? "Copied!"' \
+            'this.flash(ok ? copiedMessage' \
+          --replace-fail \
+            'this.flash("Copied!");' \
+            'this.flash(copiedMessage);'
+
+        substituteInPlace node_modules/@earendil-works/pi-tui/dist/terminal.js \
+          --replace-fail \
+            'import { replaceControlCharacters, stripSoftWrapMarkers } from "./utils.js";' \
+            'import { replaceControlCharacters, stripCodeCopyMarkers, stripSoftWrapMarkers } from "./utils.js";' \
+          --replace-fail \
+            'data = stripSoftWrapMarkers(data);' \
+            'data = stripSoftWrapMarkers(data);
+                data = stripCodeCopyMarkers(data);'
       '';
 
       piPatched = pi.overrideAttrs (old: {
@@ -410,7 +584,34 @@ in
             touch $out
           '';
 
-      # The patched pi-tui behaves as SL-245 asks: lib/pi-tui-patches-test.mjs
+      # The binary must carry each code-block copy label patch point (SL-323),
+      # in its only copy of pi-tui.
+      checks.pi-with-extensions-code-copy-label =
+        pkgs.runCommand "pi-with-extensions-code-copy-label"
+          {
+            binary = "${pkgs.pi-with-extensions}/libexec/pi/pi";
+          }
+          ''
+            for fragment in \
+              'function codeCopyLabel(code, style)' \
+              'codeCopyLabel(token.codeCopyText ?? token.text, this.theme.codeBlockBorder)' \
+              'setCodeCopyTexts(tokens, text);' \
+              'if (setCodeCopyLabelsShown(this.mouseEnabled))' \
+              'getCodeCopyLabelAt(this.getSelectionSourceLine(anchor), anchor.col)' \
+              'if (clickedCodeCopy !== undefined)' \
+              'softWrap?.column ?? 0, getCodeCopyLabelColumn(line))' \
+              'data = stripCodeCopyMarkers(data);'; do
+              count=$(grep -a -o -F "$fragment" "$binary" | wc -l)
+              echo "$count $fragment"
+              if [ "$count" != 1 ]; then
+                echo "expected exactly one '$fragment' in the pi binary" >&2
+                exit 1
+              fi
+            done
+            touch $out
+          '';
+
+      # The patched pi-tui behaves as SL-245 and SL-323 ask: lib/pi-tui-patches-test.mjs
       # against the JS that pi-with-extensions compiles.
       checks.pi-with-extensions-tui-patches = pkgs.pi-with-extensions.piTuiPatchesTest;
     };
