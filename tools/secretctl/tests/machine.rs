@@ -442,7 +442,19 @@ fn machine_add_creates_exactly_the_five_artefacts_for_the_policy() {
     assert_eq!(text(&staged), "");
 
     // The result is consistent and matches the policy.
-    let listing = status(&f.dry_run(), 0);
+    let out = f
+        .secretctl()
+        .args([
+            "encrypt",
+            "--dry-run",
+            "--verbose",
+            "--root",
+            "secrets",
+            "secrets/values",
+        ])
+        .output()
+        .unwrap();
+    let listing = status(&out, 0);
     assert!(
         listing.contains("secrets/values/roots/m.private: ok\n"),
         "{listing}"

@@ -37,8 +37,14 @@ enum Commands {
     /// Encrypt plaintext files and re-key sops files whose recipients differ from the policy
     #[command(after_help = ENCRYPT_HELP)]
     Encrypt {
-        #[arg(long, help = "Print the planned action per file; never run sops")]
+        #[arg(long, help = "Print the planned actions; never run sops")]
         dry_run: bool,
+        #[arg(
+            short,
+            long,
+            help = "List every file, including those already matching the policy"
+        )]
+        verbose: bool,
         #[arg(
             long,
             value_name = "PATH",
@@ -73,6 +79,13 @@ enum MachineCommands {
 const EXIT_STATUS_HELP: &str = "Exit status: 0 = nothing pending (or all actions applied), \
                                 1 = --dry-run found pending actions, 2 = error.";
 const ENCRYPT_HELP: &str = "\
+Output: each file that needs an action (encrypt, or rotate with the recipients
+to add (+) and remove (-)) followed by its policy recipients, one per line,
+then a count of the files already matching the policy (`N other file(s) ok`,
+or `N file(s) ok` when none needs an action; no line when there are none).
+--verbose lists every file, `ok` ones included, instead of that count. On a
+terminal the actions are coloured, unless NO_COLOR is set and not empty.
+
 PGP recipients: sops encrypts for them with the public keys in the GPG keyring
 of `gpg` from PATH (or SOPS_GPG_EXEC) and GNUPGHOME. Before running sops,
 secretctl looks up each PGP recipient of the pending actions there. A key that
@@ -477,15 +490,46 @@ enum Action {
     UpToDate,
 }
 impl Action {
-    fn describe(&self) -> String {
+    fn describe(&self, colour: Colour) -> String {
         match self {
-            Action::Encrypt => "encrypt".to_owned(),
-            Action::UpToDate => "ok".to_owned(),
-            Action::Rotate { add, remove } => std::iter::once("rotate".to_owned())
-                .chain(add.iter().map(|r| format!("+{r}")))
-                .chain(remove.iter().map(|(r, _)| format!("-{r}")))
-                .collect::<Vec<_>>()
-                .join(" "),
+            Action::Encrypt => colour.paint(Colour::YELLOW, "encrypt"),
+            Action::UpToDate => colour.paint(Colour::GREEN, "ok"),
+            Action::Rotate { add, remove } => {
+                std::iter::once(colour.paint(Colour::YELLOW, "rotate"))
+                    .chain(
+                        add.iter()
+                            .map(|r| colour.paint(Colour::GREEN, &format!("+{r}"))),
+                    )
+                    .chain(
+                        remove
+                            .iter()
+                            .map(|(r, _)| colour.paint(Colour::RED, &format!("-{r}"))),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        }
+    }
+}
+
+/// Whether `encrypt` colours its listing with ANSI escapes.
+#[derive(Clone, Copy)]
+struct Colour(bool);
+impl Colour {
+    const OFF: Colour = Colour(false);
+    const RED: &str = "31";
+    const GREEN: &str = "32";
+    const YELLOW: &str = "33";
+    /// On when stdout is a terminal and NO_COLOR is unset or empty.
+    fn for_stdout() -> Colour {
+        let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Colour(!no_color && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+    }
+    fn paint(self, code: &str, text: &str) -> String {
+        if self.0 {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
         }
     }
 }
@@ -1044,9 +1088,10 @@ fn run() -> Result<u8> {
     match Cli::parse().command {
         Commands::Encrypt {
             dry_run,
+            verbose,
             root,
             directory,
-        } => encrypt(&cwd, dry_run, root, directory),
+        } => encrypt(&cwd, dry_run, verbose, root, directory),
         Commands::Machine {
             command: MachineCommands::Add { root, name },
         } => machine_add(&cwd, root, &name),
@@ -1055,6 +1100,7 @@ fn run() -> Result<u8> {
 fn encrypt(
     cwd: &Path,
     dry_run: bool,
+    verbose: bool,
     root: Option<PathBuf>,
     target: Option<PathBuf>,
 ) -> Result<u8> {
@@ -1118,12 +1164,16 @@ fn encrypt(
         ))?;
     }
     let display_base = root.parent().unwrap_or(&root);
+    let colour = Colour::for_stdout();
     let mut applied = 0;
     for candidate in &candidates {
+        if !verbose && matches!(candidate.action, Action::UpToDate) {
+            continue;
+        }
         let display = candidate.path.strip_prefix(display_base).unwrap().display();
         println!(
             "{display}: {}\n  {}",
-            candidate.action.describe(),
+            candidate.action.describe(colour),
             candidate
                 .policy
                 .iter()
@@ -1145,7 +1195,7 @@ fn encrypt(
             bail!(
                 "{display}: changed since classification (now: {}); stopped after \
                  {applied} of {pending} action(s), sops was not run for it",
-                current.describe()
+                current.describe(Colour::OFF)
             );
         }
         std::io::Write::flush(&mut std::io::stdout())?;
@@ -1165,6 +1215,14 @@ fn encrypt(
             );
         }
         applied += 1;
+    }
+    let up_to_date = candidates.len() - pending;
+    if !verbose && up_to_date > 0 {
+        let other = if pending > 0 { "other " } else { "" };
+        println!(
+            "{up_to_date} {other}file(s) {}",
+            colour.paint(Colour::GREEN, "ok")
+        );
     }
     if dry_run && pending > 0 {
         eprintln!("secretctl: {pending} file(s) need action; run without --dry-run to apply");
@@ -1721,5 +1779,28 @@ fn main() -> ExitCode {
             eprintln!("secretctl: {e}");
             ExitCode::from(EXIT_ERROR)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_colours_only_when_colour_is_on() {
+        let rotate = Action::Rotate {
+            add: vec!["age:new".to_owned()],
+            remove: vec![("age:old".to_owned(), "old".to_owned())],
+        };
+        assert_eq!(rotate.describe(Colour::OFF), "rotate +age:new -age:old");
+        assert_eq!(
+            rotate.describe(Colour(true)),
+            "\x1b[33mrotate\x1b[0m \x1b[32m+age:new\x1b[0m \x1b[31m-age:old\x1b[0m"
+        );
+        assert_eq!(Action::UpToDate.describe(Colour(true)), "\x1b[32mok\x1b[0m");
+        assert_eq!(
+            Action::Encrypt.describe(Colour(true)),
+            "\x1b[33mencrypt\x1b[0m"
+        );
     }
 }

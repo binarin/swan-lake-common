@@ -105,6 +105,7 @@ impl Fixture {
             .env("SOPS_AGE_KEY_FILE", self.identity(identity))
             .env("SOPS_AGE_RECIPIENTS", foreign)
             .env("SOPS_PGP_FP", PGP)
+            .env_remove("NO_COLOR")
             .args(["encrypt", "--root", "secrets"]);
         c
     }
@@ -117,6 +118,13 @@ impl Fixture {
     fn dry_run(&self, identity: &str) -> Output {
         self.command(identity)
             .args(["--dry-run", "secrets/values"])
+            .output()
+            .unwrap()
+    }
+    /// `dry_run` listing every file, `ok` ones included.
+    fn verbose_dry_run(&self, identity: &str) -> Output {
+        self.command(identity)
+            .args(["--dry-run", "--verbose", "secrets/values"])
             .output()
             .unwrap()
     }
@@ -261,7 +269,7 @@ fn plaintext_is_encrypted_in_binary_format_for_the_policy() {
     assert_eq!(age_recipients(&file), BTreeSet::from([a, b]));
     decrypts_to(&file, &f.identity("a"), PLAINTEXT);
     decrypts_to(&file, &f.identity("b"), PLAINTEXT);
-    let listing = status(&f.dry_run("a"), 0);
+    let listing = status(&f.verbose_dry_run("a"), 0);
     assert!(listing.contains("secrets/values/nested/secret: ok\n"));
 }
 
@@ -335,7 +343,12 @@ fn matching_file_is_left_byte_identical() {
     let file = f.p("secrets/values/secret");
     status(&f.encrypt("a"), 0);
     let before = snapshot(&file);
-    let listing = status(&f.encrypt("a"), 0);
+    let out = f
+        .command("a")
+        .args(["--verbose", "secrets/values"])
+        .output()
+        .unwrap();
+    let listing = status(&out, 0);
     assert!(listing.contains("secrets/values/secret: ok\n"), "{listing}");
     assert_eq!(snapshot(&file), before);
 }
@@ -436,7 +449,7 @@ fn malformed_sops_json_is_an_error_and_nothing_is_modified() {
         .as_bytes(),
     );
     f.put("secrets/values/z-json", br#"{"data":"x","mac":"m"}"#);
-    let listing = status(&f.dry_run("a"), 1);
+    let listing = status(&f.verbose_dry_run("a"), 1);
     assert!(listing.contains("secrets/values/z-sops: ok\n"), "{listing}");
     assert!(
         listing.contains("secrets/values/z-json: encrypt\n"),
@@ -484,6 +497,42 @@ fn dry_run_exit_codes() {
     fs::remove_file(f.p("secrets/values/unexpected")).unwrap();
     status(&f.encrypt("a"), 0);
     status(&f.dry_run("a"), 0);
+}
+
+#[test]
+fn listing_shows_only_pending_files_unless_verbose() {
+    let f = Fixture::new();
+    let a = f.age_key("a");
+    let b = f.age_key("b");
+    f.grant("values", "a");
+    f.put("secrets/values/a-ok", PLAINTEXT);
+    f.put("secrets/values/b-ok", PLAINTEXT);
+    f.put("secrets/values/d/c-rotate", PLAINTEXT);
+    status(&f.encrypt("a"), 0);
+    assert_eq!(status(&f.dry_run("a"), 0), "3 file(s) ok\n");
+    f.grant("values/d", "b");
+    f.put("secrets/values/e-plain", PLAINTEXT);
+    let both: Vec<String> = BTreeSet::from([format!("age:{a}"), format!("age:{b}")])
+        .into_iter()
+        .collect();
+    let pending = format!(
+        "secrets/values/d/c-rotate: rotate +age:{b}\n  {}\n\
+         secrets/values/e-plain: encrypt\n  age:{a}\n",
+        both.join("\n  ")
+    );
+    let out = f.dry_run("a");
+    assert_eq!(status(&out, 1), format!("{pending}2 other file(s) ok\n"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("2 file(s) need action"));
+    let listing = status(&f.verbose_dry_run("a"), 1);
+    assert_eq!(
+        listing,
+        format!(
+            "secrets/values/a-ok: ok\n  age:{a}\n\
+             secrets/values/b-ok: ok\n  age:{a}\n{pending}"
+        )
+    );
+    // Piped output carries no ANSI colour escapes.
+    assert!(!listing.contains('\x1b'), "{listing:?}");
 }
 
 #[test]
