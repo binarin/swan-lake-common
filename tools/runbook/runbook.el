@@ -7,15 +7,17 @@
 
 ;; A runbook is an Org file that holds a procedure a human runs by hand
 ;; and its execution state.  A step is a heading with a TODO keyword from
-;; `runbook-todo-keywords' and a stable :ID: property; it holds one shell
-;; src block.  `runbook-mode' turns \\`C-c C-c' on such a block into a
-;; preview of exactly what would run, and RET in the preview runs it in a
-;; fresh interactive terminal on the Emacs host (`runbook-run-function').
+;; `runbook-todo-keywords' and a stable :ID: property; it holds one or
+;; more shell src blocks, its commands in order.  `runbook-mode' turns
+;; \\`C-c C-c' on a block, or on the step's heading, into a preview of
+;; exactly what would run: that block, or all of them.  RET in the preview
+;; runs it in one fresh interactive terminal on the Emacs host
+;; (`runbook-run-function'), stopping at the first block that fails.
 ;;
-;; The outcome goes back into the file: the TODO keyword (DONE or FAIL),
-;; the :ATTEMPTS:, :EXIT: and :VERDICT: properties, and the last lines of
-;; output as #+RESULTS.  The full output of every attempt is kept in
-;; FILE.d/<id>.log next to the file.
+;; The outcome goes back into the file: the TODO keyword, the :ATTEMPTS:,
+;; :EXIT:, :VERDICT: and (for several blocks) :BLOCKS: properties, and the
+;; last lines of each block's output as its #+RESULTS.  The full output
+;; of every attempt is kept in FILE.d/<id>.log next to the file.
 ;;
 ;; Resolution (`runbook-resolve-step') is a pure function of the buffer,
 ;; so tools other than the preview can report the same answer.
@@ -44,11 +46,13 @@
 (autoload 'runbook-ghostel-run "runbook-ghostel")
 
 (defcustom runbook-run-function #'runbook-ghostel-run
-  "Function that runs a step's command.
+  "Function that runs a step in a terminal.
 It is called with a `runbook-run' and must run `runbook-run-command'
 with the shell `runbook-run-shell' in `runbook-run-directory' on the
-Emacs host.  It passes every chunk of raw output to
-`runbook-run-receive' and calls `runbook-run-finish' once with the exit
+Emacs host, with `runbook-run-environment' added to the process
+environment.  It sets `runbook-run-send-function' to a function that
+types a string into the terminal, passes every chunk of raw output to
+`runbook-run-receive', and calls `runbook-run-finish' once with the exit
 status when the command ends."
   :type 'function)
 
@@ -252,73 +256,110 @@ check holds, else a list of strings describing the failed ones."
   "Return non-nil if the header argument VALUE turns a flag on."
   (and value (not (member (format "%s" value) '("no" "nil" "false" "")))))
 
-(defun runbook-resolve-step (id)
-  "Resolve the step ID of the current buffer; see `runbook-resolve-step-at'."
-  (runbook-resolve-step-at (runbook-find-step id)))
+(defun runbook-resolve-step (id &optional block)
+  "Resolve step ID of the current buffer; see `runbook-resolve-step-at'."
+  (runbook-resolve-step-at (runbook-find-step id) block))
 
-(defun runbook-resolve-step-at (pos)
+(defun runbook-errexit-preamble (shell)
+  "Return the line that makes SHELL stop at the first failing command.
+SHELL is a program name, or nil for `shell-file-name'."
+  (if (member (file-name-nondirectory (or shell shell-file-name)) '("bash" "zsh" "ksh" "mksh"))
+      "set -euo pipefail"
+    "set -eu"))
+
+(defun runbook--resolve-block (pos)
+  "Resolve the src block at POS.
+Return (PLIST . PROBLEMS); see `runbook-resolve-step-at' for PLIST."
+  (save-excursion
+    (goto-char pos)
+    (let* ((info (org-babel-get-src-block-info 'light))
+           (params (nth 2 info))
+           (lang (nth 0 info))
+           (errexit (assq :errexit params))
+           problems shell command expect)
+      (if (assoc lang runbook--shells)
+          (setq shell (cdr (assoc lang runbook--shells)))
+        (push (format "language %s is not a shell (one of %s)" lang
+                      (mapconcat #'car runbook--shells ", "))
+              problems))
+      (setq command
+            (condition-case err
+                (let ((org-babel-noweb-error-all-langs t))
+                  (org-babel-expand-noweb-references info))
+              (error
+               (push (format "noweb: %s" (error-message-string err)) problems)
+               (nth 1 info))))
+      (setq expect
+            (condition-case err
+                (runbook-parse-expect (cdr (assq :expect params)))
+              (user-error (push (error-message-string err) problems) nil)))
+      (when-let* ((runner (cdr (assq :runner params))))
+        (unless (equal (format "%s" runner) "ghostel")
+          (push (format "runner %s is not supported; only ghostel" runner) problems)))
+      (dolist (unsupported '(:where :dir :var))
+        (when (assq unsupported params)
+          (push (format "%s is not supported yet" unsupported) problems)))
+      (cons (list :lang lang
+                  :shell shell
+                  :command command
+                  :noweb (runbook--noweb-names (nth 1 info))
+                  :expect expect
+                  :sensitive (runbook--flag-true-p (cdr (assq :sensitive params)))
+                  :errexit (and (or (null errexit) (runbook--flag-true-p (cdr errexit)))
+                                (runbook-errexit-preamble shell)))
+            (nreverse problems)))))
+
+(defun runbook-resolve-step-at (pos &optional block)
   "Return what running the step whose heading is at POS would do.
+With BLOCK, a 1-based index, only that src block of the step runs;
+without it, all of them in order, stopping at the first that fails.
 The result is a plist:
 
   :id :title :status  the step
   :attempt            the number this run would get
-  :lang :shell        the block's language and the shell that runs it
-                      (nil: `shell-file-name')
-  :command            the command, noweb references expanded
-  :noweb              names of the blocks it references
+  :scope              `all' or the index of the one block that runs
+  :block-count        how many src blocks the step has
+  :blocks             what runs, in order; each a plist:
+    :index              the block's 1-based place in the step
+    :lang :shell        its language and the shell that runs it
+                        (nil: `shell-file-name')
+    :command            the command, noweb references expanded
+    :noweb              names of the blocks it references
+    :expect             parsed :expect checks
+    :sensitive          non-nil when no output may be stored
+    :errexit            the line run before the command, or nil
+                        when the block says `:errexit no'
   :where              plist (:host :directory :source)
-  :expect             parsed :expect checks
-  :sensitive          non-nil when no output may be stored
   :runner             the runner's name
   :pending            ids of earlier steps not yet done or skipped
-  :problems           reasons the step cannot run; nil when it can
+  :problems           reasons the run is refused; nil when it can go
 
 Nothing in the buffer or elsewhere is changed."
   (org-with-wide-buffer
    (goto-char pos)
    (let* ((id (org-entry-get nil "ID"))
           (heading-pos (point))
-          (blocks (runbook--entry-src-blocks))
-          (where (runbook-default-where buffer-file-name))
-          problems lang shell command noweb expect sensitive (runner "ghostel")
-          pending)
+          (positions (runbook--entry-src-blocks))
+          (count (length positions))
+          problems blocks pending)
      (unless (and id (not (string-blank-p id)))
        (push "the step has no :ID: property" problems))
      (unless buffer-file-name
        (push "the runbook is not saved to a file" problems))
      (cond
-      ((null blocks) (push "the step has no src block" problems))
-      ((cdr blocks) (push "the step has several src blocks; a step holds one" problems))
+      ((null positions) (push "the step has no src block" problems))
+      ((and block (not (<= 1 block count)))
+       (push (format "the step has no block %d" block) problems))
       (t
-       (goto-char (car blocks))
-       (let* ((info (org-babel-get-src-block-info 'light))
-              (params (nth 2 info)))
-         (setq lang (nth 0 info))
-         (if (assoc lang runbook--shells)
-             (setq shell (cdr (assoc lang runbook--shells)))
-           (push (format "language %s is not a shell (one of %s)" lang
-                         (mapconcat #'car runbook--shells ", "))
-                 problems))
-         (setq noweb (runbook--noweb-names (nth 1 info)))
-         (setq command
-               (condition-case err
-                   (let ((org-babel-noweb-error-all-langs t))
-                     (org-babel-expand-noweb-references info))
-                 (error
-                  (push (format "noweb: %s" (error-message-string err)) problems)
-                  (nth 1 info))))
-         (setq expect
-               (condition-case err
-                   (runbook-parse-expect (cdr (assq :expect params)))
-                 (user-error (push (error-message-string err) problems) nil)))
-         (setq sensitive (runbook--flag-true-p (cdr (assq :sensitive params))))
-         (when-let* ((value (cdr (assq :runner params))))
-           (setq runner (format "%s" value))
-           (unless (equal runner "ghostel")
-             (push (format "runner %s is not supported; only ghostel" runner) problems)))
-         (dolist (unsupported '(:where :dir :var))
-           (when (assq unsupported params)
-             (push (format "%s is not supported yet" unsupported) problems))))))
+       (cl-loop
+        for position in positions
+        for index from 1
+        when (or (null block) (= index block))
+        do (pcase-let ((`(,plist . ,block-problems) (runbook--resolve-block position)))
+             (push (cons :index (cons index plist)) blocks)
+             (dolist (problem block-problems)
+               (push (if (> count 1) (format "block %d: %s" index problem) problem)
+                     problems))))))
      (dolist (step (runbook-steps))
        (when (< (plist-get step :pos) heading-pos)
          (let ((status (plist-get step :status))
@@ -334,14 +375,11 @@ Nothing in the buffer or elsewhere is changed."
            :title (org-get-heading t t t t)
            :status (org-get-todo-state)
            :attempt (1+ (runbook--attempts))
-           :lang lang
-           :shell shell
-           :command command
-           :noweb noweb
-           :where where
-           :expect expect
-           :sensitive sensitive
-           :runner runner
+           :scope (or block 'all)
+           :block-count count
+           :blocks (nreverse blocks)
+           :where (runbook-default-where buffer-file-name)
+           :runner "ghostel"
            :pending (nreverse pending)
            :problems (nreverse problems)))))
 
@@ -447,13 +485,29 @@ buffer is left unsaved and a warning is shown."
 
 ;;; Runs
 
+(cl-defstruct (runbook-block-run (:constructor runbook-block-run--create) (:copier nil))
+  "One src block within a run: what it runs and how it ended."
+  index lang shell command expect sensitive errexit chunks exit failures)
+
 (cl-defstruct (runbook-run (:constructor runbook-run--create) (:copier nil))
-  "One attempt at running a step."
-  file buffer id attempt command shell directory sensitive expect
-  started chunks finished terminal)
+  "One attempt at running a step, or one block of it."
+  file buffer id attempt scope block-count blocks directory
+  command shell environment nonce pending current send-function
+  started finished terminal)
 
 (defvar runbook--live-runs nil
   "Runs started in this Emacs that have not finished.")
+
+(defconst runbook--marker-prefix "\e]7737;runbook:"
+  "Start of the escape sequences that delimit each block's output.
+Terminals ignore an OSC sequence they do not know, so the markers stay
+invisible.")
+
+(defun runbook--marker (nonce kind index &optional exit)
+  "Return the marker of run NONCE for KIND (`start' or `end') of block INDEX.
+An end marker also carries the block's EXIT status."
+  (concat runbook--marker-prefix nonce ":" (symbol-name kind) ":"
+          (number-to-string index) (if exit (format ":%d" exit) "") "\a"))
 
 (defun runbook--live-run (file id)
   "Return the unfinished run of step ID of FILE, or nil."
@@ -465,11 +519,55 @@ buffer is left unsaved and a warning is shown."
   "Return the current buffer's file name as runs record it."
   (expand-file-name buffer-file-name))
 
+(defun runbook--nonce ()
+  "Return a random hex string that tells one run's markers apart."
+  (format "%08x%08x" (random #x100000000) (random #x100000000)))
+
+(defun runbook--driver-script (run)
+  "Return the bash script that runs the blocks of RUN in order.
+Each block runs in its own shell, between a start and an end marker.
+Between blocks the script waits for `runbook-run-receive' to type
+go-NONCE or stop-NONCE, so a block whose :expect fails stops the run as
+a failing command does."
+  (let* ((nonce (runbook-run-nonce run))
+         (count (runbook-run-block-count run))
+         (blocks (runbook-run-blocks run))
+         (last-block (car (last blocks))))
+    (concat
+     "unset RUNBOOK_DRIVER\n"
+     (mapconcat
+      (lambda (block)
+        (let* ((index (runbook-block-run-index block))
+               (errexit (runbook-block-run-errexit block))
+               (title (if (> count 1)
+                          (format "%s, block %d of %d" (runbook-run-id run) index count)
+                        (runbook-run-id run))))
+          (concat
+           (format "printf '\\n\\033[1m==> %%s\\033[0m\\n' %s\n" (shell-quote-argument title))
+           (format "printf '%%s\\n\\n' %s\n"
+                   (shell-quote-argument
+                    (replace-regexp-in-string "^" "    " (runbook-block-run-command block))))
+           (format "printf '\\033]7737;runbook:%s:start:%d\\a'\n" nonce index)
+           (format "%s -c %s\n"
+                   (shell-quote-argument (runbook-block-run-shell block))
+                   (shell-quote-argument
+                    (concat (if errexit (concat errexit "\n") "")
+                            (runbook-block-run-command block))))
+           "runbook_rc=$?\n"
+           (format "printf '\\033]7737;runbook:%s:end:%d:%%d\\a' \"$runbook_rc\"\n" nonce index)
+           (if (eq block last-block)
+               "exit \"$runbook_rc\"\n"
+             (concat "IFS= read -r -s runbook_reply\n"
+                     (format "case \"$runbook_reply\" in *go-%s) ;; *) exit $(( runbook_rc ? runbook_rc : 1 )) ;; esac\n"
+                             nonce))))))
+      blocks ""))))
+
 (defun runbook--start (buffer resolution)
-  "Start the step that RESOLUTION describes in BUFFER; return the run."
+  "Start the run that RESOLUTION describes in BUFFER; return the run."
   (with-current-buffer buffer
-    (let ((id (plist-get resolution :id))
-          (file (runbook--file-key)))
+    (let* ((id (plist-get resolution :id))
+           (file (runbook--file-key))
+           (directory (plist-get (plist-get resolution :where) :directory)))
       (when-let* ((problems (plist-get resolution :problems)))
         (user-error "Step %s cannot run: %s" id (string-join problems "; ")))
       (when (runbook--live-run file id)
@@ -477,17 +575,35 @@ buffer is left unsaved and a warning is shown."
       (when (and (runbook--file-changed-p) (buffer-modified-p))
         (user-error "%s changed on disk and has unsaved changes; save or revert it first"
                     (buffer-name)))
-      (let ((run (runbook-run--create
-                  :file file
-                  :buffer buffer
-                  :id id
-                  :attempt (plist-get resolution :attempt)
-                  :command (plist-get resolution :command)
-                  :shell (or (plist-get resolution :shell) shell-file-name)
-                  :directory (plist-get (plist-get resolution :where) :directory)
-                  :sensitive (plist-get resolution :sensitive)
-                  :expect (plist-get resolution :expect)
-                  :started (current-time))))
+      (let* ((blocks (mapcar (lambda (block)
+                               (runbook-block-run--create
+                                :index (plist-get block :index)
+                                :lang (plist-get block :lang)
+                                :shell (or (plist-get block :shell) shell-file-name)
+                                :command (plist-get block :command)
+                                :expect (plist-get block :expect)
+                                :sensitive (plist-get block :sensitive)
+                                :errexit (plist-get block :errexit)))
+                             (plist-get resolution :blocks)))
+             (run (runbook-run--create
+                   :file file
+                   :buffer buffer
+                   :id id
+                   :attempt (plist-get resolution :attempt)
+                   :scope (plist-get resolution :scope)
+                   :block-count (plist-get resolution :block-count)
+                   :blocks blocks
+                   :directory directory
+                   :shell "bash"
+                   :command "eval \"$RUNBOOK_DRIVER\""
+                   :nonce (runbook--nonce)
+                   :started (current-time))))
+        (let ((default-directory directory))
+          (dolist (shell (cons "bash" (mapcar #'runbook-block-run-shell blocks)))
+            (unless (executable-find shell)
+              (user-error "No %s on this host" shell))))
+        (setf (runbook-run-environment run)
+              (list (concat "RUNBOOK_DRIVER=" (runbook--driver-script run))))
         (runbook--write-step
          buffer id
          (lambda ()
@@ -504,73 +620,194 @@ buffer is left unsaved and a warning is shown."
         run))))
 
 (defun runbook-run-receive (run chunk)
-  "Record CHUNK, raw output of RUN."
+  "Record CHUNK, raw terminal output of RUN."
   (unless (runbook-run-finished run)
-    (push chunk (runbook-run-chunks run))))
+    (setf (runbook-run-pending run) (concat (runbook-run-pending run) chunk))
+    (while (runbook--consume-output run))))
+
+(defun runbook--marker-tail-start (text)
+  "Return where a marker may begin at the end of TEXT, or its length."
+  (let ((escape (cl-position ?\e text :from-end t)))
+    (if (and escape (< (- (length text) escape) 64)) escape (length text))))
+
+(defun runbook--consume-output (run)
+  "Move pending output of RUN into its blocks; non-nil if a marker was seen."
+  (let* ((pending (runbook-run-pending run))
+         (current (runbook-run-current run))
+         (prefix (concat (regexp-quote runbook--marker-prefix) (runbook-run-nonce run))))
+    (if (null current)
+        ;; Between blocks: only the driver's own lines, shown but not kept.
+        (if (string-match (concat prefix ":start:\\([0-9]+\\)\a") pending)
+            (let ((index (string-to-number (match-string 1 pending))))
+              (setf (runbook-run-pending run) (substring pending (match-end 0))
+                    (runbook-run-current run)
+                    (cl-find index (runbook-run-blocks run) :key #'runbook-block-run-index))
+              t)
+          (setf (runbook-run-pending run)
+                (substring pending (runbook--marker-tail-start pending)))
+          nil)
+      (if (string-match (concat prefix ":end:[0-9]+:\\([0-9]+\\)\a") pending)
+          (let ((exit (string-to-number (match-string 1 pending)))
+                (rest (substring pending (match-end 0))))
+            (push (substring pending 0 (match-beginning 0)) (runbook-block-run-chunks current))
+            (setf (runbook-run-pending run) rest
+                  (runbook-run-current run) nil)
+            (runbook--end-block run current exit)
+            t)
+        (let ((keep (runbook--marker-tail-start pending)))
+          (push (substring pending 0 keep) (runbook-block-run-chunks current))
+          (setf (runbook-run-pending run) (substring pending keep))
+          nil)))))
+
+(defun runbook--block-raw-output (block)
+  "Return all output of BLOCK as decoded text."
+  (decode-coding-string (apply #'concat (reverse (runbook-block-run-chunks block))) 'utf-8))
+
+(defun runbook--judge-block (block exit)
+  "Record that BLOCK ended with EXIT and judge its :expect."
+  (setf (runbook-block-run-exit block) exit
+        (runbook-block-run-failures block)
+        (runbook-judge-expect (runbook-block-run-expect block)
+                              (runbook-clean-output (runbook--block-raw-output block)))))
+
+(defun runbook--block-passed-p (block)
+  "Return non-nil if BLOCK ended with exit 0 and its :expect held."
+  (and (eql (runbook-block-run-exit block) 0)
+       (null (runbook-block-run-failures block))))
+
+(defun runbook--end-block (run block exit)
+  "BLOCK of RUN ended with EXIT: judge it, and tell the driver whether to go on."
+  (runbook--judge-block block exit)
+  (unless (eq block (car (last (runbook-run-blocks run))))
+    (when-let* ((send (runbook-run-send-function run)))
+      (funcall send (format "%s-%s\r"
+                            (if (runbook--block-passed-p block) "go" "stop")
+                            (runbook-run-nonce run))))))
 
 (defun runbook-run-finish (run exit)
-  "Record that RUN ended with the status EXIT, an integer.
-Write the outcome into the runbook and return the step's new status,
-\"DONE\" or \"FAIL\"."
+  "Record that RUN's command ended with the status EXIT, an integer.
+Write the outcome into the runbook and return the run's outcome,
+\"DONE\" when every block it ran passed, else \"FAIL\"."
   (runbook--finish run exit nil))
 
-(defun runbook--run-raw-output (run)
-  "Return all output of RUN as decoded text."
-  (decode-coding-string (apply #'concat (reverse (runbook-run-chunks run))) 'utf-8))
+(defun runbook--block-states (count)
+  "Return the latest state of each of the COUNT blocks of the step at point."
+  (let ((states (split-string (or (org-entry-get nil "BLOCKS") ""))))
+    (cl-loop for index below count
+             collect (or (nth index states) "TODO"))))
+
+(defun runbook--step-status (run-passed states)
+  "Return a step's status from whether its run passed and its block STATES."
+  (cond ((or (not run-passed) (member "FAIL" states)) "FAIL")
+        ((cl-every (lambda (state) (equal state "DONE")) states) "DONE")
+        (t "TODO")))
+
+(defun runbook--verdict (run error-message)
+  "Return the :VERDICT: of RUN, or nil when none of its blocks has :expect."
+  (let* ((multiple (> (runbook-run-block-count run) 1))
+         (judged (cl-remove-if-not (lambda (block) (and (runbook-block-run-exit block)
+                                                         (runbook-block-run-expect block)))
+                                   (runbook-run-blocks run)))
+         (failures (mapcan (lambda (block)
+                             (mapcar (lambda (failure)
+                                       (if multiple
+                                           (format "block %d: %s" (runbook-block-run-index block) failure)
+                                         failure))
+                                     (runbook-block-run-failures block)))
+                           judged)))
+    (cond (error-message error-message)
+          (failures (concat "fail: " (string-join failures "; ")))
+          (judged "pass"))))
 
 (defun runbook--finish (run exit error-message)
-  "Finish RUN with EXIT; ERROR-MESSAGE is set when the runner failed."
+  "Finish RUN whose command ended with EXIT.
+ERROR-MESSAGE is set when the runner failed to start."
   (unless (runbook-run-finished run)
     (setf (runbook-run-finished run) (current-time))
     (setq runbook--live-runs (delq run runbook--live-runs))
-    (let* ((raw (runbook--run-raw-output run))
-           (clean (runbook-clean-output raw))
-           (failures (and (not error-message)
-                          (runbook-judge-expect (runbook-run-expect run) clean)))
-           (verdict (cond (error-message error-message)
-                          (failures (concat "fail: " (string-join failures "; ")))
-                          ((runbook-run-expect run) "pass")))
-           (status (if (and (eql exit 0) (not failures) (not error-message)) "DONE" "FAIL"))
+    ;; A block without an end marker ended with the whole command.
+    (when-let* ((current (runbook-run-current run)))
+      (push (runbook-run-pending run) (runbook-block-run-chunks current))
+      (setf (runbook-run-pending run) nil
+            (runbook-run-current run) nil)
+      (runbook--judge-block current (if (eql exit 0) 1 (or exit 1))))
+    (let* ((blocks (runbook-run-blocks run))
+           (ran (cl-remove-if-not #'runbook-block-run-exit blocks))
+           (passed (and (not error-message)
+                        (= (length ran) (length blocks))
+                        (cl-every #'runbook--block-passed-p ran)))
            (file (runbook-run-file run))
            (id (runbook-run-id run))
            (buffer (if (buffer-live-p (runbook-run-buffer run))
                        (runbook-run-buffer run)
                      (find-file-noselect file)))
            (log (runbook-log-file file id))
-           (results (if (runbook-run-sensitive run)
-                        "output not stored (sensitive step)"
-                      (runbook-trim-output clean runbook-results-lines
-                                           (file-relative-name log (file-name-directory file))))))
-      (unless (or (runbook-run-sensitive run) error-message)
-        (runbook--write-log run raw exit))
+           (log-written (and ran (not (cl-every #'runbook-block-run-sensitive ran))))
+           (verdict (runbook--verdict run error-message))
+           (last-exit (if ran (runbook-block-run-exit (car (last ran))) exit))
+           status)
+      (when log-written
+        (runbook--write-log run exit))
       (condition-case err
           (runbook--write-step
            buffer id
            (lambda ()
-             (runbook--set-status status)
-             (if exit
-                 (org-entry-put nil "EXIT" (number-to-string exit))
-               (org-entry-delete nil "EXIT"))
-             (if verdict
-                 (org-entry-put nil "VERDICT" verdict)
-               (org-entry-delete nil "VERDICT"))
-             (when-let* ((block (car (runbook--entry-src-blocks))))
-               (goto-char block)
-               (org-babel-insert-result results '("replace") (org-babel-get-src-block-info 'light)))))
+             (let* ((count (length (runbook--entry-src-blocks)))
+                    (states (runbook--block-states count)))
+               (dolist (block blocks)
+                 (let ((index (runbook-block-run-index block)))
+                   (when (<= index count)
+                     (setf (nth (1- index) states)
+                           (cond ((null (runbook-block-run-exit block)) "TODO")
+                                 ((runbook--block-passed-p block) "DONE")
+                                 (t "FAIL"))))))
+               (setq status (runbook--step-status passed states))
+               (runbook--set-status status)
+               (if (> count 1)
+                   (org-entry-put nil "BLOCKS" (string-join states " "))
+                 (org-entry-delete nil "BLOCKS"))
+               (if last-exit
+                   (org-entry-put nil "EXIT" (number-to-string last-exit))
+                 (org-entry-delete nil "EXIT"))
+               (if verdict
+                   (org-entry-put nil "VERDICT" verdict)
+                 (org-entry-delete nil "VERDICT"))
+               (unless error-message
+                 ;; From the last block up, so earlier positions stay valid.
+                 (dolist (block (reverse blocks))
+                   (when-let* ((position (nth (1- (runbook-block-run-index block))
+                                              (runbook--entry-src-blocks))))
+                     (goto-char position)
+                     (if (runbook-block-run-exit block)
+                         (org-babel-insert-result
+                          (runbook--block-results block log-written log file)
+                          '("replace") (org-babel-get-src-block-info 'light))
+                       (org-babel-remove-result))))))))
         (user-error
-         (display-warning 'runbook (format "Step %s finished (%s), but the runbook was not updated: %s"
-                                           id status (error-message-string err)))))
+         (display-warning 'runbook (format "Step %s finished, but the runbook was not updated: %s"
+                                           id (error-message-string err)))))
       (with-current-buffer buffer
         (when runbook-mode (runbook-pace)))
-      (message "Runbook step %s: %s%s" id status
+      (message "Runbook step %s: %s%s" id (or status (if passed "DONE" "FAIL"))
                (if verdict (format " (%s)" verdict) ""))
-      status)))
+      (if passed "DONE" "FAIL"))))
 
-(defun runbook--write-log (run raw exit)
-  "Write RAW, the output of RUN that ended with EXIT, to the step's log.
+(defun runbook--block-results (block log-written log file)
+  "Return the #+RESULTS text of BLOCK.
+LOG is the run's log next to the runbook FILE; LOG-WRITTEN says if it exists."
+  (if (runbook-block-run-sensitive block)
+      "output not stored (sensitive block)"
+    (runbook-trim-output (runbook-clean-output (runbook--block-raw-output block))
+                         runbook-results-lines
+                         (and log-written
+                              (file-relative-name log (file-name-directory file))))))
+
+(defun runbook--write-log (run exit)
+  "Write the output of RUN, whose command ended with EXIT, to the step's log.
 The log of the previous attempt is kept under its attempt number."
   (let* ((file (runbook-run-file run))
          (id (runbook-run-id run))
+         (count (runbook-run-block-count run))
          (log (runbook-log-file file id)))
     (make-directory (file-name-directory log) t)
     (when (file-exists-p log)
@@ -582,11 +819,28 @@ The log of the previous attempt is kept under its attempt number."
                 (format "# started %s on %s in %s\n"
                         (format-time-string "%F %T %z" (runbook-run-started run))
                         (system-name) (runbook-run-directory run))
-                (format "# exit %s\n" exit)
-                "# command:\n"
-                (replace-regexp-in-string "^" "#   " (runbook-run-command run))
-                "\n"
-                raw)))))
+                (format "# exit %s\n" exit))
+        (dolist (block (runbook-run-blocks run))
+          (let ((index (runbook-block-run-index block)))
+            (insert (format "\n# ==== block %d of %d: " index count))
+            (if (null (runbook-block-run-exit block))
+                (insert "not run\n")
+              (insert (format "exit %d%s\n" (runbook-block-run-exit block)
+                              (cond ((runbook-block-run-failures block)
+                                     (concat ", expect fail: "
+                                             (string-join (runbook-block-run-failures block) "; ")))
+                                    ((runbook-block-run-expect block) ", expect pass")
+                                    (t "")))
+                      (format "# shell: %s%s\n" (runbook-block-run-shell block)
+                              (if-let* ((errexit (runbook-block-run-errexit block)))
+                                  (concat ", " errexit)
+                                ""))
+                      "# command:\n"
+                      (replace-regexp-in-string "^" "#   " (runbook-block-run-command block))
+                      "\n# output:\n"
+                      (if (runbook-block-run-sensitive block)
+                          "[output not stored: sensitive block]\n"
+                        (runbook--block-raw-output block))))))))))
 
 (defun runbook--log-attempt (log)
   "Return the attempt number recorded in the first line of LOG, or nil."
@@ -629,10 +883,15 @@ Done and skipped steps show a one-line summary on their heading."
   "Return the one-line summary of the step at point, or nil before any run."
   (let ((exit (org-entry-get nil "EXIT"))
         (verdict (org-entry-get nil "VERDICT"))
+        (blocks (split-string (or (org-entry-get nil "BLOCKS") "")))
         (attempts (runbook--attempts)))
     (when (or exit verdict)
       (string-join (delq nil (list (and exit (concat "exit " exit))
                                    (and verdict (concat "expect " verdict))
+                                   (and blocks
+                                        (format "blocks %d/%d done"
+                                                (cl-count "DONE" blocks :test #'equal)
+                                                (length blocks)))
                                    (and (> attempts 1) (format "attempt %d" attempts))))
                    ", "))))
 
@@ -692,13 +951,27 @@ Done and skipped steps show a one-line summary on their heading."
 jumps to the source at point, \\[runbook-preview-cancel] cancels."
   (setq truncate-lines t))
 
+(defun runbook--block-index-at-point (heading-pos)
+  "Return the 1-based index of the src block at point in the step at HEADING-POS.
+Return nil when point is not on one of the step's src blocks."
+  (let ((element (org-element-at-point)))
+    (when (eq (org-element-type element) 'src-block)
+      (let ((position (org-element-post-affiliated element)))
+        (save-excursion
+          (goto-char heading-pos)
+          (when-let* ((index (cl-position position (runbook--entry-src-blocks))))
+            (1+ index)))))))
+
 (defun runbook-preview ()
-  "Preview the step at point; RET in the preview runs it."
+  "Preview a run of the step at point; RET in the preview runs it.
+On a src block only that block runs; elsewhere in the step all its
+blocks run in order."
   (interactive)
   (let ((pos (or (runbook--step-heading-at-point)
                  (user-error "Not in a runbook step (a heading with %s)"
                              (string-join runbook--statuses "/")))))
-    (runbook--show-preview (current-buffer) (runbook-resolve-step-at pos))))
+    (runbook--show-preview (current-buffer)
+                           (runbook-resolve-step-at pos (runbook--block-index-at-point pos)))))
 
 (defun runbook--show-preview (source resolution)
   "Display RESOLUTION of a step of the runbook buffer SOURCE."
@@ -719,49 +992,62 @@ jumps to the source at point, \\[runbook-preview-cancel] cancels."
           (if face (propertize value 'face face) value)
           "\n"))
 
+(defun runbook--describe-scope (resolution)
+  "Return which blocks of the step RESOLUTION runs, as text."
+  (let ((count (plist-get resolution :block-count))
+        (scope (plist-get resolution :scope)))
+    (cond ((= count 1) "its one block")
+          ((integerp scope) (format "block %d of %d only" scope count))
+          (t (format "all %d blocks in order, stopping at the first that fails" count)))))
+
 (defun runbook--insert-preview (resolution)
   "Insert the preview text of RESOLUTION into the current buffer."
   (let ((where (plist-get resolution :where))
-        (problems (plist-get resolution :problems)))
+        (problems (plist-get resolution :problems))
+        (count (plist-get resolution :block-count)))
     (runbook--preview-field "Step" (format "%s  %s" (or (plist-get resolution :id) "(no id)")
                                            (plist-get resolution :title)))
     (runbook--preview-field "Status" (format "%s, attempt %d" (plist-get resolution :status)
                                              (plist-get resolution :attempt)))
+    (runbook--preview-field "Runs" (runbook--describe-scope resolution))
     (runbook--preview-field "Runner" (format "%s (fresh interactive terminal)"
                                              (plist-get resolution :runner)))
     (runbook--preview-field "Host" (format "%s (Emacs host)" (plist-get where :host)))
     (runbook--preview-field "Directory" (plist-get where :directory))
     (runbook--preview-field "" (plist-get where :source) 'shadow)
-    (runbook--preview-field "Expect" (if-let* ((expect (plist-get resolution :expect)))
-                                         (runbook-describe-expect expect)
-                                       "(none)"))
-    (runbook--preview-field "Sensitive" (if (plist-get resolution :sensitive)
-                                            "yes: output is not stored"
-                                          "no"))
     (when-let* ((pending (plist-get resolution :pending)))
       (runbook--preview-field "Pending" (format "earlier steps not done: %s"
                                                 (string-join pending ", "))
                               'warning))
     (dolist (problem problems)
       (runbook--preview-field "Refused" problem 'error))
-    (insert "\n" (propertize (format "Command (%s%s):"
-                                     (or (plist-get resolution :lang) "?")
-                                     (if-let* ((shell (plist-get resolution :shell)))
-                                         (format ", run by %s" shell)
-                                       ""))
-                             'face 'bold)
-            "\n")
-    (let ((start (point)))
-      (insert (runbook--fontify (plist-get resolution :lang)
-                                (or (plist-get resolution :command) ""))
-              "\n")
-      (indent-rigidly start (point) 4))
-    (when-let* ((names (plist-get resolution :noweb)))
-      (insert "\n" (propertize "Uses:" 'face 'bold) "\n")
-      (dolist (name names)
-        (insert "    " (propertize (format "<<%s>>" name) 'runbook-noweb name 'face 'link) "\n")))
+    (dolist (block (plist-get resolution :blocks))
+      (let ((start (point))
+            (lang (plist-get block :lang)))
+        (insert "\n" (propertize (format "Block %d of %d (%s%s)" (plist-get block :index) count
+                                         (or lang "?")
+                                         (if-let* ((shell (plist-get block :shell)))
+                                             (format ", run by %s" shell)
+                                           ""))
+                                 'face 'bold)
+                "\n")
+        (runbook--preview-field "Expect" (if-let* ((expect (plist-get block :expect)))
+                                             (runbook-describe-expect expect)
+                                           "(none)"))
+        (runbook--preview-field "Sensitive" (if (plist-get block :sensitive)
+                                                "yes: output is not stored"
+                                              "no"))
+        (runbook--preview-field "Errexit" (or (plist-get block :errexit) "off (:errexit no)"))
+        (let ((command-start (point)))
+          (insert (runbook--fontify lang (or (plist-get block :command) "")) "\n")
+          (indent-rigidly command-start (point) 4))
+        (when-let* ((names (plist-get block :noweb)))
+          (insert "Uses:\n")
+          (dolist (name names)
+            (insert "    " (propertize (format "<<%s>>" name) 'runbook-noweb name 'face 'link) "\n")))
+        (put-text-property start (point) 'runbook-block (plist-get block :index))))
     (insert "\n" (if problems
-                     (propertize "This step cannot run.  e: jump to source   q: cancel" 'face 'error)
+                     (propertize "This cannot run.  e: jump to source   q: cancel" 'face 'error)
                    "RET: run   e: jump to source   q: cancel")
             "\n")))
 
@@ -777,12 +1063,13 @@ jumps to the source at point, \\[runbook-preview-cancel] cancels."
         (buffer-string)))))
 
 (defun runbook-preview-run ()
-  "Run the previewed step, unless it changed since the preview was shown."
+  "Run what the preview shows, unless the step changed since it was shown."
   (interactive)
   (let* ((preview (current-buffer))
          (source runbook-preview--buffer)
          (shown runbook-preview--resolution)
-         (id (plist-get shown :id)))
+         (id (plist-get shown :id))
+         (scope (plist-get shown :scope)))
     (unless (buffer-live-p source) (user-error "The runbook buffer is gone"))
     (when-let* ((problems (plist-get shown :problems)))
       (user-error "Step cannot run: %s" (string-join problems "; ")))
@@ -790,7 +1077,7 @@ jumps to the source at point, \\[runbook-preview-cancel] cancels."
                      (when (eq (runbook--sync-from-disk) 'conflict)
                        (user-error "%s changed on disk and has unsaved changes; save or revert it first"
                                    (buffer-name)))
-                     (runbook-resolve-step id))))
+                     (runbook-resolve-step id (and (integerp scope) scope)))))
       (if (not (equal current shown))
           (progn
             (runbook--show-preview source current)
@@ -801,11 +1088,16 @@ jumps to the source at point, \\[runbook-preview-cancel] cancels."
         (runbook--start source current)))))
 
 (defun runbook-preview-jump ()
-  "Jump to the source of the preview: a referenced block at point, else the step."
+  "Jump to the source at point in the preview.
+That is the referenced block of a <<name>> at point, else the block
+whose section point is in, else the first block that runs."
   (interactive)
-  (let ((source runbook-preview--buffer)
-        (noweb (get-text-property (point) 'runbook-noweb))
-        (id (plist-get runbook-preview--resolution :id)))
+  (let* ((source runbook-preview--buffer)
+         (noweb (get-text-property (point) 'runbook-noweb))
+         (resolution runbook-preview--resolution)
+         (index (or (get-text-property (point) 'runbook-block)
+                    (plist-get (car (plist-get resolution :blocks)) :index)))
+         (id (plist-get resolution :id)))
     (unless (buffer-live-p source) (user-error "The runbook buffer is gone"))
     (pop-to-buffer source)
     (widen)
@@ -814,7 +1106,7 @@ jumps to the source at point, \\[runbook-preview-cancel] cancels."
           (unless pos (user-error "No block named %s" noweb))
           (goto-char pos))
       (goto-char (runbook-find-step id))
-      (when-let* ((block (car (runbook--entry-src-blocks))))
+      (when-let* ((block (and index (nth (1- index) (runbook--entry-src-blocks)))))
         (goto-char block)))
     (org-fold-show-context 'ancestors)
     (org-fold-show-entry t)))
@@ -828,8 +1120,10 @@ jumps to the source at point, \\[runbook-preview-cancel] cancels."
 ;;; Mode
 
 (defun runbook--ctrl-c-ctrl-c ()
-  "Preview the step when \\`C-c C-c' is on a src block; nil elsewhere."
-  (when (eq (org-element-type (org-element-context)) 'src-block)
+  "Preview a run for \\`C-c C-c' on a src block or a step heading.
+Return nil elsewhere, so Org handles the key."
+  (when (or (eq (org-element-type (org-element-context)) 'src-block)
+            (and (org-at-heading-p) (runbook--step-heading-at-point)))
     (runbook-preview)
     t))
 
@@ -856,8 +1150,9 @@ A #+TODO line in the file still takes precedence."
 ;;;###autoload
 (define-minor-mode runbook-mode
   "Run the steps of an Org runbook.
-\\`C-c C-c' on a step's src block previews it; RET in the preview runs
-it in a terminal on the Emacs host.  At the start of a step heading the
+\\`C-c C-c' on a step's src block previews running that block, on the
+step's heading running all its blocks; RET in the preview runs it in a
+terminal on the Emacs host.  At the start of a step heading the
 speed keys \\`n' and \\`p' move between unfinished steps.
 
 The buffer follows its file (also a remote one), is reverted before and

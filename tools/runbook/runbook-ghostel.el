@@ -5,8 +5,9 @@
 ;; The default `runbook-run-function': each step runs through
 ;; `ghostel-compile' in a fresh interactive terminal shown in a side
 ;; window, so prompts, PIN entry and key touches work.  Raw output and
-;; the exit status are taken from the terminal's process.  When the step
-;; ends DONE the terminal closes; otherwise it stays until `q'.
+;; the exit status are taken from the terminal's process.  When every
+;; block of the run passed the terminal closes; otherwise it stays until
+;; `q'.
 
 ;;; Code:
 
@@ -44,10 +45,16 @@ file is on."
          (compile-command compile-command)
          (compilation-ask-about-save t)
          (compilation-save-buffers-predicate #'ignore)
+         (compilation-environment (append (runbook-run-environment run)
+                                          compilation-environment))
          (display-buffer-overriding-action runbook-ghostel-display-action)
          (terminal (ghostel-compile (runbook-run-command run) t))
          (process (get-buffer-process terminal)))
-    (setf (runbook-run-terminal run) terminal)
+    (setf (runbook-run-terminal run) terminal
+          (runbook-run-send-function run)
+          (lambda (string)
+            (when (process-live-p process)
+              (process-send-string process string))))
     (add-function :before (process-filter process)
                   (lambda (_process output) (runbook-run-receive run output)))
     (add-function :after (process-sentinel process)
@@ -59,7 +66,7 @@ file is on."
     terminal))
 
 (defun runbook-ghostel--finished (run process)
-  "Write the outcome of RUN, whose PROCESS ended; close a successful terminal."
+  "Write the outcome of RUN, whose PROCESS ended; close a passed run's terminal."
   (let* ((exit (process-exit-status process))
          (exit (if (eq (process-status process) 'signal) (+ 128 exit) exit))
          (status (runbook-run-finish run exit))

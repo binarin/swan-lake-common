@@ -3,8 +3,9 @@
 ;;; Commentary:
 
 ;; The runner is replaced by `runbook-test-runner', which feeds canned
-;; output and an exit status through the same interface the ghostel
-;; runner uses.  runbook-ghostel-tests.el runs real terminals.
+;; output, block markers and exit statuses through the same interface
+;; the ghostel runner uses, and answers like the driver script does.
+;; runbook-ghostel-tests.el runs real terminals.
 
 ;;; Code:
 
@@ -42,12 +43,35 @@ hello
 (defvar runbook-test-runs nil
   "Runs the test runners were given, latest first.")
 
-(defun runbook-test-runner (output exit)
-  "Return a runner that prints OUTPUT and ends with EXIT at once."
+(defun runbook-test-feed-block (run index output exit)
+  "Feed RUN the output of its block INDEX as the driver script prints it."
+  (let ((nonce (runbook-run-nonce run)))
+    (runbook-run-receive run (format "\n==> header of block %d\n" index))
+    (runbook-run-receive run (runbook--marker nonce 'start index))
+    (runbook-run-receive run output)
+    (runbook-run-receive run (runbook--marker nonce 'end index exit))))
+
+(defun runbook-test-runner (&rest blocks)
+  "Return a runner that acts like the driver script running BLOCKS.
+Each of BLOCKS is (OUTPUT . EXIT) for the next block of the run.  As
+the driver does, it goes on to the next block only when told go-NONCE."
   (lambda (run)
     (push run runbook-test-runs)
-    (runbook-run-receive run output)
-    (runbook-run-finish run exit)))
+    (let ((replies nil)
+          (exit 0)
+          (stopped nil)
+          (last-block (car (last (runbook-run-blocks run)))))
+      (setf (runbook-run-send-function run) (lambda (reply) (push reply replies)))
+      (cl-loop for block in (runbook-run-blocks run)
+               for (output . code) in blocks
+               until stopped
+               do (runbook-test-feed-block run (runbook-block-run-index block) output code)
+               (setq exit code)
+               (unless (or (eq block last-block)
+                           (equal (car replies) (format "go-%s\r" (runbook-run-nonce run))))
+                 (setq stopped t
+                       exit (if (zerop code) 1 code))))
+      (runbook-run-finish run exit))))
 
 (defun runbook-test-deferred-runner (run)
   "A runner that leaves RUN going until the test finishes it."
@@ -78,8 +102,25 @@ hello
 
 (defun runbook-test-run (id output exit)
   "Run step ID with a runner printing OUTPUT and ending with EXIT."
-  (let ((runbook-run-function (runbook-test-runner output exit)))
-    (runbook--start (current-buffer) (runbook-resolve-step id))))
+  (runbook-test-run-blocks id nil (cons output exit)))
+
+(defun runbook-test-run-blocks (id block &rest blocks)
+  "Run step ID, or only its BLOCK, with a runner acting out BLOCKS.
+BLOCKS are as for `runbook-test-runner'."
+  (let ((runbook-run-function (apply #'runbook-test-runner blocks)))
+    (runbook--start (current-buffer) (runbook-resolve-step id block))))
+
+(defun runbook-test-block-results (id index)
+  "Return the #+RESULTS text of block INDEX of step ID, or nil."
+  (save-excursion
+    (goto-char (runbook-find-step id))
+    (goto-char (nth (1- index) (runbook--entry-src-blocks)))
+    (when-let* ((result (org-babel-where-is-src-block-result)))
+      (goto-char result)
+      (forward-line 1)
+      (buffer-substring-no-properties
+       (point)
+       (progn (while (looking-at "^: ") (forward-line 1)) (point))))))
 
 (defun runbook-test-property (id property)
   "Return PROPERTY of step ID."
@@ -101,6 +142,15 @@ hello
   "Open the preview of step ID, then make the runbook current again."
   (let ((book (current-buffer)))
     (runbook-test-goto-block id)
+    (runbook-preview)
+    (set-buffer book)))
+
+(defun runbook-test-preview-block (id index)
+  "Open the preview of block INDEX of step ID, then make the runbook current."
+  (let ((book (current-buffer)))
+    (goto-char (runbook-find-step id))
+    (goto-char (nth (1- index) (runbook--entry-src-blocks)))
+    (forward-line 1)
     (runbook-preview)
     (set-buffer book)))
 
@@ -156,24 +206,32 @@ hello
 
 (ert-deftest runbook-test-resolve-local-file ()
   (runbook-test-with-book runbook-test-book
-    (let ((resolution (runbook-resolve-step "first")))
-      (should (equal (plist-get resolution :command) "echo hello"))
-      (should (equal (plist-get resolution :noweb) '("greeting")))
-      (should (equal (plist-get resolution :lang) "sh"))
-      (should (equal (plist-get resolution :shell) "sh"))
+    (let* ((resolution (runbook-resolve-step "first"))
+           (block (car (plist-get resolution :blocks))))
+      (should (equal (plist-get resolution :scope) 'all))
+      (should (equal (plist-get resolution :block-count) 1))
+      (should (equal (length (plist-get resolution :blocks)) 1))
+      (should (equal (plist-get block :index) 1))
+      (should (equal (plist-get block :command) "echo hello"))
+      (should (equal (plist-get block :noweb) '("greeting")))
+      (should (equal (plist-get block :lang) "sh"))
+      (should (equal (plist-get block :shell) "sh"))
+      (should (equal (plist-get block :errexit) "set -eu"))
       (should (equal (plist-get resolution :where)
                      (list :host (system-name)
                            :directory dir
                            :source "default: the runbook's directory on the Emacs host")))
-      (should (equal (plist-get resolution :expect) '((contains . "hello"))))
-      (should-not (plist-get resolution :sensitive))
+      (should (equal (plist-get block :expect) '((contains . "hello"))))
+      (should-not (plist-get block :sensitive))
       (should (equal (plist-get resolution :attempt) 1))
       (should (equal (plist-get resolution :runner) "ghostel"))
       (should-not (plist-get resolution :pending))
       (should-not (plist-get resolution :problems)))
-    (let ((resolution (runbook-resolve-step "second")))
-      (should (plist-get resolution :sensitive))
-      (should (equal (plist-get resolution :shell) "bash"))
+    (let* ((resolution (runbook-resolve-step "second"))
+           (block (car (plist-get resolution :blocks))))
+      (should (plist-get block :sensitive))
+      (should (equal (plist-get block :shell) "bash"))
+      (should (equal (plist-get block :errexit) "set -euo pipefail"))
       (should (equal (plist-get resolution :pending) '("first"))))))
 
 (ert-deftest runbook-test-resolve-remote-file-runs-on-emacs-host ()
@@ -211,8 +269,8 @@ true
 #+begin_src sh
 true
 #+end_src
-#+begin_src sh
-true
+#+begin_src python
+print(1)
 #+end_src
 * TODO Python
 :PROPERTIES:
@@ -247,7 +305,9 @@ echo <<nowhere>>
       (should (string-match-p "no :ID:"
                               (string-join (plist-get (runbook-resolve-step-at (point-min)) :problems)
                                            "\n")))
-      (should (string-match-p "several src blocks" (problems "two")))
+      (should (equal (plist-get (runbook-resolve-step "two" 1) :problems) nil))
+      (should (string-match-p "^block 2: language python" (problems "two")))
+      (should (string-match-p "no block 3" (string-join (plist-get (runbook-resolve-step "two" 3) :problems))))
       (should (string-match-p "language python" (problems "python")))
       (should (string-match-p ":where is not supported" (problems "elsewhere")))
       (should (string-match-p ":var is not supported" (problems "elsewhere")))
@@ -330,7 +390,9 @@ echo <<nowhere>>
     (should (equal (runbook-test-property "first" "EXIT") "0"))
     (should (equal (runbook-test-property "first" "VERDICT") "pass"))
     (should (equal (runbook-run-directory (car runbook-test-runs)) dir))
-    (should (equal (runbook-run-command (car runbook-test-runs)) "echo hello"))
+    (let ((block (car (runbook-run-blocks (car runbook-test-runs)))))
+      (should (equal (runbook-block-run-command block) "echo hello"))
+      (should (equal (runbook-block-run-errexit block) "set -eu")))
     (let ((disk (runbook-test-disk-text file)))
       (should-not (buffer-modified-p))
       (should (string-match-p "^\\*\\* DONE First step" disk))
@@ -414,7 +476,7 @@ echo <<nowhere>>
         (insert (replace-regexp-in-string "Plain text\\." "Edited by the agent." text))))
     (runbook-test-touch-later file)
     (let ((run (car runbook-test-runs)))
-      (runbook-run-receive run "hello\n")
+      (runbook-test-feed-block run 1 "hello\n" 0)
       (should (equal (runbook-run-finish run 0) "DONE")))
     (should (string-match-p "Edited by the agent\\." (buffer-string)))
     (should-not (buffer-modified-p))
@@ -499,16 +561,18 @@ echo <<nowhere>>
         (should (string-match-p (concat "^Directory " (regexp-quote dir)) text))
         (should (string-match-p "^Expect +contains \"hello\"$" text))
         (should (string-match-p "^Sensitive no$" text))
+        (should (string-match-p "^Errexit +set -eu$" text))
+        (should (string-match-p "^Runs +its one block$" text))
         (should (string-match-p "^    echo hello$" text))
         (should (string-match-p "<<greeting>>" text))
         (should (string-match-p "^RET: run" text))))
-    (goto-char (runbook-find-step "first"))
+    (goto-char (point-min))
     (should-not (runbook--ctrl-c-ctrl-c))))
 
 (ert-deftest runbook-test-preview-run-runs-step ()
   (runbook-test-with-book runbook-test-book
     (runbook-test-preview "first")
-    (let ((runbook-run-function (runbook-test-runner "hello\n" 0)))
+    (let ((runbook-run-function (runbook-test-runner (cons "hello\n" 0))))
       (with-current-buffer "*runbook preview*"
         (runbook-preview-run)))
     (should (equal (runbook-test-status "first") "DONE"))
@@ -531,7 +595,7 @@ echo <<nowhere>>
       (with-temp-file file
         (insert (replace-regexp-in-string "echo <<greeting>>" "echo changed" text t t))))
     (runbook-test-touch-later file)
-    (let ((runbook-run-function (runbook-test-runner "hello\n" 0)))
+    (let ((runbook-run-function (runbook-test-runner (cons "hello\n" 0))))
       (with-current-buffer "*runbook preview*"
         (runbook-preview-run)))
     (should-not runbook-test-runs)
@@ -553,6 +617,177 @@ echo <<nowhere>>
     (runbook-preview-jump)
     (should (eq (current-buffer) (get-file-buffer file)))
     (should (looking-at "#\\+\\(?:name: greeting\\|begin_src sh$\\)"))))
+
+
+;;; Steps with several blocks
+
+(defconst runbook-test-multi-book "\
+* TODO Several blocks
+:PROPERTIES:
+:ID: multi
+:END:
+#+begin_src sh
+echo one
+#+end_src
+Some text between the blocks.
+#+begin_src bash :expect contains \"two\" :errexit no
+echo two
+#+end_src
+#+begin_src sh :sensitive t
+echo three
+#+end_src
+")
+
+(ert-deftest runbook-test-resolve-whole-step-and-one-block ()
+  (runbook-test-with-book runbook-test-multi-book
+    (let ((resolution (runbook-resolve-step "multi")))
+      (should (equal (plist-get resolution :scope) 'all))
+      (should (equal (plist-get resolution :block-count) 3))
+      (should (equal (mapcar (lambda (block) (list (plist-get block :index)
+                                                   (plist-get block :command)
+                                                   (plist-get block :errexit)))
+                             (plist-get resolution :blocks))
+                     '((1 "echo one" "set -eu")
+                       (2 "echo two" nil)
+                       (3 "echo three" "set -eu")))))
+    (let ((resolution (runbook-resolve-step "multi" 2)))
+      (should (equal (plist-get resolution :scope) 2))
+      (should (equal (mapcar (lambda (block) (plist-get block :index))
+                             (plist-get resolution :blocks))
+                     '(2))))))
+
+(ert-deftest runbook-test-whole-step-run-passes ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("two\n" . 0) '("s3cret\n" . 0))
+    (should (equal (runbook-test-status "multi") "DONE"))
+    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE DONE DONE"))
+    (should (equal (runbook-test-property "multi" "EXIT") "0"))
+    (should (equal (runbook-test-property "multi" "VERDICT") "pass"))
+    (should (equal (runbook-test-property "multi" "ATTEMPTS") "1"))
+    (should (equal (runbook-test-block-results "multi" 1) ": one\n"))
+    (should (equal (runbook-test-block-results "multi" 2) ": two\n"))
+    (should (equal (runbook-test-block-results "multi" 3) ": output not stored (sensitive block)\n"))
+    (should-not (string-match-p "header of block" (runbook-test-disk-text file)))
+    (let ((log (runbook-test-disk-text (expand-file-name "book.d/multi.log" dir))))
+      (should (string-match-p "^# ==== block 1 of 3: exit 0$" log))
+      (should (string-match-p "^# ==== block 2 of 3: exit 0, expect pass$" log))
+      (should (string-match-p "^# shell: bash$" log))
+      (should (string-match-p "^# shell: sh, set -eu$" log))
+      (should (string-match-p "^one$" log))
+      (should (string-match-p "\\[output not stored: sensitive block\\]" log))
+      (should-not (string-match-p "s3cret" log)))))
+
+(ert-deftest runbook-test-whole-step-run-stops-at-failed-expect ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("three\n" . 0) '("s3cret\n" . 0))
+    (let ((run (car runbook-test-runs)))
+      (should-not (runbook-block-run-exit (nth 2 (runbook-run-blocks run)))))
+    (should (equal (runbook-test-status "multi") "FAIL"))
+    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE FAIL TODO"))
+    (should (equal (runbook-test-property "multi" "VERDICT") "fail: block 2: missing \"two\""))
+    (should (equal (runbook-test-block-results "multi" 2) ": three\n"))
+    (should-not (runbook-test-block-results "multi" 3))
+    (should (string-match-p "^# ==== block 3 of 3: not run$"
+                            (runbook-test-disk-text (expand-file-name "book.d/multi.log" dir))))))
+
+(ert-deftest runbook-test-whole-step-run-stops-at-failed-command ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" nil '("all\n" . 0) '("two\n" . 0) '("three\n" . 0))
+    (should (equal (runbook-test-status "multi") "DONE"))
+    (runbook-test-run-blocks "multi" nil '("broken\n" . 1) '("two\n" . 0))
+    (should (equal (runbook-test-status "multi") "FAIL"))
+    (should (equal (runbook-test-property "multi" "BLOCKS") "FAIL TODO TODO"))
+    (should (equal (runbook-test-property "multi" "EXIT") "1"))
+    (should (equal (runbook-test-property "multi" "ATTEMPTS") "2"))
+    (should (equal (runbook-test-block-results "multi" 1) ": broken\n"))
+    ;; Blocks the run did not reach lose the results of the earlier run.
+    (should-not (runbook-test-block-results "multi" 2))
+    (should-not (runbook-test-block-results "multi" 3))
+    (should (string-match-p "all" (runbook-test-disk-text (expand-file-name "book.d/multi.1.log" dir))))))
+
+(ert-deftest runbook-test-single-block-runs-complete-a-step ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" 1 '("one\n" . 0))
+    (should (equal (runbook-test-status "multi") "TODO"))
+    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE TODO TODO"))
+    (should-not (runbook-test-block-results "multi" 2))
+    (runbook-test-run-blocks "multi" 2 '("nope\n" . 0))
+    (should (equal (runbook-test-status "multi") "FAIL"))
+    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE FAIL TODO"))
+    (runbook-test-run-blocks "multi" 2 '("two\n" . 0))
+    (should (equal (runbook-test-status "multi") "TODO"))
+    (runbook-test-run-blocks "multi" 3 '("three\n" . 0))
+    (should (equal (runbook-test-status "multi") "DONE"))
+    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE DONE DONE"))
+    (should (equal (runbook-test-property "multi" "ATTEMPTS") "4"))
+    (should (equal (runbook-test-block-results "multi" 1) ": one\n"))))
+
+(ert-deftest runbook-test-markers-split-across-chunks ()
+  (runbook-test-with-book runbook-test-multi-book
+    (let ((runbook-run-function #'runbook-test-deferred-runner)
+          replies)
+      (runbook--start (current-buffer) (runbook-resolve-step "multi"))
+      (let* ((run (car runbook-test-runs))
+             (nonce (runbook-run-nonce run))
+             (stream (concat "==> header\n" (runbook--marker nonce 'start 1)
+                             "one\r\n" (runbook--marker nonce 'end 1 0)
+                             "==> header\n" (runbook--marker nonce 'start 2)
+                             "\e[1mtwo\e[0m\r\n" (runbook--marker nonce 'end 2 0)
+                             (runbook--marker nonce 'start 3)
+                             "three\r\n" (runbook--marker nonce 'end 3 0))))
+        (setf (runbook-run-send-function run) (lambda (reply) (push reply replies)))
+        (dotimes (i (length stream))
+          (runbook-run-receive run (substring stream i (1+ i))))
+        (should (equal replies (list (format "go-%s\r" nonce) (format "go-%s\r" nonce))))
+        (should (equal (runbook-run-finish run 0) "DONE"))))
+    (should (equal (runbook-test-block-results "multi" 1) ": one\n"))
+    (should (equal (runbook-test-block-results "multi" 2) ": two\n"))))
+
+(ert-deftest runbook-test-marker-of-another-run-is-output ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-run "first" (concat "hello\n" (runbook--marker "0000" 'end 1 0) "after\n") 0)
+    (should (equal (runbook-test-status "first") "DONE"))
+    (should (string-match-p "^: after$" (runbook-test-disk-text file)))))
+
+(ert-deftest runbook-test-driver-script-runs-blocks-in-order ()
+  (runbook-test-with-book runbook-test-multi-book
+    (let ((runbook-run-function #'runbook-test-deferred-runner))
+      (runbook--start (current-buffer) (runbook-resolve-step "multi"))
+      (let* ((run (car runbook-test-runs))
+             (nonce (runbook-run-nonce run))
+             (driver (car (runbook-run-environment run))))
+        (should (equal (runbook-run-shell run) "bash"))
+        (should (equal (runbook-run-command run) "eval \"$RUNBOOK_DRIVER\""))
+        (should (string-prefix-p "RUNBOOK_DRIVER=unset RUNBOOK_DRIVER\n" driver))
+        (should (string-match-p (regexp-quote "sh -c set\\ -eu'\n'echo\\ one") driver))
+        (should (string-match-p (regexp-quote "bash -c echo\\ two") driver))
+        ;; It waits for a reply between blocks, not after the last one.
+        (should (= 2 (cl-count-if (lambda (line) (string-search (concat "go-" nonce) line))
+                                  (split-string driver "\n"))))
+        (runbook-run-finish run 1)))))
+
+(ert-deftest runbook-test-preview-of-whole-step-and-block ()
+  (runbook-test-with-book runbook-test-multi-book
+    (goto-char (runbook-find-step "multi"))
+    (should (save-current-buffer (runbook--ctrl-c-ctrl-c)))
+    (with-current-buffer "*runbook preview*"
+      (let ((text (buffer-string)))
+        (should (string-match-p "^Runs +all 3 blocks in order, stopping at the first that fails$" text))
+        (should (string-match-p "^Block 1 of 3 (sh, run by sh)$" text))
+        (should (string-match-p "^Block 2 of 3 (bash, run by bash)$" text))
+        (should (string-match-p "^Errexit +off (:errexit no)$" text))
+        (should (string-match-p "^Sensitive yes" text))))
+    (set-buffer (get-file-buffer file))
+    (runbook-test-preview-block "multi" 2)
+    (with-current-buffer "*runbook preview*"
+      (let ((text (buffer-string)))
+        (should (string-match-p "^Runs +block 2 of 3 only$" text))
+        (should-not (string-match-p "^Block 1" text))
+        (should (string-match-p "^    echo two$" text)))
+      (let ((runbook-run-function (runbook-test-runner (cons "two\n" 0))))
+        (runbook-preview-run)))
+    (set-buffer (get-file-buffer file))
+    (should (equal (runbook-test-property "multi" "BLOCKS") "TODO DONE TODO"))))
 
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

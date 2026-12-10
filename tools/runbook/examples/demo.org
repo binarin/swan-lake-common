@@ -2,11 +2,12 @@
 #+TITLE: Runbook demo
 #+TODO: TODO RUN FAIL | DONE SKIP
 
-Run each step with =C-c C-c= on its block, then =RET= in the preview.
+Run a step with =C-c C-c= on its heading (all its blocks) or on one
+block (only that block), then =RET= in the preview.
 
 * Try the runner
-Three steps: interactive input, a check that passes, a check that fails
-until it is fixed.
+Interactive input, a check that passes, a step of several blocks that
+stops at the failing one, and a check that fails until it is fixed.
 
 ** TODO Enter a passphrase
 :PROPERTIES:
@@ -28,6 +29,26 @@ Commands run on the Emacs host, also when this file is opened over TRAMP.
 <<report-host>>
 #+end_src
 
+** TODO Prepare in three commands
+:PROPERTIES:
+:ID: prepare
+:END:
+Run it from this heading: the blocks run in order in one terminal.  The
+second fails (=grep= finds no match, and errexit stops the block there),
+so the third does not run.  Change =not yet= to =ready= and run the
+heading again, or only the second and then the third block.
+#+begin_src bash
+echo "preparing"
+#+end_src
+#+begin_src bash
+state="not yet"
+grep -q ready <<<"$state"
+echo "state is $state"
+#+end_src
+#+begin_src bash :expect contains "prepared"
+echo "prepared"
+#+end_src
+
 ** TODO Wait for the ready message
 :PROPERTIES:
 :ID: wait-ready
@@ -42,5 +63,5 @@ echo "service is waiting"
 * Library                                                           :library:
 #+name: report-host
 #+begin_src bash
-printf 'running on %s in %s\n' "$(hostname)" "$PWD"
+printf 'running on %s in %s\n' "$(uname -n)" "$PWD"
 #+end_src

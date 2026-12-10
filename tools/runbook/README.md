@@ -8,7 +8,7 @@ same thing.
 - `runbook.el`: the minor mode, step resolution, preview, results and logs.
 - `runbook-ghostel.el`: the default runner, a fresh interactive
   [ghostel](https://github.com/dakra/ghostel) terminal per run.
-- `examples/demo.org`: a three-step demo.
+- `examples/demo.org`: a four-step demo.
 - `test/`: ERT suites, run by `nix build .#checks.x86_64-linux.runbook`.
 
 ## Turning it on
@@ -27,9 +27,10 @@ the mode (`user-lisp/b-runbook.el`).
 
 | Where | Key | Does |
 |---|---|---|
-| on a step's src block | `C-c C-c` | preview the step |
+| on a step's src block | `C-c C-c` | preview running only that block |
+| on a step's heading | `C-c C-c` | preview running all its blocks in order |
 | preview | `RET` | run it (re-checks the file first) |
-| preview | `e` | jump to the block, or to the `<<ref>>` at point |
+| preview | `e` | jump to the block at point, or to the `<<ref>>` at point |
 | preview | `q` | cancel |
 | start of a step heading | `n` / `p` | next / previous unfinished step (speed keys) |
 | finished terminal | `q` | close it |
@@ -54,11 +55,16 @@ some-command --flag
 ```
 
 - A **step** is a heading with one of the keywords `TODO RUN FAIL DONE
-  SKIP` and a unique `:ID:`. It holds one src block in `sh`, `bash`, `zsh`
-  or `shell` (the latter runs `shell-file-name`). Steps run in document
-  order: a step in `FAIL` or `RUN` blocks every later step until it is
-  re-run, fixed by hand or set to `SKIP`. The mode sets these keywords
-  itself; the `#+TODO` line keeps them for other tools.
+  SKIP` and a unique `:ID:`. It holds one or more src blocks, its commands
+  in order, in `sh`, `bash`, `zsh` or `shell` (the latter runs
+  `shell-file-name`). Steps run in document order: a step in `FAIL` or
+  `RUN` blocks every later step until it is re-run, fixed by hand or set
+  to `SKIP`. The mode sets these keywords itself; the `#+TODO` line keeps
+  them for other tools.
+- **Errexit**: each block runs in its own shell with `set -euo pipefail`
+  (bash, zsh, ksh) or `set -eu` (other shells, such as `sh`) before it, so
+  it stops at its first failing command or unset variable. `:errexit no`
+  on a block turns that off; the preview shows which applies.
 - **Noweb**: `<<name>>` references to named blocks are always expanded,
   whatever `:noweb` says; the preview shows the expanded command.
 - **Where**: always the Emacs host, never the host of the file (a file
@@ -74,18 +80,34 @@ some-command --flag
   in a log; only the exit code and the expect verdict are.
 - Header arguments may also come from `:header-args:` properties.
 
-A run sets the step to `RUN` and bumps `:ATTEMPTS:`. When it ends:
+A run covers all blocks of a step, or one of them. All blocks run in one
+terminal, in order, and the run stops at the first block that fails: one
+that exits non-zero, or whose `:expect` does not hold. A run sets the step
+to `RUN` and bumps `:ATTEMPTS:` (once per run, whatever it covers). When
+it ends:
 
-- the keyword becomes `DONE` (exit 0 and every expect passed) or `FAIL`;
-- `:EXIT:` holds the exit status (128+N for a signal), `:VERDICT:` `pass`
-  or `fail: ...` when the step has `:expect`;
-- `#+RESULTS:` holds the last 20 lines of output (`runbook-results-lines`);
-- the full raw output goes to `FILE.d/<id>.log` next to the file (for
-  `deploy.org`, `deploy.d/`); the previous attempt's log is kept as
-  `<id>.N.log`.
+- every block that ran gets its own `#+RESULTS:`: the last 20 lines of its
+  output (`runbook-results-lines`), or a note for a sensitive block; a
+  whole-step run removes the results of blocks it did not reach;
+- with several blocks, `:BLOCKS:` holds each block's latest state in order,
+  `DONE`, `FAIL` or `TODO` (not run; a whole-step run resets the blocks
+  it did not reach to `TODO`);
+- the keyword becomes `FAIL` if the run failed or any block's latest state
+  is `FAIL`, `DONE` once every block's latest state is `DONE`, and `TODO`
+  otherwise. So a step can be finished block by block: running only its
+  second block leaves it `TODO` until the others are done too;
+- `:EXIT:` holds the exit status of the last block that ran (128+N for a
+  signal); `:VERDICT:` `pass` or `fail: ...` (`block N: ...` with several
+  blocks) when a block that ran has `:expect`;
+- the full raw output of the run goes to `FILE.d/<id>.log` next to the
+  file (for `deploy.org`, `deploy.d/`), one section per block with its
+  shell, exit, verdict and command; the previous attempt's log is kept as
+  `<id>.N.log`. A run of sensitive blocks only writes no log.
 
 The terminal opens in a side window and takes input (PIN prompts, `read`).
-It closes when the step ends `DONE` and stays open after a failure.
+It closes when every block of the run passed and stays open otherwise.
+Between blocks the terminal waits for Emacs to judge the block that ended
+and type a go or stop token, which the terminal does not echo.
 
 The buffer follows its file (`auto-revert-mode`, remote files too), reverts
 before every write a run makes and saves right after. Plain Babel
@@ -103,9 +125,11 @@ cp tools/runbook/examples/demo.org /tmp/demo.org
 emacsclient -n /tmp/demo.org
 ```
 
-Run the three steps with `C-c C-c` and `RET`: the first reads a passphrase
-in the terminal, the second passes its `:expect`, the third fails it. Edit
-the third block as its text says and run it again: `:ATTEMPTS:` becomes 2
-and `/tmp/demo.d/wait-ready.1.log` keeps the first attempt. Opening the
+Run the steps with `C-c C-c` and `RET`: the first reads a passphrase in the
+terminal, the second passes its `:expect`. The third has three blocks: run
+it from its heading and it stops at the second block; fix it as its text
+says and run it again. The fourth fails its `:expect`; edit it as its text
+says and run it again: `:ATTEMPTS:` becomes 2 and
+`/tmp/demo.d/wait-ready.1.log` keeps the first attempt. Opening the
 file over TRAMP (`/ssh:HOST:/tmp/demo.org`) still runs the blocks on the
 Emacs host; the second step prints which host that is.
