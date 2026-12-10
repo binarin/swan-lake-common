@@ -45,9 +45,12 @@ let
       # plain click on a link is a click on text and double-clicking a URL to
       # copy it opens nothing. The release still has to land on the same cell.
       #
-      # In fullscreen every code block's opening fence row ends in a `copy`
+      # In fullscreen every code block's opening fence row ends in a `[copy]`
       # label (SL-323): the fence, three spaces, a zero-width APC marker
-      # \x1b_pi:copy;<base64 code>\x07 and "copy" in the fence's style. The
+      # \x1b_pi:copy;<base64 code>\x07 and "[copy]" as a button (SL-328): bold
+      # in the Markdown theme's inline-code colour (mdCode, which is accent in
+      # pi's dark and light themes; MarkdownTheme has no accent itself), not
+      # the fence's muted grey and not a link style. The
       # marker carries the block's code, so any row that shows the label knows
       # what it copies, through scrolling, scroll views and cached renders. The
       # code keeps its tabs: Markdown turns tabs into spaces before lexing, so
@@ -309,7 +312,7 @@ let
             '/** Copy label on opening code fences (patched in by pi-with-extensions, SL-323). */
         const CODE_COPY_MARKER_PREFIX = "\x1b_pi:copy;";
         const CODE_COPY_MARKER_REGEX = /\x1b_pi:copy;([A-Za-z0-9+\/]*={0,2})\x07/g;
-        const CODE_COPY_LABEL = "copy";
+        const CODE_COPY_LABEL = "[copy]";
         let codeCopyLabelsShown = false;
         /** Show or hide the copy labels of code blocks; returns whether that changed, so rendered blocks need invalidating. */
         export function setCodeCopyLabelsShown(shown) {
@@ -396,7 +399,7 @@ let
                         setCodeCopyTexts(tokens, text);' \
           --replace-fail \
             'lines.push(this.theme.codeBlockBorder(`\`\`\`''${token.lang || ""}`));' \
-            'lines.push(this.theme.codeBlockBorder(`\`\`\`''${token.lang || ""}`) + codeCopyLabel(token.codeCopyText ?? token.text, this.theme.codeBlockBorder));'
+            'lines.push(this.theme.codeBlockBorder(`\`\`\`''${token.lang || ""}`) + codeCopyLabel(token.codeCopyText ?? token.text, (label) => this.theme.bold(this.theme.code(label))));'
 
         substituteInPlace node_modules/@earendil-works/pi-tui/dist/tui-alt-screen.js \
           --replace-fail \
@@ -594,7 +597,8 @@ in
           ''
             for fragment in \
               'function codeCopyLabel(code, style)' \
-              'codeCopyLabel(token.codeCopyText ?? token.text, this.theme.codeBlockBorder)' \
+              'codeCopyLabel(token.codeCopyText ?? token.text, (label) => this.theme.bold(this.theme.code(label)))' \
+              'CODE_COPY_LABEL = "[copy]"' \
               'setCodeCopyTexts(tokens, text);' \
               'if (setCodeCopyLabelsShown(this.mouseEnabled))' \
               'getCodeCopyLabelAt(this.getSelectionSourceLine(anchor), anchor.col)' \
