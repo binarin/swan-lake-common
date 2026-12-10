@@ -28,8 +28,13 @@ the command with its reference expanded."
                   (should (member "FAIL" org-todo-keywords-1))
                   (goto-char (point-min))
                   (search-forward "<<report-host>>")
-                  ;; C-c C-c goes to the preview, not to Babel.
-                  (save-current-buffer (org-ctrl-c-ctrl-c))
+                  (switch-to-buffer (current-buffer))
+                  ;; C-c C-c goes to the preview, not to Babel, and the
+                  ;; runbook keeps the focus.
+                  (let ((window (selected-window)))
+                    (save-current-buffer (org-ctrl-c-ctrl-c))
+                    (should (eq (selected-window) window))
+                    (should (get-buffer-window runbook-buffer-name 'visible)))
                   (with-current-buffer runbook-buffer-name
                     (let ((text (buffer-string)))
                       (should (string-match-p

@@ -273,5 +273,34 @@ echo not-reached
           (should (derived-mode-p 'runbook-preview-mode))
           (should (string-match-p "^Step +fails" (buffer-string))))))))
 
+(ert-deftest runbook-ghostel-test-display-follows-alist-and-focus-moves ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-book
+    (runbook-test-with-windows
+      (let ((display-buffer-alist
+             '(("\\`\\*runbook\\*\\'"
+                (display-buffer-reuse-window runbook-test-display-in-other-window)
+                (reusable-frames . visible))))
+            (runbook-test-displays nil)
+            (book (current-buffer)))
+        (runbook-test-goto-block "passes")
+        (runbook-preview)
+        (should (eq (selected-window) book-window))
+        (should (eq (window-buffer other-window) (get-buffer runbook-buffer-name)))
+        ;; RET in the runbook runs the previewed step.
+        (call-interactively (key-binding (kbd "RET")))
+        ;; The terminal took the preview's window, and has the focus.
+        (should (eq (selected-window) other-window))
+        (should (eq (window-buffer other-window) (get-buffer runbook-buffer-name)))
+        (with-current-buffer runbook-buffer-name
+          (should (derived-mode-p 'ghostel-mode)))
+        (should (= (length (window-list)) 2))
+        ;; Nothing bound an overriding action around any display.
+        (should (cl-every (lambda (display) (equal (nth 1 display) '(nil)))
+                          runbook-test-displays))
+        (runbook-ghostel-test-wait (with-current-buffer book (runbook--file-key)) "passes")
+        ;; When the run ends nothing moves.
+        (should (eq (selected-window) other-window))
+        (should (equal (with-current-buffer book (runbook-test-status "passes")) "DONE"))))))
+
 (provide 'runbook-ghostel-tests)
 ;;; runbook-ghostel-tests.el ends here

@@ -30,19 +30,33 @@ the mode (`user-lisp/b-runbook.el`).
 | on a step's src block | `C-c C-c` | preview running only that block |
 | on a step's heading | `C-c C-c` | preview running all its blocks in order |
 | preview | `RET` | run it (re-checks the file first) |
+| in the step, while its preview shows | `RET` | run it, as `RET` in the preview does |
 | preview, on `expanded from <<ref>>` | `RET` / `e` | jump to that block |
 | preview | `e` | jump to the block at point |
 | preview | `q` | cancel |
 | start of a step heading | `n` / `p` | next / previous unfinished step (speed keys) |
-| finished terminal | `n` | next unfinished step in the runbook |
-| finished terminal | `q` | close it |
+| finished terminal | `n` | back to the runbook, on to the next unfinished step |
+| finished terminal | `q` | close it, back to the runbook |
 
-Preview and terminal share one buffer, `*runbook*`, in one side window. The
-preview shows each block's command as it runs (references expanded) first;
-a dim `expanded from <<name>> (heading, line N)` line under it says where
-references came from. `RET` replaces the preview with the run's terminal in
-the same window; a new preview or run replaces an old terminal (its output
-is in `#+RESULTS:` and the log). While a step runs, `C-c C-c` is refused.
+Preview and terminal share one buffer, `*runbook*`, in one window. It is
+shown with `display-buffer` and `runbook-display-action` as its ordinary
+action, so an entry for `*runbook*` in `display-buffer-alist` wins; the
+default reuses a window already showing `*runbook*` on any visible frame,
+else pops up a window. The owner's configuration (`b-runbook.el`) sends it
+where `*compilation*` goes: the dedicated output frame.
+
+Focus: the preview shows without taking it, so you keep reading the
+runbook; `RET` there (anywhere in the previewed step, while the preview is
+visible; elsewhere `RET` stays Org's) or in the preview starts the run.
+The terminal then gets the input focus, on whatever frame it is. When the
+run ends nothing moves; `n` or `q` in the terminal give the focus back to
+the runbook's window and frame.
+
+The preview shows each block's command as it runs (references expanded)
+first; a dim `expanded from <<name>> (heading, line N)` line under it says
+where references came from. A run puts its terminal where the preview was;
+a new preview or run replaces an old terminal (its output is in
+`#+RESULTS:` and the log). While a step runs, `C-c C-c` is refused.
 
 Nothing moves on its own. When a run ends the terminal stays open with a
 footer such as `DONE · exit 0 · expect pass  —  n: next step, q: close`;

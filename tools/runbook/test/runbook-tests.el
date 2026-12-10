@@ -986,5 +986,112 @@ echo three
     (should (equal (runbook-test-status "multi") "NEXT"))
     (should-not (plist-get (runbook-resolve-step "multi") :problems))))
 
+;;; Windows and focus
+
+(defmacro runbook-test-with-windows (&rest body)
+  "Run BODY with the runbook in the selected window `book-window'.
+`other-window' is a second window of the frame."
+  (declare (indent 0) (debug t))
+  `(save-window-excursion
+     (delete-other-windows)
+     (switch-to-buffer (current-buffer))
+     (let* ((book-window (selected-window))
+            (other-window (split-window book-window)))
+       (set-window-buffer other-window (get-buffer-create "*scratch*"))
+       ,@body)))
+
+(defvar runbook-test-displays nil
+  "What `runbook-test-display-in-other-window' saw, latest first.")
+
+(defun runbook-test-display-in-other-window (buffer alist)
+  "A `display-buffer' action that shows BUFFER in the other window.
+It records ALIST and `display-buffer-overriding-action'."
+  (push (list alist display-buffer-overriding-action) runbook-test-displays)
+  (let ((window (next-window (selected-window) 'nomini)))
+    (window--display-buffer buffer window 'reuse alist)))
+
+(ert-deftest runbook-test-preview-honours-display-buffer-alist ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-with-windows
+      (let ((display-buffer-alist '(("\\`\\*runbook\\*\\'" (runbook-test-display-in-other-window))))
+            (runbook-test-displays nil))
+        (runbook-test-goto-block "first")
+        (runbook-preview)
+        (should runbook-test-displays)
+        (should (equal (nth 1 (car runbook-test-displays)) '(nil)))
+        (should (eq (window-buffer other-window) (get-buffer runbook-buffer-name)))
+        ;; The human goes on reading the runbook.
+        (should (eq (selected-window) book-window))
+        (should (eq (window-buffer book-window) (current-buffer)))))))
+
+(ert-deftest runbook-test-preview-reuses-the-runbook-window ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-with-windows
+      (set-window-buffer other-window (get-buffer-create runbook-buffer-name))
+      (runbook-test-goto-block "first")
+      (runbook-preview)
+      (should (= (length (window-list)) 2))
+      (should (eq (window-buffer other-window) (get-buffer runbook-buffer-name)))
+      (should (eq (selected-window) book-window))
+      ;; The default pops up a window when none shows the buffer.
+      (set-window-buffer other-window (get-buffer "*scratch*"))
+      (runbook-test-goto-block "second")
+      (runbook-preview)
+      (should (get-buffer-window runbook-buffer-name))
+      (should (eq (selected-window) book-window)))))
+
+(ert-deftest runbook-test-ret-in-the-runbook-runs-the-previewed-step ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-with-windows
+      (runbook-test-goto-block "first")
+      (should (eq (key-binding (kbd "RET")) 'org-return))
+      (runbook-preview)
+      (should (eq (key-binding (kbd "RET")) 'runbook-run-previewed))
+      ;; Only in the previewed step.
+      (save-excursion
+        (goto-char (runbook-find-step "second"))
+        (should (eq (key-binding (kbd "RET")) 'org-return)))
+      (let ((runbook-run-function (runbook-test-runner (cons "hello\n" 0))))
+        (call-interactively (key-binding (kbd "RET"))))
+      (should (equal (runbook-test-status "first") "DONE"))
+      (should runbook-test-runs)
+      ;; The preview has gone, so RET is Org's again.
+      (should (eq (key-binding (kbd "RET")) 'org-return)))))
+
+(defun runbook-test-runner-in-window (window)
+  "Return a runner that shows its terminal in WINDOW and keeps running."
+  (lambda (run)
+    (push run runbook-test-runs)
+    (let ((terminal (get-buffer-create runbook-buffer-name)))
+      (set-window-buffer window terminal)
+      (setf (runbook-run-terminal run) terminal))))
+
+(ert-deftest runbook-test-focus-moves-to-the-terminal-and-back ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-with-windows
+      (let ((book (current-buffer)))
+        (runbook-test-goto-block "first")
+        (let ((runbook-run-function (runbook-test-runner-in-window other-window)))
+          (runbook--start book (runbook-resolve-step "first")))
+        (should (eq (selected-window) other-window))
+        (let ((run (car runbook-test-runs)))
+          (runbook-test-feed-block run 1 "hello\n" 0)
+          (runbook-run-finish run 0)
+          ;; When the run ends nothing moves.
+          (should (eq (selected-window) other-window))
+          (runbook-terminal-finished run (runbook-run-terminal run)))
+        ;; n goes back to the runbook's window, on to the next step.
+        (with-current-buffer runbook-buffer-name
+          (runbook-terminal-next))
+        (should (eq (selected-window) book-window))
+        (should (eq (current-buffer) book))
+        (should (equal (org-entry-get nil "ID") "second"))
+        ;; q closes the terminal and goes back to the runbook too.
+        (select-window other-window)
+        (with-current-buffer runbook-buffer-name
+          (runbook-terminal-close))
+        (should (eq (selected-window) book-window))
+        (should-not (get-buffer runbook-buffer-name))))))
+
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

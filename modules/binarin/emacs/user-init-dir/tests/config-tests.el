@@ -720,6 +720,13 @@ returned, so seat-level idle was never reported."
   "`runbook-mode' is available, turned on by a file's mode cookie only."
   (require 'b-runbook)
   (should (commandp 'runbook-mode))
+  ;; *runbook* goes where *compilation* goes.
+  (let ((entry (cl-find-if (lambda (entry) (and (stringp (car entry))
+                                                (string-match-p (car entry) "*runbook*")))
+                           display-buffer-alist)))
+    (should entry)
+    (should (memq 'b/display-buffer-use-dedicated-frame (cadr entry)))
+    (should (equal (alist-get 'reusable-frames (cddr entry)) 'visible)))
   (let* ((dir (make-temp-file "b-runbook-ert-" t))
          (plain (expand-file-name "plain.org" dir))
          (book (expand-file-name "book.org" dir)))

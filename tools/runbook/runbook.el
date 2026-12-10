@@ -74,12 +74,24 @@ done.  CNCL: skipped.")
   "The buffer that shows the preview, then the terminal of the run.")
 
 (defcustom runbook-display-action
-  '((display-buffer-reuse-window display-buffer-in-side-window)
-    (side . bottom)
-    (slot . 0)
-    (window-height . 0.35))
-  "How `runbook-buffer-name' is displayed: one side window."
+  '((display-buffer-reuse-window display-buffer-pop-up-window)
+    (reusable-frames . visible))
+  "The `display-buffer' action that shows `runbook-buffer-name'.
+It is the ordinary ACTION argument, so an entry for the buffer in
+`display-buffer-alist' takes precedence.  The default reuses a window
+already showing the buffer on any visible frame, else pops up a window."
   :type 'sexp)
+
+(defun runbook--select-window (window)
+  "Select WINDOW and give its frame the input focus."
+  (select-frame-set-input-focus (window-frame window))
+  (select-window window))
+
+(defun runbook--show-buffer (buffer)
+  "Return a window showing BUFFER, displaying it when no visible frame does.
+The window is not selected."
+  (or (get-buffer-window buffer 'visible)
+      (display-buffer buffer runbook-display-action)))
 
 (defconst runbook--shells
   '(("sh" . "sh") ("bash" . "bash") ("zsh" . "zsh") ("shell" . nil))
@@ -694,6 +706,11 @@ a failing command does."
           (error
            (runbook--finish run nil (format "runner error: %s" (error-message-string err)))
            (signal (car err) (cdr err))))
+        ;; Input goes to the terminal, on whatever frame it is.
+        (when-let* ((terminal (runbook-run-terminal run))
+                    (window (and (buffer-live-p terminal)
+                                 (get-buffer-window terminal 'visible))))
+          (runbook--select-window window))
         run))))
 
 (defun runbook-run-receive (run chunk)
@@ -996,14 +1013,19 @@ The step left behind folds when it is done or skipped."
   (let* ((run runbook-terminal--run)
          (buffer (and run (runbook-run-buffer run))))
     (unless (buffer-live-p buffer) (user-error "The runbook buffer is gone"))
-    (select-window (or (get-buffer-window buffer) (display-buffer buffer)))
+    (runbook--select-window (or (get-buffer-window buffer 'visible) (display-buffer buffer)))
     (goto-char (runbook-find-step (runbook-run-id run)))
     (runbook-next-unfinished)))
 
 (defun runbook-terminal-close ()
-  "Close the runbook terminal; its output is in the runbook and the log."
+  "Close the runbook terminal and go back to the runbook.
+Its output is in the runbook and the log."
   (interactive)
-  (quit-window t))
+  (let* ((run runbook-terminal--run)
+         (buffer (and run (runbook-run-buffer run))))
+    (quit-window t)
+    (when-let* ((window (and (buffer-live-p buffer) (get-buffer-window buffer 'visible))))
+      (runbook--select-window window))))
 
 (defun runbook-terminal-no-rerun ()
   "Refuse to run the terminal's command again outside the runbook."
@@ -1153,13 +1175,14 @@ blocks run in order."
 (defun runbook--show-preview (source resolution)
   "Display RESOLUTION of a step of the runbook buffer SOURCE.
 The preview takes `runbook-buffer-name', replacing the terminal of an
-earlier run, in its side window."
+earlier run, in its window.  The selected window and frame stay, so
+the human goes on reading the runbook; RET there runs the step too."
   (let ((buffer (get-buffer-create runbook-buffer-name)))
     (with-current-buffer buffer
       (runbook-preview-mode)
       (setq runbook-preview--buffer source
             runbook-preview--resolution resolution
-            ;; The keys stay in sight when the side window is short.
+            ;; The keys stay in sight when the window is short.
             header-line-format (if (plist-get resolution :problems)
                                    "This cannot run.  e: jump to source   q: cancel"
                                  "RET: run   e: jump to source   q: cancel"))
@@ -1167,7 +1190,7 @@ earlier run, in its side window."
         (erase-buffer)
         (runbook--insert-preview resolution source)
         (goto-char (point-min))))
-    (select-window (display-buffer buffer runbook-display-action))))
+    (runbook--show-buffer buffer)))
 
 (defun runbook--preview-field (label value &optional face)
   "Insert a preview line with LABEL and VALUE."
@@ -1274,6 +1297,33 @@ earlier run, in its side window."
         (ignore-errors (font-lock-ensure))
         (buffer-string)))))
 
+(defun runbook--pending-preview ()
+  "Return the visible preview of the step at point, or nil."
+  (when-let* ((preview (get-buffer runbook-buffer-name))
+              (step (runbook--step-heading-at-point))
+              (book (current-buffer))
+              (id (org-entry-get step "ID")))
+    (with-current-buffer preview
+      (and (derived-mode-p 'runbook-preview-mode)
+           (eq runbook-preview--buffer book)
+           (get-buffer-window preview 'visible)
+           (equal (plist-get runbook-preview--resolution :id) id)
+           preview))))
+
+(defun runbook-run-previewed ()
+  "Run what the preview of the step at point shows, as RET there does."
+  (interactive)
+  (let ((preview (or (runbook--pending-preview)
+                     (user-error "No preview of this step is showing; C-c C-c first"))))
+    (with-current-buffer preview
+      (runbook--preview-run))))
+
+(defvar-keymap runbook-mode-map
+  ;; RET only runs while the preview of the step at point is showing;
+  ;; elsewhere it stays Org's RET.
+  "RET" `(menu-item "" runbook-run-previewed
+                    :filter ,(lambda (command) (and (runbook--pending-preview) command))))
+
 (defun runbook-preview-run ()
   "Run what the preview shows, unless the step changed since it was shown.
 On an `expanded from <<name>>' reference, jump to that block instead."
@@ -1289,6 +1339,7 @@ On an `expanded from <<name>>' reference, jump to that block instead."
          (shown runbook-preview--resolution)
          (id (plist-get shown :id))
          (scope (plist-get shown :scope)))
+    (unless shown (user-error "This preview has run; C-c C-c shows a new one"))
     (unless (buffer-live-p source) (user-error "The runbook buffer is gone"))
     (when-let* ((problems (plist-get shown :problems)))
       (user-error "Step cannot run: %s" (string-join problems "; ")))
@@ -1302,6 +1353,8 @@ On an `expanded from <<name>>' reference, jump to that block instead."
             (runbook--show-preview source current)
             (message "The step changed since the preview; check it and press RET again"))
         (with-current-buffer preview
+          ;; A preview runs once.
+          (setq runbook-preview--resolution nil)
           (let ((inhibit-read-only t))
             (goto-char (point-max))
             (insert "\nStarting...\n")))
@@ -1318,8 +1371,9 @@ whose section point is in, else the first block that runs."
          (index (or (get-text-property (point) 'runbook-block)
                     (plist-get (car (plist-get resolution :blocks)) :index)))
          (id (plist-get resolution :id)))
+    (unless resolution (user-error "This preview has run"))
     (unless (buffer-live-p source) (user-error "The runbook buffer is gone"))
-    (pop-to-buffer source)
+    (runbook--select-window (or (get-buffer-window source 'visible) (display-buffer source)))
     (widen)
     (if noweb
         (let ((pos (org-babel-find-named-block noweb)))
@@ -1373,9 +1427,10 @@ A #+TODO line in the file still takes precedence."
 (define-minor-mode runbook-mode
   "Run the steps of an Org runbook.
 \\`C-c C-c' on a step's src block previews running that block, on the
-step's heading running all its blocks; RET in the preview runs it in a
-terminal on the Emacs host.  At the start of a step heading the
-speed keys \\`n' and \\`p' move between unfinished steps.
+step's heading running all its blocks.  RET in the preview, or in the
+step while its preview shows, runs it in a terminal on the Emacs host.
+At the start of a step heading the speed keys \\`n' and \\`p' move
+between unfinished steps.
 
 The buffer follows its file (also a remote one), is reverted before and
 saved after every change a run makes.  Plain Babel evaluation is off,
