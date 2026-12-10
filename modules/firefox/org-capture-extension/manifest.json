@@ -1,0 +1,80 @@
+{
+  "manifest_version": 2,
+  "name": "Org Capture",
+  "version": "0.3.1",
+  "description": "A helper for capturing things via org-protocol in emacs: First, set up: http://orgmode.org/worg/org-contrib/org-protocol.html",
+  "homepage_url": "https://github.com/sprig/org-capture-extension",
+
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "org-capture-dev@binarin"
+    }
+  },
+
+  "background": {
+    "persistent": false,
+    "scripts": ["background.js"]
+  },
+
+  "permissions": ["activeTab", "storage"],
+
+  "options_ui": {
+    "page": "options.html"
+  },
+
+  "icons": {
+    "48": "icons/org-mode-unicorn-48.png",
+    "96": "icons/org-mode-unicorn-96.png",
+    "128": "icons/org-mode-unicorn-128.png"
+  },
+
+  "browser_action": {
+    "default_icon": {
+      "16": "icons/org-mode-unicorn-16.png",
+      "32": "icons/org-mode-unicorn-32.png",
+      "48": "icons/org-mode-unicorn-48.png",
+      "96": "icons/org-mode-unicorn-96.png",
+      "128": "icons/org-mode-unicorn-128.png"
+    }
+  },
+
+  "commands": {
+    "_execute_browser_action": {
+      "description": "Capture current page with org-capture",
+      "suggested_key": {
+        "default": "Ctrl+Shift+L",
+        "mac": "Command+Shift+L"
+      }
+    },
+    "capture-template-1": {
+      "description": "Capture with template #1",
+      "suggested_key": {
+        "default": "Ctrl+Shift+U",
+        "mac": "Command+Shift+U"
+      }
+    },
+    "capture-template-2": {
+      "description": "Capture with template #2",
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y",
+        "mac": "Command+Shift+Y"
+      }
+    },
+    "capture-template-3": {
+      "description": "Capture with template #3",
+      "suggested_key": {
+        "default": "Ctrl+Shift+K",
+        "mac": "Command+Shift+K"
+      }
+    },
+    "capture-template-4": {
+      "description": "Capture with template #4 (assign a shortcut at chrome://extensions/shortcuts)"
+    },
+    "capture-template-5": {
+      "description": "Capture with template #5 (assign a shortcut at chrome://extensions/shortcuts)"
+    },
+    "capture-template-6": {
+      "description": "Capture with template #6 (assign a shortcut at chrome://extensions/shortcuts)"
+    }
+  }
+}

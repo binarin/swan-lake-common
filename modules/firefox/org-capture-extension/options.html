@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>Org Capture Settings</title>
+        <style>
+         body: { padding: 10px; }
+         #extraTemplates td, #extraTemplates th { padding: 2px 4px; text-align: left; }
+         #extraTemplates .rowNumber { text-align: right; font-weight: bold; }
+         #extraTemplates .rowNumber.noShortcut { color: #888; font-weight: normal; }
+        </style>
+    </head>
+
+    <body>
+
+        <table>
+            <tr>
+                <td>
+                    Get notified after captures?
+                </td>
+                <td>
+                    <input id="overlay" type="checkbox" />
+                </td>
+            </tr>
+            <tr>
+                <td>
+                    Selected Template
+                </td>
+                <td>
+                    <input id="selTemplate" />
+                </td>
+            </tr>
+            <tr>
+                <td>
+                    Unselected Template
+                </td>
+                <td>
+                    <input id="unselTemplate">
+                </td>
+            </tr>
+            <tr>
+                <td>
+                    Use New-Style links? (Recommended for Org-Mode 9.0+)
+                </td>
+                <td>
+                    <input id="useNewStyle" type="checkbox" />
+                </td>
+            </tr>
+            <tr>
+                <td>
+                    Debug (will produce logging messages to console)
+                </td>
+                <td>
+                    <input id="debug" type="checkbox" />
+                </td>
+		<td><bold>Note:</bold> You will have to enable "Preserve Log" in the console in order to see the logged messages.
+	    </tr>
+        </table>
+        <p>
+            The two templates above are used by the <em>toolbar button</em> and its
+            shortcut (Ctrl+Shift+L), depending on whether any text is selected on
+            the page. The numbered templates below have their own shortcuts and
+            always capture with their own key, selection or not.
+        </p>
+
+        <h3>Extra capture templates</h3>
+        <p>
+            Additional org-capture template keys that can be triggered with their
+            own keyboard shortcuts. The number in the first column is the N of the
+            corresponding "Capture with template #N" command in the browser's
+            shortcut settings (templates #1-3 have default shortcuts
+            Ctrl+Shift+U / Ctrl+Shift+Y / Ctrl+Shift+K; #4-6 need a key assigned
+            manually).
+        </p>
+        <table id="extraTemplates">
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <th>Label</th>
+                    <th>Template key</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+        <button id="addTemplate">Add template</button>
+
+        <div id="status"></div>
+        <button id="save">Save</button>
+
+        <script src="options.js"></script>
+    </body>
+</html>
