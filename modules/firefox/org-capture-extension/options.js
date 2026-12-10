@@ -80,8 +80,8 @@ function addTemplateRow(label, key) {
 
 // Saves options to chrome.storage.sync.
 function save_options() {
-    var selTemp = document.getElementById('selTemplate').value.trim() || 'p';
-    var unselTemp = document.getElementById('unselTemplate').value.trim() || 'L';
+    var selTemp = document.getElementById('selTemplate').value.trim() || 'l';
+    var unselTemp = document.getElementById('unselTemplate').value.trim() || 'l';
     var NewStyleP = document.getElementById('useNewStyle').checked;
     var debugP = document.getElementById('debug').checked;
     var overlayP = document.getElementById('overlay').checked;
@@ -119,12 +119,16 @@ function save_options() {
 function restore_options() {
     // Use default value color = 'red' and likesColor = true.
     chrome.storage.sync.get({
-        selectedTemplate: 'p',
-        unselectedTemplate: 'L',
+        selectedTemplate: 'l',
+        unselectedTemplate: 'l',
         useNewStyleLinks: true,
         debug: false,
         overlay: true,
-        extraTemplates: []
+        extraTemplates: [
+            {label: 'capture link', key: 'l'},
+            {label: 'link to clocked', key: 'cl'},
+            {label: 'clip to clocked', key: 'cp'}
+        ]
     }, function(options) {
         document.getElementById('unselTemplate').value = options.unselectedTemplate;
         document.getElementById('selTemplate').value = options.selectedTemplate;

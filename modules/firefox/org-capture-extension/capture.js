@@ -158,8 +158,8 @@
   var capture = new Capture();
   var f = function (options) {capture.captureIt(options)};
   chrome.storage.sync.get({
-    selectedTemplate: 'p',
-    unselectedTemplate: 'L',
+    selectedTemplate: 'l',
+    unselectedTemplate: 'l',
     useNewStyleLinks: true,
     debug: false,
     overlay: true

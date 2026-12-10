@@ -21,26 +21,32 @@
 ///////////////////////////////////////////////////////////////////////////////////
 
 
+var defaultExtraTemplates = [
+  {label: "capture link", key: "l"},
+  {label: "link to clocked", key: "cl"},
+  {label: "clip to clocked", key: "cp"}
+];
+
 chrome.runtime.onInstalled.addListener(function (details) {
   if (details.reason == "install")
     chrome.storage.sync.set(
       {
-        selectedTemplate: 'p',
-        unselectedTemplate: 'L',
+        selectedTemplate: 'l',
+        unselectedTemplate: 'l',
         useNewStyleLinks: true,
         debug: false,
         overlay: true,
-        extraTemplates: []
+        extraTemplates: defaultExtraTemplates
       });
   else if ((details.reason == "update" && details.previousVersion.startsWith("0.1")))
     chrome.storage.sync.set(
       {
-        selectedTemplate: 'p',
-        unselectedTemplate: 'L',
+        selectedTemplate: 'l',
+        unselectedTemplate: 'l',
         useNewStyleLinks: false,
         debug: false,
         overlay: true,
-        extraTemplates: []
+        extraTemplates: defaultExtraTemplates
       });
 });
 
@@ -62,7 +68,7 @@ chrome.commands.onCommand.addListener(function (command) {
     return;
 
   var index = parseInt(match[1], 10) - 1;
-  chrome.storage.sync.get({extraTemplates: []}, function (options) {
+  chrome.storage.sync.get({extraTemplates: defaultExtraTemplates}, function (options) {
     var template = (options.extraTemplates || [])[index];
     if (!template || !template.key)
       return;

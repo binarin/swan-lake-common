@@ -17,7 +17,7 @@ This is an extension for Google Chrome (tm) and Firefox (tm) which adds a "Captu
 
 ## Install the extension
 
-Either via the [Chrome App Store] or by dragging the extension folder to the "Extensions" tab in Chrome. If the latter is the chosen procedure then one needs to enable developer mode first, if I'm not mistaken. The icons are not shipped in the repository, so for a local install you need to place your own `icons/org-mode-unicorn-<size>.png` files (sizes 16/32/48/96/128, ordinary 8-bit RGBA PNGs) in the `icons/` folder - or name them anything you want and update `manifest.json` accordingly.
+Either via the [Chrome App Store] or by dragging the extension folder to the "Extensions" tab in Chrome. If the latter is the chosen procedure then one needs to enable developer mode first, if I'm not mistaken. The icon is not shipped in the repository: the `.xpi` build fetches the Org mode unicorn (`org-mode-unicorn-borderless-icon.svg` from orgmode.org's sources, https://git.sr.ht/~bzg/orgweb, licensed under the GNU FDL 1.3) into `icons/org-mode-unicorn.svg`. For a local install from the folder, put an SVG at that path.
 
 _Note_: The first time you use the extension, Chrome will ask you allow it to run ```open ....``` (on OSX) or ```xdg-open ...``` (on Linux), or ??? (On Windows). Those are the standard system mechanisms for dispatching a file/URL to the appropriate handler, so you should accept the request.
 
@@ -248,7 +248,7 @@ template defined in your `org-capture-templates`.
 
 The first six entries in the list get their own keyboard shortcuts, the
 commands "Capture with template #1-6". Templates #1-3 come with defaults
-(Ctrl+Shift+U, Ctrl+Shift+Y and Ctrl+Shift+K); because Chrome caps extensions
+(Alt+C, Alt+Z and Alt+X); because Chrome caps extensions
 at four suggested shortcuts in total, templates #4-6 ship without a default -
 assign keys to them at `chrome://extensions/shortcuts`. All shortcuts send
 the page regardless of whether any text is selected - the override template
@@ -264,7 +264,7 @@ For example, add a TODO template to your emacs config:
 ```
 
 then add an entry with label "Todo" and template key `t` in the options page,
-and Ctrl+Shift+U will file the current page straight into your task list.
+and Alt+C will file the current page straight into your task list.
 
 _Note_: Chrome only allows an extension to suggest 4 keyboard shortcuts in
 total, which is why templates #4-6 (and any further entries in the list) have

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Org Capture",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "A helper for capturing things via org-protocol in emacs: First, set up: http://orgmode.org/worg/org-contrib/org-protocol.html",
   "homepage_url": "https://github.com/sprig/org-capture-extension",
 
@@ -23,48 +23,35 @@
   },
 
   "icons": {
-    "48": "icons/org-mode-unicorn-48.png",
-    "96": "icons/org-mode-unicorn-96.png",
-    "128": "icons/org-mode-unicorn-128.png"
+    "48": "icons/org-mode-unicorn.svg",
+    "96": "icons/org-mode-unicorn.svg"
   },
 
   "browser_action": {
-    "default_icon": {
-      "16": "icons/org-mode-unicorn-16.png",
-      "32": "icons/org-mode-unicorn-32.png",
-      "48": "icons/org-mode-unicorn-48.png",
-      "96": "icons/org-mode-unicorn-96.png",
-      "128": "icons/org-mode-unicorn-128.png"
-    }
+    "default_icon": "icons/org-mode-unicorn.svg",
+    "default_area": "navbar"
   },
 
   "commands": {
     "_execute_browser_action": {
-      "description": "Capture current page with org-capture",
-      "suggested_key": {
-        "default": "Ctrl+Shift+L",
-        "mac": "Command+Shift+L"
-      }
+      "description": "Capture current page with org-capture"
     },
     "capture-template-1": {
       "description": "Capture with template #1",
       "suggested_key": {
-        "default": "Ctrl+Shift+U",
-        "mac": "Command+Shift+U"
+        "default": "Alt+C"
       }
     },
     "capture-template-2": {
       "description": "Capture with template #2",
       "suggested_key": {
-        "default": "Ctrl+Shift+Y",
-        "mac": "Command+Shift+Y"
+        "default": "Alt+Z"
       }
     },
     "capture-template-3": {
       "description": "Capture with template #3",
       "suggested_key": {
-        "default": "Ctrl+Shift+K",
-        "mac": "Command+Shift+K"
+        "default": "Alt+X"
       }
     },
     "capture-template-4": {
