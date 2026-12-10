@@ -19,8 +19,10 @@
 //! the change stands.
 
 mod display;
+pub(crate) mod plan;
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -30,6 +32,7 @@ use std::{
 use anyhow::Result;
 
 use crate::{
+    bump::COMMON_REPO,
     config::Config,
     forge::{ForgeWriter, PrReader},
     land::{self, EXIT_NOBODY, Ended, waits_code},
@@ -68,24 +71,37 @@ pub(crate) enum Target {
     },
 }
 
-/// One thing to land.
+/// One thing to land, and what it lands ([`plan::item`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Item {
     /// How the table and the lines name it: the MR, or the workspace.
     pub(crate) name: String,
     pub(crate) target: Target,
+    /// The consumer repos whose MRs it merges (common for a change of
+    /// common alone).
+    pub(crate) consumers: BTreeSet<String>,
+    /// The MRs, `repo#N`, that its consumers' `swl.toml` entries name: it
+    /// lands them first.
+    pub(crate) entries: BTreeSet<String>,
+    /// Its own MR, `repo#N`, when it is one.
+    pub(crate) own: Option<String>,
 }
 
 impl Item {
-    /// The item of the workspace at `root`.
+    /// The item of the workspace at `root`, before [`plan::item`] reads
+    /// what it lands.
     pub(crate) fn workspace(root: &Path) -> Self {
         Self {
             name: crate::workspace_link::name_of(root),
             target: Target::Workspace(root.to_path_buf()),
+            consumers: BTreeSet::new(),
+            entries: BTreeSet::new(),
+            own: None,
         }
     }
 
-    /// The item of the published MR `from` (`<repo>#<N>`).
+    /// The item of the published MR `from` (`<repo>#<N>`), before
+    /// [`plan::item`] reads what it lands.
     pub(crate) fn mr(from: &str, workspace: Option<PathBuf>) -> Self {
         Self {
             name: from.to_string(),
@@ -93,7 +109,23 @@ impl Item {
                 from: from.to_string(),
                 workspace,
             },
+            consumers: BTreeSet::new(),
+            entries: BTreeSet::new(),
+            own: None,
         }
+    }
+
+    /// The MRs it lands: its own and its entries'.
+    pub(crate) fn lands(&self) -> impl Iterator<Item = &String> {
+        self.own.iter().chain(&self.entries)
+    }
+
+    /// Whether it lands an MR of common, which it then promotes.
+    pub(crate) fn lands_common(&self) -> bool {
+        self.consumers.contains(COMMON_REPO)
+            || self
+                .lands()
+                .any(|m| m.rsplit_once('#').is_some_and(|(r, _)| r == COMMON_REPO))
     }
 }
 
@@ -111,6 +143,8 @@ pub(crate) enum State {
     Failed(String),
     /// The deadline came while it waited for nobody (or before it began).
     TimedOut(String),
+    /// Not landed: it needs an MR of an item that did not land.
+    Skipped(String),
 }
 
 impl State {
@@ -123,7 +157,7 @@ impl State {
 /// The exit status of a follow run whose items ended in `states`: 2 when
 /// one failed, else the most actionable stop: 3 (the owner), 4 (anyone),
 /// then 5 (the deadline came while one waited for nobody); 0 when all
-/// landed.
+/// landed. A skipped item counts through the one it needs.
 pub(crate) fn exit_code<'a>(states: impl IntoIterator<Item = &'a State>) -> u8 {
     let mut code = 0;
     for s in states {
@@ -131,7 +165,8 @@ pub(crate) fn exit_code<'a>(states: impl IntoIterator<Item = &'a State>) -> u8 {
             State::Failed(_) => return 2,
             State::Stuck(waits, _) => waits_code(*waits),
             State::TimedOut(_) | State::Queued | State::Waiting(_) => EXIT_NOBODY,
-            State::Landed => continue,
+            // Its cause counts.
+            State::Landed | State::Skipped(_) => continue,
         };
         if code == 0 || c < code {
             code = c;
@@ -312,8 +347,34 @@ impl<'a> Follow<'a> {
             self.display.log(&lines);
         }
         f.last_lines = lines;
+        let settled = f.state.settled();
+        if settled && f.state != State::Landed {
+            self.skip_dependents(i);
+        }
         self.show(None);
-        fresh || self.items[i].state.settled()
+        fresh || settled
+    }
+
+    /// The items not begun that need the MR of item `i`, which did not
+    /// land, are skipped; and theirs in turn.
+    fn skip_dependents(&mut self, i: usize) {
+        let items: Vec<Item> = self.items.iter().map(|f| f.item.clone()).collect();
+        let now = self.clock.now();
+        for j in 0..self.items.len() {
+            let Some(mr) = plan::needs(&items, j, i) else {
+                continue;
+            };
+            if self.items[j].state != State::Queued {
+                continue;
+            }
+            let why = match items[i].name == mr {
+                true => format!("it needs {mr}, which did not land"),
+                false => format!("it needs {mr}, which did not land with {}", items[i].name),
+            };
+            self.items[j].state = State::Skipped(why);
+            self.items[j].settled = Some(now);
+            self.skip_dependents(j);
+        }
     }
 
     /// Waits `d`, the table's times going on.
@@ -363,11 +424,12 @@ impl<'a> Follow<'a> {
                     _ if running == Some(i) => ("running", Tone::Plain, String::new()),
                     State::Queued => ("queued", Tone::Plain, String::new()),
                     State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
-                    State::Landed => ("landed", Tone::Good, String::new()),
+                    State::Landed => (display::LANDED, Tone::Good, String::new()),
                     State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
                     State::Stuck(_, msg) => ("waits: anyone", Tone::Warn, msg.clone()),
                     State::Failed(e) => ("error", Tone::Error, e.clone()),
                     State::TimedOut(msg) => ("timed out", Tone::Nobody, msg.clone()),
+                    State::Skipped(why) => ("skipped", Tone::Warn, why.clone()),
                 };
                 TableRow {
                     name: f.item.name.clone(),
@@ -416,25 +478,31 @@ pub(crate) struct LandDriver<'a> {
     pub(crate) opts: land::Options,
 }
 
+impl LandDriver<'_> {
+    /// One run of `swl land` for `item`, its lines where they go.
+    fn land_now(&self, item: &Item, opts: &land::Options) -> Result<Ended> {
+        match &item.target {
+            Target::Workspace(root) => {
+                land::land(root, self.config, self.reader, self.writer, opts)
+            }
+            Target::Mr { from, workspace } => land::land_from(
+                self.config,
+                self.cwd,
+                from,
+                workspace.as_deref(),
+                self.reader,
+                self.writer,
+                self.swl,
+                opts,
+            ),
+        }
+    }
+}
+
 impl Driver for LandDriver<'_> {
     fn land(&mut self, item: &Item) -> (Result<Ended>, Vec<String>) {
-        let ((ended, told), mut lines) = style::captured_stdout(|| {
-            style::captured(|| match &item.target {
-                Target::Workspace(root) => {
-                    land::land(root, self.config, self.reader, self.writer, &self.opts)
-                }
-                Target::Mr { from, workspace } => land::land_from(
-                    self.config,
-                    self.cwd,
-                    from,
-                    workspace.as_deref(),
-                    self.reader,
-                    self.writer,
-                    self.swl,
-                    &self.opts,
-                ),
-            })
-        });
+        let ((ended, told), mut lines) =
+            style::captured_stdout(|| style::captured(|| self.land_now(item, &self.opts)));
         lines.extend(told);
         (ended, lines)
     }
@@ -468,6 +536,25 @@ fn fingerprint(rows: &[Row]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `swl land --dry-run` of several items: a dry run of each in their
+/// order, as `swl land --dry-run` of each prints it; an item whose run
+/// fails is said so, and the others are run. Exit status 0, 2 after a
+/// failure.
+pub(crate) fn dry_run(items: &[Item], driver: &LandDriver, opts: &land::Options) -> ExitCode {
+    let mut failed = false;
+    for item in items {
+        style::say("swl land", Tone::Plain, format!("dry run of {}", item.name));
+        if let Err(e) = driver.land_now(item, opts) {
+            style::tell("swl land", Tone::Error, format!("{}: {e:#}", item.name));
+            failed = true;
+        }
+    }
+    match failed {
+        true => ExitCode::from(2),
+        false => ExitCode::SUCCESS,
+    }
 }
 
 /// `swl land --follow`: follows `items` with `driver`, on stdout; the exit
@@ -551,8 +638,27 @@ mod tests {
         Ok(Ended::Waits(Waits::Nobody, msg.into()))
     }
 
+    /// The item of the MR `from` (`repo#N`), whose `swl.toml` names
+    /// `entries`.
+    fn item(from: &str, entries: &[&str]) -> Item {
+        let mut item = Item::mr(from, None);
+        item.consumers
+            .insert(from.split_once('#').unwrap().0.to_string());
+        item.own = Some(from.to_string());
+        item.entries = entries.iter().map(|e| e.to_string()).collect();
+        item
+    }
+
     fn follow(script: &mut Script, names: &[&str], timeout: u64) -> (u8, Vec<State>, Duration) {
-        let items = names.iter().map(|n| Item::mr(n, None)).collect();
+        let items = names.iter().map(|n| item(n, &[])).collect();
+        follow_items(script, items, timeout)
+    }
+
+    fn follow_items(
+        script: &mut Script,
+        items: Vec<Item>,
+        timeout: u64,
+    ) -> (u8, Vec<State>, Duration) {
         let mut clock = FakeClock {
             now: Instant::now(),
         };
@@ -666,5 +772,64 @@ mod tests {
         let (code, states, _) = follow(&mut script, &["a#1"], 3600);
         assert_eq!(code, 2);
         assert_eq!(states, [State::Failed("offline".into())]);
+    }
+
+    #[test]
+    fn a_stuck_item_skips_those_that_need_it_and_the_rest_go_on() {
+        let mut script = Script::default()
+            .with(
+                "swan-lake-common#5",
+                vec![Ok(Ended::Waits(Waits::Owner, "approve it".into()))],
+            )
+            .with("swan-lake#10", vec![Ok(Ended::Done)])
+            .with("nixos-config#20", vec![nobody("CI"), Ok(Ended::Done)])
+            .changes_after("nixos-config#20", 1);
+        let items = vec![
+            item("swan-lake-common#5", &[]),
+            item("swan-lake#10", &["swan-lake-common#5"]),
+            item("nixos-config#20", &[]),
+        ];
+        let (code, states, _) = follow_items(&mut script, items, 3600);
+        assert_eq!(code, 3);
+        assert_eq!(
+            states,
+            [
+                State::Stuck(Waits::Owner, "approve it".into()),
+                State::Skipped("it needs swan-lake-common#5, which did not land".into()),
+                State::Landed,
+            ]
+        );
+        // One at a time, in their order; the skipped one never runs.
+        assert_eq!(
+            script.ran,
+            ["swan-lake-common#5", "nixos-config#20", "nixos-config#20"]
+        );
+    }
+
+    #[test]
+    fn items_land_one_after_another_in_their_order() {
+        let mut script = Script::default()
+            .with("a#1", vec![nobody("CI"), Ok(Ended::Done)])
+            .changes_after("a#1", 1)
+            .with("b#2", vec![Ok(Ended::Done)]);
+        let (code, states, _) = follow(&mut script, &["a#1", "b#2"], 3600);
+        assert_eq!((code, states), (0, vec![State::Landed, State::Landed]));
+        assert_eq!(script.ran, ["a#1", "a#1", "b#2"]);
+    }
+
+    #[test]
+    fn the_deadline_times_out_the_items_not_begun_too() {
+        let mut script = Script::default()
+            .with("a#1", vec![nobody("CI")])
+            .with("b#2", vec![Ok(Ended::Done)]);
+        let (code, states, _) = follow(&mut script, &["a#1", "b#2"], 60);
+        assert_eq!(code, 5);
+        assert_eq!(
+            states,
+            [
+                State::TimedOut("CI".into()),
+                State::TimedOut("not begun".into())
+            ]
+        );
     }
 }

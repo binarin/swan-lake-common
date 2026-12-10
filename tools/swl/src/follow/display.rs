@@ -26,6 +26,9 @@ pub(crate) struct TableRow {
     pub(crate) elapsed: Option<Duration>,
 }
 
+/// The stage of a row whose item has landed.
+pub(crate) const LANDED: &str = "landed";
+
 /// How often the terminal's size is asked again.
 const SIZE_EVERY: Duration = Duration::from_secs(5);
 
@@ -136,7 +139,7 @@ impl Display {
         }
         let (rows_n, cols) = self.terminal_size();
         let colour = style::stdout_colored();
-        let landed = rows.iter().filter(|r| r.stage == "landed").count();
+        let landed = rows.iter().filter(|r| r.stage == LANDED).count();
         let header = format!(
             "{}: {landed} of {} landed; deadline in {}, looking every {}",
             self.cmd,
@@ -186,10 +189,15 @@ impl Display {
             let log = std::mem::take(&mut self.log);
             log.iter().for_each(|l| self.emit(l));
         }
+        let landed = rows.iter().filter(|r| r.stage == LANDED).count();
         let header = style::line(
             self.cmd,
             Tone::Plain,
-            format!("after {}:", duration_text(took)),
+            format!(
+                "after {}, {landed} of {} landed:",
+                duration_text(took),
+                rows.len()
+            ),
         );
         self.emit("");
         self.emit(&header);
@@ -374,7 +382,7 @@ mod tests {
                 "swl land: a#1",
                 "└─ waits for nobody: CI",
                 "",
-                "swl land: after 1m20s:",
+                "swl land: after 1m20s, 1 of 1 landed:",
                 "  a#1  landed  1m10s",
             ]
         );

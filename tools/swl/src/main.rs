@@ -156,7 +156,7 @@ enum Commands {
         #[arg(long, short = 'l', conflicts_with = "no_fetch")]
         local: bool,
     },
-    /// Land the workspace's change: merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
+    /// Land the workspace's change, or several changes: merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
         after_help = "Exit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; with --follow, the deadline came while it waited for nobody), 2 on errors."
     )]
@@ -173,9 +173,9 @@ enum Commands {
         /// With --direct: merge also an MR whose CI is failing
         #[arg(long, requires = "direct")]
         force: bool,
-        /// Workspace name, ticket ID or path (alternative to --workspace); or a published consumer MR, e.g. swan-lake#12, as with --from
-        #[arg(value_name = "WORKSPACE|CONSUMER#MR")]
-        workspace_name: Option<PathBuf>,
+        /// Workspace name, ticket ID or path (alternative to --workspace); or a published MR, e.g. swan-lake#12 (as with --from) or swan-lake-common#5 (common's alone). Several: each lands, common first, then its dependents, the given order breaking ties, as with --follow
+        #[arg(value_name = "WORKSPACE|REPO#MR")]
+        targets: Vec<PathBuf>,
         /// Workspace name, ticket ID or path [default: enclosing workspace; with a consumer MR, configured workspaces/<consumer branch>]
         #[arg(long, value_name = "WORKSPACE")]
         workspace: Option<PathBuf>,
@@ -878,7 +878,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Commands::Land {
-            workspace_name,
+            mut targets,
             dry_run,
             keep,
             direct,
@@ -889,29 +889,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
             timeout,
             interval,
         } => {
-            let follow = follow && !dry_run;
+            let batch = targets.len() > 1;
+            if batch {
+                if let Some(w) = &workspace {
+                    bail!(
+                        "--workspace {} cannot be used with several changes: give each as an argument",
+                        w.display()
+                    );
+                }
+                if let Some(from) = &from {
+                    bail!(
+                        "--from {from} cannot be used with several changes: give each as an argument"
+                    );
+                }
+            }
+            let follow = (follow || batch) && !dry_run;
             let timeout = timeout.unwrap_or(match follow {
                 true => FOLLOW_TIMEOUT,
                 false => WAIT_TIMEOUT,
             });
-            let (workspace_name, from) = positional_mr(workspace_name, from)?;
-            if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
-                bail!(
-                    "the workspace {} cannot be used with --workspace: give it once",
-                    name.display()
-                );
-            }
             let config = Config::load(config_flag)?;
-            let workspace = workspace.or(workspace_name);
-            let workspace = if from.is_none() {
-                Some(workspace_location::resolve(
-                    &config,
-                    &std::env::current_dir()?,
-                    workspace.as_deref(),
-                )?)
-            } else {
-                workspace
-            };
+            let cwd = std::env::current_dir().context("current directory")?;
             let opts = land::Options {
                 dry_run,
                 keep,
@@ -920,6 +918,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
+            let follow_opts = follow::Options {
+                timeout: Duration::from_secs(timeout),
+                interval: Duration::from_secs(interval),
+            };
+            let items = if batch {
+                Some(follow::plan::items(
+                    &config,
+                    &cwd,
+                    &targets,
+                    &ws_add::Fetcher::new(true),
+                )?)
+            } else {
+                None
+            };
             let reader = forge::ForgeReader::from_env();
             let writer: Box<dyn forge::ForgeWriter> = if dry_run {
                 Box::new(land::DryRunWriter)
@@ -927,52 +939,70 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Box::new(forge::FjWriter::from_env()?)
             };
             let writer = writer.as_ref();
-            let cwd = std::env::current_dir().context("current directory")?;
-            let code = match (from, follow) {
-                (from, true) => {
-                    let item = match from {
-                        Some(from) => follow::Item::mr(&from, workspace),
-                        None => follow::Item::workspace(
+            let swl = swl_exe()?;
+            let mut driver = follow::LandDriver {
+                config: &config,
+                cwd: &cwd,
+                reader: &reader,
+                writer,
+                swl: &swl,
+                opts: follow::inner_options(&opts),
+            };
+            let code = match items {
+                Some(items) if dry_run => follow::dry_run(&items, &driver, &opts),
+                Some(items) => follow::run(items, &mut driver, follow_opts),
+                None => {
+                    let (workspace_name, from) = positional_mr(targets.pop(), from)?;
+                    if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
+                        bail!(
+                            "the workspace {} cannot be used with --workspace: give it once",
+                            name.display()
+                        );
+                    }
+                    let workspace = workspace.or(workspace_name);
+                    let workspace = if from.is_none() {
+                        Some(workspace_location::resolve(
+                            &config,
+                            &cwd,
+                            workspace.as_deref(),
+                        )?)
+                    } else {
+                        workspace
+                    };
+                    match (from, follow) {
+                        (from, true) => {
+                            let target = match from {
+                                Some(from) => follow::Target::Mr { from, workspace },
+                                None => follow::Target::Workspace(
+                                    workspace.expect("resolved above without a consumer MR"),
+                                ),
+                            };
+                            let item =
+                                follow::plan::item(&config, target, &ws_add::Fetcher::new(true))?;
+                            follow::run(vec![item], &mut driver, follow_opts)
+                        }
+                        (Some(from), false) => land::run_from(
+                            &config,
+                            &cwd,
+                            &from,
+                            workspace.as_deref(),
+                            &reader,
+                            writer,
+                            &swl,
+                            &opts,
+                        )?,
+                        (None, false) => land::run(
                             workspace
                                 .as_deref()
                                 .expect("resolved above without a consumer MR"),
-                        ),
-                    };
-                    let swl = swl_exe()?;
-                    let mut driver = follow::LandDriver {
-                        config: &config,
-                        cwd: &cwd,
-                        reader: &reader,
-                        writer,
-                        swl: &swl,
-                        opts: follow::inner_options(&opts),
-                    };
-                    let follow_opts = follow::Options {
-                        timeout: Duration::from_secs(timeout),
-                        interval: Duration::from_secs(interval),
-                    };
-                    Ok(follow::run(vec![item], &mut driver, follow_opts))
+                            &config,
+                            &reader,
+                            writer,
+                            &opts,
+                        )?,
+                    }
                 }
-                (Some(from), false) => land::run_from(
-                    &config,
-                    &std::env::current_dir().context("current directory")?,
-                    &from,
-                    workspace.as_deref(),
-                    &reader,
-                    writer,
-                    &swl_exe()?,
-                    &opts,
-                ),
-                (None, false) => land::run(
-                    workspace
-                        .as_deref()
-                        .expect("resolved above without a consumer MR"),
-                    &config,
-                    &reader,
-                    writer,
-                    &opts,
-                ),
-            }?;
+            };
             if code == ExitCode::SUCCESS && !dry_run {
                 views::quietly("swl land", &config);
             }

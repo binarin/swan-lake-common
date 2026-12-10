@@ -3184,3 +3184,155 @@ fn land_follow_ends_at_its_deadline_while_waiting_for_nobody() {
     );
     assert!(t.ws.exists());
 }
+
+impl Change {
+    /// Another consumer, nixos-config, with an MR of its own, #3: a change
+    /// of its `value.txt` on the branch `sl-0030-other`, no `swl.toml`.
+    /// Returns its head.
+    fn other_consumer_mr(&self) -> String {
+        self.f.add_consumer("nixos-config");
+        let seed = self.f.clone_elsewhere("nixos-config", "other-seed");
+        self.f.git(&seed, &["checkout", "-qb", "sl-0030-other"]);
+        let head = self.commit(&seed, "other-2");
+        self.f
+            .git(&seed, &["push", "-q", "origin", "sl-0030-other"]);
+        let forge = self.f.forge_repo("nixos-config");
+        self.f
+            .git(&forge, &["update-ref", "refs/pull/3/head", &head]);
+        self.f
+            .api
+            .set_pr("nixos-config", 3, "open", "sl-0030-other", &head, None);
+        head
+    }
+}
+
+#[test]
+fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
+    let t = Change::new("land-batch");
+    t.mirror_at_once();
+    let other = t.other_consumer_mr();
+    let land = |extra: &[&str]| {
+        let args = [&["land", "nixos-config#3", "SL-0020-land"], extra].concat();
+        t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    // Several changes take no --workspace or --from.
+    failed(
+        &land(&["--workspace", "x"]),
+        2,
+        "--workspace x cannot be used with several changes: give each as an argument",
+    );
+    // A dry run of each, in the order they land; nothing written.
+    let refs = t.forge_refs();
+    let out = land(&["--dry-run"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    let (first, second) = log
+        .split_once("swl land: dry run of nixos-config#3\n")
+        .unwrap();
+    assert!(
+        first.starts_with("swl land: dry run of SL-0020-land\n"),
+        "{log}"
+    );
+    assert!(
+        first.contains("would mark swan-lake-common#1 ready"),
+        "{log}"
+    );
+    assert!(second.contains("would run swl start --from"), "{log}");
+    assert_eq!(t.forge_refs(), refs);
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+
+    // The change with common's MR first, though given second.
+    let out = land(&["--direct", "--interval", "1", "--timeout", "120"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(
+        log.starts_with(
+            "swl land: following SL-0020-land, nixos-config#3 for up to 2m00s, looking every 1s\n"
+        ),
+        "{log}"
+    );
+    let common_merged = log.find("swan-lake-common#1 is merged").unwrap();
+    let other_begins = log
+        .find(&format!("swl land: {}\n", mention("nixos-config", 3)))
+        .unwrap();
+    assert!(common_merged < other_begins, "{log}");
+    let summary: Vec<&str> = log
+        .rsplit_once("\nswl land: after ")
+        .unwrap()
+        .1
+        .lines()
+        .collect();
+    assert!(summary[0].ends_with(", 2 of 2 landed:"), "{log}");
+    assert!(
+        summary[1].starts_with("  SL-0020-land    landed  "),
+        "{log}"
+    );
+    assert!(
+        summary[2].starts_with("  nixos-config#3  landed  "),
+        "{log}"
+    );
+    let forge_other = t.f.forge_repo("nixos-config");
+    assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), other);
+    assert!(!t.ws.exists(), "{log}");
+    assert!(!t.f.root.join("work/sl-0030-other").exists(), "{log}");
+}
+
+#[test]
+fn land_several_changes_skips_one_that_needs_a_stuck_one_and_lands_the_rest() {
+    let t = Change::new("land-batch-stuck");
+    t.mirror_at_once();
+    let other = t.other_consumer_mr();
+    // Common's MR as a change of its own: its workspace, made by the run,
+    // takes the branch.
+    let c2 = t.common_head();
+    let ws = t.ws.display().to_string();
+    stdout(&t.f.swl(&t.f.root, &["ws", "remove", &ws, "--force"]));
+    // Common's MR may not be merged: the change waits for the owner, and
+    // so would swan-lake#2, which needs it; nixos-config#3 lands.
+    t.f.api.on_merge(
+        "swan-lake-common",
+        1,
+        &[MergeReply::Status(
+            405,
+            "User not allowed to merge PR".into(),
+        )],
+    );
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    t.f.api.set_status("nixos-config", &other, "success");
+    let out = t.f.swl_env(
+        &t.f.root,
+        &[
+            "land",
+            "nixos-config#3",
+            "swan-lake-common#1",
+            "swan-lake#2",
+            "--interval",
+            "1",
+            "--timeout",
+            "120",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(3), "{log}{}", text(&out));
+    let summary: Vec<String> = log
+        .rsplit_once("\nswl land: after ")
+        .unwrap()
+        .1
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert!(summary[0].ends_with(", 1 of 3 landed:"), "{log}");
+    assert!(
+        summary[1].starts_with("swan-lake-common#1 waits: owner ")
+            && summary[1].contains("the forge refused: HTTP 405"),
+        "{log}"
+    );
+    assert_eq!(
+        summary[2], "swan-lake#2 skipped it needs swan-lake-common#1, which did not land",
+        "{log}"
+    );
+    assert!(summary[3].starts_with("nixos-config#3 landed "), "{log}");
+    let forge_other = t.f.forge_repo("nixos-config");
+    assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), other);
+}

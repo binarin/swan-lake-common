@@ -90,6 +90,7 @@ swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12] [--dry-run] [--keep]   # merge, promote, finalize, merge, clean up
 swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging
 swl land swan-lake#12 --follow            # the same, waiting in-process for CI, the mirror and the forge, a table on a terminal
+swl land swan-lake-common#5 swan-lake#12 nixos-config#20   # several, common first, following them all
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
 swl bump [--dry-run] [--check]            # common's inputs forward, promoted, a bump MR per consumer
 swl promote [<rev>] [--dry-run]           # common's swan-lake-current fast-forwarded to master (or <rev> of it)
@@ -2008,7 +2009,7 @@ rest has landed. `swl publish` refuses to push a lock change.
 
 ### Landing
 
-`swl land [WORKSPACE] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow] [--timeout S] [--interval S]`
+`swl land [WORKSPACE|REPO#MR...] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow] [--timeout S] [--interval S]`
 takes the workspace's change to master, and `swl land CONSUMER#MR` (or
 `--from CONSUMER#MR`) does so for a published change: it runs `swl start --from` first (or reuses
 its workspace, `--workspace NAME|TICKET|PATH` or
@@ -2346,11 +2347,31 @@ differ from the run before (a wait is said once, not at each look). At the
 end both print every line, then `after <time>:` and the final table, which
 stays as the summary.
 
+Several arguments, `swl land A B C`, each anything `land` takes (a
+workspace's name, ticket or path, a consumer MR `swan-lake#12`, or common's
+MR alone, `swan-lake-common#5`), land them all, following as above (no
+`--follow` needed; `--workspace` and `--from` are refused, give each as an
+argument). What each lands is read first: a workspace's consumer checkouts
+and their `swl.toml` entries, an MR's repo and the entries of its head's
+`swl.toml` (none when that cannot be read: a merged MR whose branch is
+gone). They land in swl's order, not the given one: common's own changes
+first, then the changes that land an MR of common, then the rest; a change
+after one whose MR its `swl.toml` names; the given order breaks ties. They
+land one after another. A change that stops (for the owner, for anyone,
+an error) does not stop the others: they go on, but a change whose
+`swl.toml` names its MR is skipped (`skipped: it needs
+swan-lake-common#5, which did not land`). `--direct`, `--force` and
+`--keep` apply to every change; each workspace is removed as its change
+lands, unless `--keep`. The table has a row per change, in their order, and
+the summary says how many landed. With `--dry-run`, a dry run of each in
+their order (`dry run of <change>`), exit 0 (2 when one fails).
+
 Exit status: 0 when everything has landed; else the most actionable stop:
 3 (the owner), 4 (anyone), 5 (the deadline came while it waited for
-nobody); 2 on errors. With `--dry-run`, `--follow` does nothing more: one
+nobody); 2 on errors, also one change's. A skipped change counts through
+the one it needs. With `--dry-run`, `--follow` does nothing more: one
 pass, as without. Ctrl-C just stops: rerunning the same command line goes
-on from where the change stands; nothing is kept between runs.
+on from where the changes stand; nothing is kept between runs.
 
 Writes are only those: the title and merge requests through fj's login (see
 [Forge access](#forge-access)), with `--direct` the cancels and markings
@@ -3283,7 +3304,9 @@ not deployed: moving them back is the owner's.
   a repo it has no consumer checkout of, on another branch than its
   checkout's, and that no entry names, is listed.
 - `land` follows one change in one workspace, step by step: an MR that waits
-  for CI stops the run, also when later MRs could proceed. It knows a
+  for CI stops the run, also when later MRs could proceed (`--follow`
+  waits in the same process instead; several changes land one after
+  another). It knows a
   merge's outcome from Forgejo's answer (200 merged, 201 scheduled, 409
   conflict, 403/405 refused, the reasons of a 405, a 500 by git
   ancestry) and messages; a
