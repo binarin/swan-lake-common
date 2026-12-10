@@ -34,5 +34,42 @@
 {
   schemaVersion = 1;
 
-  approvers = [ ];
+  approvers = [
+    {
+      name = "hsm-yk-usb-a-5-nfc-fixed";
+      description = "YubiKey 5 NFC (USB-A, fixed)";
+      webauthn = {
+        credentialId = "2ShNBCy-EbQkxuAi4UJpYLZjgkiSrUz1i2ZpAqhICgvEH5yLGIWTcIo_CfMjMEXBrk39yNjCGW42cC7xV3sFXg";
+        publicKeyCose = "pQECAyYgASFYIEua3ec9Cids-KW5ChsGhG7-mNxJxLplU6FHqUXiZXnoIlggXgaYt9lo-aOX2wDgbBNp1IbQNVIcHZ5MZ4CjqzlnHEg";
+        algorithm = "ES256";
+      };
+    }
+    {
+      name = "hsm-security-a";
+      description = "Security Key NFC by Yubico";
+      webauthn = {
+        credentialId = "GoflDJTcuBYnat1BVLcCOoEUMre2SrVA0f_aMjp-GW0tlPa5iZ6re1JSSD9Kj7de9T_gD84dm-150rOZ29tLAg";
+        publicKeyCose = "pQECAyYgASFYIA2FrujMqeWxMtza_kwBKuL1trtkPzrie37BWBPlv7SkIlggJTqf0WmKSd3yi03UKvYJtuVIayTaGDGKH34PoIspvnk";
+        algorithm = "ES256";
+      };
+    }
+    {
+      name = "hsm-yk-usb-a-5-nfc-keychain";
+      description = "YubiKey 5 NFC (USB-A, keychain)";
+      webauthn = {
+        credentialId = "eIqeYp5wkBMeeDWbN2IclwnemIGGN30Q2lW2OYU_RgL7hB0AnLfDGg6HcrQ81U_Ie1UGdFzAEQdKqfmyewyUEw";
+        publicKeyCose = "pQECAyYgASFYIEDWeoKuoapA5idj0uyJ1ftxA2bJFp3oXTG20n6lHz_3IlggbA4ZCxZCsVs_2aN9zENaHQKhAHnlrfoO2Gh6mVLmCIQ";
+        algorithm = "ES256";
+      };
+    }
+    {
+      name = "hsm-yk-usb-c-5-nfc";
+      description = "YubiKey 5C NFC (USB-C, keychain)";
+      webauthn = {
+        credentialId = "ubgT94TBLRRNAlqh7eQE3tSrF2pMkhVorOmMtbOp0iQ7w2mqK38kzMVXkfcDGtKbJcKowsQbKW17qoXQGyhCRg";
+        publicKeyCose = "pQECAyYgASFYIKI_3x9vLiNXGWYRz45nzTRtsdDX4cnIDAlcM-kPyBCmIlgggFQnu79bAXIXXSm3Jj7pRXQ6zCP-wjzsozD6oXSlFm4";
+        algorithm = "ES256";
+      };
+    }
+  ];
 }
