@@ -299,15 +299,45 @@ Return (PLIST . PROBLEMS); see `runbook-resolve-step-at' for PLIST."
       (dolist (unsupported '(:where :dir :var))
         (when (assq unsupported params)
           (push (format "%s is not supported yet" unsupported) problems)))
-      (cons (list :lang lang
-                  :shell shell
-                  :command command
-                  :noweb (runbook--noweb-names (nth 1 info))
-                  :expect expect
-                  :sensitive (runbook--flag-true-p (cdr (assq :sensitive params)))
-                  :errexit (and (or (null errexit) (runbook--flag-true-p (cdr errexit)))
-                                (runbook-errexit-preamble shell)))
-            (nreverse problems)))))
+      (let ((errexit-line (and (or (null errexit) (runbook--flag-true-p (cdr errexit)))
+                               (runbook-errexit-preamble shell))))
+        (cons (list :lang lang
+                    :shell shell
+                    :command command
+                    :noweb (runbook--noweb-names (nth 1 info))
+                    :expect expect
+                    :sensitive (runbook--flag-true-p (cdr (assq :sensitive params)))
+                    :errexit errexit-line
+                    :hash (runbook-block-hash lang errexit-line command))
+              (nreverse problems))))))
+
+(defun runbook-block-hash (lang errexit command)
+  "Return the short hash that identifies what a block runs.
+It covers LANG, which picks the shell, the ERREXIT line and the COMMAND
+after noweb expansion, so a change to any of them gives a new hash."
+  (substring (secure-hash 'sha1 (string-join (list (or lang "") (or errexit "") (or command ""))
+                                             "\0"))
+             0 8))
+
+(defun runbook--stored-block-states ()
+  "Return the :BLOCKS: of the heading at point as an alist (HASH . STATE)."
+  (delq nil (mapcar (lambda (entry)
+                      (when (string-match "\\`\\([0-9a-f]+\\)=\\([A-Z]+\\)\\'" entry)
+                        (cons (match-string 1 entry) (match-string 2 entry))))
+                    (split-string (or (org-entry-get nil "BLOCKS") "")))))
+
+(defun runbook--current-block-hashes ()
+  "Return the hash of each src block of the step at point, in order."
+  (mapcar (lambda (position) (plist-get (car (runbook--resolve-block position)) :hash))
+          (runbook--entry-src-blocks)))
+
+(defun runbook-step-block-states ()
+  "Return the latest state of each src block of the step at point, in order.
+States are kept by block hash, so a block edited since its last run, or
+one never run, is TODO."
+  (let ((stored (runbook--stored-block-states)))
+    (mapcar (lambda (hash) (or (cdr (assoc hash stored)) "TODO"))
+            (runbook--current-block-hashes))))
 
 (defun runbook-resolve-step-at (pos &optional block)
   "Return what running the step whose heading is at POS would do.
@@ -329,6 +359,9 @@ The result is a plist:
     :sensitive          non-nil when no output may be stored
     :errexit            the line run before the command, or nil
                         when the block says `:errexit no'
+    :hash               `runbook-block-hash' of what the block runs
+    :state              its latest state by that hash: DONE, FAIL
+                        or TODO (never run, or edited since)
   :where              plist (:host :directory :source)
   :runner             the runner's name
   :pending            ids of earlier steps not yet done or skipped
@@ -340,6 +373,7 @@ Nothing in the buffer or elsewhere is changed."
    (let* ((id (org-entry-get nil "ID"))
           (heading-pos (point))
           (positions (runbook--entry-src-blocks))
+          (stored (runbook--stored-block-states))
           (count (length positions))
           problems blocks pending)
      (unless (and id (not (string-blank-p id)))
@@ -356,7 +390,9 @@ Nothing in the buffer or elsewhere is changed."
         for index from 1
         when (or (null block) (= index block))
         do (pcase-let ((`(,plist . ,block-problems) (runbook--resolve-block position)))
-             (push (cons :index (cons index plist)) blocks)
+             (push (append (list :index index) plist
+                           (list :state (or (cdr (assoc (plist-get plist :hash) stored)) "TODO")))
+                   blocks)
              (dolist (problem block-problems)
                (push (if (> count 1) (format "block %d: %s" index problem) problem)
                      problems))))))
@@ -487,7 +523,7 @@ buffer is left unsaved and a warning is shown."
 
 (cl-defstruct (runbook-block-run (:constructor runbook-block-run--create) (:copier nil))
   "One src block within a run: what it runs and how it ended."
-  index lang shell command expect sensitive errexit chunks exit failures)
+  index hash lang shell command expect sensitive errexit chunks exit failures)
 
 (cl-defstruct (runbook-run (:constructor runbook-run--create) (:copier nil))
   "One attempt at running a step, or one block of it."
@@ -578,6 +614,7 @@ a failing command does."
       (let* ((blocks (mapcar (lambda (block)
                                (runbook-block-run--create
                                 :index (plist-get block :index)
+                                :hash (plist-get block :hash)
                                 :lang (plist-get block :lang)
                                 :shell (or (plist-get block :shell) shell-file-name)
                                 :command (plist-get block :command)
@@ -690,12 +727,6 @@ Write the outcome into the runbook and return the run's outcome,
 \"DONE\" when every block it ran passed, else \"FAIL\"."
   (runbook--finish run exit nil))
 
-(defun runbook--block-states (count)
-  "Return the latest state of each of the COUNT blocks of the step at point."
-  (let ((states (split-string (or (org-entry-get nil "BLOCKS") ""))))
-    (cl-loop for index below count
-             collect (or (nth index states) "TODO"))))
-
 (defun runbook--step-status (run-passed states)
   "Return a step's status from whether its run passed and its block STATES."
   (cond ((or (not run-passed) (member "FAIL" states)) "FAIL")
@@ -752,20 +783,24 @@ ERROR-MESSAGE is set when the runner failed to start."
           (runbook--write-step
            buffer id
            (lambda ()
-             (let* ((count (length (runbook--entry-src-blocks)))
-                    (states (runbook--block-states count)))
+             (let ((hashes (runbook--current-block-hashes))
+                   (stored (runbook--stored-block-states)))
+               ;; A block the run did not reach has no state: it reads as TODO.
                (dolist (block blocks)
-                 (let ((index (runbook-block-run-index block)))
-                   (when (<= index count)
-                     (setf (nth (1- index) states)
-                           (cond ((null (runbook-block-run-exit block)) "TODO")
-                                 ((runbook--block-passed-p block) "DONE")
-                                 (t "FAIL"))))))
-               (setq status (runbook--step-status passed states))
-               (runbook--set-status status)
-               (if (> count 1)
-                   (org-entry-put nil "BLOCKS" (string-join states " "))
-                 (org-entry-delete nil "BLOCKS"))
+                 (setf (alist-get (runbook-block-run-hash block) stored nil 'remove #'equal)
+                       (cond ((null (runbook-block-run-exit block)) nil)
+                             ((runbook--block-passed-p block) "DONE")
+                             (t "FAIL"))))
+               (let ((states (mapcar (lambda (hash) (or (cdr (assoc hash stored)) "TODO")) hashes)))
+                 (setq status (runbook--step-status passed states))
+                 (runbook--set-status status)
+                 ;; Only states of blocks still in the step are written back.
+                 (if (> (length hashes) 1)
+                     (org-entry-put nil "BLOCKS"
+                                    (mapconcat (lambda (hash) (format "%s=%s" hash (or (cdr (assoc hash stored)) "TODO")))
+                                               (delete-dups (copy-sequence hashes))
+                                               " "))
+                   (org-entry-delete nil "BLOCKS")))
                (if last-exit
                    (org-entry-put nil "EXIT" (number-to-string last-exit))
                  (org-entry-delete nil "EXIT"))
@@ -773,10 +808,17 @@ ERROR-MESSAGE is set when the runner failed to start."
                    (org-entry-put nil "VERDICT" verdict)
                  (org-entry-delete nil "VERDICT"))
                (unless error-message
-                 ;; From the last block up, so earlier positions stay valid.
-                 (dolist (block (reverse blocks))
-                   (when-let* ((position (nth (1- (runbook-block-run-index block))
-                                              (runbook--entry-src-blocks))))
+                 ;; Blocks are found by hash: an edited block gets no
+                 ;; results from a run of its old text.  From the last
+                 ;; block up, so earlier positions stay valid.
+                 (let ((positions (runbook--entry-src-blocks))
+                       targets)
+                   (dolist (block blocks)
+                     (when-let* ((index (runbook--block-position-index
+                                         hashes (runbook-block-run-hash block)
+                                         (runbook-block-run-index block))))
+                       (push (cons (nth index positions) block) targets)))
+                   (pcase-dolist (`(,position . ,block) (sort targets (lambda (a b) (> (car a) (car b)))))
                      (goto-char position)
                      (if (runbook-block-run-exit block)
                          (org-babel-insert-result
@@ -791,6 +833,14 @@ ERROR-MESSAGE is set when the runner failed to start."
       (message "Runbook step %s: %s%s" id (or status (if passed "DONE" "FAIL"))
                (if verdict (format " (%s)" verdict) ""))
       (if passed "DONE" "FAIL"))))
+
+(defun runbook--block-position-index (hashes hash index)
+  "Return the 0-based place in HASHES of the block with HASH, or nil.
+Of several identical blocks, the one at the 1-based INDEX the run had
+is preferred."
+  (if (equal (nth (1- index) hashes) hash)
+      (1- index)
+    (cl-position hash hashes :test #'equal)))
 
 (defun runbook--block-results (block log-written log file)
   "Return the #+RESULTS text of BLOCK.
@@ -883,7 +933,7 @@ Done and skipped steps show a one-line summary on their heading."
   "Return the one-line summary of the step at point, or nil before any run."
   (let ((exit (org-entry-get nil "EXIT"))
         (verdict (org-entry-get nil "VERDICT"))
-        (blocks (split-string (or (org-entry-get nil "BLOCKS") "")))
+        (blocks (and (org-entry-get nil "BLOCKS") (runbook-step-block-states)))
         (attempts (runbook--attempts)))
     (when (or exit verdict)
       (string-join (delq nil (list (and exit (concat "exit " exit))
@@ -1038,6 +1088,8 @@ blocks run in order."
                                                 "yes: output is not stored"
                                               "no"))
         (runbook--preview-field "Errexit" (or (plist-get block :errexit) "off (:errexit no)"))
+        (runbook--preview-field "Latest" (format "%s (block %s)" (plist-get block :state)
+                                                 (plist-get block :hash)))
         (let ((command-start (point)))
           (insert (runbook--fontify lang (or (plist-get block :command) "")) "\n")
           (indent-rigidly command-start (point) 4))

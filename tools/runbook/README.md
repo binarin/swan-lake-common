@@ -89,13 +89,20 @@ it ends:
 - every block that ran gets its own `#+RESULTS:`: the last 20 lines of its
   output (`runbook-results-lines`), or a note for a sensitive block; a
   whole-step run removes the results of blocks it did not reach;
-- with several blocks, `:BLOCKS:` holds each block's latest state in order,
-  `DONE`, `FAIL` or `TODO` (not run; a whole-step run resets the blocks
-  it did not reach to `TODO`);
+- with several blocks, `:BLOCKS:` holds each block's latest state, `DONE`,
+  `FAIL` or `TODO`, keyed by a short hash of what the block runs: its
+  command after noweb expansion, its language (which picks the shell) and
+  its errexit line (`3f2a1b9c=DONE 9d0e11aa=FAIL`). A block edited since
+  its last run, a new one, or one a whole-step run did not reach reads as
+  `TODO`; reordered blocks keep their states; states of blocks no longer
+  in the step are dropped at the next write. Identical blocks share a
+  state. The preview shows each block's hash and latest state;
 - the keyword becomes `FAIL` if the run failed or any block's latest state
   is `FAIL`, `DONE` once every block's latest state is `DONE`, and `TODO`
   otherwise. So a step can be finished block by block: running only its
-  second block leaves it `TODO` until the others are done too;
+  second block leaves it `TODO` until the others are done too. The
+  keyword is recomputed only when a run ends, so editing a block of a
+  `DONE` step leaves it `DONE` until its next run;
 - `:EXIT:` holds the exit status of the last block that ran (128+N for a
   signal); `:VERDICT:` `pass` or `fail: ...` (`block N: ...` with several
   blocks) when a block that ran has `:expect`;

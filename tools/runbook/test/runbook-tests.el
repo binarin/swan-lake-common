@@ -110,6 +110,20 @@ BLOCKS are as for `runbook-test-runner'."
   (let ((runbook-run-function (apply #'runbook-test-runner blocks)))
     (runbook--start (current-buffer) (runbook-resolve-step id block))))
 
+(defun runbook-test-block-states (id)
+  "Return the latest state of each block of step ID, as one string."
+  (save-excursion
+    (goto-char (runbook-find-step id))
+    (string-join (runbook-step-block-states) " ")))
+
+(defun runbook-test-replace-in-book (from to)
+  "Replace the text FROM with TO in the runbook buffer and save it."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward from)
+    (replace-match to t t))
+  (save-buffer))
+
 (defun runbook-test-block-results (id index)
   "Return the #+RESULTS text of block INDEX of step ID, or nil."
   (save-excursion
@@ -660,7 +674,7 @@ echo three
   (runbook-test-with-book runbook-test-multi-book
     (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("two\n" . 0) '("s3cret\n" . 0))
     (should (equal (runbook-test-status "multi") "DONE"))
-    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE DONE DONE"))
+    (should (equal (runbook-test-block-states "multi") "DONE DONE DONE"))
     (should (equal (runbook-test-property "multi" "EXIT") "0"))
     (should (equal (runbook-test-property "multi" "VERDICT") "pass"))
     (should (equal (runbook-test-property "multi" "ATTEMPTS") "1"))
@@ -683,7 +697,7 @@ echo three
     (let ((run (car runbook-test-runs)))
       (should-not (runbook-block-run-exit (nth 2 (runbook-run-blocks run)))))
     (should (equal (runbook-test-status "multi") "FAIL"))
-    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE FAIL TODO"))
+    (should (equal (runbook-test-block-states "multi") "DONE FAIL TODO"))
     (should (equal (runbook-test-property "multi" "VERDICT") "fail: block 2: missing \"two\""))
     (should (equal (runbook-test-block-results "multi" 2) ": three\n"))
     (should-not (runbook-test-block-results "multi" 3))
@@ -696,7 +710,7 @@ echo three
     (should (equal (runbook-test-status "multi") "DONE"))
     (runbook-test-run-blocks "multi" nil '("broken\n" . 1) '("two\n" . 0))
     (should (equal (runbook-test-status "multi") "FAIL"))
-    (should (equal (runbook-test-property "multi" "BLOCKS") "FAIL TODO TODO"))
+    (should (equal (runbook-test-block-states "multi") "FAIL TODO TODO"))
     (should (equal (runbook-test-property "multi" "EXIT") "1"))
     (should (equal (runbook-test-property "multi" "ATTEMPTS") "2"))
     (should (equal (runbook-test-block-results "multi" 1) ": broken\n"))
@@ -709,16 +723,16 @@ echo three
   (runbook-test-with-book runbook-test-multi-book
     (runbook-test-run-blocks "multi" 1 '("one\n" . 0))
     (should (equal (runbook-test-status "multi") "TODO"))
-    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE TODO TODO"))
+    (should (equal (runbook-test-block-states "multi") "DONE TODO TODO"))
     (should-not (runbook-test-block-results "multi" 2))
     (runbook-test-run-blocks "multi" 2 '("nope\n" . 0))
     (should (equal (runbook-test-status "multi") "FAIL"))
-    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE FAIL TODO"))
+    (should (equal (runbook-test-block-states "multi") "DONE FAIL TODO"))
     (runbook-test-run-blocks "multi" 2 '("two\n" . 0))
     (should (equal (runbook-test-status "multi") "TODO"))
     (runbook-test-run-blocks "multi" 3 '("three\n" . 0))
     (should (equal (runbook-test-status "multi") "DONE"))
-    (should (equal (runbook-test-property "multi" "BLOCKS") "DONE DONE DONE"))
+    (should (equal (runbook-test-block-states "multi") "DONE DONE DONE"))
     (should (equal (runbook-test-property "multi" "ATTEMPTS") "4"))
     (should (equal (runbook-test-block-results "multi" 1) ": one\n"))))
 
@@ -787,7 +801,70 @@ echo three
       (let ((runbook-run-function (runbook-test-runner (cons "two\n" 0))))
         (runbook-preview-run)))
     (set-buffer (get-file-buffer file))
-    (should (equal (runbook-test-property "multi" "BLOCKS") "TODO DONE TODO"))))
+    (should (equal (runbook-test-block-states "multi") "TODO DONE TODO"))))
+
+(ert-deftest runbook-test-block-states-are-kept-by-hash ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("two\n" . 0) '("s3cret\n" . 0))
+    (let ((stored (runbook-test-property "multi" "BLOCKS"))
+          (hashes (save-excursion (goto-char (runbook-find-step "multi"))
+                                  (runbook--current-block-hashes))))
+      (should (string-match-p "\\`[0-9a-f]\\{8\\}=DONE [0-9a-f]\\{8\\}=DONE [0-9a-f]\\{8\\}=DONE\\'" stored))
+      (should (equal stored (mapconcat (lambda (hash) (concat hash "=DONE")) hashes " "))))
+    ;; The hash covers the expanded command, the language and errexit.
+    (should-not (equal (runbook-block-hash "sh" "set -eu" "echo one")
+                       (runbook-block-hash "bash" "set -eu" "echo one")))
+    (should-not (equal (runbook-block-hash "sh" "set -eu" "echo one")
+                       (runbook-block-hash "sh" nil "echo one")))
+    (should (equal (runbook-block-hash "sh" "set -eu" "echo one")
+                   (runbook-block-hash "sh" "set -eu" "echo one")))))
+
+(ert-deftest runbook-test-edited-block-reads-as-todo ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("two\n" . 0) '("s3cret\n" . 0))
+    (should (equal (runbook-test-status "multi") "DONE"))
+    (runbook-test-replace-in-book "echo two" "echo two again")
+    (should (equal (runbook-test-block-states "multi") "DONE TODO DONE"))
+    (should (equal (plist-get (cadr (plist-get (runbook-resolve-step "multi") :blocks)) :state) "TODO"))
+    (let ((old-hash (runbook-block-hash "bash" nil "echo two")))
+      (should (string-search old-hash (runbook-test-property "multi" "BLOCKS")))
+      ;; The next write drops the state of the old text.
+      (runbook-test-run-blocks "multi" 1 '("one\n" . 0))
+      (should-not (string-search old-hash (runbook-test-property "multi" "BLOCKS"))))
+    (should (equal (runbook-test-status "multi") "TODO"))
+    (runbook-test-run-blocks "multi" 2 '("two again\n" . 0))
+    (should (equal (runbook-test-status "multi") "DONE"))))
+
+(ert-deftest runbook-test-reordered-blocks-keep-their-states ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("nope\n" . 0))
+    (should (equal (runbook-test-block-states "multi") "DONE FAIL TODO"))
+    ;; Swap the sources of the first and the second block.
+    (let ((one "#+begin_src sh\necho one\n#+end_src")
+          (two "#+begin_src bash :expect contains \"two\" :errexit no\necho two\n#+end_src"))
+      (runbook-test-replace-in-book one "PLACEHOLDER")
+      (runbook-test-replace-in-book two one)
+      (runbook-test-replace-in-book "PLACEHOLDER" two))
+    (should (equal (runbook-test-block-states "multi") "FAIL DONE TODO"))
+    (should (equal (runbook-test-status "multi") "FAIL"))
+    (runbook-test-run-blocks "multi" 1 '("two\n" . 0))
+    (should (equal (runbook-test-block-states "multi") "DONE DONE TODO"))
+    (should (equal (runbook-test-block-results "multi" 1) ": two\n"))
+    (should (equal (runbook-test-status "multi") "TODO"))))
+
+(ert-deftest runbook-test-inserted-block-reads-as-todo ()
+  (runbook-test-with-book runbook-test-multi-book
+    (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("two\n" . 0) '("s3cret\n" . 0))
+    (runbook-test-replace-in-book "Some text between the blocks.\n"
+                                  "Some text between the blocks.\n#+begin_src sh\necho new\n#+end_src\n")
+    (should (equal (runbook-test-block-states "multi") "DONE TODO DONE DONE"))
+    (runbook-test-preview-block "multi" 2)
+    (with-current-buffer "*runbook preview*"
+      (should (string-match-p "^Latest +TODO (block [0-9a-f]\\{8\\})$" (buffer-string))))
+    (runbook-test-run-blocks "multi" 2 '("new\n" . 0))
+    (should (equal (runbook-test-block-states "multi") "DONE DONE DONE DONE"))
+    (should (equal (runbook-test-block-results "multi" 2) ": new\n"))
+    (should (equal (runbook-test-status "multi") "DONE"))))
 
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here
