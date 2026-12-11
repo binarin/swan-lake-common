@@ -2368,7 +2368,10 @@ long it has taken, and what it waits on, with the last lines of the runs
 under it; the cursor moves are plain ANSI, the size is `stty size`'s. The
 frame stays a line shorter than the terminal: a table taller than that
 shows its first rows and `… N more`, and lines are cut to the width
-(drawn with the terminal's line wrap off). Elsewhere (a pipe, `TERM=dumb`)
+(drawn with the terminal's line wrap off). The frame drops the runs' colours
+but keeps their MR links, and an MR change's name in the table is a link
+too (with colour, see [Commands](#commands)); a line is never cut inside
+an escape sequence, and a link it cuts is closed. Elsewhere (a pipe, `TERM=dumb`)
 it prints `following <change> for up to <timeout>, looking every
 <interval>`, then the runs' lines as they come, each run's only when they
 differ from the run before (a wait is said once, not at each look), and a

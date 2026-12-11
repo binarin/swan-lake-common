@@ -58,6 +58,7 @@ use crate::{
     forge::{ForgeWriter, PrInfo, PrReader, PrState},
     git::{git, short},
     land::{self, EXIT_NOBODY, Ended, waits_code},
+    mr_ref::MrRef,
     run_lock::RunLock,
     status::{self, Row, Waits},
     style::{self, Tone},
@@ -174,6 +175,26 @@ impl Item {
             consumers: BTreeSet::new(),
             entries: BTreeSet::new(),
             own: None,
+        }
+    }
+
+    /// Its name as the table shows it: an MR's a link to it with colour
+    /// ([`MrRef::link`]).
+    fn shown_name(&self) -> String {
+        match self.target_mr() {
+            Some(mr) => mr.link(),
+            None => self.name.clone(),
+        }
+    }
+
+    /// The MR it is, `--from`'s.
+    fn target_mr(&self) -> Option<MrRef> {
+        match &self.target {
+            Target::Mr { from, .. } => {
+                let (repo, n) = crate::start::parse_from(from).ok()?;
+                Some(MrRef::new(repo, n))
+            }
+            _ => None,
         }
     }
 
@@ -727,7 +748,7 @@ impl<'a> Follow<'a> {
                     State::Skipped(why) => ("skipped", Tone::Warn, why.clone()),
                 };
                 TableRow {
-                    name: f.item.name.clone(),
+                    name: f.item.shown_name(),
                     lane: match f.item.is_bump() {
                         true => "every repo".to_string(),
                         false => f.lanes().join(", "),

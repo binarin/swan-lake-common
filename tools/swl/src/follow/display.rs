@@ -311,19 +311,100 @@ fn terminal_size() -> Option<(usize, usize)> {
     }
 }
 
-/// `line` without styles, cut to fit in `cols` columns (one left free, so
-/// that the terminal does not wrap it), as [`width`] measures them.
+/// `line` with its links but no other styles ([`links_only`]), cut to fit
+/// in `cols` columns (one left free, so that the terminal does not wrap
+/// it), as [`width`] measures them.
 fn fit(line: &str, cols: usize) -> String {
-    let plain = anstream::adapter::strip_str(line).to_string();
-    let room = cols.saturating_sub(1);
-    let mut used = 0;
-    plain
-        .chars()
-        .take_while(|c| {
-            used += width(c.encode_utf8(&mut [0; 4]));
-            used <= room
-        })
-        .collect()
+    links_only(line, Some(cols.saturating_sub(1)))
+}
+
+/// A piece of a line: an escape sequence, or a character shown.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece<'a> {
+    Escape(&'a str),
+    Shown(char),
+}
+
+/// The pieces of `line`: CSI sequences (`ESC [ … final byte`), OSC ones
+/// (`ESC ] …` up to BEL or `ESC \`), other two-byte escapes; an escape
+/// that does not end is one to the end of the line.
+fn pieces(line: &str) -> Vec<Piece<'_>> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        if c != '\x1b' {
+            out.push(Piece::Shown(c));
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let end = match rest[1..].chars().next() {
+            Some('[') => rest[2..]
+                .find(|c: char| ('\x40'..='\x7e').contains(&c))
+                .map(|i| 2 + i + 1),
+            Some(']') => {
+                let bel = rest.find('\x07').map(|i| i + 1);
+                let st = rest.find("\x1b\\").map(|i| i + 2);
+                match (bel, st) {
+                    (Some(b), Some(s)) => Some(b.min(s)),
+                    (b, s) => b.or(s),
+                }
+            }
+            Some(c) => Some(1 + c.len_utf8()),
+            None => None,
+        }
+        .unwrap_or(rest.len());
+        out.push(Piece::Escape(&rest[..end]));
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// The underline that [`style::hyperlink`] puts around a link's text, on
+/// and off.
+const UNDERLINE: &str = "\x1b[4m";
+const NO_UNDERLINE: &str = "\x1b[24m";
+
+/// `line` without styles, but its OSC 8 links (and their underline), so
+/// that an MR stays clickable; cut to `room` columns when given, never
+/// inside an escape sequence, closing a link (and its underline) that the
+/// cut leaves open.
+fn links_only(line: &str, room: Option<usize>) -> String {
+    let (mut out, mut used, mut open, mut underline) = (String::new(), 0, false, false);
+    for piece in pieces(line) {
+        match piece {
+            Piece::Escape(e) if e.starts_with("\x1b]8;") => {
+                // `ESC ] 8 ; params ; URI ST`: an empty URI closes the link.
+                let uri = e
+                    .trim_end_matches(['\x07', '\\'])
+                    .trim_end_matches('\x1b')
+                    .splitn(3, ';')
+                    .nth(2)
+                    .unwrap_or("");
+                open = !uri.is_empty();
+                out.push_str(e);
+            }
+            Piece::Escape(e @ (UNDERLINE | NO_UNDERLINE)) => {
+                underline = e == UNDERLINE;
+                out.push_str(e);
+            }
+            Piece::Escape(_) => {}
+            Piece::Shown(c) => {
+                let w = width(c.encode_utf8(&mut [0; 4]));
+                if room.is_some_and(|room| used + w > room) {
+                    break;
+                }
+                used += w;
+                out.push(c);
+            }
+        }
+    }
+    if underline {
+        out.push_str(NO_UNDERLINE);
+    }
+    if open {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
+    out
 }
 
 /// `45s`, `3m05s`, `1h02m`.
@@ -341,10 +422,7 @@ pub(crate) fn duration_text(d: Duration) -> String {
 /// `cols` columns when given (the message shortened), the name bold and
 /// the stage in its tone with `colour`.
 pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) -> Vec<String> {
-    let names: Vec<String> = rows
-        .iter()
-        .map(|r| anstream::adapter::strip_str(&r.name).to_string())
-        .collect();
+    let names: Vec<String> = rows.iter().map(|r| links_only(&r.name, None)).collect();
     let times: Vec<String> = rows
         .iter()
         .map(|r| r.elapsed.map(duration_text).unwrap_or_default())
@@ -365,7 +443,7 @@ pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) 
         .zip(names.iter().zip(&times).zip(&lanes))
         .map(|(r, ((name, time), lane))| {
             let lead_w = 2 + name_w + 2 + lane_w + stage_w + 2 + time_w;
-            let message = anstream::adapter::strip_str(&r.message).to_string();
+            let message = links_only(&r.message, None);
             let mut message = message.split_whitespace().collect::<Vec<_>>().join(" ");
             if let Some(cols) = cols {
                 let room = cols.saturating_sub(1 + lead_w + 2);
@@ -391,7 +469,8 @@ pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) 
             );
             let line = line.trim_end().to_string();
             match cols {
-                // Narrower than the columns before the message: cut, plain.
+                // Narrower than the columns before the message: cut, its
+                // links kept, no other style.
                 Some(cols) if width(&line) >= cols => fit(&line, cols),
                 _ => line,
             }
@@ -457,6 +536,78 @@ mod tests {
             table_lines(&rows[1..2], None, false),
             ["  swan-lake#10  waits: nobody  1m02s  swan-lake#10 waits for CI"]
         );
+    }
+
+    #[test]
+    fn links_stay_whole_and_closed_however_a_line_is_cut() {
+        let link = |text: &str| style::hyperlink("https://f/pulls/12", text);
+        let line = format!(
+            "{} {} waits",
+            paint(BOLD, "swl land:"),
+            link("swan-lake#12")
+        );
+        // Uncut: the link as it was, the other styles gone.
+        assert_eq!(
+            links_only(&line, None),
+            format!("swl land: {} waits", link("swan-lake#12"))
+        );
+        // Every cut: never inside an escape, the link closed, the text the
+        // plain text's start.
+        let plain = anstream::adapter::strip_str(&line).to_string();
+        for room in 0..=plain.len() + 1 {
+            let cut = links_only(&line, Some(room));
+            let shown = anstream::adapter::strip_str(&cut).to_string();
+            assert_eq!(shown, plain[..room.min(plain.len())], "{room}");
+            let pieces = pieces(&cut);
+            let opened = pieces
+                .iter()
+                .filter(|p| **p == Piece::Escape("\x1b]8;;https://f/pulls/12\x1b\\"))
+                .count();
+            let closed = pieces
+                .iter()
+                .filter(|p| **p == Piece::Escape("\x1b]8;;\x1b\\"))
+                .count();
+            assert_eq!(opened, closed, "{room}: {cut:?}");
+            assert_eq!(
+                cut.matches(UNDERLINE).count(),
+                cut.matches(NO_UNDERLINE).count(),
+                "{room}: {cut:?}"
+            );
+        }
+        assert_eq!(
+            links_only(&line, Some(13)),
+            format!("swl land: {}", link("swa"))
+        );
+        // A BEL-ended link, and an escape that does not end, are pieces.
+        assert_eq!(
+            pieces("a\x1b]8;;u\x07b\x1b[1"),
+            [
+                Piece::Shown('a'),
+                Piece::Escape("\x1b]8;;u\x07"),
+                Piece::Shown('b'),
+                Piece::Escape("\x1b[1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_table_keeps_the_links_of_names_and_messages() {
+        let link = style::hyperlink("https://f/pulls/10", "swan-lake#10");
+        let mut r = row(
+            "x",
+            "waits: nobody",
+            &format!("{link} waits for CI"),
+            Some(3),
+        );
+        r.name = link.clone();
+        let lines = table_lines(std::slice::from_ref(&r), Some(30), true);
+        assert!(lines[0].contains(&link), "{lines:?}");
+        assert_eq!(
+            anstream::adapter::strip_str(&lines[0]).to_string(),
+            "  swan-lake#10  waits: nobody"
+        );
+        let lines = table_lines(std::slice::from_ref(&r), None, true);
+        assert_eq!(lines[0].matches(&link).count(), 2, "{lines:?}");
     }
 
     #[test]
