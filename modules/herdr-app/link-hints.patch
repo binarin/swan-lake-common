@@ -746,50 +746,53 @@ index c97aa5e..2b4a718 100644
 2.56.1
 
 
-From 3c9639d78ace43da3ced9ac282948bd68102f6fa Mon Sep 17 00:00:00 2001
+From 1bd2d969106801b077104da844c0f7f12704c8be Mon Sep 17 00:00:00 2001
 From: Paul Middelkoop <1841917+paulmiddelkoop@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 21:58:24 +0100
 Subject: [PATCH 2/3] feat: let mods draw labels on terminal cells
 
 ---
- api/herdr.d.ts                      |   6 ++
- defaults/AGENTS.md                  |   7 ++
- defaults/herdr.d.ts                 |   6 ++
- src/mods.rs                         |  19 ++++-
+ api/herdr.d.ts                      |   8 +++
+ defaults/AGENTS.md                  |   8 +++
+ defaults/herdr.d.ts                 |   8 +++
+ src/mods.rs                         |  22 +++++-
  src/mods/render_tests.rs            |   1 +
- src/terminal.rs                     |  66 +++++++++++++++++
+ src/terminal.rs                     |  93 ++++++++++++++++++++++++
  src/window.rs                       | 108 ++++++++++++++++++++++++++--
  tests/fixtures/kitchen-sink/main.js |   2 +
  tests/kitchen_sink.rs               |   1 +
- 9 files changed, 208 insertions(+), 8 deletions(-)
+ 9 files changed, 243 insertions(+), 8 deletions(-)
 
 diff --git a/api/herdr.d.ts b/api/herdr.d.ts
-index 10ee8b8..3dfd43d 100644
+index 10ee8b8..018954d 100644
 --- a/api/herdr.d.ts
 +++ b/api/herdr.d.ts
-@@ -303,6 +303,12 @@ export interface TerminalLink {
+@@ -303,6 +303,14 @@ export interface TerminalLink {
   *  and the URLs and existing files Ctrl+click opens. Rejects when the terminal isn't shown. */
  export function links(terminal?: string | null): Promise<TerminalLink[]>;
  
 +/** Draws short labels on a terminal's cells (default: the focused one), over the text, replacing
-+ *  this mod copy's earlier ones. On the view links() read last for that terminal. `[]` clears them;
-+ *  so does closing this copy. Rows hold as TerminalCell positions do: read links() again while
-+ *  labels show. A label stays on its row; one past the right edge moves left. */
-+export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string }[]): Promise<null>;
++ *  this mod copy's earlier ones: black on bright yellow, whatever the theme. On the view links()
++ *  read last for that terminal. `[]` clears them; so does closing this copy. Rows hold as
++ *  TerminalCell positions do: read links() again while labels show. A label stays on its row; one
++ *  past the right edge moves left. `typed` (default 0): how many of `text`'s first characters the
++ *  user has typed already, drawn dimmed. */
++export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string; typed?: number }[]): Promise<null>;
 +
  /** Actual terminal/pane focus. `space` and `tab` are the current window context.
   *  Clicking a visible layout terminal block, or pane.focus {terminal}, focuses that block:
   *  `terminal` and `cwd` describe it; `pane` and `shown` are null, not its source pane.
 diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
-index 4fda3c4..4b98033 100644
+index 4fda3c4..7b35501 100644
 --- a/defaults/AGENTS.md
 +++ b/defaults/AGENTS.md
-@@ -1428,6 +1428,13 @@ All of it is in `herdr.d.ts`. In short:
+@@ -1428,6 +1428,14 @@ All of it is in `herdr.d.ts`. In short:
    files Ctrl+click opens. Each is `{ target, kind: "url" | "file", text, spans }`:
    `target` is what Ctrl+click opens, `text` what shows, `spans` the cells
    (`{ row, col, len }`, rows as in `selection`, only rows on screen).
-+  `setTerminalHints(terminal, [{ row, col, text }])` draws short labels on those cells,
-+  over the text, until the next call; `[]` clears them, and closing the mod copy does too.
++  `setTerminalHints(terminal, [{ row, col, text, typed }])` draws short labels on those cells,
++  over the text, black on yellow, until the next call; `[]` clears them, and closing the mod
++  copy does too. `typed` (optional) dims that many first characters, the part already typed.
 +  Labels go on the view `links()` read last. Like `selection`, rows hold until history is
 +  pruned or the grid reflows; read again while labels show. A keyboard link picker:
 +  `const t = focused()?.terminal; const found = await links(t);`, label them with
@@ -799,24 +802,26 @@ index 4fda3c4..4b98033 100644
  - Act: `run(command, args)`.
  - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
 diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
-index 10ee8b8..3dfd43d 100644
+index 10ee8b8..018954d 100644
 --- a/defaults/herdr.d.ts
 +++ b/defaults/herdr.d.ts
-@@ -303,6 +303,12 @@ export interface TerminalLink {
+@@ -303,6 +303,14 @@ export interface TerminalLink {
   *  and the URLs and existing files Ctrl+click opens. Rejects when the terminal isn't shown. */
  export function links(terminal?: string | null): Promise<TerminalLink[]>;
  
 +/** Draws short labels on a terminal's cells (default: the focused one), over the text, replacing
-+ *  this mod copy's earlier ones. On the view links() read last for that terminal. `[]` clears them;
-+ *  so does closing this copy. Rows hold as TerminalCell positions do: read links() again while
-+ *  labels show. A label stays on its row; one past the right edge moves left. */
-+export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string }[]): Promise<null>;
++ *  this mod copy's earlier ones: black on bright yellow, whatever the theme. On the view links()
++ *  read last for that terminal. `[]` clears them; so does closing this copy. Rows hold as
++ *  TerminalCell positions do: read links() again while labels show. A label stays on its row; one
++ *  past the right edge moves left. `typed` (default 0): how many of `text`'s first characters the
++ *  user has typed already, drawn dimmed. */
++export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string; typed?: number }[]): Promise<null>;
 +
  /** Actual terminal/pane focus. `space` and `tab` are the current window context.
   *  Clicking a visible layout terminal block, or pane.focus {terminal}, focuses that block:
   *  `terminal` and `cwd` describe it; `pane` and `shown` are null, not its source pane.
 diff --git a/src/mods.rs b/src/mods.rs
-index 8624e87..78eb82c 100644
+index 8624e87..7090969 100644
 --- a/src/mods.rs
 +++ b/src/mods.rs
 @@ -554,7 +554,9 @@ pub enum Request {
@@ -830,7 +835,7 @@ index 8624e87..78eb82c 100644
      /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
      Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
  }
-@@ -1369,10 +1371,21 @@ fn module(inst: Instance, copy: u64) -> HostModule {
+@@ -1369,10 +1371,24 @@ fn module(inst: Instance, copy: u64) -> HostModule {
          commands.push((copy, inst.name.clone(), cmd_tx));
      });
      let module = HostModule::new("herdr")
@@ -845,9 +850,12 @@ index 8624e87..78eb82c 100644
 +        .async_function("setTerminalHints", move |a| {
 +            let terminal = optional_terminal(a.get(0))?;
 +            let hints = serde_json::from_value::<Vec<crate::terminal::Hint>>(a.get(1).map(from_host).unwrap_or(Value::Null))
-+                .map_err(|e| HostError::new(format!("setTerminalHints hints are [{{row, col, text}}] with nonnegative whole numbers: {e}")))?;
++                .map_err(|e| HostError::new(format!("setTerminalHints hints are [{{row, col, text, typed?}}] with nonnegative whole numbers: {e}")))?;
 +            if let Some(hint) = hints.iter().find(|h| h.text.is_empty() || h.text.chars().any(char::is_control)) {
 +                return Err(HostError::new(format!("setTerminalHints text must be printable and not empty: {:?}", hint.text)));
++            }
++            if let Some(hint) = hints.iter().find(|h| h.typed > h.text.chars().count()) {
++                return Err(HostError::new(format!("setTerminalHints typed {} is longer than its text {:?}", hint.typed, hint.text)));
 +            }
 +            let (reply, answer) = async_channel::bounded(1);
 +            request(Request::Hints { copy, terminal, hints, reply });
@@ -867,7 +875,7 @@ index 5c09c30..79b3a64 100644
      module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
      for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
 diff --git a/src/terminal.rs b/src/terminal.rs
-index 9cb089a..a67613d 100644
+index 9cb089a..b4e1424 100644
 --- a/src/terminal.rs
 +++ b/src/terminal.rs
 @@ -172,6 +172,8 @@ struct Grid {
@@ -879,7 +887,7 @@ index 9cb089a..a67613d 100644
      /// Text an input method is still composing ("nihao" before "\u{4f60}\u{597d}"),
      /// drawn at the cursor; the program sees only the finished text.
      marked: Option<String>,
-@@ -188,6 +190,15 @@ struct Grid {
+@@ -188,6 +190,18 @@ struct Grid {
      painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
  }
  
@@ -890,12 +898,15 @@ index 9cb089a..a67613d 100644
 +    pub row: u32,
 +    pub col: u16,
 +    pub text: String,
++    /// How many of `text`'s first characters are already typed: drawn dimmed.
++    #[serde(default)]
++    pub typed: usize,
 +}
 +
  pub struct TerminalView {
      pub address: String,
      pub title: String,
-@@ -403,6 +414,7 @@ impl TerminalView {
+@@ -403,6 +417,7 @@ impl TerminalView {
                  images: HashMap::new(),
                  hover: None,
                  link_spans: Vec::new(),
@@ -903,7 +914,7 @@ index 9cb089a..a67613d 100644
                  marked: None,
                  cursor_at: None,
                  thumb: None,
-@@ -1411,6 +1423,19 @@ impl TerminalView {
+@@ -1411,6 +1426,19 @@ impl TerminalView {
          Value::Array(list)
      }
  
@@ -923,7 +934,31 @@ index 9cb089a..a67613d 100644
      /// The link at a window position, and where it shows. A `None` from
      /// `resolve` means the candidate has not been checked yet; a resolved
      /// candidate without a native opener may still have a mod handler.
-@@ -2823,6 +2848,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
+@@ -2275,6 +2303,23 @@ fn text_origin(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetrics) -
+     origin + point(metrics.glyph_x, metrics.baseline - gpui_baseline)
+ }
+ 
++/// Mods' labels: black on bright yellow whatever the theme, as foot's jump labels.
++const HINT_INK: Rgb = Rgb(0x00, 0x00, 0x00);
++const HINT_BACK: Rgb = Rgb(0xff, 0xff, 0x00);
++/// How strongly a label's already typed start shows.
++const HINT_TYPED_OPACITY: f32 = 0.4;
++
++/// A label's text runs: its `typed` first characters dimmed, the rest in full ink.
++fn hint_runs(hint: &Hint, font: Font) -> Vec<TextRun> {
++    let split = hint.text.char_indices().nth(hint.typed).map_or(hint.text.len(), |(i, _)| i);
++    let run = |len, color| TextRun { len, font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
++    [(split, hsla(HINT_INK).opacity(HINT_TYPED_OPACITY)), (hint.text.len() - split, hsla(HINT_INK))]
++        .into_iter()
++        .filter(|(len, _)| *len > 0)
++        .map(|(len, color)| run(len, color))
++        .collect()
++}
++
+ fn paint_cell_text(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetrics, window: &mut Window, cx: &mut App) {
+     let origin = text_origin(line, origin, metrics);
+     let _ = line.paint(origin, metrics.size.height, TextAlign::Left, None, window, cx);
+@@ -2823,6 +2868,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
      }
      g.images.retain(|k, _| keep.contains(k));
      let link_spans = g.link_spans.clone();
@@ -933,45 +968,52 @@ index 9cb089a..a67613d 100644
      let marked = g.marked.clone();
      drop(g);
  
-@@ -3081,6 +3109,29 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
+@@ -3081,6 +3129,20 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
          let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
          window.paint_quad(fill(snap_box(underline), fg));
      }
-+    // Mods' labels go over everything, kept inside the row: black on yellow, as foot's jump labels.
++    // Mods' labels go over everything, kept inside the row.
 +    if let Some(top) = hints_top {
-+        let palette = vt::theme().palette16;
-+        let (ink, back) = (hsla(palette[0]), hsla(palette[3]));
 +        for hint in &hints {
 +            let Some(y) = hint.row.checked_sub(top).map(|y| y as usize).filter(|y| *y < frame.rows.len()) else { continue };
-+            let run = TextRun {
-+                len: hint.text.len(),
-+                font: cell_font(true, false),
-+                color: ink,
-+                background_color: None,
-+                underline: None,
-+                strikethrough: None,
-+            };
-+            let line = window.text_system().shape_line(hint.text.clone().into(), px(crate::settings::font_size()), &[run], None);
++            let runs = hint_runs(hint, cell_font(true, false));
++            let line = window.text_system().shape_line(hint.text.clone().into(), px(crate::settings::font_size()), &runs, None);
 +            // Rounded: a bold glyph can be a little wider than the cell it takes.
 +            let width = ((line.width / cell.width).round() as usize).clamp(1, cols.max(1));
 +            // `col` is a logical column, as links() gives it; with terminal_rtl the cell shows elsewhere.
 +            let x = visual_column(hint.col, y as u16).min(cols.saturating_sub(width));
-+            window.paint_quad(fill(snap_box(Bounds::new(at(x, y), size(cell.width * width as f32, cell.height))), back));
++            window.paint_quad(fill(snap_box(Bounds::new(at(x, y), size(cell.width * width as f32, cell.height))), hsla(HINT_BACK)));
 +            paint_cell_text(&line, at(x, y), metrics, window, cx);
 +        }
 +    }
      {
          let mut g = grid.borrow_mut();
          g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(visual_column(x, y), y as usize), cell));
-@@ -3703,6 +3754,21 @@ mod tests {
+@@ -3703,6 +3765,37 @@ mod tests {
          let _ = std::fs::remove_dir_all(&dir);
      }
  
++    #[test]
++    fn a_hint_dims_its_typed_characters_in_black_on_yellow() {
++        let runs = |text: &str, typed| {
++            let hint = super::Hint { row: 0, col: 0, text: text.into(), typed };
++            super::hint_runs(&hint, gpui::font("x")).iter().map(|r| (r.len, r.color)).collect::<Vec<_>>()
++        };
++        assert_eq!((super::HINT_INK, super::HINT_BACK), (super::Rgb(0, 0, 0), super::Rgb(0xff, 0xff, 0)));
++        let ink = super::hsla(super::HINT_INK);
++        let dim = ink.opacity(super::HINT_TYPED_OPACITY);
++        assert_eq!(runs("AS", 0), vec![(2, ink)]);
++        assert_eq!(runs("AS", 1), vec![(1, dim), (1, ink)]);
++        assert_eq!(runs("AS", 2), vec![(2, dim)]);
++        // Lengths are bytes, split on whole characters.
++        assert_eq!(runs("éS x", 1), vec![(2, dim), (3, ink)]);
++    }
++
 +    #[gpui::test]
 +    fn each_mod_copy_replaces_and_clears_only_its_own_hints(cx: &mut gpui::TestAppContext) {
 +        use gpui::AppContext as _;
 +        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
-+        let hint = |text: &str| super::Hint { row: 0, col: 0, text: text.into() };
++        let hint = |text: &str| super::Hint { row: 0, col: 0, text: text.into(), typed: 0 };
 +        view.update(cx, |view, cx| {
 +            view.set_hints(1, vec![hint("a")], cx);
 +            view.set_hints(2, vec![hint("b")], cx);
@@ -986,7 +1028,7 @@ index 9cb089a..a67613d 100644
      fn terminal_attaches_only_after_its_first_fit(cx: &mut gpui::TestAppContext) {
          use gpui::*;
 diff --git a/src/window.rs b/src/window.rs
-index 196aba0..c38e235 100644
+index 196aba0..b77f214 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -459,6 +459,10 @@ pub struct AppWindow {
@@ -1156,7 +1198,7 @@ index 196aba0..c38e235 100644
 +            let copy = this.copies["heavy"].id;
 +            let pane = this.terms["p1"].view.clone();
 +            this.link_views.insert(copy, ("t1".into(), pane.downgrade()));
-+            this.set_mod_hints(copy, Some(pane), vec![crate::terminal::Hint { row: 0, col: 0, text: "s".into() }], cx);
++            this.set_mod_hints(copy, Some(pane), vec![crate::terminal::Hint { row: 0, col: 0, text: "s".into(), typed: 0 }], cx);
 +            copy
 +        }));
 +        assert_eq!(edit_heavy(&view, 1, 1, cx), (1, vec![]));
@@ -1170,7 +1212,7 @@ index 196aba0..c38e235 100644
      fn close_keys_dismiss_the_top_dialog_without_closing_the_tab() {
          in_own_process("close_keys_dismiss_dialog");
 diff --git a/tests/fixtures/kitchen-sink/main.js b/tests/fixtures/kitchen-sink/main.js
-index 95a466e..4a3afdd 100644
+index 95a466e..8e42135 100644
 --- a/tests/fixtures/kitchen-sink/main.js
 +++ b/tests/fixtures/kitchen-sink/main.js
 @@ -104,6 +104,7 @@ import {
@@ -1185,7 +1227,7 @@ index 95a466e..4a3afdd 100644
        await pickFolder({ prompt: "Pick" });
        await pickFiles({ prompt: "Pick", multiple: true });
        await links("t1");
-+      await setTerminalHints("t1", []);
++      await setTerminalHints("t1", [{ row: 0, col: 0, text: "AS", typed: 1 }]);
        await feedbackPickImages();
        await sendFeedback(preview.body, []);
        await nextCommand();
@@ -1205,7 +1247,7 @@ index 2b4a718..312a389 100644
 2.56.1
 
 
-From 898941a018fd68f8e5a8bee0b89ebc8adb78bb7d Mon Sep 17 00:00:00 2001
+From 7f1a8a0a66509674ead8121cd92b7578c7512e80 Mon Sep 17 00:00:00 2001
 From: Alexey Lebedeff <binarin@binarin.info>
 Date: Fri, 11 Dec 2026 20:13:50 +0100
 Subject: [PATCH 3/3] feat: let mods open the link at a cell as ctrl+click does
@@ -1222,7 +1264,7 @@ Subject: [PATCH 3/3] feat: let mods open the link at a cell as ctrl+click does
  8 files changed, 146 insertions(+), 9 deletions(-)
 
 diff --git a/api/herdr.d.ts b/api/herdr.d.ts
-index 3dfd43d..71676d4 100644
+index 018954d..ea7c7bb 100644
 --- a/api/herdr.d.ts
 +++ b/api/herdr.d.ts
 @@ -83,6 +83,7 @@ export function playSound(sound: string): null;
@@ -1234,7 +1276,7 @@ index 3dfd43d..71676d4 100644
   *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
   *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Herdr's view of the history: negative goes up; pages may be fractional).
 diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
-index 4b98033..2ac7520 100644
+index 7b35501..03b977a 100644
 --- a/defaults/AGENTS.md
 +++ b/defaults/AGENTS.md
 @@ -860,7 +860,10 @@ The main ones:
@@ -1249,7 +1291,7 @@ index 4b98033..2ac7520 100644
    These default to the focused terminal, like scroll, and add no default keys or copy mode.
    `terminal.copy` copies the focused terminal's selection. `terminals()` and `focused()` expose
    `selection: {start: {row, col}, end: {row, col}} | null` when the selection changes.
-@@ -1434,7 +1437,8 @@ All of it is in `herdr.d.ts`. In short:
+@@ -1435,7 +1438,8 @@ All of it is in `herdr.d.ts`. In short:
    pruned or the grid reflows; read again while labels show. A keyboard link picker:
    `const t = focused()?.terminal; const found = await links(t);`, label them with
    `setTerminalHints(t, ...)`, open a small popup that takes the keys, open the typed one
@@ -1260,7 +1302,7 @@ index 4b98033..2ac7520 100644
  - Act: `run(command, args)`.
  - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
 diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
-index 3dfd43d..71676d4 100644
+index 018954d..ea7c7bb 100644
 --- a/defaults/herdr.d.ts
 +++ b/defaults/herdr.d.ts
 @@ -83,6 +83,7 @@ export function playSound(sound: string): null;
@@ -1321,10 +1363,10 @@ index 2499c59..ebbbd2a 100644
      cmd("terminal.send_key", &[req("keys"), opt("terminal")], "Send one key in keys.json syntax, such as ctrl-b, to a terminal (default: the focused one). It uses the program's current keyboard mode and goes through the same connection as typing. The terminal must have a view."),
      cmd("terminal.paste", &[], "Paste into the focused terminal (copied files as if dropped; an image alone as terminal.paste_image pastes it)."),
 diff --git a/src/terminal.rs b/src/terminal.rs
-index a67613d..236ffe4 100644
+index b4e1424..6d82740 100644
 --- a/src/terminal.rs
 +++ b/src/terminal.rs
-@@ -1302,8 +1302,12 @@ impl TerminalView {
+@@ -1305,8 +1305,12 @@ impl TerminalView {
      }
  
      fn link_query(&self, pos: Point<Pixels>) -> (Option<(LinkTarget, vt::Spans)>, LinkQuery) {
@@ -1338,7 +1380,7 @@ index a67613d..236ffe4 100644
              if !paths.iter().any(|p| p == path) { paths.push(path.to_owned()); }
              None
          });
-@@ -1351,15 +1355,35 @@ impl TerminalView {
+@@ -1354,15 +1358,35 @@ impl TerminalView {
      }
  
      fn click_link(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
@@ -1376,7 +1418,7 @@ index a67613d..236ffe4 100644
          self.link_click_resolver = None;
          if query.paths.is_empty() {
              if let Some((target, _)) = terminal {
-@@ -1371,7 +1395,7 @@ impl TerminalView {
+@@ -1374,7 +1398,7 @@ impl TerminalView {
          if self.link_cache.query.as_ref() == Some(&query)
              && let Some(resolved) = &self.link_cache.resolved
          {
@@ -1385,7 +1427,7 @@ index a67613d..236ffe4 100644
                  Self::open_link(target, cx);
                  return true;
              }
-@@ -1381,10 +1405,10 @@ impl TerminalView {
+@@ -1384,10 +1408,10 @@ impl TerminalView {
              let requested = query.clone();
              let resolved = cx.background_executor().spawn(async move { requested.resolve(|| true) }).await;
              let _ = this.update(cx, |this, cx| {
@@ -1398,7 +1440,7 @@ index a67613d..236ffe4 100644
                  {
                      Self::open_link(target, cx);
                  }
-@@ -1439,7 +1463,12 @@ impl TerminalView {
+@@ -1442,7 +1466,12 @@ impl TerminalView {
      /// The link at a window position, and where it shows. A `None` from
      /// `resolve` means the candidate has not been checked yet; a resolved
      /// candidate without a native opener may still have a mod handler.
@@ -1412,7 +1454,7 @@ index a67613d..236ffe4 100644
          let g = self.grid.borrow();
          let (x, y) = local(&g, pos);
          let (mut col, row) = ((x / f32::from(g.cell.width)) as u16, (y / f32::from(g.cell.height)) as u16);
-@@ -1451,6 +1480,12 @@ impl TerminalView {
+@@ -1454,6 +1483,12 @@ impl TerminalView {
          {
              col = logical as u16;
          }
@@ -1425,7 +1467,7 @@ index a67613d..236ffe4 100644
          let active = self.link_handlers.borrow();
          let mut target = None;
          use vt::LinkScan;
-@@ -3704,6 +3739,47 @@ mod tests {
+@@ -3715,6 +3750,47 @@ mod tests {
          std::fs::remove_dir_all(cwd).unwrap();
      }
  
@@ -1474,7 +1516,7 @@ index a67613d..236ffe4 100644
      fn attach_errors_do_not_announce_a_terminal_exit(cx: &mut gpui::TestAppContext) {
          use gpui::*;
 diff --git a/src/window.rs b/src/window.rs
-index c38e235..3bd7def 100644
+index b77f214..291e6d5 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -3824,6 +3824,17 @@ impl AppWindow {

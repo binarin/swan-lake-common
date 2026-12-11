@@ -19,6 +19,9 @@
 // - props.action "copy" copies the link's target instead (an OSC 8 link's URI,
 //   a file's full path). Ctrl+Shift+Y opens it so through the link-hints-copy
 //   mod, since keys.json's mod.open passes no props.
+// - Labels show in capitals, as foot's, black on yellow; letters typed so far
+//   stay on the labels that still match, dimmed. Typing takes the lowercase
+//   letters and, with Shift, the capitals.
 // - Esc, Ctrl+C and Ctrl+G cancel, and so do Ctrl+Shift+O and Ctrl+Shift+Y
 //   while labels show (keys.json's mod:link-hints section sends "cancel");
 //   t shows each link's target beside its label, and hides it again;
@@ -124,7 +127,8 @@ export default class LinkHints extends View {
       .map(({ label, link }) => ({
         row: link.spans[0].row,
         col: link.spans[0].col,
-        text: this.showTargets ? `${label} ${printable(link.target)}` : label,
+        text: this.showTargets ? `${label.toUpperCase()} ${printable(link.target)}` : label.toUpperCase(),
+        typed: this.typed.length,
       }))
       .sort((a, b) => a.row - b.row || a.col - b.col);
     setTerminalHints(this.terminal, hints).catch(() => {});
@@ -146,17 +150,19 @@ export default class LinkHints extends View {
     const m = e.modifiers;
     if (e.key === "escape") return this.close();
     if (m.control && !m.alt && !m.shift && !m.platform && (e.key === "c" || e.key === "g")) return this.close();
-    if (m.control || m.alt || m.shift || m.platform || !this.hints.length) return;
-    if (e.key === "backspace") {
+    if (m.control || m.alt || m.platform || !this.hints.length) return;
+    // Shift+s types s as s does.
+    const key = e.key.toLowerCase();
+    if (key === "backspace") {
       this.typed = this.typed.slice(0, -1);
       return this.draw();
     }
-    if (e.key === "t") {
+    if (key === "t") {
       this.showTargets = !this.showTargets;
       return this.draw();
     }
-    if (e.key.length !== 1 || !LETTERS.includes(e.key)) return;
-    const typed = this.typed + e.key;
+    if (key.length !== 1 || !LETTERS.includes(key)) return;
+    const typed = this.typed + key;
     const matching = this.hints.filter(({ label }) => label.startsWith(typed));
     if (!matching.length) return;
     const hit = matching.find(({ label }) => label === typed);
