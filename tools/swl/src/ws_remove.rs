@@ -470,6 +470,11 @@ pub fn run(
                 ws.root.display()
             ),
         );
+        if let Some(parent) = ws.root.parent()
+            && !ws.root.exists()
+        {
+            crate::hook::write_cd_file("swl ws remove", parent);
+        }
     }
     Ok(())
 }

@@ -3383,6 +3383,8 @@ fn land_several_changes_from_inside_a_landed_workspace_goes_on_with_the_next() {
     let t = Change::new("land-batch-cwd");
     t.mirror_at_once();
     t.other_consumer_mr();
+    let cd_file = t.f.root.join("cd-file");
+    fs::write(&cd_file, "").unwrap();
     let out = t.f.swl_env(
         &t.consumer,
         &[
@@ -3395,10 +3397,18 @@ fn land_several_changes_from_inside_a_landed_workspace_goes_on_with_the_next() {
             "--timeout",
             "120",
         ],
-        &[("SWL_FJ_KEYS", &t.keys)],
+        &[
+            ("SWL_FJ_KEYS", &t.keys),
+            ("SWL_CD_FILE", cd_file.to_str().unwrap()),
+        ],
     );
     let log = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    // The shell function changes to the workspaces directory.
+    assert_eq!(
+        fs::read_to_string(&cd_file).unwrap(),
+        t.ws.parent().unwrap().display().to_string()
+    );
     assert!(
         log.contains(&format!(
             "swl land: the current directory was in {}; cd out of it\n",

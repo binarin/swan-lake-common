@@ -2435,6 +2435,9 @@ fn remove_workspace(
                 ws.root.display()
             ),
         );
+        if let Some(parent) = ws.root.parent() {
+            crate::hook::write_cd_file("swl land", parent);
+        }
     }
     Ok(())
 }

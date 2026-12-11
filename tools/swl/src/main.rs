@@ -314,7 +314,7 @@ enum Commands {
         #[command(subcommand)]
         command: CiCommands,
     },
-    /// Print the shell function `swl`, which changes to the new workspace after `swl start`: eval "$(swl hook zsh)"
+    /// Print the shell function `swl`, which changes to the new workspace after `swl start` (and out of a removed one): eval "$(swl hook zsh)"
     Hook { shell: hook::Shell },
     /// Run the real tool with the workspace's overrides and guards (used by the wrappers)
     Shim {

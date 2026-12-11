@@ -1,6 +1,7 @@
 //! `swl hook <shell>`: the shell function `swl`, for interactive shells, and
 //! the `SWL_CD_FILE` protocol through which `swl start` tells it where to
-//! change to.
+//! change to, and `swl land`, `ws remove` and `ws prune`, which removed the
+//! current directory, where to go instead (the workspaces directory).
 
 use std::{os::unix::ffi::OsStrExt, path::Path};
 
@@ -14,7 +15,8 @@ pub enum Shell {
 }
 
 /// The file in which a command that leaves a directory to change to (`swl
-/// start`) writes its path, when set. The function sets it for each call.
+/// start`; `swl land`, `ws remove`, `ws prune` that removed the current
+/// directory) writes its path, when set. The function sets it for each call.
 pub const CD_FILE_ENV: &str = "SWL_CD_FILE";
 
 /// The same function for zsh and bash: it runs `swl` from PATH with
@@ -49,7 +51,7 @@ pub fn script(shell: Shell) -> String {
         Shell::Bash => "bash",
     };
     format!(
-        "# The swl function for {name}, from `swl hook {name}`: it runs swl from PATH\n# and, after `swl start`, changes to the new workspace's consumer.\n{FUNCTION}"
+        "# The swl function for {name}, from `swl hook {name}`: it runs swl from PATH\n# and, after `swl start`, changes to the new workspace's consumer; after a\n# `swl land`, `ws remove` or `ws prune` that removed the current directory,\n# to the workspaces directory.\n{FUNCTION}"
     )
 }
 

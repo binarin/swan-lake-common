@@ -855,6 +855,7 @@ pub fn run(
                 dir.display()
             ),
         );
+        crate::hook::write_cd_file("swl ws prune", &root);
     }
     Ok(())
 }

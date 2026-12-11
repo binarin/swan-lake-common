@@ -103,7 +103,7 @@ swl experiment opt-in|opt-out swan-lake <machine>... [--input I] [--dry-run]   #
 swl experiment promote [<experiment>] [--dry-run] [--direct]   # a running experiment landed, promoted, ended in the consumers, cleaned up
 swl experiment abandon [<experiment>] [--dry-run]   # its MR closed, the consumers' slots idle again by MRs, its branches cleaned up
 swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases
-swl hook zsh|bash                         # the shell function swl, which cds after start: eval "$(swl hook zsh)"
+swl hook zsh|bash                         # the shell function swl, which cds after start (and out of a removed workspace): eval "$(swl hook zsh)"
 swl agent-hooks show-document overview    # the agents' guide bundled with this swl; init: the paragraph for AGENTS.md
 ```
 
@@ -501,7 +501,8 @@ just removed.
     and said so.
   - Run from inside the workspace (a checkout included), it works the same;
     it says that the current directory was in the workspace, to `cd` out of
-    it.
+    it, and, the workspace removed, writes the directory that held it to
+    `$SWL_CD_FILE` (see `hook`).
 
   ```
   swl ws remove: workspace /ws/SL-0005-rm
@@ -585,7 +586,8 @@ just removed.
     are kept on the branch `swl-kept/<workspace>-<checkout>` first, said
     so; one it cannot keep so (that branch invalid or taken) is left
     registered, with a warning. Its failures are only warnings. Run from
-    inside a workspace that it removes, it says to `cd` out of it.
+    inside a workspace that it removes, it says to `cd` out of it and
+    writes the workspaces directory to `$SWL_CD_FILE` (see `hook`).
   - `--dry-run` says what it would remove (`would remove …`) and removes
     nothing (the fetch, unless `--no-fetch`, still updates the
     remote-tracking refs); it neither reattaches nor drops registrations.
@@ -733,9 +735,11 @@ just removed.
   The `SWL_CD_FILE` protocol: a command that leaves the shell somewhere
   else writes that directory's absolute path to the file named by
   `$SWL_CD_FILE`, as the file's only content (no newline), when the variable
-  is set and not empty, and only on success. Only `start` (also with `--from`) does: it
-  writes the first consumer's checkout, the one its `cd` hint names; `land
-  --from`, which can remove the workspace it starts, does not. Without the
+  is set and not empty, and only on success. `start` (also with `--from`)
+  writes the first consumer's checkout, the one its `cd` hint names; `land`
+  (also with `--from`), `ws remove` and `ws prune`, when they removed the
+  workspace that held the current directory (they say `cd out of it`),
+  write the directory that held it, the workspaces directory. Without the
   variable (or with it empty) nothing is written; a failure to write is a
   warning.
 
@@ -2253,7 +2257,9 @@ whom. Rerun it to continue. The steps:
    workspaces directory) before it removes the first checkout, so that
    what runs after (the next change of `swl land A B`, the bump) is not in
    a removed directory; when the old current directory is gone, it says
-   `the current directory was in <workspace>; cd out of it`.
+   `the current directory was in <workspace>; cd out of it`, and writes
+   the workspaces directory to `$SWL_CD_FILE` (see `hook`), so that the
+   `swl` shell function goes there.
 5. After a run that exits 0, but for a dry run, it runs `swl views`
    quietly: a section `views` with the views it fast-forwarded or skipped,
    nothing for those up to date. Its problems are warnings there; they

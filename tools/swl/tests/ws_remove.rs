@@ -98,7 +98,15 @@ fn ws_remove_removes_a_pushed_workspace_from_inside_it() {
     fs::write(t.common.join("build/out"), "x").unwrap();
     fs::create_dir_all(t.common.join(".direnv")).unwrap();
     // From inside the consumer checkout, which goes first.
-    let out = stdout(&t.f.swl(&t.consumer, &["ws", "remove"]));
+    // $SWL_CD_FILE then has the workspaces directory, for the shell
+    // function to change to.
+    let cd_file = t.f.root.join("cd-file");
+    fs::write(&cd_file, "").unwrap();
+    let out = stdout(&t.f.swl_env(
+        &t.consumer,
+        &["ws", "remove"],
+        &[("SWL_CD_FILE", cd_file.to_str().unwrap())],
+    ));
     let ws = t.ws.display();
     for (repo, dir) in [("swan-lake", &t.consumer), ("swan-lake-common", &t.common)] {
         assert!(
@@ -132,6 +140,10 @@ fn ws_remove_removes_a_pushed_workspace_from_inside_it() {
         "{out}"
     );
     assert!(!t.ws.exists());
+    assert_eq!(
+        fs::read_to_string(&cd_file).unwrap(),
+        t.ws.parent().unwrap().display().to_string()
+    );
     // The pushed branch is still on the forge.
     t.f.git(
         &t.f.forge_repo("swan-lake-common"),

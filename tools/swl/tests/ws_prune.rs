@@ -345,7 +345,15 @@ fn ws_prune_removes_a_workspace_whose_branch_merged_rebased() {
             "{ls}"
         );
     }
-    let out = t.prune(&[]);
+    // Run from inside the workspace it removes: it says so, and the
+    // workspaces directory is in $SWL_CD_FILE for the shell function.
+    let cd_file = t.f.root.join("cd-file");
+    fs::write(&cd_file, "").unwrap();
+    let out = stdout(&t.f.swl_env(
+        &rebased.join("swan-lake"),
+        &["ws", "prune"],
+        &[("SWL_CD_FILE", cd_file.to_str().unwrap())],
+    ));
     // Its worktree goes first, then its branch, from the head judged.
     assert!(
         out.contains(&format!(
@@ -376,7 +384,18 @@ fn ws_prune_removes_a_workspace_whose_branch_merged_rebased() {
     for u in &unmerged {
         assert!(out.contains(u.as_str()), "{u}\n{out}");
     }
-    assert!(out.ends_with("removed 1 workspace, kept 3"), "{out}");
+    assert!(
+        out.ends_with(&format!(
+            "removed 1 workspace, kept 3\nswl ws prune: the current directory {} was removed; cd \
+             out of it",
+            rebased.join("swan-lake").display()
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&cd_file).unwrap(),
+        t.work.display().to_string()
+    );
 }
 
 #[test]
