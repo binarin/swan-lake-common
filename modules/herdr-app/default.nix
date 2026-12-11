@@ -36,7 +36,8 @@
   # branch sl-394-link-hints of herdr-app on the pinned version's tag, exported
   # with `git format-patch`. It adds only mod API (ADR-0011 in the tracker):
   # links() and setTerminalHints() from herdrdev/herdr-app#1151, and our
-  # terminal.open_link command, for keyboard link hints in a mod.
+  # terminal.open_link command. The ui's link-hints mod builds keyboard link
+  # hints on it.
   #
   # Instance homes, core state and the shared directory are persisted under
   # impermanence.
@@ -83,6 +84,8 @@
         "keys-help"
         "swl-links"
         "open-file-link"
+        "link-hints"
+        "link-hints-copy"
       ];
       # Mods with terminal link rules (mod.json link_handlers, code in link.js).
       # herdr-app imports link.js through a module resolver that refuses files
@@ -183,7 +186,8 @@
           defaultText = lib.literalExpression "pkgs.llm-agents.herdr-app with ./word-separators.patch and ./link-hints.patch";
           description = ''
             herdr-app package the instances wrap. `wordSeparators` only works
-            with a package carrying ./word-separators.patch.
+            with a package carrying ./word-separators.patch, the ui's
+            link-hints mod only with one carrying ./link-hints.patch.
           '';
         };
         wordSeparators = mkOption {
@@ -240,7 +244,10 @@
             `open-file-link` command when common's Emacs module installs it:
             text files and directories open in Emacs (open-file-link), from a
             terminal on another machine over TRAMP, when the link points at
-            that machine.
+            that machine; and foot-style link hints (link-hints): Ctrl+Shift+O
+            labels every link on the focused terminal's screen and typing a
+            label opens it as a Ctrl-click would, Ctrl+Shift+Y copies its
+            target instead.
             Switch to it once per instance:
             `herdr-<name> do layout.switch --name main-hosts`
           '';
@@ -258,8 +265,9 @@
             type = types.bool;
             default = true;
             description = ''
-              Also link the UI's keys.json into every instance: only Ctrl+O and
-              the clipboard keys stay outside the prefix, so terminals get
+              Also link the UI's keys.json into every instance: only Ctrl+O, the
+              clipboard keys and the link hint keys (Ctrl+Shift+O open,
+              Ctrl+Shift+Y copy) stay outside the prefix, so terminals get
               everything else. Replaces Herdr's default keys.
             '';
           };

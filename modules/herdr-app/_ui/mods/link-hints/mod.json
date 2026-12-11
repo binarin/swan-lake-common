@@ -1,0 +1,5 @@
+{
+  "place": "none",
+  "title": "Link hints",
+  "overlay": { "kind": "popup", "at": "top", "offset": 0, "width": 2, "height": 2, "frame": "none" }
+}

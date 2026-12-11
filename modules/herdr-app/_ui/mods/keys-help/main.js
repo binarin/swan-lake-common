@@ -15,7 +15,7 @@ const GROUPS = [
   ["tabs", /^tab\./],
   ["panes", /^pane\./],
   ["agents", /^agent\./],
-  ["terminal", /^terminal\.|^send:/],
+  ["terminal", /^terminal\.|^send:|^mod\.open:link-hints|^link-hints\./],
   ["window", /./],
 ];
 
@@ -28,6 +28,9 @@ const NAMES = {
   "app.help": "Herdr's key list",
   "app.palette": "command palette (fuzzy)",
   "tmux-prefix.last-tab": "last tab (while the prefix is open)",
+  "mod.open:link-hints": "label the links on screen, type one to open it",
+  "mod.open:link-hints-copy": "label the links on screen, type one to copy it",
+  "link-hints.cancel": "cancel (while link labels show)",
 };
 
 function label(action) {

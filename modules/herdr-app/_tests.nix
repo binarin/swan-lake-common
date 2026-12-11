@@ -62,6 +62,7 @@ let
   settingsLinks = withSettings.config.home.localCheckoutLinks.files;
 
   defaultPatches = plain.options.programs.herdr-app.package.default.patches;
+  keysJson = builtins.fromJSON (builtins.readFile ./_ui/keys.json);
 
   uiModDirs = lib.attrNames (lib.filterAttrs (_: t: t == "directory") (builtins.readDir ./_ui/mods));
   withUi = hm {
@@ -126,6 +127,20 @@ assert expect (
     ./link-hints.patch
   ]
 ) "the default package carries the word separators patch, then the link hints patch";
+assert expect (
+  lib.all
+    (
+      section:
+      keysJson.${section}."ctrl-shift-o" == "mod.open:link-hints"
+      && keysJson.${section}."ctrl-shift-y" == "mod.open:link-hints-copy"
+    )
+    [
+      "global"
+      "terminal"
+    ]
+  && lib.elem "link-hints" uiModDirs
+  && lib.elem "link-hints-copy" uiModDirs
+) "keys.json opens link hints with Ctrl+Shift+O (open) and Ctrl+Shift+Y (copy), in terminals too";
 assert expect (
   persisted.config.impermanence.persist-directories == [
     ".config/herdrs/sl"
