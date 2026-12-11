@@ -3542,9 +3542,9 @@ impl Change {
 }
 
 /// Before common#1 merges, the consumer's CI, which builds against
-/// common#1's head, must be green: pending waits for nobody, failing for
-/// anyone, and nothing is merged; `--direct` stops at failing CI too,
-/// unless `--force`.
+/// common#1's head, must be green: pending waits for nobody, also with
+/// `--direct`, failing for anyone, and nothing is merged; `--direct` stops
+/// at failing CI too, unless `--force`, which alone skips the CI.
 #[test]
 fn land_merges_no_shared_mr_before_its_consumers_ci_is_green() {
     let t = Change::new("land-gate");
@@ -3555,14 +3555,16 @@ fn land_merges_no_shared_mr_before_its_consumers_ci_is_green() {
     let heads = format!("swan-lake-common#1 at {}", &c2[..12]);
 
     t.f.api.set_status("swan-lake", &consumer, "pending");
-    let out = t.land(&[]);
-    failed(
-        &out,
-        5,
-        &format!("swan-lake#2 waits for its CI against {heads} before they merge"),
-    );
-    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
-    assert!(t.common_unmerged(&c2));
+    for extra in [&[][..], &["--direct"]] {
+        let out = t.land(extra);
+        failed(
+            &out,
+            5,
+            &format!("swan-lake#2 waits for its CI against {heads} before they merge"),
+        );
+        assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+        assert!(t.common_unmerged(&c2));
+    }
 
     t.f.api.set_status("swan-lake", &consumer, "failure");
     for extra in [&[][..], &["--direct"]] {
@@ -3598,7 +3600,9 @@ fn land_merges_no_shared_mr_before_its_consumers_ci_is_green() {
 /// A green CI of the consumer that ran before the shared MR's current
 /// head (its first CI run is newer than the consumer's latest) built
 /// against an older head: it does not count, and the consumer's CI runs
-/// again (its MR closed and reopened). A newer run counts.
+/// again (its MR closed and reopened), also with `--direct`. Only the MR's
+/// `pull_request` runs date it. A newer run counts, also when a workflow
+/// that does not run on `reopened` stays older: it is not run again.
 #[test]
 fn land_runs_the_consumers_ci_again_when_it_is_older_than_a_shared_head() {
     let t = Change::new("land-gate-stale");
@@ -3606,6 +3610,12 @@ fn land_runs_the_consumers_ci_again_when_it_is_older_than_a_shared_head() {
     let c2 = t.common_head();
     t.f.api.set_status(COMMON, &c2, "success");
     let consumer = t.consumer_head();
+    // A workflow whose path filter leaves `reopened` out, and the one that
+    // runs again.
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(4, "paths.yaml", "success", 2, &consumer),
+    );
     t.f.api.add_run(
         "swan-lake",
         mr_run(5, "check.yaml", "success", 2, &consumer),
@@ -3624,8 +3634,18 @@ fn land_runs_the_consumers_ci_again_when_it_is_older_than_a_shared_head() {
     assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
 
     // Common#1 was pushed (rebased) after the consumer's CI ran: stale.
+    // Newer runs at the consumer's head that are not its MR's `pull_request`
+    // runs (dispatched by hand, of another MR) do not date its CI.
     t.f.api
         .add_run(COMMON, mr_run(7, "common.yaml", "success", 1, &c2));
+    let mut dispatched = mr_run(8, "offline-test.yaml", "success", 2, &consumer);
+    dispatched["event"] = "workflow_dispatch".into();
+    dispatched["prettyref"] = "master".into();
+    t.f.api.add_run("swan-lake", dispatched);
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(10, "check.yaml", "success", 3, &consumer),
+    );
     let why = format!(
         "run the CI of swan-lake#2 again (its green CI ran before swan-lake-common#1 was at {}): \
          close and reopen it",
@@ -3634,11 +3654,12 @@ fn land_runs_the_consumers_ci_again_when_it_is_older_than_a_shared_head() {
     let log = stdout(&t.land(&["--dry-run"]));
     assert!(log.contains(&format!("would {why}")), "{log}");
     assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
-    let out = t.land(&[]);
+    let out = t.land(&["--direct"]);
     failed(
         &out,
         5,
-        "swan-lake#2 waits for its CI, run again, before the shared MRs merge",
+        "swan-lake#2 waits for its CI, run again, before the shared MRs merge \
+         (re-running its jobs on the forge does not count",
     );
     assert!(out_text(&out).contains(&why), "{}", out_text(&out));
     let pulls = "/api/v1/repos/binarin/swan-lake/pulls/2";
@@ -3652,12 +3673,62 @@ fn land_runs_the_consumers_ci_again_when_it_is_older_than_a_shared_head() {
     assert_eq!(t.pr("swan-lake", 2)["state"], "open");
     assert!(t.common_unmerged(&c2));
 
-    // The run that the reopening started is newer: common#1 merges.
+    // The run that the reopening started is newer: common#1 merges,
+    // though paths.yaml's run is still older (closing and reopening again
+    // would not change that).
     t.f.api.add_run(
         "swan-lake",
-        mr_run(9, "check.yaml", "success", 2, &consumer),
+        mr_run(11, "check.yaml", "success", 2, &consumer),
     );
     let log = out_text(&t.land(&[]));
     assert!(log.contains("swan-lake-common#1 is merged"), "{log}");
     assert!(!t.common_unmerged(&c2), "{log}");
+    let closes =
+        t.f.api
+            .writes()
+            .iter()
+            .filter(|w| w.contains(r#"{"state":"closed"}"#))
+            .count();
+    assert_eq!(closes, 1, "{:?}", t.f.api.writes());
+}
+
+/// The gate fails closed: a consumer MR that a failed reopening left
+/// closed lets no shared MR merge, but waits for the owner to reopen it.
+#[test]
+fn land_merges_no_shared_mr_after_a_failed_reopening_of_its_consumer() {
+    let t = Change::new("land-gate-reopen");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "success");
+    let consumer = t.consumer_head();
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(5, "check.yaml", "success", 2, &consumer),
+    );
+    t.f.api
+        .add_run(COMMON, mr_run(7, "common.yaml", "success", 1, &c2));
+    t.f.api.fail_reopen("swan-lake", 2);
+
+    let out = t.land(&[]);
+    failed(
+        &out,
+        2,
+        "swan-lake#2 is now closed: it was closed to run its CI again, and reopening it failed",
+    );
+    assert_eq!(t.pr("swan-lake", 2)["state"], "closed");
+    assert!(t.common_unmerged(&c2));
+
+    for extra in [&[][..], &["--direct"]] {
+        let out = t.land(extra);
+        failed(
+            &out,
+            3,
+            &format!(
+                "swan-lake#2 is closed, so its CI cannot gate swan-lake-common#1 at {}, which \
+                 are not merged: reopen it on the forge",
+                &c2[..12]
+            ),
+        );
+        assert!(t.common_unmerged(&c2));
+    }
 }

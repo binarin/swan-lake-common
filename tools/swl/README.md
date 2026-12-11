@@ -2069,33 +2069,47 @@ whom. Rerun it to continue. The steps:
    nothing is merged.
 
    Then, before any shared MR of the change merges, the gate: each
-   consumer whose `swl.toml` names an open shared MR, its MR open, is
-   brought onto its base first (rebased and pushed as in step 3), and its
-   CI, which builds against the shared MRs' heads (`swl ci env`), must be
-   green, so that a consumer that the shared change breaks (an option
-   dropped that its master, rebased in, still uses) stops the landing
-   before common's master or `swan-lake-current` has the change. Pending
-   (or no status yet) waits for nobody: `<consumer>#<MR> waits for its CI
-   against <shared>#<N> at <rev> before they merge`; failing waits for
-   anyone: `<consumer>#<MR>: CI failing (<state>) against <shared>#<N> at
-   <rev>, which are not merged`. A green CI counts only when it is newer
-   than each shared head it built against: `swl ci env` reads the shared
-   MRs' heads when the job starts and records nothing, so the run is dated
-   by Forgejo Actions run ids, which grow with each run on the forge: the
-   consumer's latest run of each workflow at its head must be newer than
-   the first run at each open shared MR's current head (the run that the
-   push of that head started). A shared head rebased since (by this run, or
-   onto an earlier landing of a batch) so makes the consumer's green stale:
-   its CI is run again, the consumer MR closed and reopened (its workflows
-   run on `reopened`), `run the CI of <consumer>#<MR> again (its green CI
-   ran before <shared>#<N> was at <rev>): close and reopen it`, and it
-   waits for nobody. A shared head without a run yet waits for nobody; a
-   consumer without runs at its head (CI that is not Forgejo Actions) is
-   not dated, its status counts. With `--direct`, a failing CI stops
-   likewise (`or add --force to merge them anyway`), while pending or stale
-   CI is only a warning and nothing is run again; with `--direct --force`
-   the CI is not read. In a batch each change passes the gate at its turn,
-   after the changes before it landed, onto bases that hold them.
+   consumer whose `swl.toml` names an open shared MR must have its MR open
+   (or merged), is brought onto its base first (rebased and pushed as in
+   step 3), and its CI, which builds against the shared MRs' heads (`swl
+   ci env`), must be green, so that a consumer that the shared change
+   breaks (an option dropped that its master, rebased in, still uses)
+   stops the landing before common's master or `swan-lake-current` has
+   the change. The gate fails closed: a consumer MR that is closed waits
+   for the owner (`<consumer>#<MR> is closed, so its CI cannot gate
+   <shared>#<N> at <rev>, which are not merged: reopen it on the forge`),
+   a consumer without an MR for anyone (publish it), one whose MR cannot be
+   read for nobody. Pending (or no status yet) waits for nobody:
+   `<consumer>#<MR> waits for its CI against <shared>#<N> at <rev> before
+   they merge`; failing waits for anyone: `<consumer>#<MR>: CI failing
+   (<state>) against <shared>#<N> at <rev>, which are not merged`. A green
+   CI counts only when it is newer than each shared head it built against:
+   `swl ci env` reads the shared MRs' heads when the job starts and records
+   nothing, so the run is dated by Forgejo Actions run ids, which grow with
+   each run on the forge: the consumer MR's latest `pull_request` run (of
+   that MR, `#<MR>`; runs dispatched by hand or of other MRs do not count)
+   of each workflow at its head must be newer than the first run at each
+   open shared MR's current head (the run that the push of that head
+   started). A shared head rebased since (by this run, or onto an earlier
+   landing of a batch) so makes the consumer's green stale: its CI is run
+   again, the consumer MR closed and reopened (its workflows run on
+   `reopened`), `run the CI of <consumer>#<MR> again (its green CI ran
+   before <shared>#<N> was at <rev>): close and reopen it`, and it waits
+   for nobody. Re-running its jobs on the forge does not count (the runs
+   keep their old ids): push to its branch, or let swl reopen it. Once one
+   of its runs is newer than every shared head's first run, its CI counts
+   though another workflow's run is older (one that does not run on
+   `reopened`): it is not closed and reopened again. A reopening that
+   fails leaves the MR closed, an error that says so (`<consumer>#<MR> is
+   now closed: …`); the next run waits for the owner to reopen it. A
+   shared head without a run yet waits for nobody (when none comes,
+   Actions did not start one: an outage, or a path filter that skips it;
+   push the head again); a consumer without runs at its head (CI that is
+   not Forgejo Actions) is not dated, its status counts. `--direct` waits
+   the same, and a failing CI stops likewise (`or add --force to merge
+   them anyway`); only with `--direct --force` is the CI not read. In a
+   batch each change passes the gate at its turn, after the changes before
+   it landed, onto bases that hold them.
 
    A draft (`WIP:`
    title) is marked ready (its title without the prefix); a draft without

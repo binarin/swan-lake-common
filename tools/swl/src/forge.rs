@@ -218,8 +218,13 @@ impl ActionRun {
     /// a `pull_request` event on that commit, its `prettyref` `#N` when the
     /// forge gives one.
     pub fn of_mr(&self, number: u64, head: &str, workflow: &str) -> bool {
+        self.workflow == workflow && self.for_mr(number, head)
+    }
+
+    /// Whether this is a run of any workflow for the MR `number` at `head`,
+    /// as [`ActionRun::of_mr`] tells.
+    pub fn for_mr(&self, number: u64, head: &str) -> bool {
         self.event == "pull_request"
-            && self.workflow == workflow
             && self.commit_sha == head
             && self
                 .prettyref

@@ -140,6 +140,9 @@ pub struct FakeApi {
     /// The MRs (API paths) that the user may not close, with
     /// [`FakeApi::refuse_close`].
     pub unclosable: Arc<Mutex<BTreeSet<String>>>,
+    /// The MRs (API paths) whose reopening answers 500, with
+    /// [`FakeApi::fail_reopen`].
+    pub unreopenable: Arc<Mutex<BTreeSet<String>>>,
     /// The repos whose settings do not allow marking an MR merged by hand,
     /// with [`FakeApi::refuse_manual_merge`].
     pub no_manual_merge: Arc<Mutex<BTreeSet<String>>>,
@@ -635,6 +638,12 @@ impl FakeApi {
                         r#"{"message":"user should have permission to edit pull request"}"#.into(),
                     );
                 }
+                if state == "open" && self.unreopenable.lock().unwrap().contains(path) {
+                    return (
+                        "500 Internal Server Error".into(),
+                        r#"{"message":"internal error"}"#.into(),
+                    );
+                }
                 v["state"] = state.into();
             }
             if let Some(title) = req["title"].as_str() {
@@ -963,6 +972,14 @@ impl FakeApi {
             true => unclosable.insert(path),
             false => unclosable.remove(&path),
         };
+    }
+
+    /// Reopening `repo#n` fails (500), as a broken forge answers.
+    pub fn fail_reopen(&self, repo: &str, n: u64) {
+        self.unreopenable
+            .lock()
+            .unwrap()
+            .insert(format!("/api/v1/repos/binarin/{repo}/pulls/{n}"));
     }
 
     /// Adds an Actions run of `repo` ([`mr_run`]).
