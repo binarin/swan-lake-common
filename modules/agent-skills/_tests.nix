@@ -100,7 +100,7 @@ pkgs.runCommand "agent-skills" { nativeBuildInputs = [ pkgs.python3 ]; } ''
 
   f=${defaults.config.home-files}
   for d in .claude/skills .codex/skills .pi/agent/skills; do
-    check "$f/$d" claudy-comment-detector clipboard grilling hc-close-tab hc-handoff runbooks
+    check "$f/$d" claudy-comment-detector clipboard grilling hc-close-tab hc-handoff runbooks wrapup-session
   done
   grep -qx 'name: claudy-comment-detector' "$f/.pi/agent/skills/claudy-comment-detector/SKILL.md"
   for d in .claude/skills .codex/skills .pi/agent/skills; do
@@ -109,6 +109,7 @@ pkgs.runCommand "agent-skills" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     cmp ${./_skills/hc-close-tab/SKILL.md} "$f/$d/hc-close-tab/SKILL.md"
     cmp ${./_skills/hc-close-tab/scripts/close-tab.py} "$f/$d/hc-close-tab/scripts/close-tab.py"
     cmp ${./_skills/clipboard/SKILL.md} "$f/$d/clipboard/SKILL.md"
+    cmp ${./_skills/wrapup-session/SKILL.md} "$f/$d/wrapup-session/SKILL.md"
     # A skill of several Markdown files arrives whole.
     for m in SKILL.md patterns.md reading-state.md; do
       cmp ${./_skills/runbooks}/$m "$f/$d/runbooks/$m"
@@ -126,9 +127,9 @@ pkgs.runCommand "agent-skills" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   PY
 
   f=${extended.config.home-files}
-  check "$f/.claude/skills" clipboard direct from-dir from-file grilling hc-close-tab hc-handoff runbooks
-  check "$f/.codex/skills" clipboard from-dir from-file grilling hc-close-tab hc-handoff runbooks
-  check "$f/.pi/agent/skills" clipboard from-dir from-file grilling hc-close-tab hc-handoff runbooks
+  check "$f/.claude/skills" clipboard direct from-dir from-file grilling hc-close-tab hc-handoff runbooks wrapup-session
+  check "$f/.codex/skills" clipboard from-dir from-file grilling hc-close-tab hc-handoff runbooks wrapup-session
+  check "$f/.pi/agent/skills" clipboard from-dir from-file grilling hc-close-tab hc-handoff runbooks wrapup-session
   # Codex skips a symlinked SKILL.md (openai/codex#10470); pi gets the same copy.
   for d in .codex/skills .pi/agent/skills; do
     [ ! -L "$(readlink -f "$f/$d/from-file")/SKILL.md" ] || { echo "$d/from-file/SKILL.md is a symlink"; exit 1; }
@@ -136,6 +137,6 @@ pkgs.runCommand "agent-skills" { nativeBuildInputs = [ pkgs.python3 ]; } ''
 
   f=${piOnly.config.home-files}
   [ ! -e "$f/.claude" ] && [ ! -e "$f/.codex" ]
-  check "$f/.pi/agent/skills" claudy-comment-detector clipboard grilling hc-close-tab hc-handoff runbooks
+  check "$f/.pi/agent/skills" claudy-comment-detector clipboard grilling hc-close-tab hc-handoff runbooks wrapup-session
   touch $out
 ''
