@@ -61,6 +61,8 @@ let
   };
   settingsLinks = withSettings.config.home.localCheckoutLinks.files;
 
+  defaultPatches = plain.options.programs.herdr-app.package.default.patches;
+
   uiModDirs = lib.attrNames (lib.filterAttrs (_: t: t == "directory") (builtins.readDir ./_ui/mods));
   withUi = hm {
     programs.herdr-app.instances.bk = "BK";
@@ -118,9 +120,12 @@ let
 
   expect = cond: msg: lib.assertMsg cond "herdr-app test: ${msg}";
 in
-assert expect
-  (lib.elem ./word-separators.patch plain.options.programs.herdr-app.package.default.patches)
-  "the default package carries the word separators patch";
+assert expect (
+  lib.sublist (lib.length defaultPatches - 2) 2 defaultPatches == [
+    ./word-separators.patch
+    ./link-hints.patch
+  ]
+) "the default package carries the word separators patch, then the link hints patch";
 assert expect (
   persisted.config.impermanence.persist-directories == [
     ".config/herdrs/sl"

@@ -32,6 +32,12 @@
   # default package is patched (./word-separators.patch) to read them from the
   # wrapper's HERDR_APP_WORD_SEPARATORS.
   #
+  # The default package also carries ./link-hints.patch, applied after it:
+  # branch sl-394-link-hints of herdr-app on the pinned version's tag, exported
+  # with `git format-patch`. It adds only mod API (ADR-0011 in the tracker):
+  # links() and setTerminalHints() from herdrdev/herdr-app#1151, and our
+  # terminal.open_link command, for keyboard link hints in a mod.
+  #
   # Instance homes, core state and the shared directory are persisted under
   # impermanence.
   flake.homeModules.herdr-app =
@@ -169,9 +175,12 @@
         package = mkOption {
           type = types.package;
           default = pkgs.llm-agents.herdr-app.overrideAttrs (old: {
-            patches = (old.patches or [ ]) ++ [ ./word-separators.patch ];
+            patches = (old.patches or [ ]) ++ [
+              ./word-separators.patch
+              ./link-hints.patch
+            ];
           });
-          defaultText = lib.literalExpression "pkgs.llm-agents.herdr-app with ./word-separators.patch";
+          defaultText = lib.literalExpression "pkgs.llm-agents.herdr-app with ./word-separators.patch and ./link-hints.patch";
           description = ''
             herdr-app package the instances wrap. `wordSeparators` only works
             with a package carrying ./word-separators.patch.

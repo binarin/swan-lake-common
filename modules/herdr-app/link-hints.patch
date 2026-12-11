@@ -1,0 +1,1535 @@
+From 109ad55fbaf8d663ed9b2e93f89212932e361aa6 Mon Sep 17 00:00:00 2001
+From: Paul Middelkoop <1841917+paulmiddelkoop@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 21:58:24 +0100
+Subject: [PATCH 1/3] feat: let mods read the links a terminal shows
+
+---
+ api/herdr.d.ts                      |  16 ++
+ defaults/AGENTS.md                  |   5 +
+ defaults/herdr.d.ts                 |  16 ++
+ src/links.rs                        |   5 +
+ src/mods.rs                         |  23 ++
+ src/mods/render_tests.rs            |   1 +
+ src/terminal.rs                     |  39 ++++
+ src/vt.rs                           | 318 +++++++++++++++++++++++++++-
+ src/window.rs                       | 108 ++++++++++
+ tests/fixtures/kitchen-sink/main.js |   2 +
+ tests/kitchen_sink.rs               |   1 +
+ 11 files changed, 525 insertions(+), 9 deletions(-)
+
+diff --git a/api/herdr.d.ts b/api/herdr.d.ts
+index f2fe5cf..10ee8b8 100644
+--- a/api/herdr.d.ts
++++ b/api/herdr.d.ts
+@@ -287,6 +287,22 @@ export interface TerminalSelectionState {
+   selection: { start: TerminalCell; end: TerminalCell } | null;
+ }
+ 
++/** A link a terminal shows. */
++export interface TerminalLink {
++  /** What Ctrl+click opens: the URL (an OSC 8 link's own), or an existing file's full path. */
++  target: string;
++  kind: "url" | "file";
++  /** The text that shows (an OSC 8 link's label). */
++  text: string;
++  /** Where it shows: `len` cells from `col` per row, first to last, only rows on screen.
++   *  Rows count as in TerminalCell. */
++  spans: { row: number; col: number; len: number }[];
++}
++
++/** The links a terminal shows now (default: the focused one), top to bottom: OSC 8 hyperlinks,
++ *  and the URLs and existing files Ctrl+click opens. Rejects when the terminal isn't shown. */
++export function links(terminal?: string | null): Promise<TerminalLink[]>;
++
+ /** Actual terminal/pane focus. `space` and `tab` are the current window context.
+  *  Clicking a visible layout terminal block, or pane.focus {terminal}, focuses that block:
+  *  `terminal` and `cwd` describe it; `pane` and `shown` are null, not its source pane.
+diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
+index 9db5374..4fda3c4 100644
+--- a/defaults/AGENTS.md
++++ b/defaults/AGENTS.md
+@@ -1423,6 +1423,11 @@ All of it is in `herdr.d.ts`. In short:
+   an attached view. Reading rows does not subscribe to terminal output.
+   For composition navigation: `run("pane.focus", {terminal: nextAddress})`.
+   Terminal copy/paste and implicit right-click routing follow the focused block.
++- Terminal links: `links(terminal?)` resolves with the links a terminal shows now
++  (default: the focused one), top to bottom: OSC 8 hyperlinks and the URLs and existing
++  files Ctrl+click opens. Each is `{ target, kind: "url" | "file", text, spans }`:
++  `target` is what Ctrl+click opens, `text` what shows, `spans` the cells
++  (`{ row, col, len }`, rows as in `selection`, only rows on screen).
+ - Floating: `placement()` (null unless this copy floats).
+ - Act: `run(command, args)`.
+ - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
+diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
+index f2fe5cf..10ee8b8 100644
+--- a/defaults/herdr.d.ts
++++ b/defaults/herdr.d.ts
+@@ -287,6 +287,22 @@ export interface TerminalSelectionState {
+   selection: { start: TerminalCell; end: TerminalCell } | null;
+ }
+ 
++/** A link a terminal shows. */
++export interface TerminalLink {
++  /** What Ctrl+click opens: the URL (an OSC 8 link's own), or an existing file's full path. */
++  target: string;
++  kind: "url" | "file";
++  /** The text that shows (an OSC 8 link's label). */
++  text: string;
++  /** Where it shows: `len` cells from `col` per row, first to last, only rows on screen.
++   *  Rows count as in TerminalCell. */
++  spans: { row: number; col: number; len: number }[];
++}
++
++/** The links a terminal shows now (default: the focused one), top to bottom: OSC 8 hyperlinks,
++ *  and the URLs and existing files Ctrl+click opens. Rejects when the terminal isn't shown. */
++export function links(terminal?: string | null): Promise<TerminalLink[]>;
++
+ /** Actual terminal/pane focus. `space` and `tab` are the current window context.
+  *  Clicking a visible layout terminal block, or pane.focus {terminal}, focuses that block:
+  *  `terminal` and `cwd` describe it; `pane` and `shown` are null, not its source pane.
+diff --git a/src/links.rs b/src/links.rs
+index a8bfd68..650940c 100644
+--- a/src/links.rs
++++ b/src/links.rs
+@@ -46,6 +46,11 @@ pub fn find(text: &str, at: usize) -> Option<Range<usize>> {
+     None
+ }
+ 
++/// Every link in `text`, in order.
++pub fn find_all(text: &str) -> Vec<Range<usize>> {
++    PATTERN.find_iter(text).map_while(Result::ok).map(|m| m.range()).collect()
++}
++
+ /// The address-shaped word under the pointer, excluding surrounding punctuation.
+ pub fn word(text: &str, at: usize) -> Option<Range<usize>> {
+     let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '.');
+diff --git a/src/mods.rs b/src/mods.rs
+index fcbe5c5..8624e87 100644
+--- a/src/mods.rs
++++ b/src/mods.rs
+@@ -553,6 +553,8 @@ pub enum Request {
+     /// The app icon's badge (the Dock on macOS); `None` clears it.
+     SetBadge(Option<String>),
+     Refresh,
++    /// `links()`: the links a terminal's view shows (default: the focused terminal's).
++    Links { terminal: Option<String>, reply: async_channel::Sender<Result<Value, String>> },
+     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
+     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
+ }
+@@ -1367,6 +1369,12 @@ fn module(inst: Instance, copy: u64) -> HostModule {
+         commands.push((copy, inst.name.clone(), cmd_tx));
+     });
+     let module = HostModule::new("herdr")
++        .async_function("links", |a| {
++            let terminal = optional_terminal(a.get(0))?;
++            let (reply, answer) = async_channel::bounded(1);
++            request(Request::Links { terminal, reply });
++            Ok(window_answer(answer))
++        })
+         .async_function("exec", |a| {
+             let command = a.string(0)?.to_owned();
+             if checking() { tracing::warn!("check: mod exec'd `{command}`; the child runs for real"); }
+@@ -1633,6 +1641,21 @@ fn module(inst: Instance, copy: u64) -> HostModule {
+     }
+ }
+ 
++fn optional_terminal(v: Option<&HostValue>) -> Result<Option<String>, HostError> {
++    match v {
++        None | Some(HostValue::Null) => Ok(None),
++        Some(HostValue::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
++        Some(_) => Err(HostError::new("terminal is an address such as \"t7\", or null for the focused one")),
++    }
++}
++
++fn window_answer(answer: async_channel::Receiver<Result<Value, String>>) -> impl std::future::Future<Output = Result<HostValue, HostError>> {
++    async move {
++        let value = answer.recv().await.map_err(|_| HostError::new("herdr-app is shutting down"))?.map_err(HostError::new)?;
++        Ok(to_host(&value))
++    }
++}
++
+ /// The runtime's base layer, themed from settings.json.
+ pub fn init(cx: &mut App) {
+     herdr_shell::init(cx);
+diff --git a/src/mods/render_tests.rs b/src/mods/render_tests.rs
+index 6e27679..5c09c30 100644
+--- a/src/mods/render_tests.rs
++++ b/src/mods/render_tests.rs
+@@ -227,6 +227,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
+     module = module.async_function("knownAgents", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
+     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
+     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
++    module = module.async_function("links", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
+     module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+     for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 0bcc60e..9cb089a 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -1393,6 +1393,24 @@ impl TerminalView {
+         }
+     }
+ 
++    /// The links this view shows, as mods get them from `links()`.
++    pub fn visible_links(&self) -> Value {
++        let g = self.grid.borrow();
++        let cwd = self.cwd.as_deref();
++        let remote = self.address.contains('/');
++        let found = g.vt.visible_links(links::find_all, |text| matches!(links::resolve(text, cwd, remote).native, Some(links::Target::File(_))));
++        let list: Vec<Value> = found.into_iter().filter_map(|link| {
++            let target = links::resolve(link.uri.as_deref().unwrap_or(&link.text), cwd, remote).native?;
++            let (kind, target) = match target {
++                links::Target::Url(url) => ("url", url),
++                links::Target::File(path) => ("file", path.to_string_lossy().into_owned()),
++            };
++            let spans: Vec<Value> = link.spans.iter().map(|s| json!({ "row": s.row, "col": s.col, "len": s.len })).collect();
++            Some(json!({ "target": target, "kind": kind, "text": link.text, "spans": spans }))
++        }).collect();
++        Value::Array(list)
++    }
++
+     /// The link at a window position, and where it shows. A `None` from
+     /// `resolve` means the candidate has not been checked yet; a resolved
+     /// candidate without a native opener may still have a mod handler.
+@@ -3664,6 +3682,27 @@ mod tests {
+         assert_eq!(ends.read_with(cx, |count, _| *count), 1);
+     }
+ 
++    #[gpui::test]
++    fn mods_get_what_links_open_and_where_they_show(cx: &mut gpui::TestAppContext) {
++        use gpui::AppContext as _;
++        let dir = std::env::temp_dir().join(format!("herdr-visible-links-{}", std::process::id()));
++        std::fs::create_dir_all(dir.join("src")).unwrap();
++        std::fs::write(dir.join("src/a.rs"), "").unwrap();
++        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 3), cx));
++        let links = view.update(cx, |view, _| {
++            view.cwd = Some(dir.clone());
++            view.grid.borrow_mut().vt.write(b"https://herdr.dev src/a.rs gone/b.rs \x1b]8;;https://example.com\x1b\\label\x1b]8;;\x1b\\");
++            view.visible_links()
++        });
++        let file = dir.join("src/a.rs").to_string_lossy().into_owned();
++        assert_eq!(links, json!([
++            { "target": "https://herdr.dev", "kind": "url", "text": "https://herdr.dev", "spans": [{ "row": 0, "col": 0, "len": 17 }] },
++            { "target": file, "kind": "file", "text": "src/a.rs", "spans": [{ "row": 0, "col": 18, "len": 8 }] },
++            { "target": "https://example.com", "kind": "url", "text": "label", "spans": [{ "row": 0, "col": 37, "len": 5 }] },
++        ]));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     #[gpui::test]
+     fn terminal_attaches_only_after_its_first_fit(cx: &mut gpui::TestAppContext) {
+         use gpui::*;
+diff --git a/src/vt.rs b/src/vt.rs
+index 14c1416..46acd8a 100644
+--- a/src/vt.rs
++++ b/src/vt.rs
+@@ -589,6 +589,7 @@ struct Spot {
+ 
+ /// A screen row's text, where each character shows, and whether the
+ /// terminal wrapped it onto the next.
++#[derive(Clone)]
+ struct Row {
+     text: String,
+     spots: Vec<Spot>,
+@@ -644,6 +645,34 @@ pub enum LinkScan {
+     Unresolved,
+ }
+ 
++/// A link the viewport shows: its OSC 8 URI, if it is one, the text that shows, and
++/// where, one span per screen row.
++#[derive(Clone, Debug, PartialEq)]
++pub struct FoundLink {
++    pub uri: Option<String>,
++    pub text: String,
++    pub spans: Vec<CellSpan>,
++}
++
++/// `len` cells from `col` on screen row `row` (counted from the top of the scrollback).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct CellSpan {
++    pub row: u32,
++    pub col: u16,
++    pub len: u16,
++}
++
++fn cell_spans(spots: &[Spot]) -> Vec<CellSpan> {
++    let mut spans: Vec<CellSpan> = Vec::new();
++    for s in spots {
++        match spans.last_mut() {
++            Some(last) if last.row == s.y && last.col + last.len == s.x => last.len += s.width,
++            _ => spans.push(CellSpan { row: s.y, col: s.x, len: s.width }),
++        }
++    }
++    spans
++}
++
+ /// A link found in the terminal: what it says, and where it shows.
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct LinkHit {
+@@ -1317,15 +1346,7 @@ impl Vt {
+         if col >= self.cols || row >= self.rows {
+             return None;
+         }
+-        // Screen rows count from the top of the scrollback; the viewport starts at `top`.
+-        let top = unsafe {
+-            let r = self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, 0, 0)?;
+-            let mut p = GhosttyPointCoordinate::default();
+-            if ghostty_terminal_point_from_grid_ref(self.term, &r, GHOSTTY_POINT_TAG_SCREEN, &mut p) != GHOSTTY_SUCCESS {
+-                return None;
+-            }
+-            p.y
+-        };
++        let top = self.viewport_top()?;
+         let hovered = top + row as u32;
+         // A URL longer than this many rows isn't one worth finding.
+         const REACH: u32 = 32;
+@@ -1405,6 +1426,154 @@ impl Vt {
+         }.or_else(|| self.link_in(&text, &spots, top, at, &mut find, LinkScan::Unresolved))
+     }
+ 
++    /// The screen row the viewport starts at: screen rows count from the top of the scrollback.
++    pub fn viewport_top(&self) -> Option<u32> {
++        unsafe {
++            let r = self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, 0, 0)?;
++            let mut p = GhosttyPointCoordinate::default();
++            if ghostty_terminal_point_from_grid_ref(self.term, &r, GHOSTTY_POINT_TAG_SCREEN, &mut p) != GHOSTTY_SUCCESS {
++                return None;
++            }
++            Some(p.y)
++        }
++    }
++
++    /// Every link the viewport shows, top to bottom: OSC 8 hyperlinks, and what `find`
++    /// sees in the text of each line the terminal wrapped (scanned whole, also where it
++    /// runs past the viewport), or across lines a program broke itself where `joined`
++    /// accepts it (as Ctrl+click: an existing file). Spans are clipped to the viewport.
++    pub fn visible_links(&self, find: impl Fn(&str) -> Vec<std::ops::Range<usize>>, joined: impl Fn(&str) -> bool) -> Vec<FoundLink> {
++        // A URL longer than this many rows isn't one worth finding.
++        const REACH: u32 = 32;
++        // Lines a program broke, joined, as `link_at` does.
++        const BROKEN: usize = 4;
++        let Some(top) = self.viewport_top() else { return Vec::new() };
++        let bottom = top + self.rows as u32;
++        // Where the line the terminal wrapped onto row `y` starts.
++        let start_of = |mut y: u32| {
++            let from = y;
++            while y > 0 && from - y < REACH && self.wraps(y - 1) {
++                y -= 1;
++            }
++            y
++        };
++        let mut y = start_of(top);
++        // Lines a program broke above the viewport, back to where one doesn't run into the edge.
++        for _ in 0..2 * BROKEN {
++            if y == 0 {
++                break;
++            }
++            let above = start_of(y - 1);
++            if !self.link_row(y - 1).is_some_and(|row| row.full(self.cols)) {
++                break;
++            }
++            y = above;
++        }
++        // The lines the terminal wrapped, each as its rows; past the viewport only while
++        // the one before runs into the edge.
++        let mut lines: Vec<Vec<Row>> = Vec::new();
++        let mut after = 0;
++        while y < bottom || (after < 2 * BROKEN && lines.last().and_then(|rows| rows.last()).is_some_and(|row| row.full(self.cols))) {
++            if y >= bottom {
++                after += 1;
++            }
++            let mut rows = Vec::new();
++            while let Some(row) = self.link_row(y) {
++                let wraps = row.wraps;
++                rows.push(row);
++                y += 1;
++                if !wraps || y >= bottom + REACH {
++                    break;
++                }
++            }
++            if rows.is_empty() {
++                break;
++            }
++            lines.push(rows);
++        }
++        let mut found: Vec<FoundLink> = Vec::new();
++        for rows in &lines {
++            let (text, spots) = link_text(rows);
++            let mut i = 0;
++            while i < spots.len() {
++                let Some(uri) = spots[i].uri.clone() else { i += 1; continue };
++                let end = spots[i..].iter().position(|s| s.uri.as_deref() != Some(uri.as_str())).map_or(spots.len(), |n| i + n);
++                let run = &spots[i..end];
++                let shown = text[run[0].byte..spots.get(end).map_or(text.len(), |s| s.byte)].to_owned();
++                // A program that breaks a hyperlink's text over lines itself writes one run per line.
++                match found.last_mut() {
++                    Some(last) if last.uri.as_deref() == Some(uri.as_str()) && last.spans.last().is_some_and(|s| s.row + 1 == run[0].y) => {
++                        last.text.push_str(&shown);
++                        last.spans.extend(cell_spans(run));
++                    }
++                    _ => found.push(FoundLink { uri: Some(uri), text: shown, spans: cell_spans(run) }),
++                }
++                i = end;
++            }
++            for range in find(&text) {
++                // Where it runs into a hyperlink, Ctrl+click opens the hyperlink.
++                let run: Vec<Spot> = spots.iter().filter(|s| range.contains(&s.byte) && s.uri.is_none()).cloned().collect();
++                if run.is_empty() {
++                    continue;
++                }
++                found.push(FoundLink { uri: None, text: text[range].to_owned(), spans: cell_spans(&run) });
++            }
++        }
++        // Lines that run into the right edge, joined with the ones after them: fewest lines
++        // first, and the longest file a join names wins, as with Ctrl+click.
++        let mut taken: Vec<FoundLink> = Vec::new();
++        let mut first = 0;
++        while first < lines.len() {
++            let mut joins: Vec<FoundLink> = Vec::new();
++            let mut last = first;
++            // Ctrl+click joins up to BROKEN lines on each side of the one it is on.
++            while last + 1 < lines.len() && last - first < 2 * BROKEN && lines[last].last().is_some_and(|row| row.full(self.cols)) {
++                last += 1;
++                let rows: Vec<Row> = lines[first..=last].iter().flatten().cloned().collect();
++                let (text, spots) = link_text(&rows);
++                for range in find(&text) {
++                    let whole: Vec<&Spot> = spots.iter().filter(|s| range.contains(&s.byte)).collect();
++                    let line_of = |s: &Spot| lines[first..=last].iter().position(|rows| rows.iter().any(|r| r.spots.first().is_some_and(|f| f.y == s.y)));
++                    if whole.is_empty() || whole.iter().all(|s| line_of(s) == line_of(whole[0])) || !joined(&text[range.clone()]) {
++                        continue;
++                    }
++                    // Where it runs into a hyperlink, Ctrl+click opens the hyperlink.
++                    let run: Vec<Spot> = whole.into_iter().filter(|s| s.uri.is_none()).cloned().collect();
++                    if run.is_empty() {
++                        continue;
++                    }
++                    let link = FoundLink { uri: None, text: text[range].to_owned(), spans: cell_spans(&run) };
++                    // A longer join that starts in the same cell names the same file better.
++                    let start = |l: &FoundLink| (l.spans[0].row, l.spans[0].col);
++                    joins.retain(|j| start(j) != start(&link) || j.text.len() > link.text.len());
++                    if !joins.iter().any(|j| start(j) == start(&link)) {
++                        joins.push(link);
++                    }
++                }
++            }
++            let within = |outer: &FoundLink, inner: &FoundLink| {
++                inner.spans.iter().all(|s| outer.spans.iter().any(|o| o.row == s.row && o.col <= s.col && s.col + s.len <= o.col + o.len))
++            };
++            for link in joins {
++                // A join from a line before took this one in already.
++                if taken.iter().any(|t| within(t, &link)) {
++                    continue;
++                }
++                // What each line read on its own was a piece of it.
++                found.retain(|f| f.uri.is_some() || !within(&link, f));
++                taken.push(link.clone());
++                found.push(link);
++            }
++            first += 1;
++        }
++        for link in &mut found {
++            link.spans.retain(|s| top <= s.row && s.row < bottom);
++        }
++        found.retain(|l| !l.spans.is_empty());
++        found.sort_by_key(|l| (l.spans[0].row, l.spans[0].col));
++        found
++    }
++
+     /// Whether the terminal wrapped screen row `y` onto the next.
+     fn wraps(&self, y: u32) -> bool {
+         self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, y).is_some_and(|r| row_wraps(&r))
+@@ -3205,6 +3374,137 @@ mod tests {
+         assert_eq!(vt.link_at(13, 0, found), None);
+     }
+ 
++    fn span(row: u32, col: u16, len: u16) -> CellSpan {
++        CellSpan { row, col, len }
++    }
++
++    #[test]
++    fn visible_links_list_text_and_marked_links_in_screen_order() {
++        let mut vt = Vt::new(20, 4);
++        vt.write(b"go https://example.com/a/long/path ok\r\n");
++        vt.write(b"\x1b]8;;https://herdr.dev\x1b\\the docs\x1b]8;;\x1b\\ ~/x");
++        let found = vt.visible_links(crate::links::find_all, |_| false);
++        assert_eq!(found, vec![
++            FoundLink { uri: None, text: "https://example.com/a/long/path".into(), spans: vec![span(0, 3, 17), span(1, 0, 14)] },
++            FoundLink { uri: Some("https://herdr.dev".into()), text: "the docs".into(), spans: vec![span(2, 0, 8)] },
++            FoundLink { uri: None, text: "~/x".into(), spans: vec![span(2, 9, 3)] },
++        ]);
++    }
++
++    #[test]
++    fn visible_links_keep_whole_text_but_only_rows_on_screen() {
++        let mut vt = Vt::new(10, 2);
++        vt.write(b"https://example.com/abcdefgh");
++        // Three rows of link on a two-row screen: the first scrolled away.
++        let found = vt.visible_links(crate::links::find_all, |_| false);
++        assert_eq!(found.len(), 1);
++        assert_eq!(found[0].text, "https://example.com/abcdefgh");
++        assert_eq!(found[0].spans, vec![span(1, 0, 10), span(2, 0, 8)]);
++        // Scrolled up, the history rows show and the live row does not.
++        vt.scroll_viewport(-1);
++        assert_eq!(vt.visible_links(crate::links::find_all, |_| false)[0].spans, vec![span(0, 0, 10), span(1, 0, 10)]);
++    }
++
++    #[test]
++    fn visible_links_join_files_a_program_broke_as_ctrl_click_does() {
++        let exists = |text: &str| ["/tmp/abc/defg/x.png", "/Users/me/ab/Workspace/o/x.rs"].contains(&text);
++        let mut vt = Vt::new(20, 4);
++        vt.write(b"  see /tmp/abc/de\r\n  fg/x.png ok");
++        let found = vt.visible_links(crate::links::find_all, exists);
++        assert_eq!(found, vec![FoundLink { uri: None, text: "/tmp/abc/defg/x.png".into(), spans: vec![span(0, 6, 11), span(1, 2, 8)] }]);
++        // Broken next to slashes, over three lines: the whole path, not the folders.
++        let mut vt = Vt::new(15, 4);
++        vt.write(b"  /Users/me/ab\r\n  /Workspace/o\r\n  /x.rs end");
++        let found = vt.visible_links(crate::links::find_all, exists);
++        assert_eq!(found.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["/Users/me/ab/Workspace/o/x.rs"]);
++        // A join that isn't an existing file leaves the lines as they read.
++        let mut vt = Vt::new(26, 4);
++        vt.write(b"Visit https://example.com\r\n  and then run it");
++        let found = vt.visible_links(crate::links::find_all, exists);
++        assert_eq!(found.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["https://example.com"]);
++    }
++
++    #[test]
++    fn visible_links_join_the_lines_a_file_needs_and_read_past_the_viewport() {
++        let exists = |text: &str| ["/tmp/abc/defg/x.png", "/tmp/abc/defg123456789/x.png"].contains(&text);
++        let texts = |vt: &Vt| vt.visible_links(crate::links::find_all, exists).into_iter().map(|l| (l.text, l.spans)).collect::<Vec<_>>();
++        // The second line runs into the edge too: the join of all three names no file.
++        let mut vt = Vt::new(20, 4);
++        vt.write(b"  see /tmp/abc/de\r\n  fg123456789/x.png\r\nnext command");
++        assert_eq!(texts(&vt), vec![("/tmp/abc/defg123456789/x.png".into(), vec![span(0, 6, 11), span(1, 2, 17)])]);
++        // Its first line scrolled away above the viewport.
++        let mut vt = Vt::new(20, 2);
++        vt.write(b"  see /tmp/abc/de\r\n  fg/x.png ok\r\n");
++        assert_eq!(texts(&vt), vec![("/tmp/abc/defg/x.png".into(), vec![span(1, 2, 8)])]);
++        // Its last line below it.
++        let mut vt = Vt::new(20, 2);
++        vt.write(b"a\r\n  see /tmp/abc/de\r\n  fg/x.png ok");
++        vt.scroll_viewport(-1);
++        assert_eq!(texts(&vt), vec![("/tmp/abc/defg/x.png".into(), vec![span(1, 6, 11)])]);
++    }
++
++    #[test]
++    fn visible_links_keep_the_unmarked_part_of_a_url_a_hyperlink_starts() {
++        let mut vt = Vt::new(40, 2);
++        vt.write(b"\x1b]8;;https://x.org\x1b\\https://example.com\x1b]8;;\x1b\\/path");
++        let found = vt.visible_links(crate::links::find_all, |_| false);
++        assert_eq!(found, vec![
++            FoundLink { uri: Some("https://x.org".into()), text: "https://example.com".into(), spans: vec![span(0, 0, 19)] },
++            FoundLink { uri: None, text: "https://example.com/path".into(), spans: vec![span(0, 19, 5)] },
++        ]);
++    }
++
++    #[test]
++    fn visible_links_keep_the_unmarked_part_of_a_broken_file_a_hyperlink_starts() {
++        let mut vt = Vt::new(20, 4);
++        vt.write(b"  see \x1b]8;;https://x.org\x1b\\/tmp/abc/de\x1b]8;;\x1b\\\r\n  fg/x.png ok");
++        let found = vt.visible_links(crate::links::find_all, |text| text == "/tmp/abc/defg/x.png");
++        assert_eq!(found, vec![
++            FoundLink { uri: Some("https://x.org".into()), text: "/tmp/abc/de".into(), spans: vec![span(0, 6, 11)] },
++            FoundLink { uri: None, text: "/tmp/abc/defg/x.png".into(), spans: vec![span(1, 2, 8)] },
++        ]);
++    }
++
++    #[test]
++    fn visible_links_find_joins_that_share_a_line() {
++        let exists = |text: &str| ["/tmp/alpha/long/var/shared/dir", "/var/shared/dir/entry.txt"].contains(&text);
++        let mut vt = Vt::new(16, 4);
++        vt.write(b"/tmp/alpha/long\r\n/var/shared/dir\r\n/entry.txt");
++        let found = vt.visible_links(crate::links::find_all, exists);
++        assert_eq!(found.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["/tmp/alpha/long/var/shared/dir", "/var/shared/dir/entry.txt"]);
++        // Where a hyperlink starts it, the longest file still wins over a shorter one from the same cell.
++        let exists = |text: &str| ["/tmp/abc/defg/long_file_name", "/tmp/abc/defg/long_file_name:backup.rs"].contains(&text);
++        let mut vt = Vt::new(20, 4);
++        vt.write(b"  see \x1b]8;;https://x.org\x1b\\/tmp/abc/de\x1b]8;;\x1b\\\r\n  fg/long_file_name:\r\n  backup.rs");
++        let texts: Vec<String> = vt.visible_links(crate::links::find_all, exists).into_iter().filter(|l| l.uri.is_none()).map(|l| l.text).collect();
++        assert_eq!(texts, ["/tmp/abc/defg/long_file_name:backup.rs"]);
++    }
++
++    #[test]
++    fn visible_links_join_as_many_lines_as_ctrl_click() {
++        let path = "/a1234/b1234/c1234/d1234/e1234/f.rs";
++        let mut vt = Vt::new(6, 8);
++        vt.write(b"/a1234\r\n/b1234\r\n/c1234\r\n/d1234\r\n/e1234\r\n/f.rs");
++        let found = vt.visible_links(crate::links::find_all, |text| text == path);
++        assert_eq!(found.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), [path]);
++        assert_eq!(vt.link_at(1, 3, |text, at, _| crate::links::find(text, at).filter(|r| &text[r.clone()] == path)).unwrap().target, path);
++    }
++
++    #[test]
++    fn marked_links_a_program_broke_are_one_link() {
++        let mut vt = Vt::new(12, 4);
++        // A label the program wraps itself, one hyperlink run per line, with a URL in it.
++        vt.write(b"\x1b]8;;https://herdr.dev/a\x1b\\see http://x\x1b]8;;\x1b\\\r\n");
++        vt.write(b"\x1b]8;;https://herdr.dev/a\x1b\\.io/docs\x1b]8;;\x1b\\\r\n");
++        vt.write(b"\x1b]8;;https://herdr.dev/a\x1b\\again\x1b]8;;\x1b\\");
++        let found = vt.visible_links(crate::links::find_all, |_| false);
++        assert_eq!(found, vec![FoundLink {
++            uri: Some("https://herdr.dev/a".into()),
++            text: "see http://x.io/docsagain".into(),
++            spans: vec![span(0, 0, 12), span(1, 0, 8), span(2, 0, 5)],
++        }]);
++    }
++
+     #[test]
+     fn osc52_writes_are_decoded_and_bounded() {
+         use base64::Engine;
+diff --git a/src/window.rs b/src/window.rs
+index 6ee39e0..196aba0 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -2002,6 +2002,43 @@ impl AppWindow {
+         best.map(|(_, t)| t.view.clone()).ok_or_else(|| format!("terminal {address:?} is running but not shown in this window, so it has no view"))
+     }
+ 
++    /// The view of a terminal (default: the focused one) a mod reads links from: the one
++    /// drawn on top, as a peek over its own pane, whatever has the keyboard (a mod's popup may).
++    fn mod_terminal_view(&self, terminal: Option<&str>, window: &Window, cx: &App) -> Result<Entity<TerminalView>, String> {
++        let address = match terminal {
++            Some(address) => address.to_owned(),
++            None => self.focused_terminal(window, cx).map(|t| t.address.clone()).ok_or("no focused terminal")?,
++        };
++        let (shown, _) = self.visible();
++        let covered: HashSet<&str> = shown.iter().filter_map(|(slot, _)| slot.strip_suffix(SWAP)).collect();
++        let mut shown: Vec<(String, String)> = shown.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).cloned().collect();
++        // An agent block draws its agent's pane view, also from a tab that isn't shown or
++        // whose pane shows another terminal for now.
++        if self.shows_agent()
++            && self.shown_agent().as_deref() == Some(address.as_str())
++            && let Some(pane) = self.model.pane_of(&address)
++        {
++            shown.insert(0, (pane, address.clone()));
++        }
++        // Drawn bottom to top: the layout and the tab's panes, floats, then overlays as `render_overlays` orders them.
++        let windows = self.overlays.iter().filter(|o| o.kind == OverlayKind::Window);
++        let overlay_layouts: Vec<&Node> = windows.chain(self.overlays.iter().filter(|o| o.kind != OverlayKind::Window))
++            .filter_map(|o| o.layout.as_ref()).collect();
++        let layer = |slot: &str| match overlay_layouts.iter().position(|l| l.walk().iter().any(|n| n.id == slot)) {
++            Some(i) => 2 + i,
++            None => usize::from(slot.starts_with(&floats::slot(""))),
++        };
++        let top = shown.iter().enumerate()
++            .filter(|(_, (_, a))| *a == address)
++            .max_by_key(|(i, (slot, _))| (layer(slot), *i))
++            .and_then(|(_, (slot, _))| self.terms.get(slot));
++        match top {
++            Some(t) => Ok(t.view.clone()),
++            None if self.live.contains_key(&address) => Err(format!("terminal {address:?} isn't shown in this window")),
++            None => Err(format!("no running terminal {address:?}")),
++        }
++    }
++
+     fn publish_selection(&self, address: &str, window: &Window, cx: &mut Context<Self>) {
+         let selection = self.shown_terminal_view(address, window, cx).ok().and_then(|view| view.read(cx).selection());
+         let changed = mods::publish_selection(address, json!(selection));
+@@ -4434,6 +4471,10 @@ impl AppWindow {
+             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
+             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
+             Request::Refresh => self.refresh_mods(cx),
++            Request::Links { terminal, reply } => {
++                let view = self.mod_terminal_view(terminal.as_deref(), window, cx);
++                let _ = reply.try_send(view.map(|view| view.read(cx).visible_links()));
++            }
+             Request::Control { cmd, reply } => {
+                 let _ = reply.send(self.control(cmd, window, cx));
+             }
+@@ -8117,6 +8158,73 @@ export default class TestSettings extends Settings {
+         assert!(pane_focused(cx));
+     }
+ 
++    #[test]
++    fn mods_read_the_view_drawn_on_top() {
++        in_own_process("mod_terminal_view_on_top");
++    }
++
++    #[gpui::test]
++    fn mod_terminal_view_on_top(cx: &mut gpui::TestAppContext) {
++        use serde_json::json;
++        if !running_alone("mod_terminal_view_on_top") {
++            return;
++        }
++        let (view, cx) = open_window(cx, "home", "", json!({ "id": "main", "type": "block", "content": { "tab": "active" } }));
++        cx.update(|window, cx| view.update(cx, |this, cx| {
++            this.live.insert("t1".into(), json!({"state": "live"}));
++            this.live.insert("t2".into(), json!({"state": "live"}));
++            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
++            this.sync(window, cx);
++            let pane = this.terms["p1"].view.clone();
++            assert_eq!(this.mod_terminal_view(Some("t1"), window, cx), Ok(pane.clone()));
++            // A peek over its own pane is what the person sees.
++            this.peek_terminal("t1", window, cx);
++            let peek = this.mod_terminal_view(Some("t1"), window, cx).unwrap();
++            assert_ne!(peek, pane);
++            assert!(this.terms.iter().any(|(slot, t)| t.view == peek && slot != "p1"));
++            // A window opened later is still drawn under the peek.
++            this.open_overlay("w1".into(), json!({ "kind": "window", "layout": { "id": "w", "type": "block", "content": { "terminal": "t1" } } }), window, cx);
++            assert_eq!(this.terms.values().filter(|t| t.address == "t1").count(), 3);
++            assert_eq!(this.mod_terminal_view(Some("t1"), window, cx), Ok(peek));
++            this.close_overlay("terminal-peek", window, cx);
++            this.close_overlay("w1", window, cx);
++            // A terminal kept in a tab that isn't shown has no view to read or label.
++            this.model.add_tab("sp1", crate::model::Tab::new("tb2", "", "p2", "t2"));
++            this.sync(window, cx);
++            assert!(this.terms.contains_key("p1"), "hidden tabs keep their views");
++            assert_eq!(this.mod_terminal_view(Some("t1"), window, cx), Err("terminal \"t1\" isn't shown in this window".into()));
++            assert_eq!(this.mod_terminal_view(Some("t9"), window, cx), Err("no running terminal \"t9\"".into()));
++        }));
++    }
++
++    #[test]
++    fn mods_read_the_view_an_agent_block_draws() {
++        in_own_process("mod_terminal_view_agent_block");
++    }
++
++    #[gpui::test]
++    fn mod_terminal_view_agent_block(cx: &mut gpui::TestAppContext) {
++        use serde_json::json;
++        if !running_alone("mod_terminal_view_agent_block") {
++            return;
++        }
++        let (view, cx) = open_window(cx, "home", "", json!({ "id": "root", "type": "row", "children": [
++            { "id": "agent", "type": "block", "content": { "agent": "focused" } },
++            { "id": "main", "type": "block", "content": { "tab": "active" } }
++        ] }));
++        cx.update(|window, cx| view.update(cx, |this, cx| {
++            this.live.insert("t1".into(), json!({"state": "live"}));
++            this.live.insert("t2".into(), json!({"state": "live"}));
++            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
++            this.agent = Some("t1".into());
++            // Its pane shows another terminal for now; the agent block still draws the pane's own view.
++            this.swapped.insert("p1".into(), "t2".into());
++            this.sync(window, cx);
++            assert_eq!(this.mod_terminal_view(Some("t1"), window, cx), Ok(this.terms["p1"].view.clone()));
++            assert_eq!(this.mod_terminal_view(Some("t2"), window, cx), Ok(this.terms["p1#swap"].view.clone()));
++        }));
++    }
++
+     #[test]
+     fn close_keys_dismiss_the_top_dialog_without_closing_the_tab() {
+         in_own_process("close_keys_dismiss_dialog");
+diff --git a/tests/fixtures/kitchen-sink/main.js b/tests/fixtures/kitchen-sink/main.js
+index ce5d08d..95a466e 100644
+--- a/tests/fixtures/kitchen-sink/main.js
++++ b/tests/fixtures/kitchen-sink/main.js
+@@ -103,6 +103,7 @@ import {
+   knownAgents,
+   pickFolder,
+   pickFiles,
++  links,
+   playSound,
+   run,
+   machines,
+@@ -489,6 +490,7 @@ export default class KitchenSink extends View {
+       await knownAgents();
+       await pickFolder({ prompt: "Pick" });
+       await pickFiles({ prompt: "Pick", multiple: true });
++      await links("t1");
+       await feedbackPickImages();
+       await sendFeedback(preview.body, []);
+       await nextCommand();
+diff --git a/tests/kitchen_sink.rs b/tests/kitchen_sink.rs
+index c97aa5e..2b4a718 100644
+--- a/tests/kitchen_sink.rs
++++ b/tests/kitchen_sink.rs
+@@ -369,6 +369,7 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
+         ("knownAgents", json!([])),
+         ("pickFolder", Value::Null),
+         ("pickFiles", Value::Null),
++        ("links", json!([])),
+         ("feedbackPickImages", json!([])),
+         ("sendFeedback", Value::Null),
+         ("nextCommand", json!("focus")),
+-- 
+2.56.1
+
+
+From 3c9639d78ace43da3ced9ac282948bd68102f6fa Mon Sep 17 00:00:00 2001
+From: Paul Middelkoop <1841917+paulmiddelkoop@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 21:58:24 +0100
+Subject: [PATCH 2/3] feat: let mods draw labels on terminal cells
+
+---
+ api/herdr.d.ts                      |   6 ++
+ defaults/AGENTS.md                  |   7 ++
+ defaults/herdr.d.ts                 |   6 ++
+ src/mods.rs                         |  19 ++++-
+ src/mods/render_tests.rs            |   1 +
+ src/terminal.rs                     |  66 +++++++++++++++++
+ src/window.rs                       | 108 ++++++++++++++++++++++++++--
+ tests/fixtures/kitchen-sink/main.js |   2 +
+ tests/kitchen_sink.rs               |   1 +
+ 9 files changed, 208 insertions(+), 8 deletions(-)
+
+diff --git a/api/herdr.d.ts b/api/herdr.d.ts
+index 10ee8b8..3dfd43d 100644
+--- a/api/herdr.d.ts
++++ b/api/herdr.d.ts
+@@ -303,6 +303,12 @@ export interface TerminalLink {
+  *  and the URLs and existing files Ctrl+click opens. Rejects when the terminal isn't shown. */
+ export function links(terminal?: string | null): Promise<TerminalLink[]>;
+ 
++/** Draws short labels on a terminal's cells (default: the focused one), over the text, replacing
++ *  this mod copy's earlier ones. On the view links() read last for that terminal. `[]` clears them;
++ *  so does closing this copy. Rows hold as TerminalCell positions do: read links() again while
++ *  labels show. A label stays on its row; one past the right edge moves left. */
++export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string }[]): Promise<null>;
++
+ /** Actual terminal/pane focus. `space` and `tab` are the current window context.
+  *  Clicking a visible layout terminal block, or pane.focus {terminal}, focuses that block:
+  *  `terminal` and `cwd` describe it; `pane` and `shown` are null, not its source pane.
+diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
+index 4fda3c4..4b98033 100644
+--- a/defaults/AGENTS.md
++++ b/defaults/AGENTS.md
+@@ -1428,6 +1428,13 @@ All of it is in `herdr.d.ts`. In short:
+   files Ctrl+click opens. Each is `{ target, kind: "url" | "file", text, spans }`:
+   `target` is what Ctrl+click opens, `text` what shows, `spans` the cells
+   (`{ row, col, len }`, rows as in `selection`, only rows on screen).
++  `setTerminalHints(terminal, [{ row, col, text }])` draws short labels on those cells,
++  over the text, until the next call; `[]` clears them, and closing the mod copy does too.
++  Labels go on the view `links()` read last. Like `selection`, rows hold until history is
++  pruned or the grid reflows; read again while labels show. A keyboard link picker:
++  `const t = focused()?.terminal; const found = await links(t);`, label them with
++  `setTerminalHints(t, ...)`, open a small popup that takes the keys, open the typed one
++  with `exec`, then clear.
+ - Floating: `placement()` (null unless this copy floats).
+ - Act: `run(command, args)`.
+ - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
+diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
+index 10ee8b8..3dfd43d 100644
+--- a/defaults/herdr.d.ts
++++ b/defaults/herdr.d.ts
+@@ -303,6 +303,12 @@ export interface TerminalLink {
+  *  and the URLs and existing files Ctrl+click opens. Rejects when the terminal isn't shown. */
+ export function links(terminal?: string | null): Promise<TerminalLink[]>;
+ 
++/** Draws short labels on a terminal's cells (default: the focused one), over the text, replacing
++ *  this mod copy's earlier ones. On the view links() read last for that terminal. `[]` clears them;
++ *  so does closing this copy. Rows hold as TerminalCell positions do: read links() again while
++ *  labels show. A label stays on its row; one past the right edge moves left. */
++export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string }[]): Promise<null>;
++
+ /** Actual terminal/pane focus. `space` and `tab` are the current window context.
+  *  Clicking a visible layout terminal block, or pane.focus {terminal}, focuses that block:
+  *  `terminal` and `cwd` describe it; `pane` and `shown` are null, not its source pane.
+diff --git a/src/mods.rs b/src/mods.rs
+index 8624e87..78eb82c 100644
+--- a/src/mods.rs
++++ b/src/mods.rs
+@@ -554,7 +554,9 @@ pub enum Request {
+     SetBadge(Option<String>),
+     Refresh,
+     /// `links()`: the links a terminal's view shows (default: the focused terminal's).
+-    Links { terminal: Option<String>, reply: async_channel::Sender<Result<Value, String>> },
++    Links { copy: u64, terminal: Option<String>, reply: async_channel::Sender<Result<Value, String>> },
++    /// `setTerminalHints()`: the labels mod copy `copy` draws on a terminal; none clears them.
++    Hints { copy: u64, terminal: Option<String>, hints: Vec<crate::terminal::Hint>, reply: async_channel::Sender<Result<Value, String>> },
+     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
+     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
+ }
+@@ -1369,10 +1371,21 @@ fn module(inst: Instance, copy: u64) -> HostModule {
+         commands.push((copy, inst.name.clone(), cmd_tx));
+     });
+     let module = HostModule::new("herdr")
+-        .async_function("links", |a| {
++        .async_function("links", move |a| {
+             let terminal = optional_terminal(a.get(0))?;
+             let (reply, answer) = async_channel::bounded(1);
+-            request(Request::Links { terminal, reply });
++            request(Request::Links { copy, terminal, reply });
++            Ok(window_answer(answer))
++        })
++        .async_function("setTerminalHints", move |a| {
++            let terminal = optional_terminal(a.get(0))?;
++            let hints = serde_json::from_value::<Vec<crate::terminal::Hint>>(a.get(1).map(from_host).unwrap_or(Value::Null))
++                .map_err(|e| HostError::new(format!("setTerminalHints hints are [{{row, col, text}}] with nonnegative whole numbers: {e}")))?;
++            if let Some(hint) = hints.iter().find(|h| h.text.is_empty() || h.text.chars().any(char::is_control)) {
++                return Err(HostError::new(format!("setTerminalHints text must be printable and not empty: {:?}", hint.text)));
++            }
++            let (reply, answer) = async_channel::bounded(1);
++            request(Request::Hints { copy, terminal, hints, reply });
+             Ok(window_answer(answer))
+         })
+         .async_function("exec", |a| {
+diff --git a/src/mods/render_tests.rs b/src/mods/render_tests.rs
+index 5c09c30..79b3a64 100644
+--- a/src/mods/render_tests.rs
++++ b/src/mods/render_tests.rs
+@@ -228,6 +228,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
+     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
+     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
+     module = module.async_function("links", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
++    module = module.async_function("setTerminalHints", |_| Ok(async { Ok(HostValue::Null) }));
+     module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+     for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 9cb089a..a67613d 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -172,6 +172,8 @@ struct Grid {
+     hover: Option<Point<Pixels>>,
+     /// The link under the pointer to underline: (row, first column, last column).
+     link_spans: vt::Spans,
++    /// Labels mods draw on cells, by the mod copy that drew them.
++    hints: Vec<(u64, Vec<Hint>)>,
+     /// Text an input method is still composing ("nihao" before "\u{4f60}\u{597d}"),
+     /// drawn at the cursor; the program sees only the finished text.
+     marked: Option<String>,
+@@ -188,6 +190,15 @@ struct Grid {
+     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
+ }
+ 
++/// A label a mod draws on a cell: screen rows count from the top of the scrollback.
++#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Hint {
++    pub row: u32,
++    pub col: u16,
++    pub text: String,
++}
++
+ pub struct TerminalView {
+     pub address: String,
+     pub title: String,
+@@ -403,6 +414,7 @@ impl TerminalView {
+                 images: HashMap::new(),
+                 hover: None,
+                 link_spans: Vec::new(),
++                hints: Vec::new(),
+                 marked: None,
+                 cursor_at: None,
+                 thumb: None,
+@@ -1411,6 +1423,19 @@ impl TerminalView {
+         Value::Array(list)
+     }
+ 
++    /// Replaces the labels mod copy `copy` draws on this view; none clears them.
++    pub fn set_hints(&mut self, copy: u64, hints: Vec<Hint>, cx: &mut Context<Self>) {
++        let mut g = self.grid.borrow_mut();
++        let before = g.hints.clone();
++        g.hints.retain(|(c, _)| *c != copy);
++        if !hints.is_empty() {
++            g.hints.push((copy, hints));
++        }
++        if g.hints != before {
++            cx.notify();
++        }
++    }
++
+     /// The link at a window position, and where it shows. A `None` from
+     /// `resolve` means the candidate has not been checked yet; a resolved
+     /// candidate without a native opener may still have a mod handler.
+@@ -2823,6 +2848,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
+     }
+     g.images.retain(|k, _| keep.contains(k));
+     let link_spans = g.link_spans.clone();
++    let hints: Vec<Hint> = g.hints.iter().flat_map(|(_, h)| h.iter().cloned()).collect();
++    let hints_top = if hints.is_empty() { None } else { g.vt.viewport_top() };
++    let cols = g.vt.cols as usize;
+     let marked = g.marked.clone();
+     drop(g);
+ 
+@@ -3081,6 +3109,29 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
+         let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
+         window.paint_quad(fill(snap_box(underline), fg));
+     }
++    // Mods' labels go over everything, kept inside the row: black on yellow, as foot's jump labels.
++    if let Some(top) = hints_top {
++        let palette = vt::theme().palette16;
++        let (ink, back) = (hsla(palette[0]), hsla(palette[3]));
++        for hint in &hints {
++            let Some(y) = hint.row.checked_sub(top).map(|y| y as usize).filter(|y| *y < frame.rows.len()) else { continue };
++            let run = TextRun {
++                len: hint.text.len(),
++                font: cell_font(true, false),
++                color: ink,
++                background_color: None,
++                underline: None,
++                strikethrough: None,
++            };
++            let line = window.text_system().shape_line(hint.text.clone().into(), px(crate::settings::font_size()), &[run], None);
++            // Rounded: a bold glyph can be a little wider than the cell it takes.
++            let width = ((line.width / cell.width).round() as usize).clamp(1, cols.max(1));
++            // `col` is a logical column, as links() gives it; with terminal_rtl the cell shows elsewhere.
++            let x = visual_column(hint.col, y as u16).min(cols.saturating_sub(width));
++            window.paint_quad(fill(snap_box(Bounds::new(at(x, y), size(cell.width * width as f32, cell.height))), back));
++            paint_cell_text(&line, at(x, y), metrics, window, cx);
++        }
++    }
+     {
+         let mut g = grid.borrow_mut();
+         g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(visual_column(x, y), y as usize), cell));
+@@ -3703,6 +3754,21 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
++    #[gpui::test]
++    fn each_mod_copy_replaces_and_clears_only_its_own_hints(cx: &mut gpui::TestAppContext) {
++        use gpui::AppContext as _;
++        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
++        let hint = |text: &str| super::Hint { row: 0, col: 0, text: text.into() };
++        view.update(cx, |view, cx| {
++            view.set_hints(1, vec![hint("a")], cx);
++            view.set_hints(2, vec![hint("b")], cx);
++            view.set_hints(1, vec![hint("c")], cx);
++            assert_eq!(view.grid.borrow().hints, vec![(2, vec![hint("b")]), (1, vec![hint("c")])]);
++            view.set_hints(1, Vec::new(), cx);
++            assert_eq!(view.grid.borrow().hints, vec![(2, vec![hint("b")])]);
++        });
++    }
++
+     #[gpui::test]
+     fn terminal_attaches_only_after_its_first_fit(cx: &mut gpui::TestAppContext) {
+         use gpui::*;
+diff --git a/src/window.rs b/src/window.rs
+index 196aba0..c38e235 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -459,6 +459,10 @@ pub struct AppWindow {
+     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
+     /// looked at in place of its parent. Not saved; the pane keeps its own.
+     swapped: HashMap<String, String>,
++    /// Per mod copy: the terminal and view its last `links()` read, where its labels go.
++    link_views: HashMap<u64, (String, WeakEntity<TerminalView>)>,
++    /// Per mod copy: the view its labels are on.
++    hint_views: HashMap<u64, WeakEntity<TerminalView>>,
+     float_drag: Option<floats::FloatDrag>,
+     pane_drag: Option<pane_drag::PaneDrag>,
+     pane_grip_hover: Option<String>,
+@@ -601,6 +605,8 @@ impl AppWindow {
+             agent: None,
+             agent_focused: None,
+             swapped: HashMap::new(),
++            link_views: HashMap::new(),
++            hint_views: HashMap::new(),
+             float_drag: None,
+             pane_drag: None,
+             pane_grip_hover: None,
+@@ -1594,13 +1600,28 @@ impl AppWindow {
+     }
+ 
+     fn remove_copy(&mut self, slot: &str, window: &mut Window, cx: &mut Context<Self>) {
+-        if let Some(copy) = self.copies.remove(slot)
+-            && let (Some(runtime), Some(root)) = (&self.runtime, copy.root)
+-        {
++        let Some(copy) = self.copies.remove(slot) else { return };
++        // Its labels go with it, however it closed; it may live on a while in its close().
++        self.link_views.remove(&copy.id);
++        self.set_mod_hints(copy.id, None, Vec::new(), cx);
++        if let (Some(runtime), Some(root)) = (&self.runtime, copy.root) {
+             runtime.close(&root, std::time::Instant::now() + Duration::from_millis(250), window, cx).detach();
+         }
+     }
+ 
++    /// Puts mod copy `copy`'s labels on `view` (none: clears them), off any view it labelled before.
++    fn set_mod_hints(&mut self, copy: u64, view: Option<Entity<TerminalView>>, hints: Vec<crate::terminal::Hint>, cx: &mut App) {
++        if let Some(old) = self.hint_views.remove(&copy).and_then(|v| v.upgrade())
++            && view.as_ref() != Some(&old)
++        {
++            old.update(cx, |v, cx| v.set_hints(copy, Vec::new(), cx));
++        }
++        if let Some(view) = view {
++            self.hint_views.insert(copy, view.downgrade());
++            view.update(cx, |v, cx| v.set_hints(copy, hints, cx));
++        }
++    }
++
+     pub(crate) fn close_mods_now(&self, deadline: std::time::Instant, window: &mut Window, cx: &mut Context<Self>) {
+         let Some(runtime) = &self.runtime else { return };
+         mods::final_cleanup(self.core.clone(), deadline, || {
+@@ -2039,6 +2060,22 @@ impl AppWindow {
+         }
+     }
+ 
++    /// The view a mod copy's labels go on: the one its last `links()` read when that
++    /// was the same terminal (so the rows are that grid's), else as `links()` picks.
++    fn mod_hints_view(&self, copy: u64, terminal: Option<&str>, window: &Window, cx: &App) -> Result<Entity<TerminalView>, String> {
++        let address = match terminal {
++            Some(address) => address.to_owned(),
++            None => self.focused_terminal(window, cx).map(|t| t.address.clone()).ok_or("no focused terminal")?,
++        };
++        if let Some((read, view)) = self.link_views.get(&copy)
++            && *read == address
++            && let Some(view) = view.upgrade()
++        {
++            return Ok(view);
++        }
++        self.mod_terminal_view(Some(&address), window, cx)
++    }
++
+     fn publish_selection(&self, address: &str, window: &Window, cx: &mut Context<Self>) {
+         let selection = self.shown_terminal_view(address, window, cx).ok().and_then(|view| view.read(cx).selection());
+         let changed = mods::publish_selection(address, json!(selection));
+@@ -4471,9 +4508,25 @@ impl AppWindow {
+             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
+             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
+             Request::Refresh => self.refresh_mods(cx),
+-            Request::Links { terminal, reply } => {
++            Request::Links { copy, terminal, reply } => {
+                 let view = self.mod_terminal_view(terminal.as_deref(), window, cx);
+-                let _ = reply.try_send(view.map(|view| view.read(cx).visible_links()));
++                let _ = reply.try_send(view.map(|view| {
++                    let (address, links) = { let v = view.read(cx); (v.address.clone(), v.visible_links()) };
++                    self.link_views.insert(copy, (address, view.downgrade()));
++                    links
++                }));
++            }
++            Request::Hints { copy, terminal, hints, reply } => {
++                // A copy whose load failed is dropped without `remove_copy`: it labels nothing.
++                let view = if !self.copies.values().any(|c| c.id == copy && c.root.is_some()) {
++                    Err("this mod copy is closed".to_owned())
++                } else if hints.is_empty() {
++                    Ok(None)
++                } else {
++                    self.mod_hints_view(copy, terminal.as_deref(), window, cx).map(Some)
++                };
++                let answer = view.map(|view| self.set_mod_hints(copy, view, hints, cx)).map(|()| Value::Null);
++                let _ = reply.try_send(answer);
+             }
+             Request::Control { cmd, reply } => {
+                 let _ = reply.send(self.control(cmd, window, cx));
+@@ -4685,10 +4738,14 @@ impl AppWindow {
+             }
+         }
+         let mut exhausted = BTreeSet::new();
++        let mut reloaded = Vec::new();
+         for copy in self.copies.values_mut().filter(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id)) {
+             let Some(root) = &copy.root else { continue };
+             let near_limit = runtime.memory_share() >= RESTART_MODS_AT;
+             let error = runtime.reload_now(root, window, cx).err();
++            if error.is_none() {
++                reloaded.push(copy.id);
++            }
+             if error.as_ref().is_some_and(|e| near_limit || out_of_memory(e) || runtime.memory_share() >= RESTART_MODS_AT) {
+                 exhausted.insert(copy.inst.name.clone());
+             }
+@@ -4698,6 +4755,11 @@ impl AppWindow {
+             }
+             copy.error = error;
+         }
++        // The new code starts over: the old one's labels would outlive what it knew of them.
++        for copy in reloaded {
++            self.link_views.remove(&copy);
++            self.set_mod_hints(copy, None, Vec::new(), cx);
++        }
+         if !exhausted.is_empty() {
+             self.recover_mods(&exhausted, window, cx);
+         }
+@@ -8192,6 +8254,9 @@ export default class TestSettings extends Settings {
+             this.model.add_tab("sp1", crate::model::Tab::new("tb2", "", "p2", "t2"));
+             this.sync(window, cx);
+             assert!(this.terms.contains_key("p1"), "hidden tabs keep their views");
++            // Labels for the focused terminal follow the focus, not the terminal links() read before.
++            this.link_views.insert(7, ("t1".into(), pane.downgrade()));
++            assert_eq!(this.mod_hints_view(7, None, window, cx), Ok(this.terms["p2"].view.clone()));
+             assert_eq!(this.mod_terminal_view(Some("t1"), window, cx), Err("terminal \"t1\" isn't shown in this window".into()));
+             assert_eq!(this.mod_terminal_view(Some("t9"), window, cx), Err("no running terminal \"t9\"".into()));
+         }));
+@@ -8225,6 +8290,39 @@ export default class TestSettings extends Settings {
+         }));
+     }
+ 
++    #[test]
++    fn a_mod_that_reloads_drops_its_hints() {
++        in_own_process("hot_reload_drops_hints");
++    }
++
++    #[gpui::test]
++    fn hot_reload_drops_hints(cx: &mut gpui::TestAppContext) {
++        use serde_json::json;
++        if !running_alone("hot_reload_drops_hints") {
++            return;
++        }
++        let (view, cx) = open_window(cx, "heavy", &heavy_mod(0, 1), json!({ "id": "root", "type": "row", "children": [
++            { "id": "heavy", "type": "block", "content": { "mod": "heavy" } },
++            { "id": "main", "type": "block", "content": { "tab": "active" } }
++        ] }));
++        cx.run_until_parked();
++        let copy = cx.update(|window, cx| view.update(cx, |this, cx| {
++            this.live.insert("t1".into(), json!({"state": "live"}));
++            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
++            this.sync(window, cx);
++            let copy = this.copies["heavy"].id;
++            let pane = this.terms["p1"].view.clone();
++            this.link_views.insert(copy, ("t1".into(), pane.downgrade()));
++            this.set_mod_hints(copy, Some(pane), vec![crate::terminal::Hint { row: 0, col: 0, text: "s".into() }], cx);
++            copy
++        }));
++        assert_eq!(edit_heavy(&view, 1, 1, cx), (1, vec![]));
++        view.update(cx, |this, _| {
++            assert_eq!(this.copies["heavy"].id, copy, "a hot reload keeps the copy");
++            assert!(!this.hint_views.contains_key(&copy) && !this.link_views.contains_key(&copy));
++        });
++    }
++
+     #[test]
+     fn close_keys_dismiss_the_top_dialog_without_closing_the_tab() {
+         in_own_process("close_keys_dismiss_dialog");
+diff --git a/tests/fixtures/kitchen-sink/main.js b/tests/fixtures/kitchen-sink/main.js
+index 95a466e..4a3afdd 100644
+--- a/tests/fixtures/kitchen-sink/main.js
++++ b/tests/fixtures/kitchen-sink/main.js
+@@ -104,6 +104,7 @@ import {
+   pickFolder,
+   pickFiles,
+   links,
++  setTerminalHints,
+   playSound,
+   run,
+   machines,
+@@ -491,6 +492,7 @@ export default class KitchenSink extends View {
+       await pickFolder({ prompt: "Pick" });
+       await pickFiles({ prompt: "Pick", multiple: true });
+       await links("t1");
++      await setTerminalHints("t1", []);
+       await feedbackPickImages();
+       await sendFeedback(preview.body, []);
+       await nextCommand();
+diff --git a/tests/kitchen_sink.rs b/tests/kitchen_sink.rs
+index 2b4a718..312a389 100644
+--- a/tests/kitchen_sink.rs
++++ b/tests/kitchen_sink.rs
+@@ -370,6 +370,7 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
+         ("pickFolder", Value::Null),
+         ("pickFiles", Value::Null),
+         ("links", json!([])),
++        ("setTerminalHints", Value::Null),
+         ("feedbackPickImages", json!([])),
+         ("sendFeedback", Value::Null),
+         ("nextCommand", json!("focus")),
+-- 
+2.56.1
+
+
+From 898941a018fd68f8e5a8bee0b89ebc8adb78bb7d Mon Sep 17 00:00:00 2001
+From: Alexey Lebedeff <binarin@binarin.info>
+Date: Fri, 11 Dec 2026 20:13:50 +0100
+Subject: [PATCH 3/3] feat: let mods open the link at a cell as ctrl+click does
+
+---
+ api/herdr.d.ts      |  1 +
+ defaults/AGENTS.md  |  8 +++-
+ defaults/herdr.d.ts |  1 +
+ docs/commands.md    | 10 +++++
+ src/SKILL.md        |  5 +++
+ src/commands.rs     |  1 +
+ src/terminal.rs     | 90 +++++++++++++++++++++++++++++++++++++++++----
+ src/window.rs       | 39 ++++++++++++++++++++
+ 8 files changed, 146 insertions(+), 9 deletions(-)
+
+diff --git a/api/herdr.d.ts b/api/herdr.d.ts
+index 3dfd43d..71676d4 100644
+--- a/api/herdr.d.ts
++++ b/api/herdr.d.ts
+@@ -83,6 +83,7 @@ export function playSound(sound: string): null;
+  *     including blank and soft-wrapped rows. Without to, word and line act like double and triple click.
+  *   terminal.adjust_selection {terminal?, direction: "left" | "right" | "up" | "down" | "page_up" | "page_down" | "home" | "end" | "line_start" | "line_end"} (moves the inclusive moving end; view follows; fails without selection).
+  *   terminal.clear_selection {terminal?}. No default keys or built-in copy mode.
++ *   terminal.open_link {terminal?, row, col} (opens the link at that on-screen cell as Ctrl+click on it does; links() spans give cells).
+  *   terminal.select_all {terminal?} (whole screen and scrollback, or only the alternate screen; Cmd+A on macOS).
+  *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
+  *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Herdr's view of the history: negative goes up; pages may be fractional).
+diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
+index 4b98033..2ac7520 100644
+--- a/defaults/AGENTS.md
++++ b/defaults/AGENTS.md
+@@ -860,7 +860,10 @@ The main ones:
+   double and triple click.
+   `terminal.adjust_selection {terminal?, direction}` (left, right, up, down, page_up, page_down,
+   home, end, line_start, line_end; moves the selection's end and follows it in the view;
+-  fails with no selection), `terminal.clear_selection {terminal?}`.
++  fails with no selection), `terminal.clear_selection {terminal?}`,
++  `terminal.open_link {terminal?, row, col}` (opens the link at that cell as Ctrl+click on it
++  does: the layout's `link_handlers`, else natively, or a peek; the cell must be on screen;
++  `links()` spans give the cells).
+   These default to the focused terminal, like scroll, and add no default keys or copy mode.
+   `terminal.copy` copies the focused terminal's selection. `terminals()` and `focused()` expose
+   `selection: {start: {row, col}, end: {row, col}} | null` when the selection changes.
+@@ -1434,7 +1437,8 @@ All of it is in `herdr.d.ts`. In short:
+   pruned or the grid reflows; read again while labels show. A keyboard link picker:
+   `const t = focused()?.terminal; const found = await links(t);`, label them with
+   `setTerminalHints(t, ...)`, open a small popup that takes the keys, open the typed one
+-  with `exec`, then clear.
++  as Ctrl+click would with `run("terminal.open_link", { terminal: t, row, col })` on its
++  first span, then clear.
+ - Floating: `placement()` (null unless this copy floats).
+ - Act: `run(command, args)`.
+ - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
+diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
+index 3dfd43d..71676d4 100644
+--- a/defaults/herdr.d.ts
++++ b/defaults/herdr.d.ts
+@@ -83,6 +83,7 @@ export function playSound(sound: string): null;
+  *     including blank and soft-wrapped rows. Without to, word and line act like double and triple click.
+  *   terminal.adjust_selection {terminal?, direction: "left" | "right" | "up" | "down" | "page_up" | "page_down" | "home" | "end" | "line_start" | "line_end"} (moves the inclusive moving end; view follows; fails without selection).
+  *   terminal.clear_selection {terminal?}. No default keys or built-in copy mode.
++ *   terminal.open_link {terminal?, row, col} (opens the link at that on-screen cell as Ctrl+click on it does; links() spans give cells).
+  *   terminal.select_all {terminal?} (whole screen and scrollback, or only the alternate screen; Cmd+A on macOS).
+  *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
+  *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Herdr's view of the history: negative goes up; pages may be fractional).
+diff --git a/docs/commands.md b/docs/commands.md
+index eee272e..e6f6d1d 100644
+--- a/docs/commands.md
++++ b/docs/commands.md
+@@ -346,6 +346,16 @@ Copy the focused terminal's selection. With nothing selected, that key goes to t
+ 
+ No arguments.
+ 
++## `terminal.open_link`
++
++Open the link at a cell of a terminal (default: the focused one) as Ctrl+click on it does: through the layout's link_handlers, else natively; a terminal address peeks. row and col as links() spans give them: zero-based, rows from the top of the history, on screen.
++
++| Argument | Required |
++|---|---|
++| `terminal` | no |
++| `row` | yes |
++| `col` | yes |
++
+ ## `terminal.scroll`
+ 
+ Scroll a terminal's view of its history (default: the focused one). Give exactly one of: lines (a whole number; negative goes up, toward history), pages (a number, fractions allowed; one page is the terminal's rows), to: "top" (oldest history) or "bottom" (the live screen). This scrolls Herdr's view, not the program.
+diff --git a/src/SKILL.md b/src/SKILL.md
+index 8f7b5c2..d957c63 100644
+--- a/src/SKILL.md
++++ b/src/SKILL.md
+@@ -117,6 +117,11 @@ A copy-mode mod can read an attached view with `terminalRows(terminal, from, cou
+ It returns up to 128 rows at a time in the same coordinate space as the selection,
+ with cell text, wide-character flags, and soft-wrap boundaries.
+ 
++`terminal.open_link {terminal?, row, col}` opens the link at a cell as Ctrl+click on
++it does: through the layout's `link_handlers` mods, else natively; a terminal address
++peeks. Rows count as for `terminal.select`, and the cell must be on screen; a mod gets
++the cells of the links shown from `links()`. It fails where there is no link.
++
+ `terminal.search` opens a find bar in the focused terminal. It searches that
+ terminal's screen and scrollback; Enter and Shift-Enter move between matches,
+ Escape closes the bar while its find field has focus, and each terminal keeps its own query (reopening selects it, so typing replaces it).
+diff --git a/src/commands.rs b/src/commands.rs
+index 2499c59..ebbbd2a 100644
+--- a/src/commands.rs
++++ b/src/commands.rs
+@@ -69,6 +69,7 @@ pub const COMMANDS: &[Command] = &[
+     cmd("terminal.adjust_selection", &[opt("terminal"), req("direction")], "Move the selection's moving end: left, right, up, down, page_up, page_down, home, end, line_start or line_end. The view follows the moving end. Fails if there is no selection. Defaults to the focused terminal."),
+     cmd("terminal.clear_selection", &[opt("terminal")], "Clear a terminal's selection (default: the focused one)."),
+     cmd("terminal.copy", &[], "Copy the focused terminal's selection. With nothing selected, that key goes to the program."),
++    cmd("terminal.open_link", &[opt("terminal"), req("row"), req("col")], "Open the link at a cell of a terminal (default: the focused one) as Ctrl+click on it does: through the layout's link_handlers, else natively; a terminal address peeks. row and col as links() spans give them: zero-based, rows from the top of the history, on screen."),
+     cmd("terminal.scroll", &[opt("lines"), opt("pages"), opt("to"), opt("terminal")], "Scroll a terminal's view of its history (default: the focused one). Give exactly one of: lines (a whole number; negative goes up, toward history), pages (a number, fractions allowed; one page is the terminal's rows), to: \"top\" (oldest history) or \"bottom\" (the live screen). This scrolls Herdr's view, not the program."),
+     cmd("terminal.send_key", &[req("keys"), opt("terminal")], "Send one key in keys.json syntax, such as ctrl-b, to a terminal (default: the focused one). It uses the program's current keyboard mode and goes through the same connection as typing. The terminal must have a view."),
+     cmd("terminal.paste", &[], "Paste into the focused terminal (copied files as if dropped; an image alone as terminal.paste_image pastes it)."),
+diff --git a/src/terminal.rs b/src/terminal.rs
+index a67613d..236ffe4 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -1302,8 +1302,12 @@ impl TerminalView {
+     }
+ 
+     fn link_query(&self, pos: Point<Pixels>) -> (Option<(LinkTarget, vt::Spans)>, LinkQuery) {
++        self.link_query_at(self.link_cell(pos))
++    }
++
++    fn link_query_at(&self, cell: (u16, u16)) -> (Option<(LinkTarget, vt::Spans)>, LinkQuery) {
+         let mut paths = Vec::new();
+-        let terminal = self.link_at_with(pos, |path| {
++        let terminal = self.link_at_cell_with(cell, |path| {
+             if !paths.iter().any(|p| p == path) { paths.push(path.to_owned()); }
+             None
+         });
+@@ -1351,15 +1355,35 @@ impl TerminalView {
+     }
+ 
+     fn click_link(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
++        self.click_link_at(self.link_cell(pos), cx)
++    }
++
++    /// `terminal.open_link`: what Ctrl+click on a cell does (rows as in `selection`,
++    /// on screen). Fails where there's no link.
++    pub fn open_link_at(&mut self, at: vt::CellPosition, cx: &mut Context<Self>) -> Result<(), String> {
++        let (top, rows) = {
++            let g = self.grid.borrow();
++            (g.vt.viewport_top(), g.vt.rows)
++        };
++        let row = top.and_then(|top| at.row.checked_sub(top)).filter(|row| *row < u32::from(rows))
++            .ok_or_else(|| format!("terminal.open_link row {} isn't on screen", at.row))?;
++        if !self.click_link_at((at.col, row as u16), cx) {
++            return Err(format!("no link at row {}, col {}", at.row, at.col));
++        }
++        Ok(())
++    }
++
++    /// Ctrl+click on a viewport cell, in logical columns.
++    fn click_link_at(&mut self, cell: (u16, u16), cx: &mut Context<Self>) -> bool {
+         let remote = self.address.contains('/');
+         if remote || crate::wsl::active().is_none() {
+-            if let Some((target, _)) = self.link_at_with(pos, |path| Some(links::resolve(path, self.cwd.as_deref(), remote))) {
++            if let Some((target, _)) = self.link_at_cell_with(cell, |path| Some(links::resolve(path, self.cwd.as_deref(), remote))) {
+                 Self::open_link(target, cx);
+                 return true;
+             }
+             return false;
+         }
+-        let (terminal, query) = self.link_query(pos);
++        let (terminal, query) = self.link_query_at(cell);
+         self.link_click_resolver = None;
+         if query.paths.is_empty() {
+             if let Some((target, _)) = terminal {
+@@ -1371,7 +1395,7 @@ impl TerminalView {
+         if self.link_cache.query.as_ref() == Some(&query)
+             && let Some(resolved) = &self.link_cache.resolved
+         {
+-            if let Some((target, _)) = self.link_at_with(pos, |path| resolved.get(path).cloned()) {
++            if let Some((target, _)) = self.link_at_cell_with(cell, |path| resolved.get(path).cloned()) {
+                 Self::open_link(target, cx);
+                 return true;
+             }
+@@ -1381,10 +1405,10 @@ impl TerminalView {
+             let requested = query.clone();
+             let resolved = cx.background_executor().spawn(async move { requested.resolve(|| true) }).await;
+             let _ = this.update(cx, |this, cx| {
+-                let (current_terminal, current) = this.link_query(pos);
++                let (current_terminal, current) = this.link_query_at(cell);
+                 this.link_click_resolver = None;
+                 if current == query && current_terminal == terminal
+-                    && let Some((target, _)) = this.link_at_with(pos, |path| resolved.get(path).cloned())
++                    && let Some((target, _)) = this.link_at_cell_with(cell, |path| resolved.get(path).cloned())
+                 {
+                     Self::open_link(target, cx);
+                 }
+@@ -1439,7 +1463,12 @@ impl TerminalView {
+     /// The link at a window position, and where it shows. A `None` from
+     /// `resolve` means the candidate has not been checked yet; a resolved
+     /// candidate without a native opener may still have a mod handler.
+-    fn link_at_with(&self, pos: Point<Pixels>, mut resolve: impl FnMut(&str) -> Option<links::Resolved>) -> Option<(LinkTarget, vt::Spans)> {
++    fn link_at_with(&self, pos: Point<Pixels>, resolve: impl FnMut(&str) -> Option<links::Resolved>) -> Option<(LinkTarget, vt::Spans)> {
++        self.link_at_cell_with(self.link_cell(pos), resolve)
++    }
++
++    /// The viewport cell under a window position, in logical columns as links are.
++    fn link_cell(&self, pos: Point<Pixels>) -> (u16, u16) {
+         let g = self.grid.borrow();
+         let (x, y) = local(&g, pos);
+         let (mut col, row) = ((x / f32::from(g.cell.width)) as u16, (y / f32::from(g.cell.height)) as u16);
+@@ -1451,6 +1480,12 @@ impl TerminalView {
+         {
+             col = logical as u16;
+         }
++        (col, row)
++    }
++
++    /// `link_at_with` for a viewport cell in logical columns.
++    fn link_at_cell_with(&self, (col, row): (u16, u16), mut resolve: impl FnMut(&str) -> Option<links::Resolved>) -> Option<(LinkTarget, vt::Spans)> {
++        let g = self.grid.borrow();
+         let active = self.link_handlers.borrow();
+         let mut target = None;
+         use vt::LinkScan;
+@@ -3704,6 +3739,47 @@ mod tests {
+         std::fs::remove_dir_all(cwd).unwrap();
+     }
+ 
++    #[gpui::test]
++    fn open_link_follows_the_link_at_a_cell_as_ctrl_click_does(cx: &mut gpui::TestAppContext) {
++        use super::{LinkTarget, TerminalEvent, TerminalView};
++        use crate::{links, vt::CellPosition};
++        use gpui::*;
++
++        let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (30, 3), cx));
++        let clicks = cx.new(|cx| {
++            cx.subscribe(&view, |clicks: &mut Vec<links::Click>, _, event: &TerminalEvent, _| {
++                if let TerminalEvent::Link(click) = event {
++                    clicks.push(click.clone());
++                }
++            }).detach();
++            Vec::new()
++        });
++        let found = view.update(cx, |view, cx| {
++            let rules: Vec<links::Rule> = serde_json::from_value(json!([{"kind":"url","pattern":"."}])).unwrap();
++            view.link_handlers.borrow_mut().push(("browser".into(), rules.into()));
++            // History above the screen: links() rows count from its top.
++            view.grid.borrow_mut().vt.write(b"one\r\ntwo\r\nthree\r\nfour\r\nsee https://example.com/a ok");
++            let found = view.visible_links();
++            let span = &found[0]["spans"][0];
++            let at = CellPosition { row: span["row"].as_u64().unwrap() as u32, col: span["col"].as_u64().unwrap() as u16 };
++            assert_eq!(at, CellPosition { row: 4, col: 4 });
++            let pointer = point(px(9.0 * 4.0 + 1.0), px(18.0 * 2.0 + 1.0));
++            let Some((LinkTarget::External(ctrl_click), _)) = view.link_at_with(pointer, |path| Some(links::resolve(path, None, false))) else {
++                panic!("no link under the pointer")
++            };
++            view.open_link_at(at, cx).unwrap();
++
++            assert_eq!(view.open_link_at(CellPosition { row: 4, col: 0 }, cx), Err("no link at row 4, col 0".into()));
++            assert_eq!(view.open_link_at(CellPosition { row: 1, col: 4 }, cx), Err("terminal.open_link row 1 isn't on screen".into()));
++            assert_eq!(view.open_link_at(CellPosition { row: 5, col: 4 }, cx), Err("terminal.open_link row 5 isn't on screen".into()));
++            ctrl_click
++        });
++        cx.run_until_parked();
++        let clicks = clicks.read_with(cx, |clicks, _| clicks.clone());
++        assert_eq!(clicks, vec![found]);
++        assert_eq!(clicks[0].handlers[0].1["url"], "https://example.com/a");
++    }
++
+     #[gpui::test]
+     fn attach_errors_do_not_announce_a_terminal_exit(cx: &mut gpui::TestAppContext) {
+         use gpui::*;
+diff --git a/src/window.rs b/src/window.rs
+index c38e235..3bd7def 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -3824,6 +3824,17 @@ impl AppWindow {
+                     self.fail(error);
+                 }
+             }
++            "terminal.open_link" => {
++                let Ok(at) = serde_json::from_value::<crate::vt::CellPosition>(a.clone()) else {
++                    return self.fail("terminal.open_link needs row and col: nonnegative whole numbers");
++                };
++                // The view links() reads, so its rows are the ones a mod got there.
++                let result = self.mod_terminal_view(Self::arg(a, "terminal"), window, cx)
++                    .and_then(|view| view.update(cx, |view, cx| view.open_link_at(at, cx)));
++                if let Err(error) = result {
++                    return self.fail(error);
++                }
++            }
+             // ---- agents
+             "agent.focus" => {
+                 let t = Self::arg(a, "terminal").unwrap_or_default().to_owned();
+@@ -8262,6 +8273,34 @@ export default class TestSettings extends Settings {
+         }));
+     }
+ 
++    #[test]
++    fn open_link_answers_from_the_terminal_view() {
++        in_own_process("open_link_terminal_view");
++    }
++
++    #[gpui::test]
++    fn open_link_terminal_view(cx: &mut gpui::TestAppContext) {
++        use serde_json::json;
++        if !running_alone("open_link_terminal_view") {
++            return;
++        }
++        let (view, cx) = open_window(cx, "home", "", json!({ "id": "main", "type": "block", "content": { "tab": "active" } }));
++        cx.update(|window, cx| view.update(cx, |this, cx| {
++            this.live.insert("t1".into(), json!({"state": "live"}));
++            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
++            this.sync(window, cx);
++            let error = |this: &mut super::AppWindow, args, window: &mut Window, cx: &mut Context<super::AppWindow>| {
++                this.run_as("terminal.open_link", args, false, window, cx)["error"].clone()
++            };
++            assert_eq!(error(this, json!({"terminal": "t1", "row": 0}), window, cx), "terminal.open_link needs col");
++            assert_eq!(error(this, json!({"terminal": "t1", "row": -1, "col": 0}), window, cx), "terminal.open_link needs row and col: nonnegative whole numbers");
++            assert_eq!(error(this, json!({"terminal": "t9", "row": 0, "col": 0}), window, cx), "no running terminal \"t9\"");
++            // The focused terminal's view, as links() reads it, answers for its cells.
++            this.terms["p1"].focus.focus(window, cx);
++            assert_eq!(error(this, json!({"row": 0, "col": 4}), window, cx), "no link at row 0, col 4");
++        }));
++    }
++
+     #[test]
+     fn mods_read_the_view_an_agent_block_draws() {
+         in_own_process("mod_terminal_view_agent_block");
+-- 
+2.56.1
+
