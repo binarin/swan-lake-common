@@ -168,10 +168,10 @@ enum Commands {
         /// Keep the workspace when everything has landed
         #[arg(long)]
         keep: bool,
-        /// As the owner: merge each MR by pushing its head to its base, then mark it merged on the forge; does not wait for CI
+        /// As the owner: merge each MR by pushing its head to its base, then mark it merged on the forge; does not wait for an MR's own CI (the consumers' gate before shared MRs merge still does)
         #[arg(long)]
         direct: bool,
-        /// With --direct: merge also an MR whose CI is failing
+        /// With --direct: merge also an MR whose CI is failing, and skip the consumers' CI gate
         #[arg(long, requires = "direct")]
         force: bool,
         /// Workspace name, ticket ID or path (alternative to --workspace); or a published MR, e.g. swan-lake#12 (as with --from) or swan-lake-common#5 (common's alone). Several: each lands, common first, then its dependents, the given order breaking ties, as with --follow

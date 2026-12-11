@@ -2363,9 +2363,11 @@ fetched into the repo's source with its base branch:
    as its head or base: such a branch is kept, and said so (as is any when
    the open MRs cannot be listed, with a warning).
 
-It does not wait for CI: pending, missing or unreadable checks are a
-warning. Failing checks stop it for anyone, as for `land`, unless
+It does not wait for an MR's own CI: pending, missing or unreadable checks
+are a warning. Failing checks stop it for anyone, as for `land`, unless
 `--force` (valid with `--direct` only), which goes on with a warning. The
+consumers' gate before the shared MRs merge (step 1) still waits for
+pending or stale consumer CI; only `--force` skips it. The
 push asks nothing of what the forge's merge asks for (approvals, required
 checks), as the push step says; who may push is the branch protection's
 business alone, swl checks no identity. A refused push waits for the
