@@ -1,9 +1,11 @@
 //! What a follow run shows. On a terminal (stdout one, `TERM` not `dumb`):
 //! a table with a row per item (its stage, what it waits on, how long it
-//! has taken), with the last lines of the runs under it, redrawn in place
-//! with plain ANSI cursor moves (no terminal library). Elsewhere: the
-//! lines of the runs as they come. At the end, both: every line, then the
-//! table as the summary, which stays.
+//! has taken), with the last lines of the runs under it, on a screen
+//! cleared at the start and redrawn from its top each time, so that the
+//! table stays where it is and the lines scroll under it; plain ANSI
+//! cursor moves (no terminal library). Elsewhere: the lines of the runs as
+//! they come. At the end, both: every line, then the table as the
+//! summary, which stays.
 
 use std::{
     io::Write,
@@ -65,8 +67,8 @@ pub(crate) struct Display {
     out: Out,
     /// Every line of the runs so far.
     log: Vec<String>,
-    /// The lines of the frame drawn last, to go back over.
-    drawn: usize,
+    /// Whether the screen was cleared for the first frame.
+    cleared: bool,
     /// The terminal's rows and columns, and when they were asked.
     size: Option<((usize, usize), Instant)>,
     /// Whether the plain display said what it follows.
@@ -84,7 +86,7 @@ impl Display {
             live,
             out: Out::Stdout,
             log: Vec::new(),
-            drawn: 0,
+            cleared: false,
             size: None,
             begun: false,
         }
@@ -98,7 +100,7 @@ impl Display {
             live: false,
             out: Out::Captured(Vec::new()),
             log: Vec::new(),
-            drawn: 0,
+            cleared: false,
             size: None,
             begun: false,
         }
@@ -188,9 +190,9 @@ impl Display {
 
     /// The live frame for a terminal of `rows_n` rows and `cols` columns:
     /// a header, the table, then the last lines of the runs that fit; a
-    /// line shorter than the terminal, so that going back over it reaches
-    /// its top. A table taller than that is cut, saying how many rows are
-    /// not shown.
+    /// line shorter than the terminal, so that drawing it from the top does
+    /// not scroll. A table taller than that is cut, saying how many rows
+    /// are not shown.
     fn frame(
         &self,
         rows: &[TableRow],
@@ -236,28 +238,38 @@ impl Display {
         frame
     }
 
-    /// Replaces the frame drawn last with `frame`. Without the terminal's
-    /// line wrap while drawing, so that a line wider than [`fit`] reckons
-    /// (wide characters) is cut there rather than taking two lines.
+    /// Draws `frame` at the top of the screen, over the one drawn last,
+    /// and clears what is below it; the screen is cleared first the first
+    /// time. From the top rather than back over the last frame, so that the
+    /// table stays put also after something else wrote to the terminal.
+    /// Without the terminal's line wrap while drawing, so that a line wider
+    /// than [`fit`] reckons (wide characters) is cut there rather than
+    /// taking two lines.
     fn draw(&mut self, frame: &[String]) {
-        let mut text = String::new();
-        if self.drawn > 0 {
-            text.push_str(&format!("\r\x1b[{}A", self.drawn));
-        }
-        text.push_str("\x1b[?7l\x1b[J");
-        for l in frame {
-            text.push_str(l);
-            text.push('\n');
-        }
-        text.push_str("\x1b[?7h");
+        let text = self.drawing(frame);
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(text.as_bytes());
         let _ = stdout.flush();
-        self.drawn = frame.len();
     }
 
-    /// The end, `took` after the start: live, the frame gives way to every
-    /// line of the runs; then the table as the summary.
+    /// The bytes that [`Display::draw`] writes.
+    fn drawing(&mut self, frame: &[String]) -> String {
+        let mut text = String::new();
+        if !self.cleared {
+            self.cleared = true;
+            text.push_str("\x1b[2J");
+        }
+        text.push_str("\x1b[?7l\x1b[H");
+        for l in frame {
+            text.push_str(l);
+            text.push_str("\x1b[K\n");
+        }
+        text.push_str("\x1b[J\x1b[?7h");
+        text
+    }
+
+    /// The end, `took` after the start: live, the screen is cleared for
+    /// every line of the runs; then the table as the summary.
     pub(crate) fn finish(&mut self, rows: &[TableRow], took: Duration) {
         if self.live {
             self.draw(&[]);
@@ -646,6 +658,20 @@ mod tests {
         assert_eq!(frame.len(), 5, "{frame:?}");
         assert_eq!(frame[4], "└─ waits for nobody: CI");
         assert!(d.frame(&rows, left, every, (1, 80), false).len() < 2);
+    }
+
+    #[test]
+    fn each_frame_is_drawn_from_the_top_of_a_screen_cleared_once() {
+        let mut d = Display::captured();
+        let frame = ["header".to_string(), "  a#1  queued".to_string()];
+        assert_eq!(
+            d.drawing(&frame),
+            "\x1b[2J\x1b[?7l\x1b[Hheader\x1b[K\n  a#1  queued\x1b[K\n\x1b[J\x1b[?7h"
+        );
+        assert_eq!(
+            d.drawing(&frame[..1]),
+            "\x1b[?7l\x1b[Hheader\x1b[K\n\x1b[J\x1b[?7h"
+        );
     }
 
     #[test]

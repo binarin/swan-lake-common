@@ -2361,7 +2361,9 @@ the count over. `--interval` is at least 1 s when following (0 is taken as
 (removed by another run), every change not done fails with the same
 error as at the start (`error: the current directory is gone …`, exit 2).
 
-On a terminal it shows a table redrawn in place, a row per change: its
+On a terminal it clears the screen and shows a table at its top, redrawn
+there each time (so that it stays put, with the runs' lines scrolling
+under it), a row per change: its
 stage (`queued`, `running`, `waits: nobody`, `waits: owner`, `waits:
 anyone`, `landed`, `nothing to land`, `error`, `timed out`, `skipped`), how
 long it has taken, and what it waits on, with the last lines of the runs
@@ -2377,7 +2379,7 @@ it prints `following <change> for up to <timeout>, looking every
 differ from the run before (a wait is said once, not at each look), and a
 line for each change that fails a run, is skipped or times out
 (`<change>: skipped: …`, `<change>: timed out: …`). At the end both print
-every line, then `after <time>:` and the final table, which stays as the
+every line (on a terminal, on the screen cleared again), then `after <time>:` and the final table, which stays as the
 summary. A change whose run finds nothing to land (no consumer has a
 merged MR) is `nothing to land`, not counted as landed.
 
