@@ -50,8 +50,10 @@ mr = 7
   rewrites it in a fixed form. Master never has one.
 - CI builds the consumer MR with those inputs overridden by the MRs'
   heads, and `swl check` gates it.
-- The owner lands the change (`swl land`): the shared MRs merge, common is
-  promoted, and the entries become a lock commit on the consumer branch
+- The owner lands the change (`swl land`): once each consumer MR is on its
+  base and its CI is green against the shared MRs' current heads (a
+  failing consumer stops it before anything merges), the shared MRs merge,
+  common is promoted, and the entries become a lock commit on the consumer branch
   (`swl finalize`); `swl land --follow` keeps going while CI, the mirror or
   the forge is working, up to `--timeout`, and `swl land A B C` lands
   several changes so, common first, then `swl bump` when a consumer is

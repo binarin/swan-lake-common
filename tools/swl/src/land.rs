@@ -5,7 +5,10 @@
 //!
 //! 1. The shared MRs that the consumers' `swl.toml` entries name, nested
 //!    entries first: one behind its base is rebased and pushed with a lease
-//!    ([`refresh`]), a draft is marked ready, then it is merged by
+//!    ([`refresh`]). Then the gate ([`Lander::consumer_gate`]): each consumer
+//!    MR is brought onto its base, and its CI, which builds against the
+//!    shared MRs' heads, must be green and newer than them; else nothing
+//!    is merged. Then each shared MR, a draft marked ready, is merged by
 //!    fast-forward: now when its checks are green, else when they succeed.
 //! 2. A merged MR whose input `flake.nix` declares at a branch other than the
 //!    base (common's `swan-lake-current`) is promoted: that branch is
@@ -309,6 +312,17 @@ pub(crate) fn push_rejection(msg: &str) -> Option<Rejection> {
 /// One shared MR to land: the first consumer that names it, the input path
 /// there, and the entry.
 type SharedMr = (String, String, Entry);
+
+/// How the green CI of a consumer stands against its shared MRs' heads
+/// ([`Lander::ci_predates`]).
+enum CiAge<'a> {
+    /// Newer than every head, or not dated.
+    Counts,
+    /// Older than the head of this shared MR (`repo#n`).
+    Predates(String, &'a str),
+    /// This shared MR's head has no CI run yet, which would date it.
+    SharedUndated(String, &'a str),
+}
 
 /// A repo's base branch as just fetched into its source, for a merge.
 struct FetchedBase {
@@ -619,11 +633,15 @@ impl Lander<'_> {
     }
 
     /// Steps 1 and 2 for one shared MR; its checkout, if any, in `ws`.
+    /// Without `merge`, only what comes before its merge (its refresh onto
+    /// its base), for the consumers' gate ([`Lander::consumer_gate`]): a
+    /// merged one is done, its promotion left for the run with `merge`.
     fn shared(
         &self,
         rows: &[Row],
         ws: Option<&Workspace>,
         (_, path, e): &SharedMr,
+        merge: bool,
     ) -> Result<Step> {
         let cmd = self.rerun();
         let key = format!("{}#{}", e.repo, e.mr);
@@ -699,6 +717,9 @@ impl Lander<'_> {
                 if let Some(base) = &direct
                     && (!base.is_base_of(info) || base.has(&info.head_sha))
                 {
+                    if !merge {
+                        return Ok(Step::Done);
+                    }
                     return self.merge_direct_onto(&which, &e.repo, info, &rebase, base);
                 }
                 let part = Part {
@@ -712,11 +733,15 @@ impl Lander<'_> {
                     Step::Done => {}
                     step => return Ok(step),
                 }
+                if !merge {
+                    return Ok(Step::Done);
+                }
                 match &direct {
                     Some(base) => self.merge_direct_onto(&which, &e.repo, info, &rebase, base),
                     None => self.merge(&which, &e.repo, info, &rebase),
                 }
             }
+            MrRead::Merged { .. } if !merge => Ok(Step::Done),
             MrRead::Merged {
                 merge_commit,
                 promotion,
@@ -750,6 +775,234 @@ impl Lander<'_> {
                 }
             }
         }
+    }
+
+    /// The gate before the shared MRs of the consumer `consumer` (its
+    /// `swl.toml` `entries`) merge: while one of them is open, the
+    /// consumer's open MR is first brought onto its base (refreshed, in
+    /// its checkout `dir` of the workspace `root` when given, as step 3
+    /// would), then its CI, which builds against the shared MRs' heads,
+    /// must be green and newer than each of those heads
+    /// ([`Lander::ci_predates`]): so that a consumer that the shared change
+    /// breaks stops the landing before anything is merged. CI pending waits
+    /// for nobody; failing, for anyone; green but older than a shared head,
+    /// its CI is run again (the MR closed and reopened) and it waits for
+    /// nobody. `--direct` waits for no CI and runs none again, but stops at
+    /// a failing one, unless `--force`, which skips the CI.
+    fn consumer_gate(
+        &self,
+        rows: &[Row],
+        checkout: Option<(&Path, &Checkout)>,
+        consumer: &str,
+        entries: &[Entry],
+    ) -> Result<Step> {
+        let cmd = self.rerun();
+        let Some(RowFacts::Consumer(f)) = rows
+            .iter()
+            .find(|r| r.name == consumer && r.follows.is_none())
+            .map(|r| &r.facts)
+        else {
+            return Ok(Step::Done);
+        };
+        let MrFacts::Read {
+            number,
+            read: MrRead::Open { info, .. },
+        } = &f.mr
+        else {
+            return Ok(Step::Done);
+        };
+        let open: Vec<(MrRef, &PrInfo)> = entries
+            .iter()
+            .filter_map(|e| {
+                let key = format!("{}#{}", e.repo, e.mr);
+                let row = rows
+                    .iter()
+                    .find(|r| r.follows.as_deref() == Some(key.as_str()))?;
+                match row.mr_read()? {
+                    (_, MrRead::Open { info, .. }) => Some((MrRef::new(&e.repo, e.mr), info)),
+                    _ => None,
+                }
+            })
+            .collect();
+        if open.is_empty() {
+            return Ok(Step::Done);
+        }
+        let mr = MrRef::new(consumer, *number);
+        let which = mr.link();
+        let _span = tracing::debug_span!("consumer gate", %which).entered();
+        self.report.section_mr(&mr, &[consumer]);
+        let heads = open
+            .iter()
+            .map(|(m, i)| format!("{} at {}", m.link(), short(&i.head_sha)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some((root, c)) = checkout
+            && f.remote == RemoteBranch::Same
+        {
+            let part = Part {
+                which: which.clone(),
+                repo: consumer,
+                info,
+                place: Place::Checkout { dir: &c.dir, root },
+                consumer: true,
+            };
+            match refresh::refresh(self, &part)? {
+                Step::Done => {}
+                step => return Ok(step),
+            }
+        }
+        if self.opts.direct && self.opts.force {
+            self.report.warn(format!(
+                "{which}: not reading its CI against {heads} (--direct --force)"
+            ));
+            return Ok(Step::Done);
+        }
+        let ci = match self.reader.commit_status(consumer, &info.head_sha) {
+            Ok(ci) => ci,
+            Err(e) => {
+                return stop(
+                    Waits::Nobody,
+                    format!("{which}: its CI cannot be read ({e:#}); rerun {cmd}"),
+                );
+            }
+        };
+        tracing::debug!(?ci, "the consumer head's CI before its shared MRs merge");
+        let not_waiting = |state: &str| {
+            self.report.warn(format!(
+                "{which}: not waiting for its CI against {heads} ({state}): --direct merges them \
+                 now"
+            ));
+            Ok(Step::Done)
+        };
+        match ci {
+            Some(CiState::Failing(s)) => {
+                let force = match self.opts.direct {
+                    true => " (or add --force to merge them anyway)",
+                    false => "",
+                };
+                stop(
+                    Waits::Anyone,
+                    format!(
+                        "{which}: CI failing ({s}) against {heads}, which are not merged: fix \
+                         it, then rerun {cmd}{force}"
+                    ),
+                )
+            }
+            Some(CiState::Pending) | Some(CiState::None) | None if self.opts.direct => {
+                not_waiting("CI pending")
+            }
+            Some(CiState::Pending) | Some(CiState::None) | None => stop(
+                Waits::Nobody,
+                format!("{which} waits for its CI against {heads} before they merge; rerun {cmd}"),
+            ),
+            Some(CiState::Green) => {
+                let age = match self.ci_predates(consumer, &info.head_sha, &open) {
+                    Ok(age) => age,
+                    Err(e) => {
+                        return stop(
+                            Waits::Nobody,
+                            format!("{which}: its CI runs cannot be read ({e:#}); rerun {cmd}"),
+                        );
+                    }
+                };
+                match age {
+                    CiAge::Counts => Ok(Step::Done),
+                    _ if self.opts.direct => not_waiting("its green CI is older than them"),
+                    CiAge::SharedUndated(shared, head) => stop(
+                        Waits::Nobody,
+                        format!(
+                            "{which}: {shared} has no CI run at its head {} yet, which would \
+                             tell whether the CI of {which} is newer; rerun {cmd}",
+                            short(head)
+                        ),
+                    ),
+                    CiAge::Predates(shared, head) => self.rerun_ci(
+                        &which,
+                        consumer,
+                        *number,
+                        &format!("its green CI ran before {shared} was at {}", short(head)),
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Whether the CI of the consumer `repo` at `head` is newer than each
+    /// of the shared MRs' heads in `shared`, which it built against: its
+    /// latest Forgejo Actions run of each workflow came after the first run
+    /// at each shared head (run ids grow with each run on the forge), which
+    /// the push of that head started. A consumer without runs at its head
+    /// (CI that is not Forgejo Actions) cannot be dated: its CI counts.
+    fn ci_predates<'s>(
+        &self,
+        repo: &str,
+        head: &str,
+        shared: &'s [(MrRef, &PrInfo)],
+    ) -> Result<CiAge<'s>> {
+        let mut latest: BTreeMap<String, u64> = BTreeMap::new();
+        for run in self.reader.head_runs(repo, head)? {
+            let id = latest.entry(run.workflow).or_default();
+            *id = (*id).max(run.id);
+        }
+        let Some(oldest) = latest.values().min().copied() else {
+            tracing::debug!("no CI runs at the consumer head: its CI is not dated");
+            return Ok(CiAge::Counts);
+        };
+        for (mr, info) in shared {
+            let first = self
+                .reader
+                .head_runs(&mr.repo, &info.head_sha)?
+                .iter()
+                .map(|r| r.id)
+                .min();
+            tracing::debug!(shared = %mr.link(), ?first, oldest, "dating the consumer's CI");
+            match first {
+                None => return Ok(CiAge::SharedUndated(mr.link(), &info.head_sha)),
+                Some(first) if oldest < first => {
+                    return Ok(CiAge::Predates(mr.link(), &info.head_sha));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(CiAge::Counts)
+    }
+
+    /// Runs the CI of the open MR `repo#number` (`which`) again, at the
+    /// same head, by closing and reopening it (its workflows run on
+    /// `reopened`), because `why`; then waits for nobody.
+    fn rerun_ci(&self, which: &str, repo: &str, number: u64, why: &str) -> Result<Step> {
+        let cmd = self.rerun();
+        if !self.act(
+            &format!("rerun ci {which}"),
+            &format!("run the CI of {which} again ({why}): close and reopen it"),
+        )? {
+            return self.dry_stop(&format!(
+                "{which} waits for its CI, then the shared MRs merge"
+            ));
+        }
+        if let CloseOutcome::Refused(why) = self.writer.close_pr(repo, number)? {
+            return stop(
+                Waits::Owner,
+                format!(
+                    "{which}: closing it to run its CI again was refused ({why}); run its CI \
+                     again on the forge, then rerun {cmd}"
+                ),
+            );
+        }
+        if let Some(why) = self.writer.reopen_pr(repo, number)? {
+            return stop(
+                Waits::Owner,
+                format!(
+                    "{which} is closed: reopening it was refused ({why}); reopen it on the forge, then rerun {cmd}"
+                ),
+            );
+        }
+        stop(
+            Waits::Nobody,
+            format!(
+                "{which} waits for its CI, run again, before the shared MRs merge; rerun {cmd}"
+            ),
+        )
     }
 
     /// Why `info`'s head is not mergeable by fast-forward into `repo`'s
@@ -1914,8 +2167,26 @@ impl Lander<'_> {
                 manifests.push((c.name.clone(), m));
             }
         }
-        for mr in shared_entries(&manifests) {
-            match self.shared(rows, Some(ws), &mr)? {
+        let shared = shared_entries(&manifests);
+        for mr in &shared {
+            match self.shared(rows, Some(ws), mr, false)? {
+                Step::Done => {}
+                other => return Ok(other),
+            }
+        }
+        for c in &consumers {
+            let entries = manifests
+                .iter()
+                .find(|(name, _)| *name == c.name)
+                .map(|(_, m)| m.inputs.values().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            match self.consumer_gate(rows, Some((&ws.root, c)), &c.name, &entries)? {
+                Step::Done => {}
+                other => return Ok(other),
+            }
+        }
+        for mr in &shared {
+            match self.shared(rows, Some(ws), mr, true)? {
                 Step::Done => {}
                 other => return Ok(other),
             }
@@ -2148,6 +2419,10 @@ pub struct DryRunWriter;
 
 impl ForgeWriter for DryRunWriter {
     fn set_title(&self, _: &str, _: u64, _: &str) -> Result<()> {
+        bail!("a dry run writes nothing")
+    }
+
+    fn reopen_pr(&self, _: &str, _: u64) -> Result<Option<String>> {
         bail!("a dry run writes nothing")
     }
 
@@ -2396,8 +2671,17 @@ pub(crate) fn land_from(
                 dir.display()
             ),
         );
-        for mr in shared_entries(&[(consumer.clone(), mr.manifest)]) {
-            match lander.shared(&rows, None, &mr)? {
+        let entries: Vec<Entry> = mr.manifest.inputs.values().cloned().collect();
+        let shared = shared_entries(&[(consumer.clone(), mr.manifest)]);
+        let steps = shared
+            .iter()
+            .map(|mr| lander.shared(&rows, None, mr, false))
+            .chain(std::iter::once_with(|| {
+                lander.consumer_gate(&rows, None, &consumer, &entries)
+            }))
+            .chain(shared.iter().map(|mr| lander.shared(&rows, None, mr, true)));
+        for step in steps {
+            match step? {
                 Step::Done => {}
                 Step::Progress => unreachable!("a dry run writes nothing"),
                 Step::Planned(then) => return Ok(ended_planned(report, &then)),

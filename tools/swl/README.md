@@ -2052,7 +2052,38 @@ whom. Rerun it to continue. The steps:
    the checkout does not allow it (changes or untracked files, another
    branch, a HEAD other than the remote branch's), the branch has merge
    commits, or the rebase conflicts, it waits for anyone, with the reason;
-   nothing is merged. A draft (`WIP:`
+   nothing is merged.
+
+   Then, before any shared MR of the change merges, the gate: each
+   consumer whose `swl.toml` names an open shared MR, its MR open, is
+   brought onto its base first (rebased and pushed as in step 3), and its
+   CI, which builds against the shared MRs' heads (`swl ci env`), must be
+   green, so that a consumer that the shared change breaks (an option
+   dropped that its master, rebased in, still uses) stops the landing
+   before common's master or `swan-lake-current` has the change. Pending
+   (or no status yet) waits for nobody: `<consumer>#<MR> waits for its CI
+   against <shared>#<N> at <rev> before they merge`; failing waits for
+   anyone: `<consumer>#<MR>: CI failing (<state>) against <shared>#<N> at
+   <rev>, which are not merged`. A green CI counts only when it is newer
+   than each shared head it built against: `swl ci env` reads the shared
+   MRs' heads when the job starts and records nothing, so the run is dated
+   by Forgejo Actions run ids, which grow with each run on the forge: the
+   consumer's latest run of each workflow at its head must be newer than
+   the first run at each open shared MR's current head (the run that the
+   push of that head started). A shared head rebased since (by this run, or
+   onto an earlier landing of a batch) so makes the consumer's green stale:
+   its CI is run again, the consumer MR closed and reopened (its workflows
+   run on `reopened`), `run the CI of <consumer>#<MR> again (its green CI
+   ran before <shared>#<N> was at <rev>): close and reopen it`, and it
+   waits for nobody. A shared head without a run yet waits for nobody; a
+   consumer without runs at its head (CI that is not Forgejo Actions) is
+   not dated, its status counts. With `--direct`, a failing CI stops
+   likewise (`or add --force to merge them anyway`), while pending or stale
+   CI is only a warning and nothing is run again; with `--direct --force`
+   the CI is not read. In a batch each change passes the gate at its turn,
+   after the changes before it landed, onto bases that hold them.
+
+   A draft (`WIP:`
    title) is marked ready (its title without the prefix); a draft without
    that prefix is for anyone to mark ready on the forge. Then it is merged
    with Forgejo's API,

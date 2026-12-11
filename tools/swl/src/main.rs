@@ -157,7 +157,7 @@ enum Commands {
         #[arg(long, short = 'l', conflicts_with = "no_fetch")]
         local: bool,
     },
-    /// Land the workspace's change, or several changes: merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
+    /// Land the workspace's change, or several changes: once each consumer MR is on its base and its CI green against the shared MRs' heads, merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
         after_help = "Several changes land in a lane per consumer repo, side by side; a landing of common holds the later lanes until it is promoted. A run (but a dry run) locks the repos it writes to: another land or bump of them stops. Following, a run that fails (a fetch, the forge) is tried again at the next --interval; the change fails after 3 failures in a row, or when the deadline comes while it fails. With several changes, an argument naming a workspace that is gone counts as landed (landing removes it), so that rerunning the same command line resumes.\n\nExit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
     )]

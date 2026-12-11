@@ -129,6 +129,8 @@ impl Change {
         t.f.git(&forge_consumer, &["update-ref", "refs/pull/2/head", &head]);
         t.f.api
             .set_pr("swan-lake", 2, "open", "sl-0020-land", &head, None);
+        // Its CI, against common#1's head, passed: the shared MR may merge.
+        t.f.api.set_status("swan-lake", &head, "success");
         t
     }
 
@@ -2681,7 +2683,7 @@ fn land_cancels_the_ci_runs_of_an_mr_merged_on_its_schedule_since_and_only_warns
         5,
         "swan-lake-common#1 waits for CI, then it merges",
     );
-    assert!(t.f.api.run_requests().is_empty(), "nothing has landed");
+    assert!(t.cancelled_runs().is_empty(), "nothing has landed");
 
     // CI succeeds: the forge merges common#1 on its schedule, its run of
     // fork-pr.yaml still going.
@@ -2801,11 +2803,13 @@ fn land_direct_cancels_an_mrs_ci_runs_after_the_push_also_when_the_marking_is_re
     assert!(log.contains("every MR of the change is merged"), "{log}");
     assert_eq!(t.f.api.run_status(COMMON, 42), "cancelled");
     assert_eq!(t.cancelled_runs(), ["41", "42"]);
-    // swan-lake lists no workflows: none of its runs is asked for.
+    // swan-lake lists no workflows: none of its runs is asked for to
+    // cancel (the gate before common#1 merged asked for those at its head).
     assert!(
         t.f.api
             .run_requests()
             .iter()
+            .filter(|r| r.contains("workflow_id=") || r.starts_with("POST "))
             .all(|r| r.contains("/swan-lake-common/")),
         "{:?}",
         t.f.api.run_requests()
@@ -2990,14 +2994,22 @@ fn land_refuses_a_running_experiments_common_mr_and_leaves_it_to_promote() {
         .set_pr("swan-lake-common", 1, "draft", "sl-0020-land", &c2, None);
 
     // An experiment of another branch leaves common#1 a plain MR, which land
-    // merges as before.
+    // merges as before: once the consumer, behind the experiment's lock on
+    // its master, is rebased onto it and green (the gate before common#1
+    // merges).
     t.f.lock_experiment("swan-lake", "common-next", Some("sl-0099-other"));
     let log = stdout(&t.land(&["--dry-run"]));
     assert!(!log.contains("running experiment"), "{log}");
-    assert!(log.contains("would mark swan-lake-common#1 ready"), "{log}");
+    assert!(
+        log.contains("would rebase sl-0020-land of swan-lake#2"),
+        "{log}"
+    );
     t.f.lock_experiment("swan-lake", "common-next", None);
     let log = stdout(&t.land(&["--dry-run"]));
-    assert!(log.contains("would mark swan-lake-common#1 ready"), "{log}");
+    assert!(
+        log.contains("would rebase sl-0020-land of swan-lake#2"),
+        "{log}"
+    );
 
     // swl refresh does not rebase a running experiment's branch behind its
     // base either: the consumers' locks pin its revs.
@@ -3512,4 +3524,140 @@ fn a_second_land_or_bump_on_the_repos_of_a_running_land_is_refused() {
     // Gone with the process.
     let out = t.land(&[]);
     assert!(!text(&out).contains("is being landed"), "{}", text(&out));
+}
+
+impl Change {
+    /// The consumer MR swan-lake#2's head.
+    fn consumer_head(&self) -> String {
+        self.f.git(&self.consumer, &["rev-parse", "HEAD"])
+    }
+
+    /// Whether common#1, at `c2`, is still unmerged: its MR open and
+    /// common's master without its head.
+    fn common_unmerged(&self, c2: &str) -> bool {
+        let forge = self.f.forge_repo(COMMON);
+        self.pr(COMMON, 1)["merged"] != true
+            && self.f.git(&forge, &["merge-base", "master", c2]) != c2
+    }
+}
+
+/// Before common#1 merges, the consumer's CI, which builds against
+/// common#1's head, must be green: pending waits for nobody, failing for
+/// anyone, and nothing is merged; `--direct` stops at failing CI too,
+/// unless `--force`.
+#[test]
+fn land_merges_no_shared_mr_before_its_consumers_ci_is_green() {
+    let t = Change::new("land-gate");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "success");
+    let consumer = t.consumer_head();
+    let heads = format!("swan-lake-common#1 at {}", &c2[..12]);
+
+    t.f.api.set_status("swan-lake", &consumer, "pending");
+    let out = t.land(&[]);
+    failed(
+        &out,
+        5,
+        &format!("swan-lake#2 waits for its CI against {heads} before they merge"),
+    );
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert!(t.common_unmerged(&c2));
+
+    t.f.api.set_status("swan-lake", &consumer, "failure");
+    for extra in [&[][..], &["--direct"]] {
+        let out = t.land(extra);
+        failed(
+            &out,
+            4,
+            &format!("swan-lake#2: CI failing (failure) against {heads}, which are not merged"),
+        );
+        assert_eq!(
+            text(&out).contains("or add --force to merge them anyway"),
+            !extra.is_empty(),
+            "{}",
+            text(&out)
+        );
+        assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+        assert!(t.common_unmerged(&c2));
+    }
+
+    // --direct --force: the CI is not read; common#1 is pushed to master.
+    let out = t.land(&["--direct", "--force"]);
+    let log = out_text(&out);
+    assert!(
+        log.contains(&format!(
+            "├─ not reading its CI against {heads} (--direct --force)\n"
+        )),
+        "{log}{}",
+        text(&out)
+    );
+    assert!(!t.common_unmerged(&c2), "{log}");
+}
+
+/// A green CI of the consumer that ran before the shared MR's current
+/// head (its first CI run is newer than the consumer's latest) built
+/// against an older head: it does not count, and the consumer's CI runs
+/// again (its MR closed and reopened). A newer run counts.
+#[test]
+fn land_runs_the_consumers_ci_again_when_it_is_older_than_a_shared_head() {
+    let t = Change::new("land-gate-stale");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "success");
+    let consumer = t.consumer_head();
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(5, "check.yaml", "success", 2, &consumer),
+    );
+
+    // Common#1's head has no run yet, which would date it.
+    let out = t.land(&[]);
+    failed(
+        &out,
+        5,
+        &format!(
+            "swan-lake#2: swan-lake-common#1 has no CI run at its head {} yet",
+            &c2[..12]
+        ),
+    );
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+
+    // Common#1 was pushed (rebased) after the consumer's CI ran: stale.
+    t.f.api
+        .add_run(COMMON, mr_run(7, "common.yaml", "success", 1, &c2));
+    let why = format!(
+        "run the CI of swan-lake#2 again (its green CI ran before swan-lake-common#1 was at {}): \
+         close and reopen it",
+        &c2[..12]
+    );
+    let log = stdout(&t.land(&["--dry-run"]));
+    assert!(log.contains(&format!("would {why}")), "{log}");
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    let out = t.land(&[]);
+    failed(
+        &out,
+        5,
+        "swan-lake#2 waits for its CI, run again, before the shared MRs merge",
+    );
+    assert!(out_text(&out).contains(&why), "{}", out_text(&out));
+    let pulls = "/api/v1/repos/binarin/swan-lake/pulls/2";
+    assert_eq!(
+        t.f.api.writes(),
+        [
+            format!(r#"PATCH {pulls} {{"state":"closed"}}"#),
+            format!(r#"PATCH {pulls} {{"state":"open"}}"#),
+        ]
+    );
+    assert_eq!(t.pr("swan-lake", 2)["state"], "open");
+    assert!(t.common_unmerged(&c2));
+
+    // The run that the reopening started is newer: common#1 merges.
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(9, "check.yaml", "success", 2, &consumer),
+    );
+    let log = out_text(&t.land(&[]));
+    assert!(log.contains("swan-lake-common#1 is merged"), "{log}");
+    assert!(!t.common_unmerged(&c2), "{log}");
 }

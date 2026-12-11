@@ -270,6 +270,12 @@ pub trait PrReader {
         let _ = (repo, number, head, workflow);
         bail!("this reader does not list CI runs")
     }
+    /// Every run of `repo` at the commit `head`, of any workflow and event,
+    /// finished or not.
+    fn head_runs(&self, repo: &str, head: &str) -> Result<Vec<ActionRun>> {
+        let _ = (repo, head);
+        bail!("this reader does not list CI runs")
+    }
     /// What a 404 means for this reader.
     fn not_found(&self) -> &'static str {
         NOT_FOUND
@@ -584,13 +590,29 @@ fn read_mr_runs(
     head: &str,
     workflow: &str,
 ) -> Result<Vec<ActionRun>> {
+    let mut runs = read_head_runs(get, repo, head, Some(workflow))?;
+    runs.retain(|r| r.of_mr(number, head, workflow));
+    Ok(runs)
+}
+
+/// The runs of `repo` at the commit `head` (of `workflow` only, when
+/// given), from `GET /repos/{owner}/{repo}/actions/runs` filtered by head
+/// sha (and workflow), page by page (up to 20 pages).
+fn read_head_runs(
+    get: Get,
+    repo: &str,
+    head: &str,
+    workflow: Option<&str>,
+) -> Result<Vec<ActionRun>> {
     let mut out = Vec::new();
+    let workflow = workflow.map_or(String::new(), |w| {
+        format!("&workflow_id={}", encode_path(w, false))
+    });
     for page in 1..=20 {
         let path = format!(
-            "repos/{}/actions/runs?head_sha={}&workflow_id={}&limit={RUNS_PAGE_LIMIT}&page={page}",
+            "repos/{}/actions/runs?head_sha={}{workflow}&limit={RUNS_PAGE_LIMIT}&page={page}",
             slug(repo),
             encode_path(head, false),
-            encode_path(workflow, false)
         );
         let answer = get(&path)?;
         let body = match answer.code {
@@ -607,7 +629,7 @@ fn read_mr_runs(
         out.extend(
             runs.iter()
                 .filter_map(ActionRun::from_api)
-                .filter(|r| r.of_mr(number, head, workflow)),
+                .filter(|r| r.commit_sha == head),
         );
         if runs.len() < RUNS_PAGE_LIMIT {
             break;
@@ -1000,6 +1022,17 @@ impl PrReader for ForgeReader {
         read_mr_runs(&get, repo, number, head, workflow)
     }
 
+    fn head_runs(&self, repo: &str, head: &str) -> Result<Vec<ActionRun>> {
+        let get = |p: &str| {
+            let answer = self.get(p)?;
+            if answer.code == 404 && !answer.authed && self.rejected.load(Ordering::SeqCst) {
+                bail!(LOGIN_REJECTED);
+            }
+            Ok(answer)
+        };
+        read_head_runs(&get, repo, head, None)
+    }
+
     fn not_found(&self) -> &'static str {
         match self.token {
             Some(_) => "no such MR",
@@ -1199,6 +1232,9 @@ pub trait ForgeWriter {
     ) -> Result<PrInfo>;
     /// Closes the MR without merging it.
     fn close_pr(&self, repo: &str, number: u64) -> Result<CloseOutcome>;
+    /// Reopens the closed MR: its CI runs again (the workflows' `reopened`
+    /// event). `Some(why)` when the forge refused it (HTTP 403).
+    fn reopen_pr(&self, repo: &str, number: u64) -> Result<Option<String>>;
     /// Cancels the MR's scheduled merge, if any.
     fn cancel_scheduled_merge(&self, repo: &str, number: u64) -> Result<CancelOutcome>;
     /// Marks the MR merged by hand at `commit`, which its base branch has.
@@ -1294,6 +1330,27 @@ pub fn mark_merged_body(commit: &str) -> Value {
     serde_json::json!({ "Do": "manually-merged", "MergeCommitID": commit })
 }
 
+impl FjWriter {
+    /// Sets the MR's state, `open` or `closed`; `Some(why)` when the forge
+    /// refused it (HTTP 403).
+    fn set_pr_state(&self, repo: &str, number: u64, state: &str) -> Result<Option<String>> {
+        let path = format!("repos/{}/pulls/{number}", slug(repo));
+        let fields = serde_json::json!({ "state": state });
+        match self.send("PATCH", &path, Some(&fields))? {
+            (200 | 201, _) => Ok(None),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (403, text) => Ok(Some(format!(
+                "HTTP 403: {}",
+                serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| text.trim().to_string())
+            ))),
+            (code, text) => bail!("PATCH {path}: HTTP {code}: {}", text.trim()),
+        }
+    }
+}
+
 impl ForgeWriter for FjWriter {
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()> {
         self.edit_pr(repo, number, serde_json::json!({ "title": title }))
@@ -1343,20 +1400,14 @@ impl ForgeWriter for FjWriter {
     }
 
     fn close_pr(&self, repo: &str, number: u64) -> Result<CloseOutcome> {
-        let path = format!("repos/{}/pulls/{number}", slug(repo));
-        let fields = serde_json::json!({ "state": "closed" });
-        match self.send("PATCH", &path, Some(&fields))? {
-            (200 | 201, _) => Ok(CloseOutcome::Closed),
-            (401, _) => bail!(LOGIN_REJECTED),
-            (403, text) => Ok(CloseOutcome::Refused(format!(
-                "HTTP 403: {}",
-                serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("message")?.as_str().map(str::to_string))
-                    .unwrap_or_else(|| text.trim().to_string())
-            ))),
-            (code, text) => bail!("PATCH {path}: HTTP {code}: {}", text.trim()),
-        }
+        Ok(match self.set_pr_state(repo, number, "closed")? {
+            None => CloseOutcome::Closed,
+            Some(why) => CloseOutcome::Refused(why),
+        })
+    }
+
+    fn reopen_pr(&self, repo: &str, number: u64) -> Result<Option<String>> {
+        self.set_pr_state(repo, number, "open")
     }
 
     fn cancel_scheduled_merge(&self, repo: &str, number: u64) -> Result<CancelOutcome> {
