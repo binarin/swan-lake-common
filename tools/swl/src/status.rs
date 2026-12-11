@@ -2473,8 +2473,10 @@ pub fn run(
 /// After the rows: the consumers `repos` of the change whose base locks
 /// common behind its promotion branch ([`behind_promoted`]), under a
 /// heading, the branch read from them alone, so that no other consumer is
-/// fetched. Nothing when none is, when the change has no consumer of
-/// common, or when that cannot be read: the rows say what cannot.
+/// fetched; then common's master ahead of that branch, if it is (read
+/// from the same fetch of common). Nothing when neither, when the change
+/// has no consumer of common, or when that cannot be read: the rows say
+/// what cannot.
 fn print_behind_promoted(config: &Config, fetcher: &Fetcher, repos: &[&str]) {
     let repos: Vec<&str> = repos
         .iter()
@@ -2496,13 +2498,15 @@ fn print_behind_promoted(config: &Config, fetcher: &Fetcher, repos: &[&str]) {
         .map(|r| (r.to_string(), crate::bump::base_lock(config, fetcher, r)))
         .collect();
     let lines = behind_promoted::base_lines(config, &bases, &tip);
-    if lines.is_empty() {
-        return;
-    }
     let mut stdout = anstream::stdout();
-    let _ = writeln!(stdout, "\n{}", behind_promoted::heading(&tip));
-    for l in lines {
-        let _ = writeln!(stdout, "{l}");
+    if !lines.is_empty() {
+        let _ = writeln!(stdout, "\n{}", behind_promoted::heading(&tip));
+        for l in lines {
+            let _ = writeln!(stdout, "{l}");
+        }
+    }
+    if let Some(line) = tip.unpromoted() {
+        let _ = writeln!(stdout, "\n{line}");
     }
 }
 

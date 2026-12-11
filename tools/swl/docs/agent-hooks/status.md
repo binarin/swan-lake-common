@@ -58,7 +58,8 @@ with the fix on stderr.
 After the rows, a consumer of the change whose base locks common behind
 its promotion branch is listed (`consumers behind swan-lake-current …`):
 a landed change of common that `swl bump`, the owner's, has not moved it
-to yet. A workspace's status then names the running swl and the one its
+to yet; and `swan-lake-current … is behind common's master …` when a bump
+was stopped before its promotion (the owner's to rerun). A workspace's status then names the running swl and the one its
 wrappers exec; when they differ, a warning says to rerun `swl env`.
 
 ## `swl ls [--no-fetch]`, `swl ls --local`

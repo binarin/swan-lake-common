@@ -1,7 +1,8 @@
 //! Consumers whose base locks common behind its promotion branch
 //! (`swan-lake-current`): a change of common landed and promoted that `swl
-//! bump` has not moved them to yet. `swl ls` and `swl status` say so; a
-//! batch `swl land` bumps them at its end.
+//! bump` has not moved them to yet; and common's master ahead of that
+//! branch: a bump relocked on master but not promoted (interrupted). `swl
+//! ls` and `swl status` say so; a batch `swl land` bumps at its end.
 
 use std::path::PathBuf;
 
@@ -25,6 +26,9 @@ pub(crate) struct PromotedTip {
     pub(crate) rev: String,
     /// Common's source, which has the history to compare in.
     source: PathBuf,
+    /// Common's base branch (`master`), which `swl bump` promotes from, and
+    /// its tip, as fetched with the branch; `None` when not known.
+    master: Option<(String, String)>,
 }
 
 /// The tip of the branch that the consumers declare for common
@@ -59,10 +63,14 @@ fn tip_of(config: &Config, fetcher: &Fetcher, target: PromotionTarget) -> Result
     let tracking = format!("refs/remotes/{remote}/{}", target.branch);
     let rev = rev_parse(&source, &tracking)
         .with_context(|| format!("{tracking} is not known in {}", source.display()))?;
+    let master = crate::bump::base_branch(base).to_string();
+    let master =
+        rev_parse(&source, &format!("refs/remotes/{remote}/{master}")).map(|r| (master, r));
     Ok(PromotedTip {
         branch: target.branch,
         rev,
         source,
+        master,
     })
 }
 
@@ -70,6 +78,22 @@ impl PromotedTip {
     /// Whether the branch has `commit`; not when common's source lacks it.
     pub(crate) fn has(&self, commit: &str) -> bool {
         crate::bump::is_ancestor(&self.source, commit, &self.rev)
+    }
+
+    /// When common's master has commits that the branch lacks (a bump
+    /// relocked on master, its promotion not done): `<branch> at <rev> is
+    /// behind common's <master> at <rev> by N (swl bump promotes them)`.
+    pub(crate) fn unpromoted(&self) -> Option<String> {
+        let (master, master_rev) = self.master.as_ref()?;
+        match lag(&self.source, &self.rev, master_rev) {
+            Lag::Behind { count, .. } => Some(format!(
+                "{} at {} is behind common's {master} at {} by {count} (swl bump promotes them)",
+                self.branch,
+                short7(&self.rev),
+                short7(master_rev)
+            )),
+            Lag::Level | Lag::Unknown(_) => None,
+        }
     }
 }
 

@@ -397,14 +397,16 @@ fn next_behind_lines(
 }
 
 /// The consumers whose base locks common behind its promotion branch
-/// ([`behind_promoted`]): the heading and a line per input behind; `None`
-/// when the branch or its tip cannot be read (no consumer, not fetched
-/// yet), which the other sections say.
+/// ([`behind_promoted`]): the heading and a line per input behind; then
+/// the line of common's master ahead of the branch, if it is
+/// ([`behind_promoted::PromotedTip::unpromoted`]). `None` when the branch
+/// or its tip cannot be read (no consumer, not fetched yet), which the
+/// other sections say.
 fn promoted_behind_lines(
     config: &Config,
     fetcher: &Fetcher,
     bases: &[(String, Result<Option<BaseLock>>)],
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, Vec<String>, Option<String>)> {
     let tip = match behind_promoted::promoted_tip(config, fetcher, "swl ls") {
         Ok(tip) => tip,
         Err(e) => {
@@ -419,6 +421,7 @@ fn promoted_behind_lines(
     Some((
         behind_promoted::heading(&tip),
         behind_promoted::base_lines(config, bases, &tip),
+        tip.unpromoted(),
     ))
 }
 
@@ -496,12 +499,15 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
             let _ = writeln!(stdout, "{l}");
         }
     }
-    if let Some((heading, lines)) = promoted
-        && !lines.is_empty()
-    {
-        let _ = writeln!(stdout, "\n{heading}");
-        for l in lines {
-            let _ = writeln!(stdout, "{l}");
+    if let Some((heading, lines, unpromoted)) = promoted {
+        if !lines.is_empty() {
+            let _ = writeln!(stdout, "\n{heading}");
+            for l in lines {
+                let _ = writeln!(stdout, "{l}");
+            }
+        }
+        if let Some(line) = unpromoted {
+            let _ = writeln!(stdout, "\n{line}");
         }
     }
     match listing {

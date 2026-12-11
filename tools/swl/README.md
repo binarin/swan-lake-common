@@ -1224,11 +1224,20 @@ consumers behind swan-lake-current at 9a1c2e4, at their bases (swl bump moves th
   swan-lake origin/master: common locked 8327d67 is behind swan-lake-current at 9a1c2e4 by 1
 ```
 
+Then, when common's master has commits that the promotion branch lacks (a
+`swl bump` that relocked common on master but was stopped before it
+promoted it), a line says so, as `swl ls` does:
+
+```
+swan-lake-current at 9a1c2e4 is behind common's master at 33a2bda by 1 (swl bump promotes them)
+```
+
 It is a notice: no row changes. The promotion branch is read from the
 change's own consumers, so that status fetches no other consumer, only
-common besides them. Nothing is printed when no consumer is behind, when
-the change has no consumer of common, or when the branch or its tip
-cannot be read.
+common besides them (master comes with that fetch of common). Nothing is
+printed when no consumer is behind and master is not ahead, when the
+change has no consumer of common, or when the branch or its tip cannot be
+read.
 
 For a workspace, after the rows, `status` names the running swl (at the
 package's wrapper that `SWL_SELF` names, when set) and the one the wrappers
@@ -1367,7 +1376,12 @@ promoted that `swl bump` has not moved the consumer to yet; `swl land`
 with several MRs or `--follow` runs that bump at its end (see
 [Landing](#landing)). The section is left out when no consumer is behind,
 and when the branch or its tip cannot be read (no consumer, or with
-`--no-fetch` a branch not fetched yet).
+`--no-fetch` a branch not fetched yet). After it, when common's master
+(fetched with the branch) has commits that the branch lacks, a line
+`<branch> at <rev> is behind common's master at <rev> by N (swl bump
+promotes them)`: a `swl bump` that relocked common on master but was
+stopped before its promotion, which a rerun of `swl bump` (or the bump at
+the end of a followed `swl land`) finishes.
 
 Then the open MRs (drafts too, by anyone) of every repo of the config,
 from `GET /repos/{owner}/{repo}/pulls?state=open` (read as `status` reads
@@ -2465,8 +2479,11 @@ common behind it (a consumer that no change landed common through), a full
 `swl bump` runs in the same process (see [Bump](#bump): common's own
 inputs relocked too, promoted, a bump MR per consumer), followed as the
 changes were, as the last row of the table (`bump`, `done` when finished);
-otherwise it says `no consumer is behind <branch> at <rev>: nothing to
-bump`. `--bump` runs it also when no consumer is behind (refused with
+so does it when common's master is ahead of that branch (a bump relocked
+on master but stopped before its promotion: `<branch> at <rev> is behind
+common's master at <rev> by N (swl bump promotes them)`, which the bump
+then promotes); otherwise it says `no consumer is behind <branch> at
+<rev>: nothing to bump`. `--bump` runs it also when no consumer is behind (refused with
 `--dry-run`, which stops before the bump: `swl bump --dry-run` shows it).
 When a change did not land, the bump is skipped (`not every change landed; swl bump moves
 the consumers once they have`). `--direct` applies to the bump's MRs too.

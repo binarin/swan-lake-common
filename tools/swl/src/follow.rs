@@ -926,12 +926,15 @@ impl<'a> LandDriver<'a> {
 
 impl LandDriver<'_> {
     /// One run of `swl bump`, with every repo locked; when
-    /// `only_if_behind`, none when no consumer is behind.
+    /// `only_if_behind`, none when no consumer is behind the promotion
+    /// branch and common's master is not ahead of it (a bump relocked on
+    /// master but not promoted, which a rerun finishes).
     fn bump_now(&mut self, only_if_behind: bool) -> Result<Ended> {
         if only_if_behind && !self.bump_begun {
             let (tip, behind) =
                 behind_promoted::consumers_behind(self.config, &Fetcher::new(true), "swl land")?;
-            if behind.is_empty() {
+            let unpromoted = tip.unpromoted();
+            if behind.is_empty() && unpromoted.is_none() {
                 style::say(
                     "swl land",
                     Tone::Plain,
@@ -943,8 +946,13 @@ impl LandDriver<'_> {
                 );
                 return Ok(Ended::Done);
             }
-            style::say("swl land", Tone::Plain, behind_promoted::heading(&tip));
-            behind.iter().for_each(style::out);
+            if let Some(line) = unpromoted {
+                style::say("swl land", Tone::Plain, line);
+            }
+            if !behind.is_empty() {
+                style::say("swl land", Tone::Plain, behind_promoted::heading(&tip));
+                behind.iter().for_each(style::out);
+            }
         }
         if let Some(lock) = &mut self.lock {
             let all = self.config.repos().map(|(r, _)| r.to_string()).collect();
