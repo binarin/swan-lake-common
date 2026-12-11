@@ -13,9 +13,6 @@
 			       (expand-file-name "~/tmp"))
 			   b/xdg-app))
 
-(defvar browse-url-generic-program)
-
-(setf browse-url-browser-function 'browse-url-generic
-      browse-url-generic-program "smart-browser-chooser")
+(setf browse-url-browser-function 'browse-url-xdg-open)
 
 (provide 'b-xdg)
