@@ -2569,3 +2569,66 @@ fn a_bump_relocked_on_master_but_not_promoted_is_shown_and_finished_by_a_followe
     assert!(log.contains("├─ promoted current to "), "{log}");
     assert_eq!(t.rev(COMMON, "current"), bumped, "{log}{}", text(&out));
 }
+
+/// Common's master ahead of the promotion branch with a commit that is
+/// not `swl bump`'s own (pushed by hand): `ls` and `status` say it is not
+/// promoted and name `swl promote`, and a followed land does not bump for
+/// it, which `swl bump` would refuse.
+#[test]
+fn a_commit_on_masters_not_swl_bumps_is_shown_for_swl_promote_and_not_bumped_by_a_followed_land() {
+    let t = Bump::new("bump-unpromoted-foreign");
+    let env = [
+        ("SWL_FJ_KEYS", t.keys.as_str()),
+        ("SWL_ALLOW_FILE_URLS", "1"),
+    ];
+    let c1 = t.rev(COMMON, "master");
+    let pushed = t.f.commit_on_forge(COMMON, "master", "by hand");
+    let line = format!(
+        "current at {} is behind common's master at {} by 1, not promoted (swl promote {})",
+        &c1[..7],
+        &pushed[..7],
+        &pushed[..7]
+    );
+
+    let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &env));
+    assert!(ls.contains(&format!("\n{line}\n")), "{ls}");
+    assert!(!ls.contains("swl bump promotes them"), "{ls}");
+    let work = t.f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&t.f.swl_env(&work, &["start", "SL-0001-x", "swan-lake"], &env));
+    let status = stdout(&t.f.swl_env(&work.join("SL-0001-x"), &["status"], &env));
+    assert!(status.contains(&format!("\n{line}\n")), "{status}");
+
+    // A landed consumer MR, followed: nothing to land, and nothing to bump.
+    let head = t.rev("swan-lake", "master");
+    t.f.git(
+        &t.f.forge_repo("swan-lake"),
+        &["update-ref", "refs/pull/9/head", &head],
+    );
+    t.f.api
+        .set_pr("swan-lake", 9, "merged", "sl-0009-x", &head, Some(&head));
+    let out = t.f.swl_env(
+        &t.f.root,
+        &[
+            "land",
+            "swan-lake#9",
+            "--follow",
+            "--timeout",
+            "5",
+            "--interval",
+            "1",
+        ],
+        &env,
+    );
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(log.contains(&format!("swl land: {line}\n")), "{log}");
+    assert!(
+        log.contains(&format!(
+            "swl land: no consumer is behind current at {}: nothing to bump",
+            &c1[..12]
+        )),
+        "{log}"
+    );
+    assert_eq!(t.rev(COMMON, "current"), c1, "{log}");
+}

@@ -421,7 +421,7 @@ fn promoted_behind_lines(
     Some((
         behind_promoted::heading(&tip),
         behind_promoted::base_lines(config, bases, &tip),
-        tip.unpromoted(),
+        tip.unpromoted().map(|u| u.line),
     ))
 }
 

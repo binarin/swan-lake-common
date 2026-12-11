@@ -2505,8 +2505,8 @@ fn print_behind_promoted(config: &Config, fetcher: &Fetcher, repos: &[&str]) {
             let _ = writeln!(stdout, "{l}");
         }
     }
-    if let Some(line) = tip.unpromoted() {
-        let _ = writeln!(stdout, "\n{line}");
+    if let Some(u) = tip.unpromoted() {
+        let _ = writeln!(stdout, "\n{}", u.line);
     }
 }
 

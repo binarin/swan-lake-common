@@ -1,8 +1,9 @@
 //! Consumers whose base locks common behind its promotion branch
 //! (`swan-lake-current`): a change of common landed and promoted that `swl
 //! bump` has not moved them to yet; and common's master ahead of that
-//! branch: a bump relocked on master but not promoted (interrupted). `swl
-//! ls` and `swl status` say so; a batch `swl land` bumps at its end.
+//! branch: a bump relocked on master but not promoted (interrupted), or
+//! commits that only `swl promote` promotes. `swl ls` and `swl status` say
+//! so; a batch `swl land` bumps at its end, for the first two.
 
 use std::path::PathBuf;
 
@@ -10,10 +11,12 @@ use anyhow::{Context, Result};
 
 use crate::{
     bump::{
-        BaseLock, COMMON_REPO, PromotionTarget, promotion_target, promotion_target_of, rev_parse,
+        BaseLock, COMMON_REPO, COMMON_SUBJECT, PromotionTarget, own_commit, promotion_target,
+        promotion_target_of, rev_parse,
     },
     common_next::{CommonLocks, Lag, common_source, lag},
     config::Config,
+    git::git,
     style::{BOLD, paint},
     ws_add::{Fetcher, base_remote},
 };
@@ -80,21 +83,57 @@ impl PromotedTip {
         crate::bump::is_ancestor(&self.source, commit, &self.rev)
     }
 
-    /// When common's master has commits that the branch lacks (a bump
-    /// relocked on master, its promotion not done): `<branch> at <rev> is
-    /// behind common's <master> at <rev> by N (swl bump promotes them)`.
-    pub(crate) fn unpromoted(&self) -> Option<String> {
+    /// When common's master has commits that the branch lacks: a bump
+    /// relocked on master, its promotion not done, when each of them is
+    /// `swl bump`'s own commit ([`crate::bump::own_commit`]), which a rerun
+    /// of the bump promotes; else commits that `swl bump` refuses to
+    /// promote, for `swl promote`.
+    pub(crate) fn unpromoted(&self) -> Option<Unpromoted> {
         let (master, master_rev) = self.master.as_ref()?;
-        match lag(&self.source, &self.rev, master_rev) {
-            Lag::Behind { count, .. } => Some(format!(
-                "{} at {} is behind common's {master} at {} by {count} (swl bump promotes them)",
-                self.branch,
-                short7(&self.rev),
-                short7(master_rev)
-            )),
-            Lag::Level | Lag::Unknown(_) => None,
-        }
+        let Lag::Behind { count, .. } = lag(&self.source, &self.rev, master_rev) else {
+            return None;
+        };
+        let by_bump = self.bumps_only(master_rev).unwrap_or_else(|e| {
+            tracing::debug!(error = %format!("{e:#}"), "reading the commits not promoted");
+            false
+        });
+        let ahead = format!(
+            "{} at {} is behind common's {master} at {} by {count}",
+            self.branch,
+            short7(&self.rev),
+            short7(master_rev)
+        );
+        let line = match by_bump {
+            true => format!("{ahead} (swl bump promotes them)"),
+            false => format!("{ahead}, not promoted (swl promote {})", short7(master_rev)),
+        };
+        Some(Unpromoted { line, by_bump })
     }
+
+    /// Whether every commit of `master_rev` that the branch lacks is `swl
+    /// bump`'s own.
+    fn bumps_only(&self, master_rev: &str) -> Result<bool> {
+        let range = format!("{}..{master_rev}", self.rev);
+        for c in git(&self.source, &["rev-list", &range])?.lines() {
+            if !own_commit(&self.source, c, COMMON_SUBJECT)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Common's master ahead of its promotion branch
+/// ([`PromotedTip::unpromoted`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Unpromoted {
+    /// `<branch> at <rev> is behind common's <master> at <rev> by N (swl
+    /// bump promotes them)`, or, when not `by_bump`, `…, not promoted (swl
+    /// promote <rev>)`.
+    pub(crate) line: String,
+    /// Every commit the branch lacks is `swl bump`'s own: a bump promotes
+    /// them.
+    pub(crate) by_bump: bool,
 }
 
 /// For each input of common (not an experiment, `common-next…`) that the

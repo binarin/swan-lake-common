@@ -1232,6 +1232,11 @@ promoted it), a line says so, as `swl ls` does:
 swan-lake-current at 9a1c2e4 is behind common's master at 33a2bda by 1 (swl bump promotes them)
 ```
 
+That is when every commit it lacks is `swl bump`'s own (one parent, only
+`flake.lock`, a subject `swl: bump …`); with any other commit (one pushed
+to master by hand), which `swl bump` refuses to promote, it says `…, not
+promoted (swl promote 33a2bda)` instead.
+
 It is a notice: no row changes. The promotion branch is read from the
 change's own consumers, so that status fetches no other consumer, only
 common besides them (master comes with that fetch of common). Nothing is
@@ -1381,7 +1386,10 @@ and when the branch or its tip cannot be read (no consumer, or with
 `<branch> at <rev> is behind common's master at <rev> by N (swl bump
 promotes them)`: a `swl bump` that relocked common on master but was
 stopped before its promotion, which a rerun of `swl bump` (or the bump at
-the end of a followed `swl land`) finishes.
+the end of a followed `swl land`) finishes. When one of those commits is
+not `swl bump`'s own (one parent, only `flake.lock`, a subject `swl: bump
+…`), which `swl bump` refuses to promote, the line ends `…, not promoted
+(swl promote <rev>)` instead.
 
 Then the open MRs (drafts too, by anyone) of every repo of the config,
 from `GET /repos/{owner}/{repo}/pulls?state=open` (read as `status` reads
@@ -2496,8 +2504,10 @@ changes were, as the last row of the table (`bump`, `done` when finished);
 so does it when common's master is ahead of that branch (a bump relocked
 on master but stopped before its promotion: `<branch> at <rev> is behind
 common's master at <rev> by N (swl bump promotes them)`, which the bump
-then promotes); otherwise it says `no consumer is behind <branch> at
-<rev>: nothing to bump`. `--bump` runs it also when no consumer is behind (refused with
+then promotes), but only when each commit that master has more is `swl
+bump`'s own: another (`…, not promoted (swl promote <rev>)`, said too)
+is left to `swl promote` and runs no bump; otherwise it says `no consumer
+is behind <branch> at <rev>: nothing to bump`. `--bump` runs it also when no consumer is behind (refused with
 `--dry-run`, which stops before the bump: `swl bump --dry-run` shows it).
 When a change did not land, the bump is skipped (`not every change landed; swl bump moves
 the consumers once they have`). `--direct` applies to the bump's MRs too.

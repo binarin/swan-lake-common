@@ -89,7 +89,7 @@ pub const COMMON_REPO: &str = "swan-lake-common";
 pub const BUMP_BRANCH: &str = "swl-bump-common";
 
 /// The subject of common's bump commit starts so.
-const COMMON_SUBJECT: &str = "swl: bump ";
+pub(crate) const COMMON_SUBJECT: &str = "swl: bump ";
 /// The subject (and MR title) of a consumer's bump commit starts so.
 const CONSUMER_SUBJECT: &str = "swl: bump common to ";
 
@@ -168,7 +168,7 @@ pub(crate) fn base_branch(base: &str) -> &str {
 
 /// A commit of swl bump's own: one parent, only `flake.lock`, a subject
 /// with `prefix`.
-fn own_commit(dir: &Path, sha: &str, prefix: &str) -> Result<bool> {
+pub(crate) fn own_commit(dir: &Path, sha: &str, prefix: &str) -> Result<bool> {
     let line = git(dir, &["log", "-1", "--format=%P%x00%s", sha])?;
     let (parents, subject) = line.split_once('\0').unwrap_or((&line, ""));
     let files = git(
