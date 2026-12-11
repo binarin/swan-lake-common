@@ -44,6 +44,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -465,7 +466,7 @@ impl<'a> Follow<'a> {
     /// the exit status ([`exit_code`]).
     pub(crate) fn run(&mut self) -> u8 {
         let deadline = self.began + self.opts.timeout;
-        self.show(None);
+        self.show(None, "starting");
         for i in 0..self.items.len() {
             if let State::LandedBefore(why) = &self.items[i].state {
                 let why = why.clone();
@@ -491,7 +492,8 @@ impl<'a> Follow<'a> {
             }
         }
         let now = self.clock.now();
-        self.display.finish(&self.rows(now, None), now - self.began);
+        self.display
+            .finish(&table_rows(&self.items, now, None), now - self.began);
         exit_code(self.states())
     }
 
@@ -531,7 +533,9 @@ impl<'a> Follow<'a> {
         if !fresh && self.items[i].failing.is_some() {
             self.items[i].fingerprint = None;
         } else if !fresh {
-            let fingerprint = self.driver.probe(&self.items[i].item);
+            let item = self.items[i].item.clone();
+            let doing = format!("reading the status of {}", item.name);
+            let fingerprint = self.busy(None, &doing, |d| d.probe(&item));
             let f = &mut self.items[i];
             let quiet = fingerprint.is_some()
                 && fingerprint == f.fingerprint
@@ -544,8 +548,13 @@ impl<'a> Follow<'a> {
         let f = &mut self.items[i];
         f.began.get_or_insert(now);
         f.last_run = Some(now);
-        self.show(Some(i));
-        let (ended, mut lines) = self.driver.land(&self.items[i].item);
+        let item = self.items[i].item.clone();
+        let doing = match item.is_bump() {
+            true => "bumping".to_string(),
+            false => format!("landing {}", item.name),
+        };
+        self.show(Some(i), &doing);
+        let (ended, mut lines) = self.busy(Some(i), &doing, |d| d.land(&item));
         let now = self.clock.now();
         let (state, failed) = match ended {
             Ok(Ended::Done | Ended::Planned) => (State::Landed, false),
@@ -575,7 +584,11 @@ impl<'a> Follow<'a> {
         let promoted = !f.common_done
             && match &f.state {
                 s if s.through() => true,
-                State::Waiting(_) if !failed => self.driver.common_promoted(&self.items[i].item),
+                State::Waiting(_) if !failed => self.busy(
+                    None,
+                    &format!("reading the promotion of common by {}", item.name),
+                    |d| d.common_promoted(&item),
+                ),
                 _ => false,
             };
         if promoted {
@@ -584,7 +597,7 @@ impl<'a> Follow<'a> {
         if settled && !self.items[i].state.through() {
             self.skip_dependents(i);
         }
-        self.show(None);
+        self.show(None, "");
         // A failed run is tried again after a wait, as one that waits.
         (fresh && !failed) || settled || promoted
     }
@@ -641,17 +654,66 @@ impl<'a> Follow<'a> {
         }
     }
 
-    /// Waits `d`, the table's times going on.
+    /// Waits `d`, the table's times going on: each second, or on a
+    /// terminal each [`display::TICK`], saying when the next look comes.
     fn wait(&mut self, d: Duration) {
         let until = self.clock.now() + d;
+        let step = match self.display.live() {
+            true => display::TICK,
+            false => Duration::from_secs(1),
+        };
         loop {
             let now = self.clock.now();
             if now >= until {
                 return;
             }
-            self.clock.sleep((until - now).min(Duration::from_secs(1)));
-            self.show(None);
+            self.clock.sleep((until - now).min(step));
+            let next = until.saturating_duration_since(self.clock.now());
+            let next = format!(
+                "next look in {}",
+                display::duration_text(whole_seconds(next))
+            );
+            self.show(None, &next);
         }
+    }
+
+    /// `work` with the driver. On a terminal the table is redrawn meanwhile
+    /// each [`display::TICK`], from another thread, item `running` (if any)
+    /// as running and saying `doing` and the command that runs now
+    /// ([`crate::logging::doing`]): so that a long run (a fetch, a relock)
+    /// shows that it is busy, and with what. The live display has the
+    /// system clock ([`run`]), which the redraws read.
+    fn busy<T>(
+        &mut self,
+        running: Option<usize>,
+        doing: &str,
+        work: impl FnOnce(&mut dyn Driver) -> T,
+    ) -> T {
+        if !self.display.live() {
+            return work(&mut *self.driver);
+        }
+        let (items, display, driver) = (&self.items, &mut *self.display, &mut *self.driver);
+        let (deadline, interval) = (self.began + self.opts.timeout, self.opts.interval);
+        thread::scope(|scope| {
+            let (done, wait_done) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    wait_done.recv_timeout(display::TICK)
+                {
+                    let now = Instant::now();
+                    let rows = table_rows(items, now, running);
+                    let left = whole_seconds(deadline.saturating_duration_since(now));
+                    let doing = match crate::logging::doing() {
+                        Some(command) => format!("{doing}: {command}"),
+                        None => doing.to_string(),
+                    };
+                    display.table(&rows, left, interval, &doing);
+                }
+            });
+            let answer = work(driver);
+            drop(done);
+            answer
+        })
     }
 
     /// No run can go on, for `e`: each item that has not settled fails,
@@ -703,65 +765,70 @@ impl<'a> Follow<'a> {
         self.display.log(&[line]);
     }
 
-    /// Redraws the table, item `running` (if any) as running now.
-    fn show(&mut self, running: Option<usize>) {
+    /// Redraws the table, item `running` (if any) as running now, saying
+    /// what the run is `doing`.
+    fn show(&mut self, running: Option<usize>, doing: &str) {
         let now = self.clock.now();
         let left = (self.began + self.opts.timeout).saturating_duration_since(now);
-        // In whole seconds, up: the first look says the timeout as given.
-        let left = Duration::from_secs(left.as_secs() + u64::from(left.subsec_nanos() > 0));
-        let rows = self.rows(now, running);
-        self.display.table(&rows, left, self.opts.interval);
+        // The first look says the timeout as given.
+        let left = whole_seconds(left);
+        let rows = table_rows(&self.items, now, running);
+        self.display.table(&rows, left, self.opts.interval, doing);
     }
+}
 
-    /// What queued item `i` waits for, for its row.
-    fn queued_for(&self, i: usize) -> String {
-        match blocked(&self.items, i) {
-            Some(Blocked::Promotion(j)) => format!(
-                "after the promotion of common by {}",
-                self.items[j].item.name
-            ),
-            Some(Blocked::Lane(j)) => format!("after {}", self.items[j].item.name),
-            None => String::new(),
+/// `d` in whole seconds, rounded up.
+fn whole_seconds(d: Duration) -> Duration {
+    Duration::from_secs(d.as_secs() + u64::from(d.subsec_nanos() > 0))
+}
+
+/// What queued item `i` waits for, for its row.
+fn queued_for(items: &[Followed], i: usize) -> String {
+    match blocked(items, i) {
+        Some(Blocked::Promotion(j)) => {
+            format!("after the promotion of common by {}", items[j].item.name)
         }
+        Some(Blocked::Lane(j)) => format!("after {}", items[j].item.name),
+        None => String::new(),
     }
+}
 
-    fn rows(&self, now: Instant, running: Option<usize>) -> Vec<TableRow> {
-        self.items
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let elapsed = f.began.map(|b| f.settled.unwrap_or(now) - b);
-                let (stage, tone, msg) = match &f.state {
-                    _ if running == Some(i) => ("running", Tone::Plain, String::new()),
-                    State::Queued => ("queued", Tone::Plain, self.queued_for(i)),
-                    State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
-                    State::Landed if f.item.is_bump() => ("done", Tone::Good, String::new()),
-                    State::Landed => (display::LANDED, Tone::Good, String::new()),
-                    State::LandedBefore(why) => (display::LANDED, Tone::Good, why.clone()),
-                    State::NothingToLand(why) => {
-                        (display::NOTHING_TO_LAND, Tone::Plain, why.clone())
-                    }
-                    State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
-                    State::Stuck(_, msg) => ("waits: anyone", Tone::Warn, msg.clone()),
-                    State::Failed(e) => ("error", Tone::Error, e.clone()),
-                    State::TimedOut(msg) => ("timed out", Tone::Nobody, msg.clone()),
-                    State::Skipped(why) => ("skipped", Tone::Warn, why.clone()),
-                };
-                TableRow {
-                    name: f.item.shown_name(),
-                    lane: match f.item.is_bump() {
-                        true => "every repo".to_string(),
-                        false => f.lanes().join(", "),
-                    },
-                    stage: stage.to_string(),
-                    tone,
-                    message: msg,
-                    elapsed,
-                    change: !f.item.is_bump(),
-                }
-            })
-            .collect()
-    }
+/// The table's rows of `items` at `now`, item `running` (if any) as
+/// running now.
+fn table_rows(items: &[Followed], now: Instant, running: Option<usize>) -> Vec<TableRow> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let elapsed = f.began.map(|b| f.settled.unwrap_or(now) - b);
+            let (stage, tone, msg) = match &f.state {
+                _ if running == Some(i) => ("running", Tone::Plain, String::new()),
+                State::Queued => ("queued", Tone::Plain, queued_for(items, i)),
+                State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
+                State::Landed if f.item.is_bump() => ("done", Tone::Good, String::new()),
+                State::Landed => (display::LANDED, Tone::Good, String::new()),
+                State::LandedBefore(why) => (display::LANDED, Tone::Good, why.clone()),
+                State::NothingToLand(why) => (display::NOTHING_TO_LAND, Tone::Plain, why.clone()),
+                State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
+                State::Stuck(_, msg) => ("waits: anyone", Tone::Warn, msg.clone()),
+                State::Failed(e) => ("error", Tone::Error, e.clone()),
+                State::TimedOut(msg) => ("timed out", Tone::Nobody, msg.clone()),
+                State::Skipped(why) => ("skipped", Tone::Warn, why.clone()),
+            };
+            TableRow {
+                name: f.item.shown_name(),
+                lane: match f.item.is_bump() {
+                    true => "every repo".to_string(),
+                    false => f.lanes().join(", "),
+                },
+                stage: stage.to_string(),
+                tone,
+                message: msg,
+                elapsed,
+                change: !f.item.is_bump(),
+            }
+        })
+        .collect()
 }
 
 /// Whether a run's `lines` say nothing that the run before did not: each
@@ -1111,6 +1178,8 @@ mod tests {
         changes: BTreeMap<String, usize>,
         /// The look before which the current directory is gone.
         cwd_gone_at: Option<usize>,
+        /// How long each run takes, a git fetch running meanwhile.
+        run_takes: Option<Duration>,
         looks: usize,
     }
 
@@ -1134,6 +1203,16 @@ mod tests {
     impl Driver for Script {
         fn land(&mut self, item: &Item) -> (Result<Ended>, Vec<String>) {
             self.ran.push(item.name.clone());
+            if let Some(d) = self.run_takes {
+                let fetch =
+                    crate::logging::Running::start(std::process::Command::new("git").args([
+                        "-C",
+                        "/s/swan-lake.git",
+                        "fetch",
+                    ]));
+                thread::sleep(d);
+                drop(fetch);
+            }
             let runs = self.runs.get_mut(&item.name).expect("scripted");
             let next = match runs.len() {
                 1 => runs[0].clone(),
@@ -1640,6 +1719,53 @@ mod tests {
                 "swl land: bump: timed out: not begun",
             ]
         );
+    }
+
+    #[test]
+    fn on_a_terminal_a_long_run_shows_what_it_does_and_a_wait_when_it_looks_next() {
+        let mut script = Script {
+            run_takes: Some(display::TICK * 6),
+            ..Script::default()
+        }
+        .with("a#1", vec![nobody("CI"), nobody("CI"), Ok(Ended::Done)])
+        .changes_after("a#1", 2);
+        let mut clock = FakeClock {
+            now: Instant::now(),
+        };
+        let mut display = Display::captured_live();
+        let opts = Options {
+            timeout: Duration::from_secs(60),
+            interval: Duration::from_secs(2),
+        };
+        let code = Follow::new(
+            vec![item("a#1", &[])],
+            &mut script,
+            &mut clock,
+            &mut display,
+            opts,
+        )
+        .run();
+        assert_eq!(code, 0);
+        let lines = display.lines();
+        let status = |text: &str| {
+            lines
+                .iter()
+                .any(|l| l.chars().nth(1) == Some(' ') && l.ends_with(text))
+        };
+        assert!(status(" starting"), "{lines:?}");
+        // Redrawn while the run takes, with the command it runs.
+        assert!(status(" landing a#1: fetching swan-lake"), "{lines:?}");
+        // Between looks, when the next comes.
+        assert!(
+            status(" next look in 2s") && status(" next look in 1s"),
+            "{lines:?}"
+        );
+        let spinners: BTreeSet<char> = lines
+            .iter()
+            .filter(|l| l.ends_with(" landing a#1: fetching swan-lake"))
+            .filter_map(|l| l.chars().next())
+            .collect();
+        assert!(spinners.len() > 1, "the spinner turns: {lines:?}");
     }
 
     #[test]

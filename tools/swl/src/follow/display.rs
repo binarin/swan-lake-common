@@ -1,6 +1,8 @@
 //! What a follow run shows. On a terminal (stdout one, `TERM` not `dumb`):
 //! a table with a row per item (its stage, what it waits on, how long it
-//! has taken), with the last lines of the runs under it, on a screen
+//! has taken), under a line with a spinner and what the run does now
+//! (`landing swan-lake#12: fetching swan-lake`, `next look in 7s`), with
+//! the last lines of the runs under it, on a screen
 //! cleared at the start and redrawn from its top each time, so that the
 //! table stays where it is and the lines scroll under it; plain ANSI
 //! cursor moves (no terminal library). Elsewhere: the lines of the runs as
@@ -48,6 +50,13 @@ pub(crate) const LANDED: &str = "landed";
 /// The stage of a row whose item's run found nothing to land.
 pub(crate) const NOTHING_TO_LAND: &str = "nothing to land";
 
+/// How often the live display is redrawn while the run is busy or waits,
+/// turning its spinner.
+pub(crate) const TICK: Duration = Duration::from_millis(125);
+
+/// The spinner's frames, one per [`TICK`].
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
 /// How often the terminal's size is asked again.
 const SIZE_EVERY: Duration = Duration::from_secs(5);
 
@@ -73,6 +82,8 @@ pub(crate) struct Display {
     size: Option<((usize, usize), Instant)>,
     /// Whether the plain display said what it follows.
     begun: bool,
+    /// When it was made: the spinner turns from then.
+    made: Instant,
 }
 
 impl Display {
@@ -89,6 +100,7 @@ impl Display {
             cleared: false,
             size: None,
             begun: false,
+            made: Instant::now(),
         }
     }
 
@@ -103,6 +115,17 @@ impl Display {
             cleared: false,
             size: None,
             begun: false,
+            made: Instant::now(),
+        }
+    }
+
+    /// A live display that keeps the lines of its frames, without styles,
+    /// for tests.
+    #[cfg(test)]
+    pub(crate) fn captured_live() -> Self {
+        Self {
+            live: true,
+            ..Self::captured()
         }
     }
 
@@ -138,6 +161,11 @@ impl Display {
         style::line(self.cmd, tone, text)
     }
 
+    /// Whether it is the live display, on a terminal.
+    pub(crate) fn live(&self) -> bool {
+        self.live
+    }
+
     /// The lines of a run; plain, at once.
     pub(crate) fn log(&mut self, lines: &[String]) {
         self.log.extend(lines.iter().cloned());
@@ -146,10 +174,16 @@ impl Display {
         }
     }
 
-    /// The table, `left` before the deadline, looking every `interval`:
-    /// live, redrawn with the last lines under it; plain, once, what it
-    /// follows.
-    pub(crate) fn table(&mut self, rows: &[TableRow], left: Duration, interval: Duration) {
+    /// The table, `left` before the deadline, looking every `interval`,
+    /// the run `doing` that now: live, redrawn with the last lines under
+    /// it; plain, once, what it follows.
+    pub(crate) fn table(
+        &mut self,
+        rows: &[TableRow],
+        left: Duration,
+        interval: Duration,
+        doing: &str,
+    ) {
         if !self.live {
             if !self.begun {
                 self.begun = true;
@@ -184,12 +218,15 @@ impl Display {
             return;
         }
         let size = self.terminal_size();
-        let frame = self.frame(rows, left, interval, size, style::stdout_colored());
+        let turn = (self.made.elapsed().as_millis() / TICK.as_millis()) as usize;
+        let status = format!("{} {doing}", SPINNER[turn % SPINNER.len()]);
+        let frame = self.frame(rows, left, interval, &status, size, style::stdout_colored());
         self.draw(&frame);
     }
 
     /// The live frame for a terminal of `rows_n` rows and `cols` columns:
-    /// a header, the table, then the last lines of the runs that fit; a
+    /// a header, the `status` line, the table, then the last lines of the
+    /// runs that fit; a
     /// line shorter than the terminal, so that drawing it from the top does
     /// not scroll. A table taller than that is cut, saying how many rows
     /// are not shown.
@@ -198,6 +235,7 @@ impl Display {
         rows: &[TableRow],
         left: Duration,
         interval: Duration,
+        status: &str,
         (rows_n, cols): (usize, usize),
         colour: bool,
     ) -> Vec<String> {
@@ -211,9 +249,9 @@ impl Display {
             duration_text(left),
             duration_text(interval)
         );
-        let mut frame = vec![fit(&header, cols)];
+        let mut frame = vec![fit(&header, cols), fit(status, cols)];
         let mut table = table_lines(rows, Some(cols), colour);
-        let fits = rows_n.saturating_sub(2);
+        let fits = rows_n.saturating_sub(3);
         if table.len() > fits {
             let shown = fits.saturating_sub(1);
             let more = format!("  … {} more", table.len() - shown);
@@ -235,6 +273,8 @@ impl Display {
                 }
             }));
         }
+        // A terminal too short even for the header and the status line.
+        frame.truncate(rows_n.saturating_sub(1));
         frame
     }
 
@@ -247,9 +287,19 @@ impl Display {
     /// taking two lines.
     fn draw(&mut self, frame: &[String]) {
         let text = self.drawing(frame);
-        let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(text.as_bytes());
-        let _ = stdout.flush();
+        match &mut self.out {
+            Out::Stdout => {
+                let mut stdout = std::io::stdout();
+                let _ = stdout.write_all(text.as_bytes());
+                let _ = stdout.flush();
+            }
+            #[cfg(test)]
+            Out::Captured(lines) => lines.extend(
+                frame
+                    .iter()
+                    .map(|l| anstream::adapter::strip_str(l).to_string()),
+            ),
+        }
     }
 
     /// The bytes that [`Display::draw`] writes.
@@ -642,11 +692,12 @@ mod tests {
             .collect();
         d.log(&["swl land: a#1".into(), "└─ waits for nobody: CI".into()]);
         let (left, every) = (Duration::from_secs(60), Duration::from_secs(10));
-        let frame = d.frame(&rows, left, every, (6, 80), false);
+        let frame = d.frame(&rows, left, every, "⠋ landing a#1", (7, 80), false);
         assert_eq!(
             frame,
             [
                 "swl land: 0 of 10 landed; deadline in 1m00s, looking every 10s",
+                "⠋ landing a#1",
                 "  a#1   a  queued",
                 "  a#2   a  queued",
                 "  a#3   a  queued",
@@ -654,10 +705,11 @@ mod tests {
             ]
         );
         // Room left: the last lines of the runs under the table.
-        let frame = d.frame(&rows[..2], left, every, (6, 80), false);
-        assert_eq!(frame.len(), 5, "{frame:?}");
-        assert_eq!(frame[4], "└─ waits for nobody: CI");
-        assert!(d.frame(&rows, left, every, (1, 80), false).len() < 2);
+        let frame = d.frame(&rows[..2], left, every, "⠙ next look in 7s", (7, 80), false);
+        assert_eq!(frame.len(), 6, "{frame:?}");
+        assert_eq!(frame[1], "⠙ next look in 7s");
+        assert_eq!(frame[5], "└─ waits for nobody: CI");
+        assert_eq!(d.frame(&rows, left, every, "⠋", (2, 80), false).len(), 1);
     }
 
     #[test]
@@ -678,8 +730,18 @@ mod tests {
     fn a_plain_display_says_what_it_follows_then_the_lines_then_the_summary() {
         let mut d = Display::captured();
         let rows = [row("a#1", "queued", "", None)];
-        d.table(&rows, Duration::from_secs(3600), Duration::from_secs(10));
-        d.table(&rows, Duration::from_secs(3590), Duration::from_secs(10));
+        d.table(
+            &rows,
+            Duration::from_secs(3600),
+            Duration::from_secs(10),
+            "starting",
+        );
+        d.table(
+            &rows,
+            Duration::from_secs(3590),
+            Duration::from_secs(10),
+            "landing a#1",
+        );
         d.log(&["swl land: a#1".into(), "└─ waits for nobody: CI".into()]);
         d.finish(
             &[row("a#1", "landed", "", Some(70))],

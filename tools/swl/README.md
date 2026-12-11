@@ -2367,7 +2367,14 @@ under it), a row per change: its
 stage (`queued`, `running`, `waits: nobody`, `waits: owner`, `waits:
 anyone`, `landed`, `nothing to land`, `error`, `timed out`, `skipped`), how
 long it has taken, and what it waits on, with the last lines of the runs
-under it; the cursor moves are plain ANSI, the size is `stty size`'s. The
+under it. Under the header, a spinner turns (every 125 ms) beside what the
+run does now: `landing <change>` or `bumping`, with the command running
+for it when there is one (`landing swan-lake#12: fetching swan-lake`,
+`asking forgejo.lynx-lizard.ts.net`, `git rebase in swan-lake`),
+`reading the status of <change>`, or between looks `next look in 7s`;
+the frame is redrawn from another thread while a run is busy, so that a
+long step shows it is not stuck. The cursor moves are plain ANSI, the
+size is `stty size`'s. The
 frame stays a line shorter than the terminal: a table taller than that
 shows its first rows and `… N more`, and lines are cut to the width
 (drawn with the terminal's line wrap off). The frame drops the runs' colours

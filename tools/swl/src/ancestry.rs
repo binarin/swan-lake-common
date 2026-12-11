@@ -466,8 +466,7 @@ fn run_output(args: &[&str]) -> Result<(i32, String, String), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let line = crate::logging::command_line(&cmd);
-    let started = Instant::now();
+    let running = crate::logging::Running::start(&cmd);
     let mut child = cmd.spawn().map_err(|e| format!("running {GIT}: {e}"))?;
     let out_reader = read_all(child.stdout.take());
     let reader = read_all(child.stderr.take());
@@ -477,13 +476,13 @@ fn run_output(args: &[&str]) -> Result<(i32, String, String), String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                crate::logging::finished(&line, started, Ok(&status));
+                running.finished(Ok(&status));
                 break status;
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                tracing::debug!(target: "swl::cmd", ms = started.elapsed().as_millis(), "timed out: {line}");
+                running.timed_out();
                 // The subcommand, after `-C <dir>` if given.
                 let what = args.get(args.iter().position(|a| *a == "-C").map_or(0, |at| at + 2));
                 return Err(format!("git {} timed out", what.unwrap_or(&"")));

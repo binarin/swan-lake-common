@@ -347,8 +347,7 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let line = crate::logging::command_line(&cmd);
-    let started = std::time::Instant::now();
+    let running = crate::logging::Running::start(&cmd);
     let mut child = cmd.spawn().with_context(|| format!("running {CURL}"))?;
     let mut stdin = child.stdin.take().expect("piped");
     if let Some(token) = req.token {
@@ -358,7 +357,8 @@ pub fn http(req: &Request) -> Result<(u16, String)> {
     }
     drop(stdin);
     let out = child.wait_with_output();
-    crate::logging::finished(&line, started, out.as_ref().map(|o| &o.status));
+    running.finished(out.as_ref().map(|o| &o.status));
+    drop(running);
     let out = out.with_context(|| format!("running {CURL}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, written) = text.rsplit_once('\n').unwrap_or(("", &text));
