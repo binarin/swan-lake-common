@@ -5,7 +5,12 @@
 //! workspace names are links with colour on both stdout and stderr
 //! ([`crate::mr_ref`], [`crate::workspace_link`]).
 
-use std::{cell::RefCell, fmt::Display, io::Write};
+use std::{
+    cell::RefCell,
+    fmt::Display,
+    io::Write,
+    sync::{Mutex, PoisonError},
+};
 
 use anstream::ColorChoice;
 use anstyle::{AnsiColor, Style};
@@ -164,9 +169,40 @@ pub fn tell(prefix: &str, tone: Tone, msg: impl Display) {
 /// `<prefix>: <msg>` on stderr at once, also inside [`captured`]: for a
 /// warning about the whole run, told by whichever thread meets it first,
 /// which so comes before the lines that the threads' captures [`replay`]
-/// once they are done.
+/// once they are done. Inside [`captured_at_once`], on any thread, kept
+/// instead.
 pub fn tell_at_once(prefix: &str, tone: Tone, msg: impl Display) {
-    let _ = writeln!(anstream::stderr(), "{}", line(prefix, tone, msg));
+    let text = line(prefix, tone, msg);
+    let text = match AT_ONCE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        Some(lines) => {
+            lines.push(text);
+            None
+        }
+        None => Some(text),
+    };
+    if let Some(text) = text {
+        let _ = writeln!(anstream::stderr(), "{text}");
+    }
+}
+
+/// The lines [`tell_at_once`] keeps, from every thread, inside
+/// [`captured_at_once`].
+static AT_ONCE: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// `f`'s answer and the lines that [`tell_at_once`] tells meanwhile, on
+/// any thread, kept rather than written: for `swl land --follow`, whose
+/// display redraws over what reaches the terminal otherwise, and which
+/// shows them with the run's lines.
+pub fn captured_at_once<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let at_once = || AT_ONCE.lock().unwrap_or_else(PoisonError::into_inner);
+    let outer = at_once().replace(Vec::new());
+    let answer = f();
+    let lines = std::mem::replace(&mut *at_once(), outer);
+    (answer, lines.unwrap_or_default())
 }
 
 /// A line on stderr, or kept by the innermost [`captured`].
@@ -230,6 +266,23 @@ mod tests {
             .map(|l| anstream::adapter::strip_str(l).to_string())
             .collect();
         assert_eq!(plain, ["one", "swl: three"]);
+    }
+
+    #[test]
+    fn lines_told_at_once_on_any_thread_are_kept_inside_their_capture() {
+        let ((), lines) = captured_at_once(|| {
+            std::thread::scope(|s| {
+                s.spawn(|| tell_at_once("swl", Tone::Warn, "from a reader thread"));
+            });
+        });
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| anstream::adapter::strip_str(l).to_string())
+            .collect();
+        assert!(
+            plain.contains(&"swl: from a reader thread".to_string()),
+            "{plain:?}"
+        );
     }
 
     #[test]

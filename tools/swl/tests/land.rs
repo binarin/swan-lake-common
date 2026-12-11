@@ -3742,3 +3742,41 @@ fn land_merges_no_shared_mr_after_a_failed_reopening_of_its_consumer() {
         assert!(t.common_unmerged(&c2));
     }
 }
+
+/// What a followed run tells at once, from any thread (the forge reader's
+/// warning that the login was rejected), comes with the run's lines in
+/// the log, not on stderr, where the display would redraw over it.
+#[test]
+fn land_follow_keeps_what_a_run_tells_at_once_in_its_log() {
+    let t = Change::new("land-follow-at-once");
+    t.f.api.private.lock().unwrap().remove("swan-lake");
+    let bad = t.f.login_with("bad-keys.json", "wrong-token", None);
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "success");
+    t.f.api
+        .set_status("swan-lake", &t.consumer_head(), "pending");
+    let ws = t.ws.display().to_string();
+    let out = t.f.swl_env(
+        &t.f.root,
+        &[
+            "land",
+            "--workspace",
+            &ws,
+            "--follow",
+            "--interval",
+            "1",
+            "--timeout",
+            "2",
+        ],
+        &[("SWL_FJ_KEYS", bad.to_str().unwrap())],
+    );
+    let (log, err) = (out_text(&out), String::from_utf8_lossy(&out.stderr));
+    let warning = "swl: warning: fj login rejected: run fj auth login (HTTP 401); reading the \
+                   forge anonymously";
+    assert!(log.contains(warning), "{log}{err}");
+    assert!(!err.contains(warning), "{log}{err}");
+    assert!(
+        log.contains("swan-lake#2 waits for its CI against"),
+        "{log}{err}"
+    );
+}

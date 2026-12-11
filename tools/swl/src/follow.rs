@@ -1006,13 +1006,19 @@ impl LandDriver<'_> {
 }
 
 impl Driver for LandDriver<'_> {
+    /// The run's lines: what it told at once (from any thread, the forge
+    /// readers' warnings), which the display would otherwise redraw over,
+    /// then its progress, then what it told.
     fn land(&mut self, item: &Item) -> (Result<Ended>, Vec<String>) {
-        let ((ended, told), mut lines) = style::captured_stdout(|| {
-            style::captured(|| match item.target {
-                Target::Bump { only_if_behind } => self.bump_now(only_if_behind),
-                _ => self.land_now(item, &self.opts),
+        let (((ended, told), progress), mut lines) = style::captured_at_once(|| {
+            style::captured_stdout(|| {
+                style::captured(|| match item.target {
+                    Target::Bump { only_if_behind } => self.bump_now(only_if_behind),
+                    _ => self.land_now(item, &self.opts),
+                })
             })
         });
+        lines.extend(progress);
         lines.extend(told);
         (ended, lines)
     }

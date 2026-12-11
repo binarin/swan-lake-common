@@ -2446,7 +2446,9 @@ for it when there is one (`landing swan-lake#12: fetching swan-lake`,
 `asking forgejo.lynx-lizard.ts.net`, `git rebase in swan-lake`),
 `reading the status of <change>`, or between looks `next look in 7s`;
 the frame is redrawn from another thread while a run is busy, so that a
-long step shows it is not stuck. The cursor moves are plain ANSI, the
+long step shows it is not stuck. What a run's threads warn about at once
+(the forge or GitHub rejecting the login) is kept with the run's lines,
+not written over by the frame, and so reaches the final log too. The cursor moves are plain ANSI, the
 size is `stty size`'s. The
 frame stays a line shorter than the terminal: a table taller than that
 shows its first rows and `… N more`, and lines are cut to the width
