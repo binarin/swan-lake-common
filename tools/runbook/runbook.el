@@ -1159,7 +1159,11 @@ The step left behind folds when it is done or skipped."
 \\[runbook-preview-run] runs it, \\[runbook-preview-jump] jumps to the source at point,
 \\[runbook-preview-toggle-details] shows or hides the details at point,
 \\[runbook-preview-toggle-all-details] all of them, \\[runbook-preview-cancel] cancels."
-  (setq truncate-lines t)
+  ;; Long lines wrap, as they do in the terminal; also in a narrow window,
+  ;; where `truncate-partial-width-windows' would truncate them.
+  (setq-local truncate-lines nil
+              truncate-partial-width-windows nil
+              word-wrap t)
   (add-to-invisibility-spec 'runbook-details))
 
 (defun runbook--block-index-at-point (heading-pos)
@@ -1294,7 +1298,9 @@ details, except reasons the run is refused."
         (let ((command-start (point)))
           (insert (runbook--fontify lang (or (plist-get block :command) "")) "\n")
           (indent-rigidly command-start (point) 4)
-          (add-face-text-property command-start (point) 'org-block t))
+          (add-face-text-property command-start (point) 'org-block t)
+          ;; A wrapped command line goes on under its own text.
+          (put-text-property command-start (point) 'wrap-prefix "      "))
         (when-let* ((flags (runbook--block-flags block)))
           (insert (propertize (concat "    ⚠ " flags) 'face 'warning) "\n"))
         (runbook--insert-details

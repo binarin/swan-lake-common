@@ -1182,5 +1182,16 @@ Batch Emacs has one frame, so the frame test is replaced."
       (should (eq (key-binding (kbd "TAB")) 'runbook-preview-toggle-details))
       (should (eq (key-binding (kbd "<backtab>")) 'runbook-preview-toggle-all-details)))))
 
+(ert-deftest runbook-test-preview-wraps-long-lines ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-preview "first")
+    (with-current-buffer runbook-buffer-name
+      (should-not truncate-lines)
+      (should-not truncate-partial-width-windows)
+      (should word-wrap)
+      (goto-char (point-min))
+      (search-forward "echo hello")
+      (should (equal (get-text-property (1- (point)) 'wrap-prefix) "      ")))))
+
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

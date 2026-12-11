@@ -66,7 +66,9 @@ on myhost:/tmp/
   ▸ details
 ```
 
-With several blocks each command has a `block N` line above it. Defaults
+Long lines wrap in the preview, as in the terminal, with a wrapped command
+line continuing under its own text. With several blocks each command has a
+`block N` line above it. Defaults
 are not shown (errexit on, not sensitive, the ghostel runner, the shell
 of the block's language); a block that differs gets one line such as
 `⚠ errexit off · sensitive` under its command. Reasons the run is refused,
