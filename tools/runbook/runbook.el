@@ -1006,14 +1006,26 @@ The terminal stays open; nothing else moves."
       (dolist (window (get-buffer-window-list terminal nil t))
         (set-window-point window (point-max))))))
 
+(defun runbook--terminal-quit ()
+  "Close the runbook terminal; return the run it showed.
+The focus goes back to the runbook's window and frame."
+  (let* ((run runbook-terminal--run)
+         (buffer (and run (runbook-run-buffer run)))
+         (window (get-buffer-window (current-buffer) t)))
+    (if window
+        (quit-window t window)
+      (kill-buffer (current-buffer)))
+    (when (buffer-live-p buffer)
+      (runbook--select-window (or (get-buffer-window buffer 'visible) (display-buffer buffer))))
+    run))
+
 (defun runbook-terminal-next ()
-  "Go to the runbook, leave the step this terminal ran, on to the next one.
+  "Close the terminal, go back to the runbook, on to the next unfinished step.
 The step left behind folds when it is done or skipped."
   (interactive)
-  (let* ((run runbook-terminal--run)
-         (buffer (and run (runbook-run-buffer run))))
-    (unless (buffer-live-p buffer) (user-error "The runbook buffer is gone"))
-    (runbook--select-window (or (get-buffer-window buffer 'visible) (display-buffer buffer)))
+  (let ((run (runbook--terminal-quit)))
+    (unless (and run (buffer-live-p (runbook-run-buffer run)))
+      (user-error "The runbook buffer is gone"))
     (goto-char (runbook-find-step (runbook-run-id run)))
     (runbook-next-unfinished)))
 
@@ -1021,11 +1033,7 @@ The step left behind folds when it is done or skipped."
   "Close the runbook terminal and go back to the runbook.
 Its output is in the runbook and the log."
   (interactive)
-  (let* ((run runbook-terminal--run)
-         (buffer (and run (runbook-run-buffer run))))
-    (quit-window t)
-    (when-let* ((window (and (buffer-live-p buffer) (get-buffer-window buffer 'visible))))
-      (runbook--select-window window))))
+  (runbook--terminal-quit))
 
 (defun runbook-terminal-no-rerun ()
   "Refuse to run the terminal's command again outside the runbook."

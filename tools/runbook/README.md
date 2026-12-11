@@ -36,7 +36,7 @@ the mode (`user-lisp/b-runbook.el`).
 | preview | `TAB` / `S-TAB` | show or hide the details at point / all details |
 | preview | `q` | cancel, back to the runbook |
 | start of a step heading | `n` / `p` | next / previous unfinished step (speed keys) |
-| finished terminal | `n` | back to the runbook, on to the next unfinished step |
+| finished terminal | `n` | close it, back to the runbook, on to the next unfinished step |
 | finished terminal | `q` | close it, back to the runbook |
 
 Preview and terminal share one buffer, `*runbook*`, in one window. It is
@@ -53,7 +53,7 @@ focus stays in the runbook, where `RET` (anywhere in the previewed step,
 while the preview is visible; elsewhere `RET` stays Org's) runs it too.
 Either way the terminal gets the input focus when the run starts, on
 whatever frame it is. When the run ends nothing moves; `n` or `q` in the
-terminal give the focus back to the runbook's window and frame.
+terminal close it and give the focus back to the runbook's window and frame.
 
 The preview shows what runs and where, and little else:
 
@@ -83,8 +83,8 @@ Nothing moves on its own. When a run ends the terminal stays open with a
 footer such as `DONE · exit 0 · expect pass  —  n: next step, q: close`;
 the step's keyword, properties, results and heading summary update, but
 point and folding in the runbook stay as they are. A done step folds when
-you leave it: `n` (in the terminal or at its heading), or running another
-step. Opening a runbook folds it to its pace once: headings shown, the
+you leave it: `n` (in the terminal, which also closes it, or at its
+heading), or running another step. Opening a runbook folds it to its pace once: headings shown, the
 current step open; `M-x runbook-pace` does that again.
 
 ## File format

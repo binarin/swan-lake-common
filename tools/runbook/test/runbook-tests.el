@@ -1124,18 +1124,33 @@ Batch Emacs has one frame, so the frame test is replaced."
           ;; When the run ends nothing moves.
           (should (eq (selected-window) other-window))
           (runbook-terminal-finished run (runbook-run-terminal run)))
-        ;; n goes back to the runbook's window, on to the next step.
+        ;; n closes the terminal, goes back to the runbook's window, folds
+        ;; the done step and moves on to the next one.
         (with-current-buffer runbook-buffer-name
           (runbook-terminal-next))
+        (should-not (get-buffer runbook-buffer-name))
         (should (eq (selected-window) book-window))
         (should (eq (current-buffer) book))
         (should (equal (org-entry-get nil "ID") "second"))
+        (save-excursion
+          (goto-char (runbook-find-step "first"))
+          (forward-line 1)
+          (should (org-invisible-p)))
         ;; q closes the terminal and goes back to the runbook too.
-        (select-window other-window)
-        (with-current-buffer runbook-buffer-name
-          (runbook-terminal-close))
-        (should (eq (selected-window) book-window))
-        (should-not (get-buffer runbook-buffer-name))))))
+        (let* ((terminal-window (split-window book-window))
+               (runbook-run-function (runbook-test-runner-in-window terminal-window)))
+          (runbook--start book (runbook-resolve-step "second"))
+          (should (eq (selected-window) terminal-window))
+          (let ((run (car runbook-test-runs)))
+            (runbook-test-feed-block run 1 "x\n" 0)
+            (runbook-run-finish run 0)
+            (runbook-terminal-finished run (runbook-run-terminal run)))
+          (with-current-buffer runbook-buffer-name
+            (runbook-terminal-close))
+          ;; The split window falls back to the runbook too; either way the
+          ;; focus is on the runbook.
+          (should (eq (window-buffer (selected-window)) book))
+          (should-not (get-buffer runbook-buffer-name)))))))
 
 (ert-deftest runbook-test-preview-details-toggle ()
   (runbook-test-with-book runbook-test-multi-book
