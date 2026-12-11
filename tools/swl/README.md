@@ -162,6 +162,14 @@ Outside a recognizable workspace, commands without a selector retain the old
 current-directory behavior (so `ws add` can build up an empty directory).
 The global `--config FILE` selects the repos config.
 
+Started in a directory that was removed (a shell left in a workspace that
+`land` or `ws remove` removed), every command but the shims, `hook` and
+`agent-hooks` refuses at once, exit 2: `the current directory is gone
+(removed, as a landed workspace is): cd to a directory that exists, such
+as the workspaces directory, and run swl again`. Git commands that need
+no repository (`check-ref-format`, `ls-remote` of a URL) run in `/`, so
+that they never depend on the current directory.
+
 The global `--color auto|always|never` colours the output: the `swl <cmd>:`
 prefix bold, errors red, warnings yellow, what waits for the owner magenta,
 what is done green, the progress output's tree (see [Progress
@@ -2173,7 +2181,12 @@ whom. Rerun it to continue. The steps:
    directory go; a directory with other files is kept, and said so. A
    workspace where no consumer landed through a merged MR (its MR merged, also once the merge deleted its branch and a
    fetch pruned it, or its pushed branch, now in the base, the head of a
-   merged MR) has nothing to land and stays.
+   merged MR) has nothing to land and stays. Run from inside the
+   workspace, `land` changes to the directory that holds it (the
+   workspaces directory) before it removes the first checkout, so that
+   what runs after (the next change of `swl land A B`, the bump) is not in
+   a removed directory; when the old current directory is gone, it says
+   `the current directory was in <workspace>; cd out of it`.
 5. After a run that exits 0, but for a dry run, it runs `swl views`
    quietly: a section `views` with the views it fast-forwarded or skipped,
    nothing for those up to date. Its problems are warnings there; they
@@ -2344,7 +2357,9 @@ row; tries again in 10s)`, and runs again at the next `--interval`: the
 change fails (`error`, exit 2) after 3 failed runs in a row, or when the
 deadline comes while its last run failed; a run that does not fail starts
 the count over. `--interval` is at least 1 s when following (0 is taken as
-1).
+1). Before each look the current directory is read: when it is gone
+(removed by another run), every change not done fails with the same
+error as at the start (`error: the current directory is gone …`, exit 2).
 
 On a terminal it shows a table redrawn in place, a row per change: its
 stage (`queued`, `running`, `waits: nobody`, `waits: owner`, `waits:

@@ -456,9 +456,10 @@ fn read_all<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Str
     })
 }
 
-/// `(exit code, stdout, stderr)` of git, killed after [`TIMEOUT`].
+/// `(exit code, stdout, stderr)` of git, killed after [`TIMEOUT`]. It
+/// runs in no repository: one it uses is given as `-C <absolute dir>`.
 fn run_output(args: &[&str]) -> Result<(i32, String, String), String> {
-    let mut cmd = crate::git::command();
+    let mut cmd = crate::git::command_without_repo();
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")

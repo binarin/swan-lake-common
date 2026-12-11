@@ -3363,6 +3363,54 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     );
 }
 
+/// Run from a checkout of a change it lands: removing that workspace
+/// leaves the run in the workspaces directory, not in a removed one, and
+/// the next change (`swl start --from`, git, the bump) lands too.
+#[test]
+fn land_several_changes_from_inside_a_landed_workspace_goes_on_with_the_next() {
+    let t = Change::new("land-batch-cwd");
+    t.mirror_at_once();
+    t.other_consumer_mr();
+    let out = t.f.swl_env(
+        &t.consumer,
+        &[
+            "land",
+            "SL-0020-land",
+            "nixos-config#3",
+            "--direct",
+            "--interval",
+            "1",
+            "--timeout",
+            "120",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(
+        log.contains(&format!(
+            "swl land: the current directory was in {}; cd out of it\n",
+            t.ws.display()
+        )),
+        "{log}"
+    );
+    let summary: Vec<String> = log
+        .rsplit_once("\nswl land: after ")
+        .unwrap()
+        .1
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert!(summary[0].ends_with(", 2 of 2 landed:"), "{log}");
+    assert!(
+        summary[2].starts_with("nixos-config#3 nixos-config landed "),
+        "{log}"
+    );
+    assert!(summary[3].starts_with("bump every repo done "), "{log}");
+    assert!(!t.ws.exists(), "{log}");
+    assert!(!t.f.root.join("work/sl-0030-other").exists(), "{log}");
+}
+
 #[test]
 fn land_several_changes_skips_one_that_needs_a_stuck_one_and_lands_the_rest() {
     let t = Change::new("land-batch-stuck");

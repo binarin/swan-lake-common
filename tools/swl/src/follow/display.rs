@@ -130,6 +130,12 @@ impl Display {
         style::line(&format!("{}: {name}", self.cmd), tone, text)
     }
 
+    /// A line of the run about all its items: `<cmd>: <text>`, the text in
+    /// `tone`.
+    pub(crate) fn line(&self, tone: Tone, text: &str) -> String {
+        style::line(self.cmd, tone, text)
+    }
+
     /// The lines of a run; plain, at once.
     pub(crate) fn log(&mut self, lines: &[String]) {
         self.log.extend(lines.iter().cloned());

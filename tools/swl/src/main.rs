@@ -634,7 +634,7 @@ const FOLLOW_TIMEOUT: u64 = 3600;
 fn workspace_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
     match flag {
         Some(dir) => Ok(dir),
-        None => std::env::current_dir().context("current directory"),
+        None => workspace_location::current_dir(),
     }
 }
 
@@ -727,7 +727,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &config,
                 &workspace_location::resolve(
                     &config,
-                    &std::env::current_dir()?,
+                    &workspace_location::current_dir()?,
                     workspace.as_deref(),
                 )?,
                 &name,
@@ -747,7 +747,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 },
         } => {
             let config = Config::load(config_flag)?;
-            let cwd = std::env::current_dir().context("current directory")?;
+            let cwd = workspace_location::current_dir()?;
             let workspace = workspace.or(workspace_name);
             let forge = (!no_fetch).then(forge::ForgeReader::from_env);
             let reader: &dyn forge::PrReader = match &forge {
@@ -772,7 +772,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             command: WsCommands::Prune { dry_run, no_fetch },
         } => {
             let config = Config::load(config_flag)?;
-            let cwd = std::env::current_dir().context("current directory")?;
+            let cwd = workspace_location::current_dir()?;
             let forge = (!no_fetch).then(|| forge::ForgeReader::from_env().memoised());
             let reader: &dyn forge::PrReader = match &forge {
                 Some(r) => r,
@@ -809,7 +809,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
             let config = Config::load(config_flag)?;
-            let cwd = std::env::current_dir().context("current directory")?;
+            let cwd = workspace_location::current_dir()?;
             let fetcher = ws_add::Fetcher::new(!no_fetch);
             let swl = swl_exe()?;
             let started = match from {
@@ -847,7 +847,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let workspace = workspace.or(workspace_name);
             let ws = Workspace::scan(&workspace_location::resolve(
                 &config,
-                &std::env::current_dir()?,
+                &workspace_location::current_dir()?,
                 workspace.as_deref(),
             )?)?;
             env::run(&ws, &config, &swl_exe()?, force)?;
@@ -868,7 +868,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 None => status::run(
                     &Workspace::scan(&workspace_location::resolve(
                         &config,
-                        &std::env::current_dir()?,
+                        &workspace_location::current_dir()?,
                         workspace.as_deref(),
                     )?)?,
                     &config,
@@ -927,7 +927,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 false => WAIT_TIMEOUT,
             });
             let config = Config::load(config_flag)?;
-            let cwd = std::env::current_dir().context("current directory")?;
+            let cwd = workspace_location::current_dir()?;
             let opts = land::Options {
                 dry_run,
                 keep,
@@ -1068,7 +1068,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return refresh::run(
                 &workspace_location::resolve(
                     &config,
-                    &std::env::current_dir()?,
+                    &workspace_location::current_dir()?,
                     workspace.as_deref(),
                 )?,
                 &config,
@@ -1118,7 +1118,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let history = ancestry::RemoteHistory::from_env();
             let code = match follow {
                 true => {
-                    let cwd = std::env::current_dir().context("current directory")?;
+                    let cwd = workspace_location::current_dir()?;
                     let swl = swl_exe()?;
                     let mut driver = follow::LandDriver::new(
                         &config,
@@ -1244,7 +1244,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let config = Config::load(config_flag)?;
             let dir = workspace_location::resolve(
                 &config,
-                &std::env::current_dir()?,
+                &workspace_location::current_dir()?,
                 workspace.as_deref(),
             )?;
             let mut rerun = experiment_rerun("swl experiment start", &consumer, &input, &machines);
@@ -1343,7 +1343,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let config = Config::load(config_flag)?;
             let ws = Workspace::scan(&workspace_location::resolve(
                 &config,
-                &std::env::current_dir()?,
+                &workspace_location::current_dir()?,
                 workspace.as_deref(),
             )?)?;
             // fj's login, before anything is pushed.
@@ -1430,7 +1430,18 @@ fn main() -> ExitCode {
     );
     style::init(cli.color);
     logging::init(shim, style::stderr_colored());
-    match run(cli) {
+    // A removed current directory fails git and direnv in ways that do not
+    // say so: refused at once, but by the shims (nix's to say) and the
+    // commands that only print.
+    let prints = matches!(
+        cli.command,
+        Commands::Hook { .. } | Commands::AgentHooks { .. }
+    );
+    let ran = match shim || prints {
+        true => run(cli),
+        false => workspace_location::current_dir().and_then(|_| run(cli)),
+    };
+    match ran {
         Ok(code) => code,
         Err(e) => {
             style::tell("swl", style::Tone::Error, format!("{e:#}"));

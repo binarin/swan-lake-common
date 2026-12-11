@@ -2019,6 +2019,7 @@ fn remove_workspace(
 ) -> Result<()> {
     report.section_workspace(&ws.root);
     let mut kept = Vec::new();
+    let mut left = None;
     for c in &ws.checkouts {
         let repo = c
             .shared
@@ -2044,6 +2045,9 @@ fn remove_workspace(
             base: base.to_string(),
             judged,
         };
+        if !dry_run && left.is_none() {
+            left = leave(&ws.root)?;
+        }
         if !ws_prune::remove_checkout(report, &removal, dry_run)? {
             kept.push(c.name.clone());
         }
@@ -2057,10 +2061,35 @@ fn remove_workspace(
                 workspace_link::path(&ws.root)
             ),
         );
-        return Ok(());
+    } else {
+        ws_prune::remove_directory(report, ws, dry_run)?;
     }
-    ws_prune::remove_directory(report, ws, dry_run)?;
+    if left.is_some_and(|dir| !dir.exists()) {
+        report.say(
+            Tone::Plain,
+            format!(
+                "the current directory was in {}; cd out of it",
+                ws.root.display()
+            ),
+        );
+    }
     Ok(())
+}
+
+/// Out of the workspace at `root` before a checkout of it is removed: when
+/// the current directory is in it, to the directory that holds it, so that
+/// what runs on (the next change of `swl land A B`, its git and direnv)
+/// does not run in a removed directory. The directory left, if any.
+fn leave(root: &Path) -> Result<Option<PathBuf>> {
+    let (Ok(cwd), Some(parent)) = (std::env::current_dir(), root.parent()) else {
+        return Ok(None);
+    };
+    if !cwd.starts_with(root) {
+        return Ok(None);
+    }
+    std::env::set_current_dir(parent)
+        .with_context(|| format!("changing to {}", parent.display()))?;
+    Ok(Some(cwd))
 }
 
 /// Says what the next step waits for, `waits for <who>: <msg>`: the end of

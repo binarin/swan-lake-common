@@ -269,6 +269,9 @@ pub(crate) trait Driver {
     /// Whether each MR of common that `item` lands is merged and promoted
     /// (on the forge's promotion branch); not when that cannot be told.
     fn common_promoted(&mut self, item: &Item) -> bool;
+    /// Before each look: an error when no run can go on, the current
+    /// directory being gone; it ends the follow run.
+    fn before_look(&mut self) -> Result<()>;
 }
 
 /// The time, and waiting: the system's, or a test's.
@@ -449,6 +452,10 @@ impl<'a> Follow<'a> {
             }
         }
         loop {
+            if let Err(e) = self.driver.before_look() {
+                self.fail_all(&format!("{e:#}"));
+                break;
+            }
             let moved = self.tick();
             if self.items.iter().all(|f| f.state.settled()) {
                 break;
@@ -623,6 +630,18 @@ impl<'a> Follow<'a> {
             }
             self.clock.sleep((until - now).min(Duration::from_secs(1)));
             self.show(None);
+        }
+    }
+
+    /// No run can go on, for `e`: each item that has not settled fails,
+    /// said once.
+    fn fail_all(&mut self, e: &str) {
+        let now = self.clock.now();
+        let line = self.display.line(Tone::Error, &format!("error: {e}"));
+        self.display.log(&[line]);
+        for f in self.items.iter_mut().filter(|f| !f.state.settled()) {
+            f.state = State::Failed(e.to_string());
+            f.settled = Some(now);
         }
     }
 
@@ -943,6 +962,10 @@ impl Driver for LandDriver<'_> {
                 _ => false,
             })
     }
+
+    fn before_look(&mut self) -> Result<()> {
+        crate::workspace_location::current_dir().map(|_| ())
+    }
 }
 
 /// The repos that landing `items` writes to, which its run locks
@@ -1065,6 +1088,9 @@ mod tests {
         /// Each item's probes so far.
         probes: BTreeMap<String, usize>,
         changes: BTreeMap<String, usize>,
+        /// The look before which the current directory is gone.
+        cwd_gone_at: Option<usize>,
+        looks: usize,
     }
 
     impl Script {
@@ -1108,6 +1134,14 @@ mod tests {
             *n += 1;
             let changed = self.changes.get(&item.name).is_some_and(|c| *n >= *c);
             Some(format!("{} {}", item.name, if changed { *n } else { 0 }))
+        }
+
+        fn before_look(&mut self) -> Result<()> {
+            self.looks += 1;
+            match self.cwd_gone_at.is_some_and(|at| self.looks >= at) {
+                true => Err(anyhow!("the current directory is gone")),
+                false => Ok(()),
+            }
         }
     }
 
@@ -1585,5 +1619,29 @@ mod tests {
                 "swl land: bump: timed out: not begun",
             ]
         );
+    }
+
+    #[test]
+    fn a_current_directory_gone_before_a_look_fails_the_items_left() {
+        let mut script = Script {
+            cwd_gone_at: Some(3),
+            ..Script::default()
+        }
+        .with("a#1", vec![Ok(Ended::Done)])
+        .with("b#2", vec![nobody("CI")])
+        .with("c#3", vec![nobody("the mirror")]);
+        let items = vec![item("a#1", &[]), item("b#2", &[]), item("c#3", &[])];
+        let (code, states, _, lines) = follow_lines(&mut script, items, 60, 10);
+        assert_eq!(code, 2);
+        let gone = State::Failed("the current directory is gone".into());
+        assert_eq!(states, [State::Landed, gone.clone(), gone]);
+        // Two looks ran (the second ran the waiting ones again, their
+        // status read for the first time); the third did not.
+        assert_eq!(script.ran, ["a#1", "b#2", "c#3", "b#2", "c#3"]);
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("swl land: ") && l.contains("gone"))
+            .collect();
+        assert_eq!(said, ["swl land: error: the current directory is gone"]);
     }
 }

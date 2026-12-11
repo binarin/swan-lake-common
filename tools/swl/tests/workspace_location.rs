@@ -203,3 +203,31 @@ fn configured_name_precedes_legacy_relative_directory_and_explicit_path_bypasses
         failed(&f.swl(&f.root, &args), 2, "cannot be used with");
     }
 }
+
+/// Started in a directory that was removed (a landed workspace a shell was
+/// in), swl says so and how to go on, rather than failing in git later; a
+/// command that only prints still runs.
+#[test]
+fn a_removed_current_directory_is_refused_at_once() {
+    let f = Forge::new("location-cwd-gone");
+    let in_removed = |args: &str| {
+        let gone = f.root.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("cd \"$1\" && rmdir \"$1\" && exec \"$2\" {args}"))
+            .arg("sh")
+            .arg(&gone)
+            .arg(env!("CARGO_BIN_EXE_swl"))
+            .output()
+            .unwrap()
+    };
+    failed(
+        &in_removed("ls --local"),
+        2,
+        "swl: the current directory is gone (removed, as a landed workspace is): cd to a \
+         directory that exists, such as the workspaces directory, and run swl again",
+    );
+    let out = in_removed("hook zsh");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}

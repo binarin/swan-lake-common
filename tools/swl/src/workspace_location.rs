@@ -131,6 +131,20 @@ fn explicit_path(path: &Path) -> bool {
         || path == Path::new("..")
 }
 
+/// The current directory; a clear error when it was removed (a workspace
+/// that a landing or `swl ws remove` removed while a shell or another run
+/// was in it), in which git and direnv fail.
+pub fn current_dir() -> Result<PathBuf> {
+    match std::env::current_dir() {
+        Ok(dir) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "the current directory is gone (removed, as a landed workspace is): cd to a \
+             directory that exists, such as the workspaces directory, and run swl again"
+        ),
+        Err(e) => Err(e).context("reading the current directory"),
+    }
+}
+
 /// Resolve an existing-operation selector. Configured names take precedence
 /// over legacy bare relative directories; `./name` always requests a path.
 pub fn resolve(config: &Config, cwd: &Path, selector: Option<&Path>) -> Result<PathBuf> {

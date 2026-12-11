@@ -22,6 +22,20 @@ pub fn command() -> Command {
     cmd
 }
 
+/// Where git runs a command that needs no repository (`check-ref-format`,
+/// `ls-remote` of a URL, `init` of an absolute path): a directory that
+/// always exists, so that such a command does not fail when the current
+/// directory was removed ("Unable to read current working directory").
+pub const NO_REPO_DIR: &str = "/";
+
+/// [`command`] run in [`NO_REPO_DIR`], for a git command that needs no
+/// repository, or only those it names by absolute path (`-C <dir>`).
+pub fn command_without_repo() -> Command {
+    let mut cmd = command();
+    cmd.current_dir(NO_REPO_DIR);
+    cmd
+}
+
 /// git's repository variables, the list `git rev-parse --local-env-vars`
 /// prints (git's `local_repo_env`): `GIT_DIR`, `GIT_WORK_TREE`,
 /// `GIT_INDEX_FILE` and the like, which a git hook exports and which would
@@ -438,7 +452,7 @@ pub fn valid_branch(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && crate::logging::status(
-            command()
+            command_without_repo()
                 .args(["check-ref-format", "--branch", name])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
