@@ -57,3 +57,8 @@ the command with its reference expanded."
         (todo (cdr (assoc "TODO" org-todo-keyword-faces))))
     (should fail)
     (should-not (equal fail todo))))
+
+(ert-deftest init-test-org-new-tag-face ()
+  "Runbook steps tagged :new: stand out."
+  (require 'b-org)
+  (should (assoc "new" org-tag-faces)))

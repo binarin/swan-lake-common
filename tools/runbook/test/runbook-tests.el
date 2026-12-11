@@ -246,7 +246,7 @@ BLOCKS are as for `runbook-test-runner'."
       (should (plist-get block :sensitive))
       (should (equal (plist-get block :shell) "bash"))
       (should (equal (plist-get block :errexit) "set -euo pipefail"))
-      (should (equal (plist-get resolution :pending) '("first"))))))
+      (should (equal (plist-get resolution :blocked-by) '("first (TODO)"))))))
 
 (ert-deftest runbook-test-resolve-remote-file-runs-on-emacs-host ()
   (with-temp-buffer
@@ -315,13 +315,14 @@ true
 echo <<nowhere>>
 #+end_src
 "
-    (cl-flet ((problems (id) (string-join (plist-get (runbook-resolve-step id) :problems) "\n")))
+    ;; Out of order, so earlier steps don't add their own problems.
+    (cl-flet ((problems (id) (string-join (plist-get (runbook-resolve-step id nil t) :problems) "\n")))
       (should (string-match-p "no :ID:"
                               (string-join (plist-get (runbook-resolve-step-at (point-min)) :problems)
                                            "\n")))
-      (should (equal (plist-get (runbook-resolve-step "two" 1) :problems) nil))
+      (should (equal (plist-get (runbook-resolve-step "two" 1 t) :problems) nil))
       (should (string-match-p "^block 2: language python" (problems "two")))
-      (should (string-match-p "no block 3" (string-join (plist-get (runbook-resolve-step "two" 3) :problems))))
+      (should (string-match-p "no block 3" (string-join (plist-get (runbook-resolve-step "two" 3 t) :problems))))
       (should (string-match-p "language python" (problems "python")))
       (should (string-match-p ":where is not supported" (problems "elsewhere")))
       (should (string-match-p ":var is not supported" (problems "elsewhere")))
@@ -415,7 +416,8 @@ echo <<nowhere>>
     (let ((log (runbook-test-disk-text (expand-file-name "book.d/first.log" dir))))
       (should (string-match-p "^# runbook step first, attempt 1$" log))
       (should (string-match-p "^# exit 0$" log))
-      (should (string-match-p "\e\\[32mhello" log)))
+      (should (string-match-p "^hello$" log))
+      (should-not (string-match-p "\e" log)))
     (should-not (runbook--live-run (runbook--file-key) "first"))))
 
 (ert-deftest runbook-test-results-keep-last-lines ()
@@ -1192,6 +1194,97 @@ Batch Emacs has one frame, so the frame test is replaced."
       (goto-char (point-min))
       (search-forward "echo hello")
       (should (equal (get-text-property (1- (point)) 'wrap-prefix) "      ")))))
+
+;;; Order, hand changes, new steps
+
+(ert-deftest runbook-test-unfinished-earlier-steps-block ()
+  (runbook-test-with-book (concat runbook-test-book "* TODO Third\n:PROPERTIES:\n:ID: third\n:END:\n#+begin_src sh\ntrue\n#+end_src\n")
+    (cl-flet ((problems (id) (plist-get (runbook-resolve-step id) :problems)))
+      (should (equal (problems "second")
+                     '("blocked by step first (TODO): run it first, mark it CNCL, or C-u C-c C-c to run out of order")))
+      (should-error (runbook-test-run "second" "x" 0) :type 'user-error)
+      (should (equal (runbook-test-status "second") "TODO"))
+      (goto-char (runbook-find-step "first"))
+      (runbook--set-status "NEXT")
+      (should (string-prefix-p "blocked by step first (NEXT)" (car (problems "second"))))
+      (should (= (length (problems "third")) 2))
+      ;; Done and skipped steps, and headings without a keyword, don't block.
+      (runbook--set-status "DONE")
+      (should-not (problems "second"))
+      (goto-char (runbook-find-step "second"))
+      (runbook--set-status "CNCL")
+      (should-not (problems "third")))))
+
+(ert-deftest runbook-test-prefix-runs-out-of-order ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-goto-block "second")
+    (save-current-buffer (runbook--ctrl-c-ctrl-c))
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^✗ blocked by step first (TODO)" (runbook-test-visible-text)))
+      (should-error (runbook-preview-run) :type 'user-error))
+    (let ((current-prefix-arg '(4)))
+      (save-current-buffer (runbook--ctrl-c-ctrl-c)))
+    (with-current-buffer runbook-buffer-name
+      (let ((text (runbook-test-visible-text)))
+        (should (string-match-p "^⚠ OUT OF ORDER: runs before unfinished first (TODO)$" text))
+        (should-not (string-match-p "✗" text)))
+      (should (string-match-p "RET: run" header-line-format))
+      (let ((runbook-run-function (runbook-test-runner (cons "s3cret\n" 0))))
+        (runbook-preview-run)))
+    (should (equal (runbook-test-status "second") "DONE"))
+    (should (equal (runbook-test-status "first") "TODO"))))
+
+(ert-deftest runbook-test-run-sets-no-color ()
+  (runbook-test-with-book runbook-test-book
+    (let ((runbook-run-function #'runbook-test-deferred-runner))
+      (runbook--start (current-buffer) (runbook-resolve-step "first"))
+      (let ((environment (runbook-run-environment (car runbook-test-runs))))
+        (should (member "NO_COLOR=1" environment))
+        (should (member "CLICOLOR=0" environment))
+        (should-not (cl-find-if (lambda (entry) (string-prefix-p "TERM=" entry)) environment)))
+      (runbook-run-finish (car runbook-test-runs) 1))))
+
+(ert-deftest runbook-test-status-set-by-hand ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-run "first" "nope\n" 1)
+    (should (equal (runbook-test-status "first") "FAIL"))
+    ;; The runner's own changes are not marked.
+    (should-not (runbook-test-property "first" "SET_BY"))
+    (goto-char (runbook-find-step "first"))
+    (org-todo "DONE")
+    (should (equal (runbook-test-property "first" "SET_BY") "hand"))
+    (should (string-match-p "\\`\\[[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\} .* [0-9]\\{2\\}:[0-9]\\{2\\}\\]\\'"
+                            (runbook-test-property "first" "SET_AT")))
+    (should (equal (runbook-step-hand-note) "DONE (by hand; last run failed, exit 1)"))
+    (should (string-prefix-p "DONE (by hand; last run failed, exit 1)"
+                             (substring (runbook-test-heading-summary "first") 3)))
+    (runbook-test-preview "second")
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^on " (runbook-test-visible-text))))
+    (runbook-test-preview "first")
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^status DONE (by hand; last run failed, exit 1)$"
+                              (runbook-test-visible-text))))
+    ;; A hand change that agrees with the last run says just that.
+    (goto-char (runbook-find-step "first"))
+    (org-todo "FAIL")
+    (should (equal (runbook-step-hand-note) "FAIL (by hand)"))
+    ;; The next run clears it.
+    (runbook-test-run "first" "hello\n" 0)
+    (should-not (runbook-test-property "first" "SET_BY"))
+    (should-not (runbook-test-property "first" "SET_AT"))
+    (should (equal (runbook-test-status "first") "DONE"))))
+
+(ert-deftest runbook-test-first-run-clears-new-tag ()
+  (runbook-test-with-book (replace-regexp-in-string "^\\*\\* TODO First step$" "** TODO First step :new:"
+                                                    runbook-test-book)
+    (goto-char (runbook-find-step "first"))
+    (should (member "new" (org-get-tags nil t)))
+    (should (assoc "new" org-tag-faces))
+    (runbook-test-run "first" "hello\n" 0)
+    (goto-char (runbook-find-step "first"))
+    (should-not (member "new" (org-get-tags nil t)))
+    (should-not (string-match-p ":new:" (runbook-test-disk-text file)))))
 
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

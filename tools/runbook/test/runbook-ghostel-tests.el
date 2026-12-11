@@ -69,7 +69,7 @@ read -r -p 'value: ' value; echo \"got $value\"
 
 (ert-deftest runbook-ghostel-test-success-keeps-terminal-with-footer ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-book
-    (runbook--start (current-buffer) (runbook-resolve-step "passes"))
+    (runbook--start (current-buffer) (runbook-resolve-step "passes" nil t))
     (should (get-buffer-process runbook-buffer-name))
     (runbook-ghostel-test-wait (runbook--file-key) "passes")
     (should (equal (runbook-test-status "passes") "DONE"))
@@ -82,12 +82,14 @@ read -r -p 'value: ' value; echo \"got $value\"
     (let ((disk (runbook-test-disk-text file)))
       (should (string-match-p (concat "^: in bash from " (regexp-quote (directory-file-name dir)) "$")
                               disk)))
-    (should (string-match-p "\e\\[1min bash"
-                            (runbook-test-disk-text (expand-file-name "book.d/passes.log" dir))))))
+    ;; Logs keep the output without terminal escapes too.
+    (let ((log (runbook-test-disk-text (expand-file-name "book.d/passes.log" dir))))
+      (should (string-match-p "^in bash from " log))
+      (should-not (string-match-p "\e\\[1m" log)))))
 
 (ert-deftest runbook-ghostel-test-failure-keeps-terminal ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-book
-    (runbook--start (current-buffer) (runbook-resolve-step "fails"))
+    (runbook--start (current-buffer) (runbook-resolve-step "fails" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "fails")
     (should (equal (runbook-test-status "fails") "FAIL"))
     (should (equal (runbook-test-property "fails" "EXIT") "3"))
@@ -97,7 +99,7 @@ read -r -p 'value: ' value; echo \"got $value\"
 
 (ert-deftest runbook-ghostel-test-terminal-takes-input ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-book
-    (runbook--start (current-buffer) (runbook-resolve-step "reads"))
+    (runbook--start (current-buffer) (runbook-resolve-step "reads" nil t))
     (let ((process (get-buffer-process runbook-buffer-name)))
       (should (process-live-p process))
       (process-send-string process "abc\r"))
@@ -115,7 +117,7 @@ read -r -p 'value: ' value; echo \"got $value\"
 sleep 30
 #+end_src
 "
-    (runbook--start (current-buffer) (runbook-resolve-step "sleeps"))
+    (runbook--start (current-buffer) (runbook-resolve-step "sleeps" nil t))
     (let ((kill-buffer-query-functions nil))
       (save-current-buffer (kill-buffer runbook-buffer-name)))
     (runbook-ghostel-test-wait (runbook--file-key) "sleeps")
@@ -170,7 +172,7 @@ echo not-reached
 
 (ert-deftest runbook-ghostel-test-whole-step-stops-at-failing-block ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-multi-book
-    (runbook--start (current-buffer) (runbook-resolve-step "pipe"))
+    (runbook--start (current-buffer) (runbook-resolve-step "pipe" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "pipe")
     (should (equal (runbook-test-status "pipe") "FAIL"))
     (should (equal (runbook-test-block-states "pipe") "DONE FAIL TODO"))
@@ -182,7 +184,7 @@ echo not-reached
 
 (ert-deftest runbook-ghostel-test-failed-expect-stops-the-run ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-multi-book
-    (runbook--start (current-buffer) (runbook-resolve-step "expect"))
+    (runbook--start (current-buffer) (runbook-resolve-step "expect" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "expect")
     (should (equal (runbook-test-status "expect") "FAIL"))
     (should (equal (runbook-test-block-states "expect") "FAIL TODO"))
@@ -192,7 +194,7 @@ echo not-reached
 
 (ert-deftest runbook-ghostel-test-errexit-off-and-all-blocks-pass ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-multi-book
-    (runbook--start (current-buffer) (runbook-resolve-step "errexit-off"))
+    (runbook--start (current-buffer) (runbook-resolve-step "errexit-off" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "errexit-off")
     (should (equal (runbook-test-status "errexit-off") "DONE"))
     (should (equal (runbook-test-block-results "errexit-off" 1) ": survived\n"))
@@ -201,7 +203,7 @@ echo not-reached
 
 (ert-deftest runbook-ghostel-test-unset-variable-fails ()
   (runbook-ghostel-test-with-book runbook-ghostel-test-multi-book
-    (runbook--start (current-buffer) (runbook-resolve-step "unset"))
+    (runbook--start (current-buffer) (runbook-resolve-step "unset" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "unset")
     (should (equal (runbook-test-status "unset") "FAIL"))
     (should-not (string-match-p "^: not-reached" (runbook-test-disk-text file)))))
@@ -215,12 +217,12 @@ echo not-reached
   (runbook-ghostel-test-with-book (with-temp-buffer
                                     (insert-file-contents runbook-ghostel-test-demo)
                                     (buffer-string))
-    (runbook--start (current-buffer) (runbook-resolve-step "enter-passphrase"))
+    (runbook--start (current-buffer) (runbook-resolve-step "enter-passphrase" nil t))
     (process-send-string (get-buffer-process runbook-buffer-name) "abc\r")
     (runbook-ghostel-test-wait (runbook--file-key) "enter-passphrase")
     (should (equal (runbook-test-status "enter-passphrase") "DONE"))
     (should-not (string-match-p "abc" (runbook-test-disk-text file)))
-    (runbook--start (current-buffer) (runbook-resolve-step "check-host"))
+    (runbook--start (current-buffer) (runbook-resolve-step "check-host" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "check-host")
     (should (equal (runbook-test-status "check-host") "DONE"))
     (should (string-match-p (concat "^: running on .* in " (regexp-quote (directory-file-name dir)) "$")
@@ -233,7 +235,7 @@ echo not-reached
     (dolist (id '("enter-passphrase" "check-host"))
       (goto-char (runbook-find-step id))
       (runbook--set-status "CNCL"))
-    (runbook--start (current-buffer) (runbook-resolve-step "prepare"))
+    (runbook--start (current-buffer) (runbook-resolve-step "prepare" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "prepare")
     (should (equal (runbook-test-status "prepare") "FAIL"))
     (should (equal (runbook-test-block-states "prepare") "DONE FAIL TODO"))
@@ -242,7 +244,7 @@ echo not-reached
     (search-forward "state=\"not yet\"")
     (replace-match "state=\"ready\"")
     (save-buffer)
-    (runbook--start (current-buffer) (runbook-resolve-step "prepare"))
+    (runbook--start (current-buffer) (runbook-resolve-step "prepare" nil t))
     (runbook-ghostel-test-wait (runbook--file-key) "prepare")
     (should (equal (runbook-test-status "prepare") "DONE"))
     (should (equal (runbook-test-property "prepare" "ATTEMPTS") "2"))
@@ -303,6 +305,28 @@ echo not-reached
         ;; When the run ends nothing moves.
         (should (eq (selected-window) other-window))
         (should (equal (with-current-buffer book (runbook-test-status "passes")) "DONE"))))))
+
+(ert-deftest runbook-ghostel-test-no-color-and-plain-logs ()
+  (runbook-ghostel-test-with-book "\
+* TODO Colours
+:PROPERTIES:
+:ID: colours
+:END:
+#+begin_src bash
+echo \"no_color=$NO_COLOR clicolor=$CLICOLOR term=$TERM\"
+printf '\\033[31mred\\033[0m\\n'
+#+end_src
+"
+    (runbook--start (current-buffer) (runbook-resolve-step "colours"))
+    (runbook-ghostel-test-wait (runbook--file-key) "colours")
+    (should (equal (runbook-test-status "colours") "DONE"))
+    (let ((results (runbook-test-block-results "colours" 1))
+          (log (runbook-test-disk-text (expand-file-name "book.d/colours.log" dir))))
+      (should (string-match-p "^: no_color=1 clicolor=0 term=\\([^ \n]+\\)$" results))
+      ;; The terminal's TERM stays, for interactive programs.
+      (should-not (string-match-p "term=dumb\\|term=$" results))
+      (should (string-match-p "^red$" log))
+      (should-not (string-match-p "\e" log)))))
 
 (provide 'runbook-ghostel-tests)
 ;;; runbook-ghostel-tests.el ends here

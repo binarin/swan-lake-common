@@ -47,6 +47,11 @@
 	  ;; like TODO, but inverted, so a failure is told apart at a glance.
 	  ("FAIL" . (:foreground ,zenburn-bg :background ,zenburn-red+1 :weight bold)))))
 
+;; Runbook steps the agent added late carry :new: until their first run.
+(b/with-zenburn
+  (setf (alist-get "new" org-tag-faces nil nil #'equal)
+	`(:foreground ,zenburn-bg :background ,zenburn-yellow :weight bold)))
+
 (setf org-fast-tag-selection-single-key t
       org-tag-alist '(("PROJ" . ?p)))
 

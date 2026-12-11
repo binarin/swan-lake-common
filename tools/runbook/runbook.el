@@ -35,6 +35,9 @@
 
 (defvar runbook-mode)
 
+(defvar runbook--runner-writing nil
+  "Non-nil while the runner changes the runbook.")
+
 (defgroup runbook nil
   "Run Org runbooks step by step."
   :group 'org)
@@ -67,8 +70,9 @@ done.  CNCL: skipped.")
 (defconst runbook--finished-statuses '("DONE" "CNCL")
   "Statuses of steps that are out of the way of the following steps.")
 
-(defconst runbook--blocking-statuses '("FAIL" "AGNT")
-  "Statuses of steps that stop the following steps from running.")
+(defconst runbook--failed-statuses '("FAIL" "AGNT")
+  "Statuses of steps that went wrong or wait on the agent.
+Like every step not yet done or skipped, they block the following steps.")
 
 (defconst runbook-buffer-name "*runbook*"
   "The buffer that shows the preview, then the terminal of the run.")
@@ -282,9 +286,9 @@ check holds, else a list of strings describing the failed ones."
   "Return non-nil if the header argument VALUE turns a flag on."
   (and value (not (member (format "%s" value) '("no" "nil" "false" "")))))
 
-(defun runbook-resolve-step (id &optional block)
+(defun runbook-resolve-step (id &optional block out-of-order)
   "Resolve step ID of the current buffer; see `runbook-resolve-step-at'."
-  (runbook-resolve-step-at (runbook-find-step id) block))
+  (runbook-resolve-step-at (runbook-find-step id) block out-of-order))
 
 (defun runbook-errexit-preamble (shell)
   "Return the line that makes SHELL stop at the first failing command.
@@ -371,10 +375,12 @@ one never run, is TODO."
          (stored (runbook--stored-block-states hashes)))
     (mapcar (lambda (hash) (or (cdr (assoc hash stored)) "TODO")) hashes)))
 
-(defun runbook-resolve-step-at (pos &optional block)
+(defun runbook-resolve-step-at (pos &optional block out-of-order)
   "Return what running the step whose heading is at POS would do.
 With BLOCK, a 1-based index, only that src block of the step runs;
 without it, all of them in order, stopping at the first that fails.
+Every earlier step not yet done or skipped blocks the run, unless
+OUT-OF-ORDER is non-nil: then the run goes ahead of them on purpose.
 The result is a plist:
 
   :id :title :status  the step
@@ -396,7 +402,10 @@ The result is a plist:
                         or TODO (never run, or edited since)
   :where              plist (:host :directory :source)
   :runner             the runner's name
-  :pending            ids of earlier steps not yet done or skipped
+  :by-hand            the status set by hand, as text, or nil
+  :blocked-by         earlier steps not yet done or skipped, each
+                      ID (STATUS)
+  :out-of-order       non-nil when the run goes ahead of them anyway
   :problems           reasons the run is refused; nil when it can go
 
 Nothing in the buffer or elsewhere is changed."
@@ -407,7 +416,7 @@ Nothing in the buffer or elsewhere is changed."
           (positions (runbook--entry-src-blocks))
           (stored (runbook--stored-block-states (runbook--current-block-hashes)))
           (count (length positions))
-          problems blocks pending)
+          problems blocks blocked-by)
      (unless (and id (not (string-blank-p id)))
        (push "the step has no :ID: property" problems))
      (unless buffer-file-name
@@ -432,12 +441,14 @@ Nothing in the buffer or elsewhere is changed."
        (when (< (plist-get step :pos) heading-pos)
          (let ((status (plist-get step :status))
                (name (or (plist-get step :id) (plist-get step :title))))
-           (cond ((member status runbook--blocking-statuses)
-                  (push (format "blocked by step %s (%s): fix and re-run it, or mark it CNCL"
-                                name status)
-                        problems))
-                 ((not (member status runbook--finished-statuses))
-                  (push name pending))))))
+           (unless (member status runbook--finished-statuses)
+             (push (format "%s (%s)" name status) blocked-by)
+             (unless out-of-order
+               (push (format "blocked by step %s (%s): %s" name status
+                             (if (member status runbook--failed-statuses)
+                                 "fix and re-run it, or mark it CNCL"
+                               "run it first, mark it CNCL, or C-u C-c C-c to run out of order"))
+                     problems))))))
      (goto-char heading-pos)
      (list :id id
            :title (org-get-heading t t t t)
@@ -448,7 +459,9 @@ Nothing in the buffer or elsewhere is changed."
            :blocks (nreverse blocks)
            :where (runbook-default-where buffer-file-name)
            :runner "ghostel"
-           :pending (nreverse pending)
+           :by-hand (runbook-step-hand-note)
+           :blocked-by (nreverse blocked-by)
+           :out-of-order (and out-of-order blocked-by t)
            :problems (nreverse problems)))))
 
 (defun runbook--noweb-names (body)
@@ -528,7 +541,8 @@ The buffer is reverted first when its file changed on disk.  When the
 buffer also has unsaved changes the step is still updated, but the
 buffer is left unsaved and a warning is shown."
   (with-current-buffer buffer
-    (let ((conflict (runbook--sync-from-disk)))
+    (let ((conflict (runbook--sync-from-disk))
+          (runbook--runner-writing t))
       (org-with-wide-buffer
        (goto-char (runbook-find-step id))
        (funcall fn))
@@ -537,6 +551,16 @@ buffer is left unsaved and a warning is shown."
                            (format "%s changed on disk and has unsaved changes; step %s was updated in the buffer only"
                                    (buffer-name) id))
         (runbook--save)))))
+
+(defun runbook--note-hand-change ()
+  "Record that the human set the status of the step at point.
+On `org-after-todo-state-change-hook'; the runner's own changes don't
+count, and neither do edits to the file outside Emacs."
+  (when (and (not runbook--runner-writing)
+             (runbook-step-status-p (org-get-todo-state)))
+    (org-entry-put nil "SET_BY" "hand")
+    (org-entry-put nil "SET_AT" (format-time-string (org-time-stamp-format t t)))
+    (runbook--refresh-summaries)))
 
 (defun runbook--set-status (keyword)
   "Set the TODO keyword of the heading at point to KEYWORD, without logging."
@@ -689,7 +713,11 @@ a failing command does."
             (unless (executable-find shell)
               (user-error "No %s on this host" shell))))
         (setf (runbook-run-environment run)
-              (list (concat "RUNBOOK_DRIVER=" (runbook--driver-script run))))
+              (list (concat "RUNBOOK_DRIVER=" (runbook--driver-script run))
+                    ;; Output goes into the file and logs: no colours, but
+                    ;; the terminal's TERM stays for interactive prompts.
+                    "NO_COLOR=1"
+                    "CLICOLOR=0"))
         (unless (equal runbook--open-step id)
           (runbook--leave-step runbook--open-step))
         (setq runbook--open-step id)
@@ -698,8 +726,11 @@ a failing command does."
          (lambda ()
            (runbook--set-status "NEXT")
            (org-entry-put nil "ATTEMPTS" (number-to-string (runbook-run-attempt run)))
-           (org-entry-delete nil "EXIT")
-           (org-entry-delete nil "VERDICT")))
+           (dolist (property '("EXIT" "VERDICT" "SET_BY" "SET_AT"))
+             (org-entry-delete nil property))
+           ;; A step the agent added late is new until it first runs.
+           (when (member "new" (org-get-tags nil t))
+             (org-toggle-tag "new" 'off))))
         (push run runbook--live-runs)
         (condition-case err
             (funcall runbook-run-function run)
@@ -916,6 +947,7 @@ LOG is the run's log next to the runbook FILE; LOG-WRITTEN says if it exists."
 
 (defun runbook--write-log (run exit)
   "Write the output of RUN, whose command ended with EXIT, to the step's log.
+The output is kept without terminal escapes, as in the results.
 The log of the previous attempt is kept under its attempt number."
   (let* ((file (runbook-run-file run))
          (id (runbook-run-id run))
@@ -952,7 +984,7 @@ The log of the previous attempt is kept under its attempt number."
                       "\n# output:\n"
                       (if (runbook-block-run-sensitive block)
                           "[output not stored: sensitive block]\n"
-                        (runbook--block-raw-output block))))))))))
+                        (runbook-clean-output (runbook--block-raw-output block)))))))))))
 
 (defun runbook--log-attempt (log)
   "Return the attempt number recorded in the first line of LOG, or nil."
@@ -1069,15 +1101,42 @@ Done and skipped steps show a one-line summary on their heading."
       (runbook--show-step (plist-get current :pos))))
   (runbook--refresh-summaries))
 
+(defun runbook--last-run-failed-p ()
+  "Return non-nil if the last run of the step at point failed."
+  (let ((exit (org-entry-get nil "EXIT"))
+        (verdict (org-entry-get nil "VERDICT")))
+    (or (and exit (not (equal exit "0")))
+        (and verdict (not (equal verdict "pass"))))))
+
+(defun runbook-step-hand-note ()
+  "Describe the status of the step at point when it was set by hand, or nil.
+Such as \"DONE (by hand; last run failed, exit 1)\": the last run is
+mentioned when it disagrees with the status."
+  (when (equal (org-entry-get nil "SET_BY") "hand")
+    (let* ((status (org-get-todo-state))
+           (exit (org-entry-get nil "EXIT"))
+           (ran (or exit (org-entry-get nil "VERDICT")))
+           (failed (runbook--last-run-failed-p))
+           (disagrees (and ran (if (equal status "FAIL") (not failed)
+                                 (and failed (member status '("DONE" "CNCL")))))))
+      (format "%s (by hand%s)" status
+              (if disagrees
+                  (format "; last run %s%s" (if failed "failed" "passed")
+                          (if exit (concat ", exit " exit) ""))
+                "")))))
+
 (defun runbook-step-summary ()
-  "Return the one-line summary of the step at point, or nil before any run."
+  "Return the one-line summary of the step at point, or nil before any run.
+A status set by hand comes first."
   (let ((exit (org-entry-get nil "EXIT"))
         (verdict (org-entry-get nil "VERDICT"))
         (blocks (let ((states (and (org-entry-get nil "BLOCKS") (runbook-step-block-states))))
                   (and (cdr states) states)))
-        (attempts (runbook--attempts)))
-    (when (or exit verdict)
-      (string-join (delq nil (list (and exit (concat "exit " exit))
+        (attempts (runbook--attempts))
+        (hand (runbook-step-hand-note)))
+    (when (or exit verdict hand)
+      (string-join (delq nil (list hand
+                                   (and exit (concat "exit " exit))
                                    (and verdict (concat "expect " verdict))
                                    (and blocks
                                         (format "blocks %d/%d done"
@@ -1177,17 +1236,19 @@ Return nil when point is not on one of the step's src blocks."
           (when-let* ((index (cl-position position (runbook--entry-src-blocks))))
             (1+ index)))))))
 
-(defun runbook-preview ()
+(defun runbook-preview (&optional out-of-order)
   "Preview a run of the step at point; RET in the preview runs it.
 On a src block only that block runs; elsewhere in the step all its
-blocks run in order."
-  (interactive)
+blocks run in order.  Earlier steps not yet done or skipped block the
+run; with a prefix argument, OUT-OF-ORDER, it runs ahead of them."
+  (interactive "P")
   (runbook--refuse-while-running)
   (let ((pos (or (runbook--step-heading-at-point)
                  (user-error "Not in a runbook step (a heading with %s)"
                              (string-join runbook--statuses "/")))))
     (runbook--show-preview (current-buffer)
-                           (runbook-resolve-step-at pos (runbook--block-index-at-point pos)))))
+                           (runbook-resolve-step-at pos (runbook--block-index-at-point pos)
+                                                    (and out-of-order t)))))
 
 (defun runbook--show-preview (source resolution)
   "Display RESOLUTION of a step of the runbook buffer SOURCE.
@@ -1277,18 +1338,22 @@ details, except reasons the run is refused."
             (if (and (integerp (plist-get resolution :scope)) (> count 1))
                 (format ", %s" (runbook--describe-scope resolution))
               "")
-            "\n"
-            (format "on %s:%s\n" (plist-get where :host) (plist-get where :directory)))
+            "\n")
+    (when-let* ((hand (plist-get resolution :by-hand)))
+      (insert (propertize (concat "status " hand) 'face 'warning) "\n"))
+    (insert (format "on %s:%s\n" (plist-get where :host) (plist-get where :directory)))
+    (when (plist-get resolution :out-of-order)
+      (insert (propertize (format "⚠ OUT OF ORDER: runs before unfinished %s"
+                                  (string-join (plist-get resolution :blocked-by) ", "))
+                          'face '(warning bold))
+              "\n"))
     (dolist (problem (plist-get resolution :problems))
       (insert (propertize (concat "✗ " problem) 'face 'error) "\n"))
     (runbook--insert-details
-     (delq nil (list (cons "directory" (plist-get where :source))
-                     (cons "runner" (format "%s, one fresh interactive terminal; %s"
-                                            (plist-get resolution :runner)
-                                            (runbook--describe-scope resolution)))
-                     (when-let* ((pending (plist-get resolution :pending)))
-                       (cons "pending" (format "earlier steps not done: %s"
-                                               (string-join pending ", ")))))))
+     (list (cons "directory" (plist-get where :source))
+           (cons "runner" (format "%s, one fresh interactive terminal; %s"
+                                  (plist-get resolution :runner)
+                                  (runbook--describe-scope resolution)))))
     (dolist (block blocks)
       (let ((start (point))
             (lang (plist-get block :lang)))
@@ -1426,7 +1491,8 @@ On an `expanded from <<name>>' reference, jump to that block instead."
                      (when (eq (runbook--sync-from-disk) 'conflict)
                        (user-error "%s changed on disk and has unsaved changes; save or revert it first"
                                    (buffer-name)))
-                     (runbook-resolve-step id (and (integerp scope) scope)))))
+                     (runbook-resolve-step id (and (integerp scope) scope)
+                                           (plist-get shown :out-of-order)))))
       (if (not (equal current shown))
           (progn
             (runbook--show-preview source current)
@@ -1480,7 +1546,7 @@ whose section point is in, else the first block that runs."
 Return nil elsewhere, so Org handles the key."
   (when (or (eq (org-element-type (org-element-context)) 'src-block)
             (and (org-at-heading-p) (runbook--step-heading-at-point)))
-    (runbook-preview)
+    (runbook-preview current-prefix-arg)
     t))
 
 (defun runbook--after-revert ()
@@ -1498,6 +1564,8 @@ A #+TODO line in the file still takes precedence."
               ;; Faces the configuration gives these keywords come first.
               (append org-todo-keyword-faces
                       '(("NEXT" . warning) ("FAIL" . error) ("AGNT" . warning) ("CNCL" . shadow))))
+  ;; A step the agent added late stands out until it first runs.
+  (setq-local org-tag-faces (append org-tag-faces '(("new" . warning))))
   ;; Org reads the default value of `org-todo-keywords', so it is bound
   ;; rather than made buffer-local; the keywords it derives are local.
   (let ((org-todo-keywords (list (cons 'sequence runbook-todo-keywords))))
@@ -1538,14 +1606,16 @@ so no block runs where the file lives."
           (auto-revert-mode 1))
         (add-hook 'org-ctrl-c-ctrl-c-hook #'runbook--ctrl-c-ctrl-c nil t)
         (add-hook 'after-revert-hook #'runbook--after-revert nil t)
+        (add-hook 'org-after-todo-state-change-hook #'runbook--note-hand-change nil t)
         (runbook-pace))
     (remove-hook 'org-ctrl-c-ctrl-c-hook #'runbook--ctrl-c-ctrl-c t)
     (remove-hook 'after-revert-hook #'runbook--after-revert t)
+    (remove-hook 'org-after-todo-state-change-hook #'runbook--note-hand-change t)
     (when runbook--enabled-auto-revert
       (setq runbook--enabled-auto-revert nil)
       (auto-revert-mode -1))
     (remove-overlays (point-min) (point-max) 'runbook-summary t)
-    (dolist (var '(org-todo-keyword-faces org-babel-default-header-args
+    (dolist (var '(org-todo-keyword-faces org-tag-faces org-babel-default-header-args
                    org-use-speed-commands org-speed-commands auto-revert-remote-files))
       (kill-local-variable var))
     (org-set-regexps-and-options)

@@ -29,6 +29,7 @@ the mode (`user-lisp/b-runbook.el`).
 |---|---|---|
 | on a step's src block | `C-c C-c` | preview running only that block |
 | on a step's heading | `C-c C-c` | preview running all its blocks in order |
+| on a step's block or heading | `C-u C-c C-c` | the same, out of order: ahead of unfinished earlier steps |
 | preview | `RET` | run it (re-checks the file first) |
 | in the step, while its preview shows on another frame | `RET` | run it, as `RET` in the preview does |
 | preview, on `<<ref>>` in the details | `RET` / `e` | jump to that block |
@@ -72,9 +73,12 @@ line continuing under its own text. With several blocks each command has a
 are not shown (errexit on, not sensitive, the ghostel runner, the shell
 of the block's language); a block that differs gets one line such as
 `⚠ errexit off · sensitive` under its command. Reasons the run is refused,
-such as a failed earlier step that blocks it, are always shown (`✗ ...`).
+such as an unfinished earlier step that blocks it, are always shown
+(`✗ blocked by step ...`, one line each); a preview made with `C-u C-c C-c`
+says `⚠ OUT OF ORDER: runs before unfinished ...` instead, and `RET` runs
+it. A status set by hand shows as a `status DONE (by hand; ...)` line.
 The rest is folded under `▸ details`: for the step, where the directory
-came from, the runner and earlier steps not yet done; for each block, its
+came from and the runner; for each block, its
 `:expect`, its latest state and hash, its shell and errexit line, and
 `expanded from <<name>> (heading, line N)` for its references. A run puts
 its terminal where the preview was;
@@ -111,10 +115,21 @@ some-command --flag
   failed, `AGNT` waiting on the agent at a review point (reserved for
   review points), `DONE` done, `CNCL` skipped. A step holds one or more
   src blocks, its commands in order, in `sh`, `bash`, `zsh` or `shell`
-  (the latter runs `shell-file-name`). Steps run in document order: a step
-  in `FAIL` or `AGNT` blocks every later step until it is re-run, fixed by
-  hand or set to `CNCL`. The mode sets these keywords itself; the `#+TODO`
-  line keeps them for other tools.
+  (the latter runs `shell-file-name`). Steps run in document order: every
+  earlier step not `DONE` or `CNCL` (so `TODO`, `NEXT`, `FAIL`, `AGNT`)
+  blocks a step until it is run, fixed by hand or set to `CNCL`; headings
+  without a keyword (phases) don't block. `C-u C-c C-c` runs a step out of
+  order on purpose. The mode sets these keywords itself; the `#+TODO` line
+  keeps them for other tools.
+- **Set by hand**: changing a step's keyword in Emacs (`C-c C-t`, `S-<right>`,
+  speed keys: anything through `org-todo`) records `:SET_BY: hand` and
+  `:SET_AT:` with a timestamp; the next run clears both. The heading
+  summary and the preview then say e.g. `DONE (by hand; last run failed,
+  exit 1)` when the last run disagrees. Edits to the file outside Emacs
+  (an agent's) and typing over the keyword are not recorded.
+- **`:new:`**: the agent tags steps it adds late `:new:`; the runner drops
+  the tag when the step first runs. The configuration gives the tag a
+  face (`b-org.el`); runbook-mode falls back to `warning`.
 - **Errexit**: each block runs in its own shell with `set -euo pipefail`
   (bash, zsh, ksh) or `set -eu` (other shells, such as `sh`) before it, so
   it stops at its first failing command or unset variable. `:errexit no`
@@ -163,12 +178,15 @@ it ends:
 - `:EXIT:` holds the exit status of the last block that ran (128+N for a
   signal); `:VERDICT:` `pass` or `fail: ...` (`block N: ...` with several
   blocks) when a block that ran has `:expect`;
-- the full raw output of the run goes to `FILE.d/<id>.log` next to the
+- the full output of the run, without terminal escapes, goes to
+  `FILE.d/<id>.log` next to the
   file (for `deploy.org`, `deploy.d/`), one section per block with its
   shell, exit, verdict and command; the previous attempt's log is kept as
   `<id>.N.log`. A run of sensitive blocks only writes no log.
 
-The terminal takes input (PIN prompts, `read`). Between blocks the terminal waits for Emacs to judge the block that ended
+The terminal takes input (PIN prompts, `read`). The run gets `NO_COLOR=1`
+and `CLICOLOR=0`, so tools that honour them print no colours; `TERM` stays
+the terminal's, which interactive prompts need. Between blocks the terminal waits for Emacs to judge the block that ended
 and type a go or stop token, which the terminal does not echo.
 
 The buffer follows its file (`auto-revert-mode`, remote files too), reverts
