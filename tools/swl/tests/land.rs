@@ -758,13 +758,26 @@ fn land_checks_the_consumer_mr_and_branch() {
     t.mirror_at_once();
     t.f.api
         .on_merge("swan-lake-common", 1, &[MergeReply::MergeNow]);
-    // A dry run needs no fj login.
+    // A dry run needs no fj login, but the gate needs the private
+    // consumer's MR: without the login it stops there, nothing merged.
     let ws = t.ws.display().to_string();
     let log = stdout(&t.f.swl_env(
         &t.f.root,
         &["land", "--dry-run", "--workspace", &ws],
         &[("SWL_FJ_KEYS", "/nonexistent/keys.json")],
     ));
+    assert!(
+        log.contains(
+            "waits for anyone: swan-lake#2: not readable anonymously, and no fj login: no such \
+             MR, or the repo is private, so its CI cannot gate swan-lake-common#1 at "
+        ),
+        "{log}"
+    );
+    assert!(
+        !log.contains("would mark swan-lake-common#1 ready"),
+        "{log}"
+    );
+    let log = stdout(&t.land(&["--dry-run"]));
     assert!(log.contains("would mark swan-lake-common#1 ready"), "{log}");
     // A draft flag without a WIP: title is for someone to clear on the forge.
     let path = "/api/v1/repos/binarin/swan-lake-common/pulls/1";
