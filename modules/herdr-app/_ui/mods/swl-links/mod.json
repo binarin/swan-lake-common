@@ -2,7 +2,6 @@
   "place": "none",
   "title": "Directory links (cd, new tab)",
   "link_handlers": [
-    { "kind": "url", "pattern": "^file://[^/?#]*/[^?#]*#(cd|tab)$" },
-    { "kind": "url", "pattern": "^file://[^/?#]*/([^?#]*/)?workspaces/[^/?#]+/?$" }
+    { "kind": "url", "pattern": "^file://[^/?#]*/[^?#]*#(cd|tab)$" }
   ]
 }

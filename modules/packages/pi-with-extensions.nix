@@ -40,6 +40,21 @@ let
       # not split them, and leaves text already inside an OSC 8 link alone;
       # the wrapper's AnsiCodeTracker reopens a link on every row.
       #
+      # Likewise every existing absolute or ~/ path pi displays is an OSC 8
+      # link (SL-417): linkifyPlainPaths runs right after linkifyPlainUrls, so
+      # a path inside a URL is part of the URL's link. The text stays as
+      # printed; the target is file://<hostname><absolute path>, the format
+      # herdr-app's swl-links mod documents for producers (hostname as
+      # `uname -n` prints it, ~ expanded, no trailing slash, every byte outside
+      # A-Za-z0-9-._~/ percent-encoded). A :line or :line:column suffix stays
+      # in the link and its target (herdr-app's open-file-link splits it off)
+      # and is left out of the existence check. A path starts the text or
+      # follows whitespace, a quote, an opening bracket or =, so a relative
+      # path never links in part, and / alone never links. It links only when
+      # it exists (file or directory); pi renders on every streamed token, so
+      # the answers are cached for a few seconds. setPathLinkEnvironment
+      # replaces the hostname, home directory and existence check, for tests.
+      #
       # In fullscreen a link opens only on Ctrl+click (SL-245): the press that
       # records pressedUrl must carry Ctrl (SGR mouse button bit 16), so a
       # plain click on a link is a click on text and double-clicking a URL to
@@ -117,6 +132,8 @@ let
           --replace-fail \
             'import { eastAsianWidth } from "get-east-asian-width";' \
             'import { eastAsianWidth } from "get-east-asian-width";
+        import { statSync } from "node:fs";
+        import { homedir, hostname } from "node:os";
         import { getCapabilities, hyperlink } from "./terminal-image.js";' \
           --replace-fail \
             'export function wrapTextWithAnsi(text, width) {
@@ -146,13 +163,10 @@ let
             }
         }
         /**
-         * Make every http(s) URL in text an OSC 8 hyperlink to itself when the terminal shows hyperlinks (patched in by
-         * pi-with-extensions, SL-245). URLs are found in the visible text, so a URL split by SGR codes still links whole;
-         * text already inside an OSC 8 link stays as it is.
+         * What text shows, each character with its index in text. Text inside an OSC 8 link becomes spaces, which no URL or
+         * path match crosses.
          */
-        export function linkifyPlainUrls(text) {
-            if (!text.includes("://") || !getCapabilities().hyperlinks)
-                return text;
+        function visibleTextOutsideLinks(text) {
             let visible = "";
             const rawIndices = [];
             let insideLink = false;
@@ -165,11 +179,21 @@ let
                     i += ansi.length;
                     continue;
                 }
-                // Text inside a link becomes spaces, which no URL match crosses.
                 visible += insideLink ? " " : text[i];
                 rawIndices.push(i);
                 i++;
             }
+            return { visible, rawIndices };
+        }
+        /**
+         * Make every http(s) URL in text an OSC 8 hyperlink to itself when the terminal shows hyperlinks (patched in by
+         * pi-with-extensions, SL-245). URLs are found in the visible text, so a URL split by SGR codes still links whole;
+         * text already inside an OSC 8 link stays as it is.
+         */
+        export function linkifyPlainUrls(text) {
+            if (!text.includes("://") || !getCapabilities().hyperlinks)
+                return text;
+            const { visible, rawIndices } = visibleTextOutsideLinks(text);
             let result = "";
             let copied = 0;
             for (const match of visible.matchAll(PLAIN_URL_REGEX)) {
@@ -190,11 +214,106 @@ let
             }
             return copied === 0 ? text : result + text.slice(copied);
         }
+        /**
+         * An absolute or ~/ path in visible text: at the start or after whitespace, a quote, an opening bracket or =, up to
+         * whitespace or a character that cannot be part of one (patched in by pi-with-extensions, SL-417).
+         */
+        const PLAIN_PATH_REGEX = /(?<![^\s"\x27`(\[{<=])~?\/[^\s<>"`\x00-\x1f\x7f]+/g;
+        /** A :line or :line:column suffix of a path. */
+        const PATH_POSITION_REGEX = /^(.*?)((?::\d+){1,2})$/;
+        /** How long an answer of the existence check is reused, in milliseconds, and how many answers are kept. */
+        const PATH_EXISTS_CACHE_MS = 3000;
+        const PATH_EXISTS_CACHE_LIMIT = 4096;
+        const pathExistsCache = new Map();
+        let pathLinkEnvironment = {
+            hostname: hostname(),
+            home: homedir(),
+            exists: (path) => statSync(path, { throwIfNoEntry: false }) !== undefined,
+        };
+        /** Replace any of the hostname, home directory and existence check that path links use; forgets cached answers. */
+        export function setPathLinkEnvironment(environment) {
+            pathLinkEnvironment = { ...pathLinkEnvironment, ...environment };
+            pathExistsCache.clear();
+        }
+        /** Whether an absolute path is an existing file or directory, as seen at most PATH_EXISTS_CACHE_MS ago. */
+        function pathExists(path) {
+            const now = Date.now();
+            const cached = pathExistsCache.get(path);
+            if (cached && now - cached.at < PATH_EXISTS_CACHE_MS)
+                return cached.exists;
+            if (pathExistsCache.size >= PATH_EXISTS_CACHE_LIMIT)
+                pathExistsCache.clear();
+            let exists;
+            try {
+                exists = pathLinkEnvironment.exists(path) === true;
+            }
+            catch {
+                exists = false;
+            }
+            pathExistsCache.set(path, { at: now, exists });
+            return exists;
+        }
+        /** str with every UTF-8 byte outside A-Za-z0-9-._~ (and / when keepSlash) as %XX. */
+        function percentEncodeFileUrlPart(str, keepSlash) {
+            let encoded = "";
+            for (const byte of Buffer.from(str, "utf8")) {
+                const char = String.fromCharCode(byte);
+                encoded += /[A-Za-z0-9\-._~]/.test(char) || (keepSlash && char === "/") ? char : "%" + byte.toString(16).toUpperCase().padStart(2, "0");
+            }
+            return encoded;
+        }
+        /** The file: URL of a path as printed, ~/ expanded and its :line[:column] suffix kept, or undefined when it does not exist. */
+        function pathLinkTarget(path) {
+            const { home } = pathLinkEnvironment;
+            let absolute = path;
+            if (path.startsWith("~")) {
+                if (!home || !home.startsWith("/"))
+                    return undefined;
+                absolute = home.replace(/\/+$/, "") + path.slice(1);
+            }
+            let base = absolute.replace(/\/+$/, "");
+            let position = "";
+            if (!pathExists(base)) {
+                const split = PATH_POSITION_REGEX.exec(absolute);
+                if (!split)
+                    return undefined;
+                base = split[1].replace(/\/+$/, "");
+                position = split[2];
+                if (base === "" || !pathExists(base))
+                    return undefined;
+            }
+            return "file://" + percentEncodeFileUrlPart(pathLinkEnvironment.hostname, false) + percentEncodeFileUrlPart(base + position, true);
+        }
+        /**
+         * Make every existing absolute or ~/ path in text an OSC 8 hyperlink to its file: URL when the terminal shows
+         * hyperlinks. Paths are found in the visible text, as URLs are; text already inside an OSC 8 link stays as it is.
+         */
+        export function linkifyPlainPaths(text) {
+            if (!text.includes("/") || !getCapabilities().hyperlinks)
+                return text;
+            const { visible, rawIndices } = visibleTextOutsideLinks(text);
+            let result = "";
+            let copied = 0;
+            for (const match of visible.matchAll(PLAIN_PATH_REGEX)) {
+                const path = trimPlainUrl(match[0]);
+                if (!/^~?\/[^/]/.test(path))
+                    continue;
+                const target = pathLinkTarget(path);
+                if (!target)
+                    continue;
+                const start = rawIndices[match.index];
+                const end = rawIndices[match.index + path.length - 1] + 1;
+                result += text.slice(copied, start) + hyperlink(text.slice(start, end), target);
+                copied = end;
+            }
+            return copied === 0 ? text : result + text.slice(copied);
+        }
         export function wrapTextWithAnsi(text, width) {
             if (!text) {
                 return [""];
             }
-            text = linkifyPlainUrls(text);'
+            text = linkifyPlainUrls(text);
+            text = linkifyPlainPaths(text);'
 
         substituteInPlace node_modules/@earendil-works/pi-tui/dist/components/markdown.js \
           --replace-fail \
@@ -558,7 +677,8 @@ in
           '';
 
       # The binary must carry each soft-wrap, URL-link and Ctrl+click patch
-      # point (SL-245), in its only copy of pi-tui.
+      # point (SL-245) and the path-link ones (SL-417), in its only copy of
+      # pi-tui.
       tests.pi-with-extensions-soft-wrap-rejoin =
         pkgs.runCommand "pi-with-extensions-soft-wrap-rejoin"
           {
@@ -576,6 +696,8 @@ in
               'function getJoinedWordRange(line, column)' \
               'function linkifyPlainUrls(text)' \
               'text = linkifyPlainUrls(text);' \
+              'function linkifyPlainPaths(text)' \
+              'text = linkifyPlainPaths(text);' \
               '(event.button & 16) === 0'; do
               count=$(grep -a -o -F "$fragment" "$binary" | wc -l)
               echo "$count $fragment"
@@ -615,7 +737,7 @@ in
             touch $out
           '';
 
-      # The patched pi-tui behaves as SL-245 and SL-323 ask: lib/pi-tui-patches-test.mjs
+      # The patched pi-tui behaves as SL-245, SL-323 and SL-417 ask: lib/pi-tui-patches-test.mjs
       # against the JS that pi-with-extensions compiles.
       tests.pi-with-extensions-tui-patches = pkgs.pi-with-extensions.piTuiPatchesTest;
     };

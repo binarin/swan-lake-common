@@ -305,6 +305,26 @@ pkgs.runCommand "herdr-app-instances" { nativeBuildInputs = [ pkgs.nodejs ]; } '
   EOF
   node "$t/test.mjs"
 
+  # swl-links' handleLink and link rules, against a stand-in for herdr's module.
+  t=$TMPDIR/swl-links
+  mkdir -p "$t/node_modules/herdr"
+  cp ${./_ui/mods/swl-links/link.js} "$t/link.js"
+  cp ${./_ui/mods/swl-links/mod.json} "$t/mod.json"
+  cp ${./_swl-links-test.mjs} "$t/test.mjs"
+  echo '{"type": "module"}' > "$t/package.json"
+  echo '{"type": "module", "main": "index.js"}' > "$t/node_modules/herdr/package.json"
+  cat > "$t/node_modules/herdr/index.js" <<'EOF'
+  const herdr = (globalThis.herdrStub = {});
+  export const checking = () => herdr.checking;
+  export const exec = (...args) => herdr.exec(...args);
+  export const hc = (...args) => herdr.hc(...args);
+  export const notify = (n) => herdr.notes.push(n);
+  export const panes = () => herdr.panes;
+  export const run = (...args) => herdr.run(...args);
+  export const terminals = () => herdr.terminals;
+  EOF
+  node "$t/test.mjs"
+
   # host-spaces' moving of a tab to another space: where a drop lands, which
   # tabs can move, and its runner against a stand-in herdr-app (the test
   # writes stand-ins for the modules main.js imports).

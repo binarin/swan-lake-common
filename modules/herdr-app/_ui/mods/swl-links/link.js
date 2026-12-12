@@ -19,9 +19,9 @@
 // machine (e.g. printed through ssh) gets a toast. A path with control
 // characters is refused, since cd types it into a shell.
 //
-// For older swl output, a link to a workspace root (.../workspaces/<name>)
-// without a fragment is a cd link too. Any other file: link (no fragment,
-// another fragment) passes to the next handler, as an ordinary file link.
+// Any other file: link (no fragment, another fragment) passes to the next
+// handler, as an ordinary file link: one to a directory without a fragment
+// opens that directory, it does not change into it.
 // The URI is parsed from link.raw, since link.path is null for another host.
 import { checking, exec, hc, notify, panes, run, terminals } from "herdr";
 
@@ -39,11 +39,8 @@ function parse(raw) {
     return null;
   }
   if (/[\u0000-\u001f\u007f]/.test(path)) return null;
-  const fragment = m[3] ?? null;
-  const action = fragment === "cd" || fragment === "tab" ? fragment
-    : fragment === null && /\/workspaces\/[^/]+$/.test(path) ? "cd"
-    : null;
-  return action && { host, path, action };
+  const action = m[3];
+  return action === "cd" || action === "tab" ? { host, path, action } : null;
 }
 
 // The word for a shell: single quotes, each ' as '\''.
