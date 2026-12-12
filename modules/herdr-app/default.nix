@@ -36,8 +36,9 @@
   # branch sl-394-link-hints of herdr-app on the pinned version's tag, exported
   # with `git format-patch`. It adds only mod API (ADR-0011 in the tracker):
   # links() and setTerminalHints() from herdrdev/herdr-app#1151, and our
-  # terminal.open_link command. The ui's link-hints mod builds keyboard link
-  # hints on it.
+  # terminal.open_link command; its last commit draws setTerminalHints' labels
+  # as bordered badges over a faded terminal. The ui's link-hints mod builds
+  # keyboard link hints on it.
   #
   # Instance homes, core state and the shared directory are persisted under
   # impermanence.

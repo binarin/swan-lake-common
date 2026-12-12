@@ -1,7 +1,7 @@
 From 109ad55fbaf8d663ed9b2e93f89212932e361aa6 Mon Sep 17 00:00:00 2001
 From: Paul Middelkoop <1841917+paulmiddelkoop@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 21:58:24 +0100
-Subject: [PATCH 1/3] feat: let mods read the links a terminal shows
+Subject: [PATCH 1/4] feat: let mods read the links a terminal shows
 
 ---
  api/herdr.d.ts                      |  16 ++
@@ -749,7 +749,7 @@ index c97aa5e..2b4a718 100644
 From 1bd2d969106801b077104da844c0f7f12704c8be Mon Sep 17 00:00:00 2001
 From: Paul Middelkoop <1841917+paulmiddelkoop@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 21:58:24 +0100
-Subject: [PATCH 2/3] feat: let mods draw labels on terminal cells
+Subject: [PATCH 2/4] feat: let mods draw labels on terminal cells
 
 ---
  api/herdr.d.ts                      |   8 +++
@@ -1250,7 +1250,7 @@ index 2b4a718..312a389 100644
 From 7f1a8a0a66509674ead8121cd92b7578c7512e80 Mon Sep 17 00:00:00 2001
 From: Alexey Lebedeff <binarin@binarin.info>
 Date: Fri, 11 Dec 2026 20:13:50 +0100
-Subject: [PATCH 3/3] feat: let mods open the link at a cell as ctrl+click does
+Subject: [PATCH 3/4] feat: let mods open the link at a cell as ctrl+click does
 
 ---
  api/herdr.d.ts      |  1 +
@@ -1572,6 +1572,221 @@ index b77f214..291e6d5 100644
      #[test]
      fn mods_read_the_view_an_agent_block_draws() {
          in_own_process("mod_terminal_view_agent_block");
+-- 
+2.56.1
+
+
+From bee314a395fa9c26bb639d58c4ace252171fccfb Mon Sep 17 00:00:00 2001
+From: Alexey Lebedeff <binarin@binarin.info>
+Date: Sat, 12 Dec 2026 12:32:15 +0100
+Subject: [PATCH 4/4] feat: draw mod labels as bordered badges over a faded
+ terminal
+
+setTerminalHints labels read as terminal text when they sat flush in
+their cells. Each label is now a rounded badge (3 px corners, a 1 px
+dark amber #806000 border, 1 px in from its row's top and bottom so
+labels on adjacent rows stay apart), still black on #ffff00 with the
+typed start dimmed. While a view has any label, a layer of the
+terminal's own background at 60% covers the rest of the terminal,
+after the text and cursor and before the labels, so the labels stand
+out on light and dark themes alike; with no labels nothing changes.
+---
+ api/herdr.d.ts      | 11 ++---
+ defaults/AGENTS.md  |  5 ++-
+ defaults/herdr.d.ts | 11 ++---
+ src/terminal.rs     | 98 ++++++++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 111 insertions(+), 14 deletions(-)
+
+diff --git a/api/herdr.d.ts b/api/herdr.d.ts
+index ea7c7bb..1c8c328 100644
+--- a/api/herdr.d.ts
++++ b/api/herdr.d.ts
+@@ -305,11 +305,12 @@ export interface TerminalLink {
+ export function links(terminal?: string | null): Promise<TerminalLink[]>;
+ 
+ /** Draws short labels on a terminal's cells (default: the focused one), over the text, replacing
+- *  this mod copy's earlier ones: black on bright yellow, whatever the theme. On the view links()
+- *  read last for that terminal. `[]` clears them; so does closing this copy. Rows hold as
+- *  TerminalCell positions do: read links() again while labels show. A label stays on its row; one
+- *  past the right edge moves left. `typed` (default 0): how many of `text`'s first characters the
+- *  user has typed already, drawn dimmed. */
++ *  this mod copy's earlier ones: rounded badges, black on bright yellow, whatever the theme; the
++ *  rest of the terminal fades while any show. On the view links() read last for that terminal.
++ *  `[]` clears them; so does closing this copy. Rows hold as TerminalCell positions do: read
++ *  links() again while labels show. A label stays on its row; one past the right edge moves left.
++ *  `typed` (default 0): how many of `text`'s first characters the user has typed already, drawn
++ *  dimmed. */
+ export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string; typed?: number }[]): Promise<null>;
+ 
+ /** Actual terminal/pane focus. `space` and `tab` are the current window context.
+diff --git a/defaults/AGENTS.md b/defaults/AGENTS.md
+index 03b977a..7272022 100644
+--- a/defaults/AGENTS.md
++++ b/defaults/AGENTS.md
+@@ -1432,8 +1432,9 @@ All of it is in `herdr.d.ts`. In short:
+   `target` is what Ctrl+click opens, `text` what shows, `spans` the cells
+   (`{ row, col, len }`, rows as in `selection`, only rows on screen).
+   `setTerminalHints(terminal, [{ row, col, text, typed }])` draws short labels on those cells,
+-  over the text, black on yellow, until the next call; `[]` clears them, and closing the mod
+-  copy does too. `typed` (optional) dims that many first characters, the part already typed.
++  over the text, as rounded black-on-yellow badges on a faded terminal, until the next call;
++  `[]` clears them, and closing the mod copy does too. `typed` (optional) dims that many first
++  characters, the part already typed.
+   Labels go on the view `links()` read last. Like `selection`, rows hold until history is
+   pruned or the grid reflows; read again while labels show. A keyboard link picker:
+   `const t = focused()?.terminal; const found = await links(t);`, label them with
+diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
+index ea7c7bb..1c8c328 100644
+--- a/defaults/herdr.d.ts
++++ b/defaults/herdr.d.ts
+@@ -305,11 +305,12 @@ export interface TerminalLink {
+ export function links(terminal?: string | null): Promise<TerminalLink[]>;
+ 
+ /** Draws short labels on a terminal's cells (default: the focused one), over the text, replacing
+- *  this mod copy's earlier ones: black on bright yellow, whatever the theme. On the view links()
+- *  read last for that terminal. `[]` clears them; so does closing this copy. Rows hold as
+- *  TerminalCell positions do: read links() again while labels show. A label stays on its row; one
+- *  past the right edge moves left. `typed` (default 0): how many of `text`'s first characters the
+- *  user has typed already, drawn dimmed. */
++ *  this mod copy's earlier ones: rounded badges, black on bright yellow, whatever the theme; the
++ *  rest of the terminal fades while any show. On the view links() read last for that terminal.
++ *  `[]` clears them; so does closing this copy. Rows hold as TerminalCell positions do: read
++ *  links() again while labels show. A label stays on its row; one past the right edge moves left.
++ *  `typed` (default 0): how many of `text`'s first characters the user has typed already, drawn
++ *  dimmed. */
+ export function setTerminalHints(terminal: string | null, hints: { row: number; col: number; text: string; typed?: number }[]): Promise<null>;
+ 
+ /** Actual terminal/pane focus. `space` and `tab` are the current window context.
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 6d82740..be4b71a 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -2343,6 +2343,26 @@ const HINT_INK: Rgb = Rgb(0x00, 0x00, 0x00);
+ const HINT_BACK: Rgb = Rgb(0xff, 0xff, 0x00);
+ /// How strongly a label's already typed start shows.
+ const HINT_TYPED_OPACITY: f32 = 0.4;
++/// A label is a badge on its cells: rounded, with a thin dark border.
++const HINT_RADIUS: Pixels = px(3.0);
++const HINT_BORDER_WIDTH: Pixels = px(1.0);
++const HINT_BORDER: Rgb = Rgb(0x80, 0x60, 0x00);
++/// How far a badge keeps in from its row's top and bottom, so labels on adjacent rows stay apart.
++const HINT_ROW_INSET: Pixels = px(1.0);
++/// While labels show, the terminal's background at this opacity covers the
++/// rest of the terminal, so only the labels stand out, on light themes and dark.
++const HINT_FADE_OPACITY: f32 = 0.6;
++
++/// A label's badge on the cells in `bounds`.
++fn hint_badge(bounds: Bounds<Pixels>) -> PaintQuad {
++    let bounds = Bounds::new(bounds.origin + point(px(0.0), HINT_ROW_INSET), size(bounds.size.width, bounds.size.height - HINT_ROW_INSET * 2.0));
++    fill(bounds, hsla(HINT_BACK)).corner_radii(HINT_RADIUS).border_widths(HINT_BORDER_WIDTH).border_color(hsla(HINT_BORDER))
++}
++
++/// The layer that fades a terminal in `bounds` under its labels: only while it has some.
++fn hint_fade(bounds: Bounds<Pixels>, bg: Rgb, has_hints: bool) -> Option<PaintQuad> {
++    has_hints.then(|| fill(bounds, hsla(bg).opacity(HINT_FADE_OPACITY)))
++}
+ 
+ /// A label's text runs: its `typed` first characters dimmed, the rest in full ink.
+ fn hint_runs(hint: &Hint, font: Font) -> Vec<TextRun> {
+@@ -3164,7 +3184,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
+         let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
+         window.paint_quad(fill(snap_box(underline), fg));
+     }
+-    // Mods' labels go over everything, kept inside the row.
++    // Mods' labels go over everything, kept inside the row, on a faded terminal.
++    if let Some(fade) = hint_fade(bounds, frame.bg, hints_top.is_some()) {
++        window.paint_quad(fade);
++    }
+     if let Some(top) = hints_top {
+         for hint in &hints {
+             let Some(y) = hint.row.checked_sub(top).map(|y| y as usize).filter(|y| *y < frame.rows.len()) else { continue };
+@@ -3174,7 +3197,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
+             let width = ((line.width / cell.width).round() as usize).clamp(1, cols.max(1));
+             // `col` is a logical column, as links() gives it; with terminal_rtl the cell shows elsewhere.
+             let x = visual_column(hint.col, y as u16).min(cols.saturating_sub(width));
+-            window.paint_quad(fill(snap_box(Bounds::new(at(x, y), size(cell.width * width as f32, cell.height))), hsla(HINT_BACK)));
++            window.paint_quad(hint_badge(snap_box(Bounds::new(at(x, y), size(cell.width * width as f32, cell.height)))));
+             paint_cell_text(&line, at(x, y), metrics, window, cx);
+         }
+     }
+@@ -3872,6 +3895,77 @@ mod tests {
+         });
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn hints_are_bordered_rounded_badges_over_a_terminal_faded_only_while_they_show() {
++        use super::*;
++
++        struct HintGrid(Rc<RefCell<Grid>>);
++        impl Render for HintGrid {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                let grid = self.0.clone();
++                canvas(|_, _, _| {}, move |bounds, _, window, cx| {
++                    paint_grid(bounds, &grid, false, None, window, cx);
++                }).size_full()
++            }
++        }
++
++        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
++        TextSystem::new(platform.clone()).add_fonts(vec![
++            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
++        ]).unwrap();
++        let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
++        let window = cx.open_window(size(px(160.), px(100.)), |window, cx| {
++            let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (6, 3), cx));
++            let grid = view.read(cx).grid.clone();
++            {
++                let mut grid = grid.borrow_mut();
++                grid.fit(6, 3, size(px(9.), px(18.)), window.scale_factor());
++                let mut theme = vt::theme();
++                theme.bg = vt::Rgb(255, 255, 255);
++                grid.vt.set_theme(theme);
++                grid.vt.write(b"\x1b[?25l\x1b[H\x1b[48;2;255;0;0m      \x1b[0m");
++            }
++            cx.new(|_| HintGrid(grid))
++        }).unwrap();
++        cx.update_window(window.into(), |view, window, cx| {
++            let grid = view.downcast::<HintGrid>().unwrap().read(cx).0.clone();
++            let scale = window.scale_factor();
++            let mut draw = |hints: Vec<Hint>| {
++                grid.borrow_mut().hints = if hints.is_empty() { Vec::new() } else { vec![(1, hints)] };
++                let _ = window.draw(cx);
++                let image = window.render_to_image().unwrap();
++                let (origin, cell) = { let g = grid.borrow(); (g.origin, g.cell) };
++                // At a cell's fraction, plus pixels.
++                move |col: f32, row: f32, dx: f32, dy: f32| {
++                    let x = f32::from(origin.x + cell.width * col + px(dx)) * scale;
++                    let y = f32::from(origin.y + cell.height * row + px(dy)) * scale;
++                    image.get_pixel(x as u32, y as u32).0
++                }
++            };
++            let (red, white, yellow) = ([255, 0, 0, 255], [255, 255, 255, 255], [255, 255, 0, 255]);
++            let border = [HINT_BORDER.0, HINT_BORDER.1, HINT_BORDER.2, 255];
++
++            let plain = draw(Vec::new());
++            assert_eq!(plain(4.5, 0.5, 0., 0.), red, "no labels, no fade");
++
++            let top = grid.borrow().vt.viewport_top().unwrap();
++            // Blank text: no glyph covers the badge's pixels.
++            let labeled = draw(vec![Hint { row: top + 1, col: 1, text: "  ".into(), typed: 0 }]);
++            let towards_white = (255. * HINT_FADE_OPACITY).round() as u8;
++            assert_eq!(labeled(4.5, 0.5, 0., 0.), [255, towards_white, towards_white, 255], "red cells fade towards the white background");
++            assert_eq!(labeled(2., 1.5, 0., 0.), yellow, "inside the badge, unfaded");
++            assert_eq!(labeled(2., 2., 0., -1.5), border, "the badge's bottom border, inset from the row's edge");
++            assert_eq!(labeled(2., 2., 0., -0.5), white, "the row's edge below the badge stays the faded background");
++            // Antialiased, so mostly: a square corner would be border here (no blue at all).
++            let corner = labeled(1., 1., 0.5, 1.5);
++            assert!(corner.iter().all(|c| *c > 200), "a rounded corner shows the faded background: {corner:?}");
++
++            let cleared = draw(Vec::new());
++            assert_eq!(cleared(4.5, 0.5, 0., 0.), red, "the fade goes with the labels");
++        }).unwrap();
++    }
++
+     #[gpui::test]
+     fn terminal_attaches_only_after_its_first_fit(cx: &mut gpui::TestAppContext) {
+         use gpui::*;
 -- 
 2.56.1
 
