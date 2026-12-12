@@ -1,8 +1,9 @@
 # swl for agents
 
 swl makes a workspace per change across swan-lake, swan-lake-common,
-nixos-config and beaking-cove (zwanenzang through common): side-by-side checkouts whose
-consumers build against each other, MRs tied together in `swl.toml`.
+nixos-config and beaking-cove (zwanenzang through common): side-by-side
+checkouts whose consumers build against each other, MRs tied together
+in `swl.toml`.
 These documents come with the swl that runs; `swl <cmd> --help` has flags.
 
 ## Rules
@@ -28,18 +29,9 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
 
 ## Flow
 
-1. Start with the checkouts the change touches, from anywhere (branch
-   `sl-0123-short-name` in every checkout):
-   - common alone: `swl start SL-0123-short-name swan-lake-common`,
-     no consumer;
-   - consumers too: each consumer the change edits, plus
-     `swan-lake-common@common`, e.g.
-     `swl start SL-0123-short-name swan-lake swan-lake-common@common`.
-   Never add a consumer the change does not edit just to build common
-   against it; to test common against the consumers, add all of them
-   (swan-lake, nixos-config, beaking-cove), not one.
-   Or join a published change: `swl start swan-lake#12`. Then work in
-   that directory.
+1. `swl start SL-0123-x swan-lake-common` for common alone; a consumer
+   (`swan-lake swan-lake-common@common`) only if the change edits it, all
+   three to test common. Or `swl start swan-lake#12`. Then work there.
 2. Edit and commit in the checkouts. Build and test from the consumer
    checkout: `direnv exec . nix build ...`.
 3. `swl publish <consumer>`: pushes, finds or opens the MRs, writes
