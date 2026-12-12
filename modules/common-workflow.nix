@@ -20,7 +20,8 @@ in
       version = "0.1.0";
       src = ../tools/common-workflow;
       nativeBuildInputs = [ pkgs.makeWrapper pkgs.python3 pkgs.git ];
-      doCheck = true;
+      # The tests run in tests.common-workflow, not in every build.
+      doCheck = false;
       checkPhase = ''
         python3 -m unittest -v
       '';
@@ -35,7 +36,7 @@ in
         done
       '';
     };
-    tests.common-workflow = self'.packages.common-workflow;
+    tests.common-workflow = self'.packages.common-workflow.overrideAttrs { doCheck = true; };
     apps = lib.genAttrs commands (mkApp self'.packages.common-workflow);
   };
 

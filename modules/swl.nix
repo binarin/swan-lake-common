@@ -52,6 +52,8 @@ in
           fileset = lib.fileset.unions (map (p: src + "/${p}") srcPaths);
         };
         cargoLock.lockFile = src + "/Cargo.lock";
+        # The tests run in tests.swl, not in every build of swl.
+        doCheck = false;
         # swl runs git for worktrees and status, and curl for the forge API.
         # It is not wrapped with a PATH: the shim must find the caller's
         # nix, nh and deploy, and the generated wrappers exec swl by its
@@ -114,6 +116,7 @@ in
           touch $out
         '';
       tests.swl = self'.packages.swl-unwrapped.overrideAttrs (old: {
+        doCheck = true;
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
           pkgs.clippy

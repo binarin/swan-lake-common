@@ -22,6 +22,8 @@
           ];
         };
         cargoLock.lockFile = src + "/Cargo.lock";
+        # The tests run in tests.secretctl, not in every build of secretctl.
+        doCheck = false;
         nativeBuildInputs = [ pkgs.makeWrapper ];
         # The integration tests drive real sops, age, age-keygen and
         # ssh-keygen with throwaway age identities, and gpg with throwaway
@@ -55,6 +57,7 @@
         };
       };
       tests.secretctl = self'.packages.secretctl.overrideAttrs (old: {
+        doCheck = true;
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
           pkgs.clippy

@@ -9,14 +9,27 @@ let
       version = "0.1.0";
       src = ../tools/niri-desk;
       cargoLock.lockFile = ../tools/niri-desk/Cargo.lock;
+      # The tests run in tests.niri-desk, not in every build.
+      doCheck = false;
       meta.mainProgram = "niri-desk";
     };
 in
 {
   perSystem =
-    { pkgs, ... }:
+    { pkgs, self', ... }:
     {
       packages.niri-desk = pkgs.callPackage packageFn { };
+      tests.niri-desk = self'.packages.niri-desk.overrideAttrs (old: {
+        doCheck = true;
+        nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
+          pkgs.rustfmt
+          pkgs.clippy
+        ];
+        preCheck = ''
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+        '';
+      });
 
       # tools/niri-desk/.envrc enters it.
       devShells.niri-desk = pkgs.mkShell {

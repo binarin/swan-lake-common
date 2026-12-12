@@ -13,6 +13,7 @@ in
     {
       packages.ssh-ca = mkPackage pkgs;
       tests.ssh-ca = self'.packages.ssh-ca.overrideAttrs (old: {
+        doCheck = true;
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
           pkgs.clippy

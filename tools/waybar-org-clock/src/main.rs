@@ -102,10 +102,10 @@ fn main() -> Result<()> {
         // Consume all events, then check state once
         let mut relevant = false;
         for event in events {
-            if let Some(name) = event.name {
-                if name.to_string_lossy() == FILE_NAME {
-                    relevant = true;
-                }
+            if let Some(name) = event.name
+                && name.to_string_lossy() == FILE_NAME
+            {
+                relevant = true;
             }
         }
 

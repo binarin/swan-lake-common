@@ -8,14 +8,27 @@ let
       version = "0.1.0";
       src = ../tools/waybar-org-clock;
       cargoLock.lockFile = ../tools/waybar-org-clock/Cargo.lock;
+      # The tests run in tests.waybar-org-clock, not in every build.
+      doCheck = false;
       meta.mainProgram = "waybar-org-clock";
     };
 in
 {
   perSystem =
-    { pkgs, ... }:
+    { pkgs, self', ... }:
     {
       packages.waybar-org-clock = pkgs.callPackage packageFn { };
+      tests.waybar-org-clock = self'.packages.waybar-org-clock.overrideAttrs (old: {
+        doCheck = true;
+        nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
+          pkgs.rustfmt
+          pkgs.clippy
+        ];
+        preCheck = ''
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+        '';
+      });
 
       # tools/waybar-org-clock/.envrc enters it.
       devShells.waybar-org-clock = pkgs.mkShell {

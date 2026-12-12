@@ -20,6 +20,8 @@ pkgs.rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = src + "/Cargo.lock";
+  # The tests run in tests.ssh-ca, not in every build of ssh-ca.
+  doCheck = false;
   nativeBuildInputs = [ pkgs.makeWrapper ];
   # The integration tests drive real ssh-keygen, ssh-agent and ssh-add.
   nativeCheckInputs = [ pkgs.openssh ];
