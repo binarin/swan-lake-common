@@ -69,7 +69,7 @@
                   if [ -e "$path/nixos-version" ]; then
                     systems+=("$path")
                   else
-                    echo "SKIP $path ($entry): not a system"
+                    echo "check-no-flake-source-leak: $entry is not a system, nothing to check ($path)"
                   fi
                   ;;
               esac
@@ -89,21 +89,19 @@
             done < <(grep -- '-source$' <<< "$closure" || true)
 
             if [ ''${#leaks[@]} -eq 0 ]; then
-              echo "OK   $store_path"
+              echo "check-no-flake-source-leak: $store_path: its closure does not hold the flake's source"
               continue
             fi
             failed=1
             for src in "''${leaks[@]}"; do
-              echo "FAIL $store_path: the flake's source is in its closure: $src"
-              echo "  referenced by:"
+              echo "check-no-flake-source-leak: $store_path: its closure holds the flake's source $src, referenced by:"
               grep -Fx -f <(nix-store -q --referrers "$src") <<< "$closure" | sed 's/^/    /' || true
             done
           done
 
           if [ "$failed" -ne 0 ]; then
-            echo
-            echo "The flake's own source must not be in a system's closure: refer to"
-            echo "single files or directories (./file, builtins.path) instead of \''${self}."
+            echo "check-no-flake-source-leak: the flake's own source must not be in a system's closure;"
+            echo "check-no-flake-source-leak: refer to single files or directories (./file, builtins.path) instead of \''${self}."
             exit 1
           fi
         '';
