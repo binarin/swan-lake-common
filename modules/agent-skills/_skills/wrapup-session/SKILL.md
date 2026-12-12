@@ -28,6 +28,14 @@ another session's, and never remove it.
 2. Before proposing a ticket, search the tracker: title words, the
    session's project subtree, tickets in progress. If one exists, propose
    a comment on it or widening it, or file the evidence quietly (below).
+3. Read the conversation for friction, not only for leftover work: a
+   question from the owner that shows confusion ("which one?", "didn't I
+   …?"), the owner correcting you, a claim of yours that live state now
+   contradicts, or two tools disagreeing. Each is a lead: find what misled
+   (a tool's output, a doc, a stale checkout) and make that the item, with
+   the outputs as evidence. A tool that told the owner something wrong
+   outranks the session's own residue, and a wrong claim of yours is
+   corrected first.
 
 For command syntax follow the project's instructions and
 `zz agent-hooks show-document overview` /
