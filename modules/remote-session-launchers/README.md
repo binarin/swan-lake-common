@@ -82,7 +82,9 @@ or `\'`, so avoid such arguments for hosts where fish is the login shell.
 ## Checks
 
 Each check is its own flake-parts module in this directory, picked up by
-`import-tree` like the module itself, and `nix flake check` runs them:
+`import-tree` like the module itself. Each is a test (`tests.<name>`, see
+[`../ci-matrix.nix`](../ci-matrix.nix)), built by its own CI job;
+`nix flake check` only evaluates them:
 
 - [`golden.nix`](golden.nix): `remote-session-launchers-golden` compares the
   entries and wrappers generated for its fixture with [`golden/`](golden/)

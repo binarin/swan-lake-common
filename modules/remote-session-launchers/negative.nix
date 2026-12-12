@@ -186,7 +186,7 @@
       failures = lib.filter (r: !r.pass) results;
     in
     {
-      checks.remote-session-launchers-negative =
+      tests.remote-session-launchers-negative =
         pkgs.runCommand "remote-session-launchers-negative" { }
           ''
             cat <<'EOF'

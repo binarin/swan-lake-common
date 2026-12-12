@@ -344,7 +344,7 @@
       );
     in
     {
-      checks.disko-template-single-btrfs-luks =
+      tests.disko-template-single-btrfs-luks =
         assert lib.assertMsg (failures == { }) ''
           disko-template-single-btrfs-luks: unexpected evaluation result
           ${builtins.toJSON failures}
@@ -372,9 +372,9 @@
           builtins.toJSON (lib.mapAttrs (_: c: c.actual) cases)
         );
 
-      # Not a flake check (CI runners lack kvm); run it with
-      # `nix build -L .#legacyPackages.x86_64-linux.disko-template-single-btrfs-luks-vm-test`.
-      legacyPackages.disko-template-single-btrfs-luks-vm-test = import ../encrypted-root/_vm-test.nix {
+      # A heavy test (modules/ci-matrix.nix); run it with
+      # `nix build -L .#legacyPackages.x86_64-linux.heavy.disko-template-single-btrfs-luks-vm-test`.
+      heavy.disko-template-single-btrfs-luks-vm-test = import ../encrypted-root/_vm-test.nix {
         inherit pkgs inputs;
         name = "disko-template-single-btrfs-luks";
         module = self.nixosModules.disko-template-single-btrfs-luks;

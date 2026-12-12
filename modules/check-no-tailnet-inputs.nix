@@ -33,7 +33,7 @@
         '';
       };
 
-      checks.check-no-tailnet-inputs =
+      tests.check-no-tailnet-inputs =
         let
           lockWith = zwanenzangRef: {
             version = 7;

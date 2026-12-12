@@ -30,6 +30,6 @@ in
   perSystem =
     { pkgs, ... }:
     {
-      checks = import ./_tests { inherit pkgs mkModule; };
+      tests = import ./_tests { inherit pkgs mkModule; };
     };
 }

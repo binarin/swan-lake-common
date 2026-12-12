@@ -536,7 +536,7 @@ in
       # The binary that pi-with-extensions runs must carry the word-selection
       # joiners # @ : ? = & % (a single copy of the Set, so no unpatched
       # pi-tui).
-      checks.pi-with-extensions-word-joiners =
+      tests.pi-with-extensions-word-joiners =
         pkgs.runCommand "pi-with-extensions-word-joiners"
           {
             binary = "${pkgs.pi-with-extensions}/libexec/pi/pi";
@@ -559,7 +559,7 @@ in
 
       # The binary must carry each soft-wrap, URL-link and Ctrl+click patch
       # point (SL-245), in its only copy of pi-tui.
-      checks.pi-with-extensions-soft-wrap-rejoin =
+      tests.pi-with-extensions-soft-wrap-rejoin =
         pkgs.runCommand "pi-with-extensions-soft-wrap-rejoin"
           {
             binary = "${pkgs.pi-with-extensions}/libexec/pi/pi";
@@ -589,7 +589,7 @@ in
 
       # The binary must carry each code-block copy label patch point (SL-323),
       # in its only copy of pi-tui.
-      checks.pi-with-extensions-code-copy-label =
+      tests.pi-with-extensions-code-copy-label =
         pkgs.runCommand "pi-with-extensions-code-copy-label"
           {
             binary = "${pkgs.pi-with-extensions}/libexec/pi/pi";
@@ -617,7 +617,7 @@ in
 
       # The patched pi-tui behaves as SL-245 and SL-323 ask: lib/pi-tui-patches-test.mjs
       # against the JS that pi-with-extensions compiles.
-      checks.pi-with-extensions-tui-patches = pkgs.pi-with-extensions.piTuiPatchesTest;
+      tests.pi-with-extensions-tui-patches = pkgs.pi-with-extensions.piTuiPatchesTest;
     };
 
   flake.overlays.pi-with-extensions = final: prev: {

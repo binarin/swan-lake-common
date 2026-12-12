@@ -96,8 +96,8 @@
     in
     {
       # The VM test below covers the behaviour; this keeps the script's
-      # shellcheck and the assertion in the flake checks.
-      checks.hostname-guard =
+      # shellcheck and the assertion in the merge request tests.
+      tests.hostname-guard =
         assert lib.assertMsg (
           failedAssertions named == [ ]
         ) "hostname-guard: failing assertions: ${builtins.toJSON (failedAssertions named)}";
@@ -111,9 +111,9 @@
           touch $out
         '';
 
-      # Not a flake check (CI runners lack kvm); run it with
-      # `nix build -L .#legacyPackages.x86_64-linux.hostname-guard-vm-test`.
-      legacyPackages.hostname-guard-vm-test = import ./_vm-test.nix {
+      # A heavy test (modules/ci-matrix.nix); run it with
+      # `nix build -L .#legacyPackages.x86_64-linux.heavy.hostname-guard-vm-test`.
+      heavy.hostname-guard-vm-test = import ./_vm-test.nix {
         inherit pkgs inputs;
         module = self.nixosModules.hostname-guard;
       };

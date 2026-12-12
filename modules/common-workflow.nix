@@ -35,7 +35,7 @@ in
         done
       '';
     };
-    checks.common-workflow = self'.packages.common-workflow;
+    tests.common-workflow = self'.packages.common-workflow;
     apps = lib.genAttrs commands (mkApp self'.packages.common-workflow);
   };
 

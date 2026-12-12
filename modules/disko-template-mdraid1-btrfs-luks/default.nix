@@ -533,7 +533,7 @@
       );
     in
     {
-      checks.disko-template-mdraid1-btrfs-luks =
+      tests.disko-template-mdraid1-btrfs-luks =
         assert lib.assertMsg (failures == { }) ''
           disko-template-mdraid1-btrfs-luks: unexpected evaluation result
           ${builtins.toJSON failures}
@@ -550,9 +550,9 @@
           builtins.toJSON (lib.mapAttrs (_: c: c.actual) cases)
         );
 
-      # Not a flake check (CI runners lack kvm); run it with
-      # `nix build -L .#legacyPackages.x86_64-linux.disko-template-mdraid1-btrfs-luks-vm-test`.
-      legacyPackages.disko-template-mdraid1-btrfs-luks-vm-test = import ../encrypted-root/_vm-test.nix {
+      # A heavy test (modules/ci-matrix.nix); run it with
+      # `nix build -L .#legacyPackages.x86_64-linux.heavy.disko-template-mdraid1-btrfs-luks-vm-test`.
+      heavy.disko-template-mdraid1-btrfs-luks-vm-test = import ../encrypted-root/_vm-test.nix {
         inherit pkgs inputs;
         name = "disko-template-mdraid1-btrfs-luks";
         module = self.nixosModules.disko-template-mdraid1-btrfs-luks;

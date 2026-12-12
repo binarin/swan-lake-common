@@ -5,7 +5,7 @@
     let
       inherit (pkgs) lib;
       src = ../tools/secretctl;
-      # The committed PGP public keys (checked by checks.pgp-keys).
+      # The committed PGP public keys (checked by tests.pgp-keys).
       pgpKeys = ../keys/pgp;
     in
     {
@@ -54,7 +54,7 @@
           platforms = lib.platforms.linux;
         };
       };
-      checks.secretctl = self'.packages.secretctl.overrideAttrs (old: {
+      tests.secretctl = self'.packages.secretctl.overrideAttrs (old: {
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
           pkgs.clippy

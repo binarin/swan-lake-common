@@ -321,7 +321,7 @@
       };
     in
     {
-      checks.remote-session-launchers-chain =
+      tests.remote-session-launchers-chain =
         pkgs.runCommand "remote-session-launchers-chain"
           {
             nativeBuildInputs = [ pkgs.python3 ];

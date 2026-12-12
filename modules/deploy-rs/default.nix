@@ -11,6 +11,6 @@ in
   perSystem =
     { pkgs, ... }:
     {
-      checks.deploy-rs-activate = import ./_tests.nix { inherit pkgs inputs deployRs; };
+      tests.deploy-rs-activate = import ./_tests.nix { inherit pkgs inputs deployRs; };
     };
 }

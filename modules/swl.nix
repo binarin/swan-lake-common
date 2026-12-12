@@ -92,7 +92,7 @@ in
           '';
       apps.swl = mkApp self'.packages.swl;
       # That the wrapper's `swl --version` names common's commit time and rev.
-      checks.swl-wrapper =
+      tests.swl-wrapper =
         let
           expected =
             if commit == "" then
@@ -108,7 +108,7 @@ in
           fi
           touch $out
         '';
-      checks.swl = self'.packages.swl-unwrapped.overrideAttrs (old: {
+      tests.swl = self'.packages.swl-unwrapped.overrideAttrs (old: {
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
           pkgs.clippy

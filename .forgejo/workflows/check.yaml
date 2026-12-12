@@ -1,0 +1,42 @@
+name: Checks
+on:
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened]
+jobs:
+  # `nix flake check` builds only formatting and evaluation; the CI matrix
+  # (modules/ci-matrix.nix: packages, dev shells and tests) is built below,
+  # one job per entry. The heavy tests run in heavy.yaml.
+  flake-check:
+    name: nix flake check
+    runs-on: native
+    outputs:
+      entries: ${{ steps.define.outputs.entries }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # GC roots for the flake inputs on this builder (ci-gcroot, a builder host command).
+      - run: ci-gcroot inputs
+      - run: nix flake check
+      - id: define
+        run: |
+          echo "entries=$(nix eval --json .#ciMatrix.x86_64-linux --apply builtins.attrNames)" >> "$FORGEJO_OUTPUT"
+          cat "$FORGEJO_OUTPUT"
+  nix-build:
+    name: build ${{ matrix.entry }}
+    runs-on: native
+    needs: flake-check
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.flake-check.outputs.entries) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # GC roots for the flake inputs on this builder (ci-gcroot, a builder host command).
+      - run: ci-gcroot inputs
+      # The out-link is a GC root on this builder, slot named after the entry.
+      - run: ci-gcroot build .#ciMatrix.x86_64-linux.${{ matrix.entry }} --name ${{ matrix.entry }} -L

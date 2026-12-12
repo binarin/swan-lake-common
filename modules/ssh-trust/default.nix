@@ -16,7 +16,7 @@ in
   perSystem =
     { pkgs, ... }:
     {
-      checks = import ./_tests {
+      tests = import ./_tests {
         inherit pkgs inputs sshTrust;
         nixosModule = mkModule "nixos" "swan-lake-common.modules.nixos.ssh-trust";
         systemManagerModule = mkModule "system-manager" "swan-lake-common.modules.systemManager.ssh-trust";

@@ -12,7 +12,7 @@
       # secretctl makes before an import. The result is cached while expiry
       # depends on the time: a key that has expired since the check ran still
       # passes it, and secretctl refuses it at runtime.
-      checks.pgp-keys =
+      tests.pgp-keys =
         pkgs.runCommand "pgp-keys"
           {
             nativeBuildInputs = [ pkgs.gnupg ];

@@ -9,7 +9,7 @@ same thing.
 - `runbook-ghostel.el`: the default runner, a fresh interactive
   [ghostel](https://github.com/dakra/ghostel) terminal per run.
 - `examples/demo.org`: a four-step demo.
-- `test/`: ERT suites, run by `nix build .#checks.x86_64-linux.runbook`.
+- `test/`: ERT suites, run by `nix build .#legacyPackages.x86_64-linux.tests.runbook`.
 
 ## Turning it on
 

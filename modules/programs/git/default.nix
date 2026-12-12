@@ -160,7 +160,7 @@
   perSystem =
     { pkgs, ... }:
     {
-      checks.git-remote-identities = import ./_tests.nix {
+      tests.git-remote-identities = import ./_tests.nix {
         inherit pkgs inputs;
         module = self.homeModules.git;
       };

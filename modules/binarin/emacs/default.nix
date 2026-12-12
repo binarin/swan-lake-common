@@ -13,7 +13,7 @@ let
   # The types the open-file-link desktop entry claims and is the default
   # application for. Each must be one open-file-link sends to Emacs (text/*
   # but text/html, its application/* list, inode/directory), or xdg-open and
-  # the script would hand the file back and forth; checks.open-file-link
+  # the script would hand the file back and forth; tests.open-file-link
   # tests that.
   openFileLinkMimeTypes = [
     "inode/directory"
@@ -181,7 +181,7 @@ in
           ;
       };
 
-      checks.open-file-link = import ./_open-file-link/tests.nix {
+      tests.open-file-link = import ./_open-file-link/tests.nix {
         inherit pkgs openFileLinkMimeTypes;
       };
 

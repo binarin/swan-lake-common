@@ -133,7 +133,7 @@
 
       # Regenerate after an intended change (from the repository root):
       #   g=modules/remote-session-launchers/golden; rm -rf $g && cp -rT --no-preserve=mode \
-      #     "$(nix build --no-link --print-out-paths .#checks.x86_64-linux.remote-session-launchers-golden.actual)" $g
+      #     "$(nix build --no-link --print-out-paths .#legacyPackages.x86_64-linux.tests.remote-session-launchers-golden.actual)" $g
       goldenActual = pkgs.runCommand "remote-session-launchers-golden-actual" { } ''
         mkdir $out
         normalize() {
@@ -152,7 +152,7 @@
       '';
     in
     {
-      checks.remote-session-launchers-golden =
+      tests.remote-session-launchers-golden =
         pkgs.runCommand "remote-session-launchers-golden"
           {
             passthru.actual = goldenActual;
@@ -164,7 +164,7 @@
           '';
 
       # Real packages, so the entries reference what a consumer would get.
-      checks.remote-session-launchers-desktop-file-validate =
+      tests.remote-session-launchers-desktop-file-validate =
         pkgs.runCommand "remote-session-launchers-desktop-file-validate"
           { nativeBuildInputs = [ pkgs.desktop-file-utils ]; }
           ''

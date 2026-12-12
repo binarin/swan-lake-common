@@ -137,7 +137,7 @@
   perSystem =
     { pkgs, ... }:
     {
-      checks.agent-skills = import ./_tests.nix {
+      tests.agent-skills = import ./_tests.nix {
         inherit pkgs inputs;
         module = self.homeModules.agent-skills;
         oscCopyModule = self.homeModules.osc-copy;

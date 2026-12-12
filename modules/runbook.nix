@@ -7,7 +7,7 @@
       # the configuration uses (it carries ghostel and the packaged runbook).
       # The ghostel suite runs real terminals, which needs a pty; requiring
       # runbook-ghostel first keeps it from being skipped.
-      checks.runbook =
+      tests.runbook =
         pkgs.runCommand "runbook-tests"
           {
             nativeBuildInputs = [ self'.packages.my-emacs-nox ];

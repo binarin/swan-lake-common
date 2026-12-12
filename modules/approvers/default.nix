@@ -23,7 +23,7 @@ in
   perSystem =
     { pkgs, ... }:
     {
-      checks = import ./_tests.nix {
+      tests = import ./_tests.nix {
         inherit
           pkgs
           inputs

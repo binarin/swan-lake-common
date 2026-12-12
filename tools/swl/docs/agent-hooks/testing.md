@@ -6,8 +6,8 @@ Run nix, nh and deploy in the consumer checkout through its dev shell, so
 that the workspace's wrappers apply the shared checkouts' overrides:
 
 ```
-direnv exec . nix build -L .#checks.x86_64-linux.<check>
 direnv exec . nix flake check
+direnv exec . nix build -L .#legacyPackages.x86_64-linux.tests.<test>
 direnv exec . nix build .#nixosConfigurations.<machine>.config.system.build.toplevel
 ```
 
@@ -37,6 +37,25 @@ direnv exec . nix build .#nixosConfigurations.<machine>.config.system.build.topl
 - `nh` and `deploy` go through the same wrappers; their own nix calls get
   the overrides too.
 
+## What to run
+
+A flake's `checks` hold only formatting and evaluation, so
+`nix flake check` takes seconds: it fails on an evaluation error in any
+CI matrix entry but builds none of them. Tests are in two tiers outside
+`checks`: `legacyPackages.<system>.tests.<name>`, which gate MRs, and
+`legacyPackages.<system>.heavy.<name>`, long-running ones (VM tests and
+the like), which run nightly on master and on dispatch.
+
+- Always run `nix flake check`.
+- Otherwise build only the tests for what the change touched, named in
+  the brief where it names them, and the outputs you changed.
+- Do not build `heavy` tests during development unless one is crucial to
+  the change.
+- Leave the full matrix to CI: `nix eval --json
+  .#ciMatrix.x86_64-linux --apply builtins.attrNames` lists its entries,
+  and CI builds each one by its own job as
+  `.#ciMatrix.x86_64-linux.<entry>`; `ciMatrixHeavy` is the heavy set.
+
 ## CI
 
 CI builds an MR against the heads of the MRs its `swl.toml` names, and
@@ -51,15 +70,14 @@ swl lives in swan-lake-common under `tools/swl` (Rust). From a checkout of
 swan-lake-common:
 
 ```
-nix build -L .#checks.x86_64-linux.swl
+nix build -L .#legacyPackages.x86_64-linux.tests.swl
 ```
 
 runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
 every test, as CI does. The default dev shell has no cargo. `nix build
 .#swl` builds the binary, run as `./result/bin/swl`. The nix build sees
 only the paths that `tools/swl/src-fileset.json` lists, and only tracked
-files: add a new file with `git add` before building. `nix flake check`
-runs all of common's checks.
+files: add a new file with `git add` before building.
 
 ## Diagnostics
 

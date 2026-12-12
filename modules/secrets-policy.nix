@@ -1,7 +1,7 @@
 { self, ... }:
 {
   # `common.lib.secretsPolicyCheck { inherit pkgs; secrets = ./secrets; }` is a
-  # consumer's flake check for its secretctl tree (keys/ and values/).
+  # consumer's test for its secretctl tree (keys/ and values/).
   #
   # Fails while any file under secrets/values is plaintext or its sops
   # recipients differ from the marker policy; fix with `secretctl encrypt`.
@@ -29,7 +29,7 @@
   perSystem =
     { pkgs, ... }:
     {
-      checks.secrets-policy-lib = self.lib.secretsPolicyCheck {
+      tests.secrets-policy-lib = self.lib.secretsPolicyCheck {
         inherit pkgs;
         secrets = pkgs.runCommand "secrets-policy-fixture" { nativeBuildInputs = [ pkgs.age ]; } ''
           mkdir -p $out/keys/admin $out/values

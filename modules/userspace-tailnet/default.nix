@@ -13,10 +13,10 @@ in
   perSystem =
     { pkgs, ... }:
     {
-      checks = import ./_tests.nix { inherit pkgs inputs module; };
+      tests = import ./_tests.nix { inherit pkgs inputs module; };
 
-      # Not a flake check (CI runners lack kvm); run it with
-      # `nix build -L .#legacyPackages.x86_64-linux.userspace-tailnet-vm-test`.
-      legacyPackages.userspace-tailnet-vm-test = import ./_vm-test.nix { inherit pkgs module; };
+      # A heavy test (modules/ci-matrix.nix); run it with
+      # `nix build -L .#legacyPackages.x86_64-linux.heavy.userspace-tailnet-vm-test`.
+      heavy.userspace-tailnet-vm-test = import ./_vm-test.nix { inherit pkgs module; };
     };
 }

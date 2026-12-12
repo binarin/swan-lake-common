@@ -444,7 +444,7 @@
   perSystem =
     { pkgs, ... }:
     {
-      checks.herdr-app-instances = import ./_tests.nix {
+      tests.herdr-app-instances = import ./_tests.nix {
         inherit pkgs inputs;
         module = self.homeModules.herdr-app;
       };

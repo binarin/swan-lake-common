@@ -21,7 +21,7 @@ in
         };
       };
       # The package's own build already runs shellcheck on osc-copy.
-      checks.osc-copy =
+      tests.osc-copy =
         pkgs.runCommand "osc-copy-tests"
           {
             nativeBuildInputs = [

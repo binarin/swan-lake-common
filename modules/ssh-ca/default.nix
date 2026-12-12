@@ -12,7 +12,7 @@ in
     { pkgs, self', ... }:
     {
       packages.ssh-ca = mkPackage pkgs;
-      checks.ssh-ca = self'.packages.ssh-ca.overrideAttrs (old: {
+      tests.ssh-ca = self'.packages.ssh-ca.overrideAttrs (old: {
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
           pkgs.clippy
