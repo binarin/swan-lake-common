@@ -137,6 +137,7 @@
   perSystem =
     { pkgs, ... }:
     {
+      ciMatrixSystems = [ "test-agent-skills" ];
       tests.agent-skills = import ./_tests.nix {
         inherit pkgs inputs;
         module = self.homeModules.agent-skills;

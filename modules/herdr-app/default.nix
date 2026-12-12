@@ -446,6 +446,7 @@
   perSystem =
     { pkgs, ... }:
     {
+      ciMatrixSystems = [ "test-herdr-app-instances" ];
       tests.herdr-app-instances = import ./_tests.nix {
         inherit pkgs inputs;
         module = self.homeModules.herdr-app;

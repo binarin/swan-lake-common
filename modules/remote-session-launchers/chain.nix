@@ -321,6 +321,7 @@
       };
     in
     {
+      ciMatrixSystems = [ "test-remote-session-launchers-chain" ];
       tests.remote-session-launchers-chain =
         pkgs.runCommand "remote-session-launchers-chain"
           {

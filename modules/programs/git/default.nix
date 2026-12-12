@@ -160,6 +160,7 @@
   perSystem =
     { pkgs, ... }:
     {
+      ciMatrixSystems = [ "test-git-remote-identities" ];
       tests.git-remote-identities = import ./_tests.nix {
         inherit pkgs inputs;
         module = self.homeModules.git;

@@ -16,6 +16,7 @@ in
   perSystem =
     { pkgs, ... }:
     {
+      ciMatrixSystems = [ "test-ssh-trust" ];
       tests = import ./_tests {
         inherit pkgs inputs sshTrust;
         nixosModule = mkModule "nixos" "swan-lake-common.modules.nixos.ssh-trust";

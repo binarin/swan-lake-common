@@ -62,6 +62,7 @@ in
   perSystem =
     { pkgs, self', ... }:
     {
+      ciMatrixSystems = [ "test-ssh-host-trust" ];
       tests = import ./_tests.nix {
         inherit pkgs inputs sshTrust;
         nixosModule = self.modules.nixos.ssh-host-trust;

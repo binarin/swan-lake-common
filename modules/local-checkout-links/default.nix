@@ -3,6 +3,10 @@
   imports = [ inputs.home-manager.flakeModules.home-manager ];
   flake.homeModules.local-checkout-links = ./_hm;
   perSystem = { pkgs, ... }: {
+    ciMatrixSystems = [
+      "test-local-checkout-links-module"
+      "heavy-local-checkout-links-activation"
+    ];
     tests = import ./_tests {
       inherit pkgs inputs;
       module = self.homeModules.local-checkout-links;

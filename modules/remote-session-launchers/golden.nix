@@ -152,6 +152,10 @@
       '';
     in
     {
+      ciMatrixSystems = [
+        "test-remote-session-launchers-golden"
+        "test-remote-session-launchers-desktop-file-validate"
+      ];
       tests.remote-session-launchers-golden =
         pkgs.runCommand "remote-session-launchers-golden"
           {

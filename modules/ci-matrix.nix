@@ -2,8 +2,9 @@
 # flakeModules.ci-matrix (in flakeModules.default), for its consumers:
 #
 # - checks hold only formatting and evaluation. checks.eval forces the
-#   derivation path of every entry of ciMatrix and ciMatrixHeavy, so an
-#   evaluation error or a module assertion in any of them fails
+#   derivation path of the CI matrix entries that are no system (see
+#   below): packages, devShells, and tests and heavy entries not named in
+#   perSystem.ciMatrixSystems. An evaluation error in any of them fails
 #   `nix flake check`, which builds none of them;
 # - perSystem.tests.<name> (legacyPackages.<system>.tests): tests that gate
 #   merge requests, the CI matrix entries test-<name>;
@@ -17,6 +18,26 @@
 # by its own job, as
 # `ci-gcroot build .#ciMatrix.x86_64-linux.<entry> --name <entry>`, and
 # runs check-no-flake-source-leak on its output.
+#
+# One system per nix process. Nix does not free an evaluated NixOS,
+# system-manager or home-manager configuration before the process ends, so
+# memory only grows with each configuration one process evaluates: forcing
+# every system of a flake in one process took minutes and 10-18 GB. So
+# nothing run routinely, by agents or CI, evaluates several of them in one
+# process. checks.eval evaluates no system: it leaves out deploy profiles,
+# nixosConfigurations, homeConfigurations and systemConfigs by their kind,
+# and the tests and heavy entries named in perSystem.ciMatrixSystems.
+# Each system is evaluated by its own CI job; to check one by hand,
+# evaluate its drvPath alone (`nix eval --raw .#ciMatrix.x86_64-linux.<entry>.drvPath`).
+#
+# perSystem.ciMatrixSystems names, as test-<name> or heavy-<name>, every
+# test or heavy entry whose evaluation evaluates such a configuration: a VM
+# test, a configuration's toplevel or activation package, or a test that
+# evaluates a configuration (nixosSystem, homeManagerConfiguration, a
+# flake's nixosConfigurations) to inspect it. Set it next to the entry's
+# definition. A name that is no test or heavy entry fails checks.eval.
+# Whether an entry is a system cannot be read off its value without
+# evaluating it, which is what checks.eval must not do.
 { self, lib, ... }:
 let
   commonSelf = self;
@@ -36,12 +57,21 @@ let
         options.tests = lib.mkOption {
           type = lib.types.lazyAttrsOf lib.types.package;
           default = { };
-          description = "Tests that gate merge requests: the CI matrix entries test-<name>, each built by its own job. `nix flake check` only evaluates them.";
+          description = "Tests that gate merge requests: the CI matrix entries test-<name>, each built by its own job. `nix flake check` evaluates those not in ciMatrixSystems.";
         };
         options.heavy = lib.mkOption {
           type = lib.types.lazyAttrsOf lib.types.package;
           default = { };
-          description = "Long-running tests (VM tests and the like): the ciMatrixHeavy entries heavy-<name>, built nightly on master and on dispatch, never for a merge request. `nix flake check` only evaluates them.";
+          description = "Long-running tests (VM tests and the like): the ciMatrixHeavy entries heavy-<name>, built nightly on master and on dispatch, never for a merge request. `nix flake check` evaluates those not in ciMatrixSystems.";
+        };
+        options.ciMatrixSystems = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [
+            "test-guest-toplevel"
+            "heavy-network-vm-test"
+          ];
+          description = "The tests and heavy entries, as test-<name> and heavy-<name>, whose evaluation evaluates a NixOS, system-manager or home-manager configuration (VM tests, toplevels, checks of configurations). checks.eval leaves them out: CI evaluates each in its own job.";
         };
       };
 
@@ -75,9 +105,13 @@ let
 
             checks.eval = pkgs.writeText "ci-matrix-eval" (
               lib.concatLines (
-                lib.mapAttrsToList (
-                  name: drv: "${name} ${builtins.unsafeDiscardStringContext drv.drvPath}"
-                ) (self.ciMatrix.${system} // self.ciMatrixHeavy.${system})
+                lib.mapAttrsToList (name: drv: "${name} ${builtins.unsafeDiscardStringContext drv.drvPath}") (
+                  commonSelf.lib.ciMatrixEval {
+                    flake = self;
+                    inherit system;
+                    systemEntries = config.ciMatrixSystems;
+                  }
+                )
               )
             );
           };
@@ -89,13 +123,14 @@ in
 {
   imports = [ ciMatrixModule ];
 
-  flake.lib = { inherit (ciMatrix) ciMatrix ciMatrixHeavy; };
+  flake.lib = { inherit (ciMatrix) ciMatrix ciMatrixHeavy ciMatrixEval; };
   flake.flakeModules.ci-matrix = ciMatrixModule;
 
   perSystem =
     { pkgs, ... }:
     {
-      # lib.ciMatrix's names, on a flake with one output of each kind.
+      # lib.ciMatrix's names, on a flake with one output of each kind, and
+      # what lib.ciMatrixEval leaves to checks.eval.
       tests.ci-matrix =
         let
           flake = {
@@ -119,14 +154,34 @@ in
               manager = "manager";
             };
             legacyPackages.x86_64-linux = {
-              tests.unit = "unit";
-              heavy.vm = "vm";
+              tests = {
+                unit = "unit";
+                guest = "guest";
+              };
+              heavy = {
+                vm = "vm";
+                soak = "soak";
+              };
             };
           };
           system = "x86_64-linux";
           actual = {
             matrix = ciMatrix.ciMatrix { inherit flake system; };
             heavy = ciMatrix.ciMatrixHeavy { inherit flake system; };
+            eval = ciMatrix.ciMatrixEval {
+              inherit flake system;
+              systemEntries = [
+                "test-guest"
+                "heavy-vm"
+              ];
+            };
+            unknownSystemEntryRefused =
+              !(builtins.tryEval (
+                ciMatrix.ciMatrixEval {
+                  inherit flake system;
+                  systemEntries = [ "nixos-config-plain" ];
+                }
+              )).success;
           };
           expected = {
             matrix = {
@@ -138,8 +193,19 @@ in
               devshell-default = "devshell";
               system-config-manager = "manager";
               test-unit = "unit";
+              test-guest = "guest";
             };
-            heavy.heavy-vm = "vm";
+            heavy = {
+              heavy-vm = "vm";
+              heavy-soak = "soak";
+            };
+            eval = {
+              package-package = "package";
+              devshell-default = "devshell";
+              test-unit = "unit";
+              heavy-soak = "soak";
+            };
+            unknownSystemEntryRefused = true;
           };
         in
         assert lib.assertMsg (actual == expected)

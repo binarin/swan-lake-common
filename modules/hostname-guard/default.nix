@@ -95,6 +95,10 @@
       named = evalWith "alpha";
     in
     {
+      ciMatrixSystems = [
+        "test-hostname-guard"
+        "heavy-hostname-guard-vm-test"
+      ];
       # The VM test below covers the behaviour; this keeps the script's
       # shellcheck and the assertion in the merge request tests.
       tests.hostname-guard =

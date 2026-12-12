@@ -23,6 +23,7 @@ in
   perSystem =
     { pkgs, ... }:
     {
+      ciMatrixSystems = [ "test-approvers" ];
       tests = import ./_tests.nix {
         inherit
           pkgs

@@ -159,6 +159,7 @@
       failures = lib.filterAttrs (_: actual: actual != expected) cases;
     in
     {
+      ciMatrixSystems = [ "test-disko-template-single-btrfs" ];
       tests.disko-template-single-btrfs =
         assert lib.assertMsg (failures == { }) ''
           disko-template-single-btrfs: unexpected evaluation result

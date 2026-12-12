@@ -533,6 +533,10 @@
       );
     in
     {
+      ciMatrixSystems = [
+        "test-disko-template-mdraid1-btrfs-luks"
+        "heavy-disko-template-mdraid1-btrfs-luks-vm-test"
+      ];
       tests.disko-template-mdraid1-btrfs-luks =
         assert lib.assertMsg (failures == { }) ''
           disko-template-mdraid1-btrfs-luks: unexpected evaluation result

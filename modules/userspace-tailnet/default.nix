@@ -13,6 +13,10 @@ in
   perSystem =
     { pkgs, ... }:
     {
+      ciMatrixSystems = [
+        "test-userspace-tailnet"
+        "heavy-userspace-tailnet-vm-test"
+      ];
       tests = import ./_tests.nix { inherit pkgs inputs module; };
 
       # A heavy test (modules/ci-matrix.nix); run it with

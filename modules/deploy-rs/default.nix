@@ -11,6 +11,7 @@ in
   perSystem =
     { pkgs, ... }:
     {
+      ciMatrixSystems = [ "test-deploy-rs-activate" ];
       tests.deploy-rs-activate = import ./_tests.nix { inherit pkgs inputs deployRs; };
     };
 }

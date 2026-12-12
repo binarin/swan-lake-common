@@ -12,9 +12,25 @@
 #
 # ciMatrixHeavy is the separate set heavy-<name> of legacyPackages.heavy.
 # Configurations are not per system: they are in every system's matrix.
+#
+# Listing the entries' names forces no configuration, except that the
+# `ci.doBuild` filter evaluates each nixosConfiguration that is no deploy
+# node far enough to read that option.
+#
+# ciMatrixEval is what checks.eval evaluates in one nix process: the
+# entries of both sets that are no system, by kind (packages, devShells,
+# tests and heavy entries), less the test-<name> and heavy-<name> entries
+# named in `systemEntries` (perSystem.ciMatrixSystems, ../modules/ci-matrix.nix).
 { lib }:
 let
   prefixed = prefix: lib.mapAttrs' (name: lib.nameValuePair "${prefix}-${name}");
+
+  packageEntries =
+    { flake, system }:
+    prefixed "package" (flake.packages.${system} or { })
+    // prefixed "devshell" (flake.devShells.${system} or { });
+  testEntries = { flake, system }: prefixed "test" (flake.legacyPackages.${system}.tests or { });
+  heavyEntries = { flake, system }: prefixed "heavy" (flake.legacyPackages.${system}.heavy or { });
 in
 {
   ciMatrix =
@@ -38,10 +54,29 @@ in
     deployProfiles
     // prefixed "nixos-config" nixosToplevels
     // prefixed "home-config" homeActivations
-    // prefixed "package" (flake.packages.${system} or { })
-    // prefixed "devshell" (flake.devShells.${system} or { })
+    // packageEntries { inherit flake system; }
     // prefixed "system-config" (notDeployed (flake.systemConfigs or { }))
-    // prefixed "test" (flake.legacyPackages.${system}.tests or { });
+    // testEntries { inherit flake system; };
 
-  ciMatrixHeavy = { flake, system }: prefixed "heavy" (flake.legacyPackages.${system}.heavy or { });
+  ciMatrixHeavy = heavyEntries;
+
+  ciMatrixEval =
+    {
+      flake,
+      system,
+      systemEntries,
+    }:
+    let
+      candidates =
+        packageEntries { inherit flake system; }
+        // testEntries { inherit flake system; }
+        // heavyEntries { inherit flake system; };
+      unknown = lib.filter (
+        name: !(lib.hasPrefix "test-" name || lib.hasPrefix "heavy-" name) || !candidates ? ${name}
+      ) systemEntries;
+    in
+    if unknown != [ ] then
+      throw "ciMatrixSystems names no test-<name> or heavy-<name> entry: ${toString unknown}"
+    else
+      removeAttrs candidates systemEntries;
 }
