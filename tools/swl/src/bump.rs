@@ -49,7 +49,7 @@ use crate::{
     experiment::{ExperimentInput, RunningExperiments, START_BRANCH_PREFIX},
     forge::{CloseOutcome, ForgeWriter, PrInfo, PrReader, PrState, slug},
     git::{base_lock_moved, git, git_ok, is_rev, short, valid_branch},
-    land::{self, Ended, Lander, Rejection, Repeated, Step, push_rejection, stop},
+    land::{self, Ended, Lander, MergeStage, Rejection, Repeated, Step, push_rejection, stop},
     lock_change, lock_rules, ls,
     mr_ref::MrRef,
     nix::Nix,
@@ -114,6 +114,8 @@ pub(crate) struct Part {
     pub(crate) mr: Option<u64>,
     /// Where it stands.
     pub(crate) stage: PartStage,
+    /// Whom it waits for, when its run stopped at it: the sub-row's tone.
+    pub(crate) waits: Option<Waits>,
     /// What it waits on, or why it stopped.
     pub(crate) message: String,
 }
@@ -124,22 +126,26 @@ pub(crate) enum PartStage {
     /// Before the bump reaches it.
     Queued,
     /// Its work is under way: a relock that a rerun does again, an
-    /// experiment a dry run would level.
+    /// experiment a dry run would level, a stopped one, a consumer stopped
+    /// before it has a bump MR.
     Running,
-    /// Its MR is open, nothing waiting on it yet.
+    /// Its MR is open, its merge not under way: waiting for it to be
+    /// opened by the forge, for an approval, a fix or a rebase (whom, its
+    /// [`Part::waits`]).
     Opened,
     /// Its CI — the promotion's: its declared source — has not run
-    /// through.
+    /// through ([`MergeStage::CiPending`]).
     CiPending,
-    /// Its merge is requested, waiting for its checks.
+    /// Its merge is requested, waiting for its checks
+    /// ([`MergeStage::Scheduled`]).
     Scheduled,
     /// Through, merged.
     Merged,
     /// Through without an MR: the relock, a levelled experiment, a
     /// consumer that needed no bump.
     Done,
-    /// It stopped needing someone or failing; the reason is in the
-    /// message.
+    /// It failed: an error, or its MR's CI fails
+    /// ([`MergeStage::CiFailing`]); the reason is in the message.
     Failed,
 }
 
@@ -180,6 +186,7 @@ impl View {
             name: name.to_string(),
             mr: None,
             stage: PartStage::Queued,
+            waits: None,
             message: String::new(),
         };
         Self {
@@ -231,11 +238,65 @@ impl View {
 }
 
 impl Part {
-    /// At `stage`, saying `message`; its name stays.
+    /// At `stage`, saying `message`, waiting for no one; its name stays.
     fn set(&mut self, stage: PartStage, message: impl Into<String>) {
         self.stage = stage;
+        self.waits = None;
         self.message = message.into();
     }
+
+    /// At `stage`, its run stopped at it waiting for `waits`, saying
+    /// `message`.
+    fn stopped(&mut self, stage: PartStage, waits: Waits, message: impl Into<String>) {
+        self.set(stage, message);
+        self.waits = Some(waits);
+    }
+
+    /// The sub-row of consumer `name` after its `step` in a run: from its
+    /// bump MR as the run last saw it (`mr`), and where the run's merge of
+    /// that MR stopped (`merge`, [`Lander::merge_stage`]).
+    fn consumer(name: &str, step: &Step, mr: Option<BumpMr>, merge: Option<MergeStage>) -> Self {
+        let mut p = Part {
+            name: name.to_string(),
+            mr: None,
+            stage: PartStage::Queued,
+            waits: None,
+            message: String::new(),
+        };
+        match step {
+            // Its bump MR merged in this run; a later run finds it done, and
+            // `carry_merged` keeps the MR an earlier one saw.
+            Step::Done | Step::Progress if mr.is_some_and(|m| m.merged) => {
+                p.set(PartStage::Merged, "");
+                p.mr = mr.map(|m| m.number);
+            }
+            Step::Done => p.set(PartStage::Done, ""),
+            Step::Progress => p.set(PartStage::Merged, ""),
+            // A dry run began nothing: the part stays queued.
+            Step::Planned(then) => p.set(PartStage::Queued, then.clone()),
+            Step::Stop(waits, msg) => {
+                let stage = match (merge, mr) {
+                    (Some(MergeStage::CiFailing), _) => PartStage::Failed,
+                    (Some(MergeStage::CiPending), _) => PartStage::CiPending,
+                    (Some(MergeStage::Scheduled), _) => PartStage::Scheduled,
+                    (None, Some(_)) => PartStage::Opened,
+                    (None, None) => PartStage::Running,
+                };
+                p.stopped(stage, *waits, msg.clone());
+                p.mr = mr.map(|m| m.number);
+            }
+        }
+        p
+    }
+}
+
+/// A consumer's bump MR as a run last saw it, for its sub-row
+/// ([`Part::consumer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BumpMr {
+    number: u64,
+    /// The run merged it.
+    merged: bool,
 }
 
 /// A worktree of a repo's source, detached at a revision in a scratch
@@ -1096,9 +1157,9 @@ pub(crate) struct Bumper<'a> {
     lander: Lander<'a>,
     fetcher: Fetcher,
     nix: std::cell::OnceCell<Nix>,
-    /// The bump MR that this run merged, by consumer: its sub-row, done,
-    /// shows it merged ([`Part`]).
-    merged: std::cell::RefCell<BTreeMap<String, u64>>,
+    /// Each consumer's bump MR as this run last saw it, for its sub-row
+    /// ([`Part::consumer`]).
+    bump_mrs: std::cell::RefCell<BTreeMap<String, BumpMr>>,
 }
 
 impl<'a> Bumper<'a> {
@@ -1120,7 +1181,7 @@ impl<'a> Bumper<'a> {
             lander: Lander::new(cmd, config, reader, writer, &opts.land),
             fetcher: Fetcher::new(true),
             nix: std::cell::OnceCell::new(),
-            merged: Default::default(),
+            bump_mrs: Default::default(),
         }
     }
 
@@ -1352,15 +1413,18 @@ impl Bumper<'_> {
         for url in mirrors {
             match self.lander.mirror(&which, url, promoted, &target)? {
                 Step::Done => {}
-                // Waiting for the declared source: the promotion's CI.
+                // Waiting for nobody, for the declared source: the
+                // promotion's CI.
                 step => {
-                    return Ok(Common::Stopped(match &step {
-                        Step::Stop(waits, msg) if *waits == Waits::Nobody => {
-                            view.promotion.set(PartStage::CiPending, msg.clone());
-                            step
-                        }
-                        _ => self.part_stop(&mut view.promotion, PartStage::Opened, step),
-                    }));
+                    let stage = match &step {
+                        Step::Stop(Waits::Nobody, _) => PartStage::CiPending,
+                        _ => PartStage::Opened,
+                    };
+                    return Ok(Common::Stopped(self.part_stop(
+                        &mut view.promotion,
+                        stage,
+                        step,
+                    )));
                 }
             }
         }
@@ -1368,20 +1432,22 @@ impl Bumper<'_> {
         Ok(Common::Ready(target))
     }
 
-    /// The step of the part `p`, stopped as `step`: its message, failed —
-    /// or, waiting for nobody, at `nobody`, the in-play stage the follow
-    /// table's sub-row shows while the loop reruns the bump.
-    fn part_stop(&self, p: &mut Part, nobody: PartStage, step: Step) -> Step {
+    /// The step of the part `p`, stopped as `step`: at `stage`, its
+    /// message, waiting for whom the step waits for — a stop is no failure,
+    /// which only an error is.
+    fn part_stop(&self, p: &mut Part, stage: PartStage, step: Step) -> Step {
         if let Step::Stop(waits, msg) = &step {
-            p.set(
-                match waits {
-                    Waits::Nobody => nobody,
-                    _ => PartStage::Failed,
-                },
-                msg.clone(),
-            );
+            p.stopped(stage, *waits, msg.clone());
         }
         step
+    }
+
+    /// Records the bump MR `number` of the consumer `name` as this run saw
+    /// it, `merged` by it ([`Part::consumer`]).
+    fn saw_bump_mr(&self, name: &str, number: u64, merged: bool) {
+        self.bump_mrs
+            .borrow_mut()
+            .insert(name.to_string(), BumpMr { number, merged });
     }
 
     /// Step 1 on common's master at `head`: the forward moves relocked,
@@ -1846,6 +1912,7 @@ impl Bumper<'_> {
             {
                 let mr = MrRef::new(name, newest.number);
                 self.report().introduce(&mr);
+                self.saw_bump_mr(name, newest.number, false);
                 return stop(
                     Waits::Owner,
                     format!(
@@ -1927,6 +1994,7 @@ impl Bumper<'_> {
             if let Some(info) = &mr {
                 let mr = MrRef::new(name, info.number);
                 self.report().introduce(&mr);
+                self.saw_bump_mr(name, info.number, false);
                 let which = mr.link();
                 match self
                     .lander
@@ -1965,6 +2033,7 @@ impl Bumper<'_> {
         };
         let mr = MrRef::new(name, info.number);
         self.report().introduce(&mr);
+        self.saw_bump_mr(name, info.number, false);
         let which = mr.link();
         if info.head_sha != head {
             return stop(
@@ -2003,7 +2072,7 @@ impl Bumper<'_> {
                     Tone::Good,
                     format!("{name}: common is at {}", short(target)),
                 );
-                self.merged.borrow_mut().insert(name.clone(), info.number);
+                self.saw_bump_mr(name, info.number, true);
                 Ok(Step::Done)
             }
             step => Ok(step),
@@ -2501,10 +2570,14 @@ impl Bumper<'_> {
                 },
             };
             tracing::debug!(%branch, ?step, "the experiment's step");
-            let message = match &step {
-                Step::Stop(_, msg) => msg.clone(),
-                _ => String::new(),
-            };
+            if let Some(p) = view.experiments.iter_mut().find(|p| p.name == *branch) {
+                // In play: a dry run would level it, or it waits for
+                // someone (no failure, which only an error is).
+                match &step {
+                    Step::Stop(waits, msg) => p.stopped(PartStage::Running, *waits, msg.clone()),
+                    _ => p.set(PartStage::Running, ""),
+                }
+            }
             let level = match step {
                 Step::Planned(then) => {
                     land::planned(self.report(), &then);
@@ -2518,15 +2591,6 @@ impl Bumper<'_> {
                 }
                 step => bail!("{branch}: levelling stopped at an unexpected step: {step:?}"),
             };
-            if let Some(p) = view.experiments.iter_mut().find(|p| p.name == *branch) {
-                p.set(
-                    match level {
-                        Level::Planned => PartStage::Running,
-                        _ => PartStage::Failed,
-                    },
-                    message,
-                );
-            }
             levels.insert(branch.clone(), level);
         }
         let targets = Targets {
@@ -2551,31 +2615,11 @@ impl Bumper<'_> {
                 Ok(step) => step,
             };
             tracing::debug!(consumer = %c.name, ?step, "the consumer's step");
-            // Where its sub-row stands: through, or the stage of its
-            // waiting, from the message — a merge's own words.
-            let merged = self.merged.borrow().get(&c.name).copied();
-            let part = match &step {
-                Step::Done if merged.is_some() => (PartStage::Merged, String::new()),
-                Step::Done => (PartStage::Done, String::new()),
-                Step::Progress => (PartStage::Merged, String::new()),
-                // A dry run began nothing: the part stays queued.
-                Step::Planned(then) => (PartStage::Queued, then.clone()),
-                Step::Stop(waits, msg) => match waits {
-                    Waits::Nobody => match () {
-                        _ if msg.contains("waits for CI, then it merges") => {
-                            (PartStage::Scheduled, msg.clone())
-                        }
-                        _ if msg.contains("the forge did not merge it yet") => {
-                            (PartStage::Scheduled, msg.clone())
-                        }
-                        _ if msg.contains("a required status check has not passed yet") => {
-                            (PartStage::CiPending, msg.clone())
-                        }
-                        _ => (PartStage::Opened, msg.clone()),
-                    },
-                    _ => (PartStage::Failed, msg.clone()),
-                },
-            };
+            // Where its sub-row stands, from its bump MR as this pass saw
+            // it and where the merge of that stopped.
+            let mr = self.bump_mrs.borrow().get(&c.name).copied();
+            let merge = mr.and_then(|m| self.lander.merge_stage(&c.name, m.number));
+            let part = Part::consumer(&c.name, &step, mr, merge);
             match step {
                 Step::Done | Step::Progress => {}
                 Step::Planned(then) => {
@@ -2588,23 +2632,7 @@ impl Bumper<'_> {
                 }
             }
             if let Some(p) = view.consumers.iter_mut().find(|p| p.name == c.name) {
-                // Its open bump MR names the sub-row while it is in play
-                // or stopped, the one this run merged once merged; a
-                // consumer queued or done is named by its repo, as an MR
-                // of the branch then may be an earlier bump's
-                // ([`View::carry_merged`] keeps a link a follow run saw).
-                p.mr = match part.0 {
-                    PartStage::Merged => merged,
-                    PartStage::Queued | PartStage::Done => None,
-                    _ => self
-                        .reader
-                        .pr_of_branch(&c.name, &c.branch, BUMP_BRANCH)
-                        .ok()
-                        .flatten()
-                        .filter(|i| i.state == PrState::Open)
-                        .map(|i| i.number),
-                };
-                p.set(part.0, part.1);
+                *p = part;
             }
         }
         self.refresh_hints(&consumers, &promoted);
@@ -2705,8 +2733,65 @@ mod tests {
             name: name.into(),
             mr,
             stage,
+            waits: None,
             message: String::new(),
         }
+    }
+
+    #[test]
+    fn a_consumers_stage_comes_from_its_bump_mr_and_where_its_merge_stopped() {
+        let open = Some(BumpMr {
+            number: 24,
+            merged: false,
+        });
+        let merged = Some(BumpMr {
+            number: 24,
+            merged: true,
+        });
+        let at = |step: &Step, mr, merge| {
+            let p = Part::consumer("c", step, mr, merge);
+            (p.stage, p.waits, p.mr)
+        };
+        let stop = |waits| Step::Stop(waits, "a message".into());
+        // Where the merge stopped, typed; the message has no say.
+        assert_eq!(
+            at(&stop(Waits::Nobody), open, Some(MergeStage::Scheduled)),
+            (PartStage::Scheduled, Some(Waits::Nobody), Some(24))
+        );
+        assert_eq!(
+            at(&stop(Waits::Nobody), open, Some(MergeStage::CiPending)),
+            (PartStage::CiPending, Some(Waits::Nobody), Some(24))
+        );
+        assert_eq!(
+            at(&stop(Waits::Anyone), open, Some(MergeStage::CiFailing)),
+            (PartStage::Failed, Some(Waits::Anyone), Some(24))
+        );
+        // Waiting for the owner's approval, or anyone's fix: open, not
+        // failed.
+        assert_eq!(
+            at(&stop(Waits::Owner), open, None),
+            (PartStage::Opened, Some(Waits::Owner), Some(24))
+        );
+        assert_eq!(
+            at(&stop(Waits::Anyone), open, None),
+            (PartStage::Opened, Some(Waits::Anyone), Some(24))
+        );
+        // Stopped before it has a bump MR: in play still.
+        assert_eq!(
+            at(&stop(Waits::Owner), None, None),
+            (PartStage::Running, Some(Waits::Owner), None)
+        );
+        // Through: merged by this run, its MR a link; done without one.
+        assert_eq!(
+            at(&Step::Done, merged, None),
+            (PartStage::Merged, None, Some(24))
+        );
+        assert_eq!(at(&Step::Done, None, None), (PartStage::Done, None, None));
+        // A dry run began nothing.
+        assert_eq!(
+            at(&Step::Planned("open it".into()), None, None),
+            (PartStage::Queued, None, None)
+        );
     }
 
     fn view(consumers: Vec<Part>) -> View {

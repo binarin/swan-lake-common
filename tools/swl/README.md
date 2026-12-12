@@ -2802,11 +2802,15 @@ left it, from the bump's start, in this order: `common relock` (`queued`,
 `running`, `done`, `failed`), `common promotion` (`queued`, `opened`, `CI
 pending`, `merged`, `failed`), each running experiment by its branch
 (`queued`, `running`, `done`, `failed`), and each consumer in the config's
-order, named by its bump MR (a link) while that is open or once the bump
-merged it, by its repo otherwise (`queued`, `opened`, `CI pending`, `merge
-scheduled`, `merged`, `done` when it needed no bump, `failed`); each with
-its message (a failure's reason) and the time since its own work began.
-They count in no `N of M landed`. A followed run's messages (the bump's and
+order, named by its bump MR (a link) once the run has seen it, by its repo
+while queued or when it needed none (`queued`, `running` before its MR,
+`opened`, `CI pending`, `merge scheduled`, `merged`, `done` when it needed
+no bump, `failed`); each with its message and the time since its own work
+began. The stage of a consumer comes from where `land`'s merge of its MR
+stopped (CI pending, merge scheduled, CI failing), not from the message. A
+part `failed` on an error (or its MR's failing CI) only: one that waits for
+the owner or anyone stays at its stage, in the colour of the rows that
+wait for them. They count in no `N of M landed`. A followed run's messages (the bump's and
 the changes' alike) say nothing to rerun, as its loop reruns it; the
 spinner's `next look in Ns` says when. `swl land` and `swl bump` without
 `--follow` keep their `rerun …` hints.

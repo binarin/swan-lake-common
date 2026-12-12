@@ -129,6 +129,19 @@ pub(crate) enum Step {
     Stop(Waits, String),
 }
 
+/// Where an MR's merge stopped, when it got further than an open MR:
+/// what [`Lander::merge`] records ([`Lander::merge_stage`]) for the sub-rows
+/// of `swl bump`'s follow table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeStage {
+    /// A required status check has not passed yet.
+    CiPending,
+    /// Its merge is scheduled, or requested, for the forge to do.
+    Scheduled,
+    /// Its CI fails.
+    CiFailing,
+}
+
 /// How a run of `land` ended, after it said so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
@@ -403,6 +416,9 @@ pub(crate) struct Lander<'a> {
     /// The MRs (`repo#n`) that the owner may land directly with this
     /// command ([`Lander::offer_direct`]).
     direct_offers: RefCell<BTreeMap<String, String>>,
+    /// Where the merge of each MR (`repo#n`) stopped in this run, when it
+    /// got further than an open MR ([`Lander::merge_stage`]).
+    merge_stages: RefCell<BTreeMap<String, MergeStage>>,
 }
 
 impl<'a> Lander<'a> {
@@ -425,6 +441,7 @@ impl<'a> Lander<'a> {
             kept_branches: RefCell::new(BTreeSet::new()),
             rerun_as: RefCell::new(None),
             direct_offers: RefCell::new(BTreeMap::new()),
+            merge_stages: RefCell::new(BTreeMap::new()),
         }
     }
 }
@@ -490,6 +507,32 @@ impl Lander<'_> {
             true => format!("{} --direct", self.cmd),
             false => self.cmd.to_string(),
         }
+    }
+
+    /// Where the merge of MR `number` of `repo` stopped in this run's last
+    /// [`Lander::merge`] of it; `None` when it got no further than an open
+    /// MR, or was not merged in this run.
+    pub(crate) fn merge_stage(&self, repo: &str, number: u64) -> Option<MergeStage> {
+        self.merge_stages
+            .borrow()
+            .get(&format!("{repo}#{number}"))
+            .copied()
+    }
+
+    /// [`stop`] at a merge of MR `number` of `repo` that got to `stage`,
+    /// which it records ([`Lander::merge_stage`]).
+    fn merge_stop(
+        &self,
+        repo: &str,
+        number: u64,
+        stage: MergeStage,
+        waits: Waits,
+        msg: String,
+    ) -> Result<Step> {
+        self.merge_stages
+            .borrow_mut()
+            .insert(format!("{repo}#{number}"), stage);
+        stop(waits, msg)
     }
 
     /// The hint a stop message ends with, `{lead} rerun {cmd}` (`lead` as
@@ -1268,13 +1311,19 @@ impl Lander<'_> {
         info: &PrInfo,
         rebase: &str,
     ) -> Result<Step> {
+        self.merge_stages
+            .borrow_mut()
+            .remove(&format!("{repo}#{}", info.number));
         if self.opts.direct {
             return self.merge_direct(which, repo, info, rebase);
         }
         let ci = self.ci_now(repo, &info.head_sha);
         tracing::debug!(%which, ?ci, "the head's combined commit status before merging");
         if let Some(CiState::Failing(s)) = &ci {
-            return stop(
+            return self.merge_stop(
+                repo,
+                info.number,
+                MergeStage::CiFailing,
                 Waits::Anyone,
                 format!(
                     "{which}: CI failing ({s}); fix it{}",
@@ -1307,7 +1356,10 @@ impl Lander<'_> {
                 ));
                 return self.merge_now(which, repo, info, rebase, true);
             }
-            return stop(
+            return self.merge_stop(
+                repo,
+                info.number,
+                MergeStage::Scheduled,
                 Waits::Nobody,
                 format!(
                     "{which} waits for CI, then it merges (merge when checks succeed){}",
@@ -1341,7 +1393,10 @@ impl Lander<'_> {
         }
         let outcome = self.request_merge(repo, info, MergeWhen::Now)?;
         match &outcome {
-            MergeOutcome::Scheduled => stop(
+            MergeOutcome::Scheduled => self.merge_stop(
+                repo,
+                info.number,
+                MergeStage::Scheduled,
                 Waits::Nobody,
                 format!(
                     "{which}: the forge did not merge it yet{}",
@@ -1395,7 +1450,10 @@ impl Lander<'_> {
         note: &str,
     ) -> Result<Step> {
         match outcome {
-            MergeOutcome::ChecksPending(why) => stop(
+            MergeOutcome::ChecksPending(why) => self.merge_stop(
+                repo,
+                number,
+                MergeStage::CiPending,
                 Waits::Nobody,
                 format!(
                     "{which}: a required status check has not passed yet ({why}); {note}{}",
@@ -1465,7 +1523,10 @@ impl Lander<'_> {
                 self.cancel_landed_runs(which, repo, info.number, Some(&info.head_sha));
                 Ok(Step::Progress)
             }
-            MergeOutcome::Scheduled => stop(
+            MergeOutcome::Scheduled => self.merge_stop(
+                repo,
+                info.number,
+                MergeStage::Scheduled,
                 Waits::Nobody,
                 format!(
                     "{which} waits for CI, then it merges (merge when checks succeed){}",
@@ -1483,7 +1544,10 @@ impl Lander<'_> {
                     self.direct_hint(repo, info.number)
                 ),
             ),
-            MergeOutcome::ChecksPending(why) => stop(
+            MergeOutcome::ChecksPending(why) => self.merge_stop(
+                repo,
+                info.number,
+                MergeStage::CiPending,
                 Waits::Nobody,
                 format!(
                     "{which}: a required status check has not passed yet ({why}){}",
@@ -1602,7 +1666,10 @@ impl Lander<'_> {
         match ci {
             Some(CiState::Green) => {}
             Some(CiState::Failing(s)) if !self.opts.force => {
-                return stop(
+                return self.merge_stop(
+                    repo,
+                    info.number,
+                    MergeStage::CiFailing,
                     Waits::Anyone,
                     format!(
                         "{which}: CI failing ({s}); fix it{} (or add --force \
@@ -3014,6 +3081,135 @@ fn promote_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The forge of a merge: an open MR whose head's CI is `ci`, and every
+    /// merge request answered `outcome`.
+    struct MergeForge {
+        ci: CiState,
+        outcome: crate::forge::MergeOutcome,
+    }
+
+    impl PrReader for MergeForge {
+        fn pr(&self, _: &str, number: u64) -> Result<Option<PrInfo>> {
+            Ok(Some(open_mr(number)))
+        }
+
+        fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
+            Ok(Some(self.ci.clone()))
+        }
+    }
+
+    impl ForgeWriter for MergeForge {
+        fn set_title(&self, _: &str, _: u64, _: &str) -> Result<()> {
+            bail!("not in this test")
+        }
+
+        fn set_body(&self, _: &str, _: u64, _: &str) -> Result<()> {
+            bail!("not in this test")
+        }
+
+        fn request_merge(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: crate::forge::MergeWhen,
+            _: bool,
+        ) -> Result<crate::forge::MergeOutcome> {
+            Ok(self.outcome.clone())
+        }
+
+        fn create_pr(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<PrInfo> {
+            bail!("not in this test")
+        }
+
+        fn close_pr(&self, _: &str, _: u64) -> Result<CloseOutcome> {
+            bail!("not in this test")
+        }
+
+        fn reopen_pr(&self, _: &str, _: u64) -> Result<Option<String>> {
+            bail!("not in this test")
+        }
+
+        fn cancel_scheduled_merge(&self, _: &str, _: u64) -> Result<CancelOutcome> {
+            bail!("not in this test")
+        }
+
+        fn mark_merged(&self, _: &str, _: u64, _: &str) -> Result<MarkOutcome> {
+            bail!("not in this test")
+        }
+
+        fn cancel_run(&self, _: &str, _: u64) -> Result<()> {
+            bail!("not in this test")
+        }
+    }
+
+    fn open_mr(number: u64) -> PrInfo {
+        PrInfo {
+            number,
+            state: PrState::Open,
+            head_sha: "1".repeat(40),
+            head_ref: "swl-bump-common".into(),
+            title: "swl: bump common".into(),
+            draft: false,
+            base_ref: Some("master".into()),
+            head_repo: None,
+            merge_base: None,
+        }
+    }
+
+    #[test]
+    fn a_merge_records_where_it_stopped_as_a_typed_stage() {
+        use crate::forge::MergeOutcome as O;
+        // No source to fetch the base from: the merge does not check it.
+        let config = Config::parse("[repos.c]\nsource = \"/nonexistent/c\"\n").unwrap();
+        let opts = Options {
+            dry_run: false,
+            keep: false,
+            direct: false,
+            force: false,
+            follow: true,
+            timeout: Duration::ZERO,
+            interval: Duration::ZERO,
+        };
+        let merge = |ci: CiState, outcome: O| {
+            let forge = MergeForge { ci, outcome };
+            let lander = Lander::new(CMD, &config, &forge, &forge, &opts);
+            let step = lander.merge("c#7", "c", &open_mr(7), "").unwrap();
+            let waits = match step {
+                Step::Stop(waits, _) => waits,
+                other => panic!("not a stop: {other:?}"),
+            };
+            (lander.merge_stage("c", 7), waits)
+        };
+        let green = || CiState::Green;
+        assert_eq!(
+            merge(CiState::Failing("build".into()), O::Merged),
+            (Some(MergeStage::CiFailing), Waits::Anyone)
+        );
+        // Scheduled on pending checks, or the forge's answer to a merge now.
+        assert_eq!(
+            merge(CiState::Pending, O::Scheduled),
+            (Some(MergeStage::Scheduled), Waits::Nobody)
+        );
+        assert_eq!(
+            merge(green(), O::Scheduled),
+            (Some(MergeStage::Scheduled), Waits::Nobody)
+        );
+        assert_eq!(
+            merge(green(), O::ChecksPending("ci".into())),
+            (Some(MergeStage::CiPending), Waits::Nobody)
+        );
+        // Waiting for an approval or a rebase: open, no further.
+        assert_eq!(
+            merge(green(), O::NeedsApproval("1 approval".into())),
+            (None, Waits::Owner)
+        );
+        assert_eq!(
+            merge(CiState::Pending, O::NotFastForward("behind".into())),
+            (None, Waits::Anyone)
+        );
+    }
 
     fn manifest(text: &str) -> Manifest {
         Manifest::parse(text).unwrap()

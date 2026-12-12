@@ -960,7 +960,8 @@ fn table_rows(items: &[Followed], now: Instant, running: Option<usize>) -> Vec<T
 /// row (`name`, `stage`, `elapsed`, `message`; no lane), the columns
 /// aligned with the other rows: the consumer's MR a link once it has one,
 /// its plain repo name while still queued; the tone good through, error
-/// failed, plain otherwise. Counted in no "N of M landed".
+/// failed, else the owner's or anyone's when the part waits for them, plain
+/// (muted) otherwise. Counted in no "N of M landed".
 fn sub_rows(
     view: &bump::View,
     times: &BTreeMap<String, (Instant, Option<Instant>)>,
@@ -968,15 +969,23 @@ fn sub_rows(
 ) -> Vec<TableRow> {
     view.parts()
         .map(|p| {
-            let (stage, tone) = match p.stage {
-                bump::PartStage::Queued => ("queued", Tone::Plain),
-                bump::PartStage::Running => ("running", Tone::Plain),
-                bump::PartStage::Opened => ("opened", Tone::Plain),
-                bump::PartStage::CiPending => ("CI pending", Tone::Plain),
-                bump::PartStage::Scheduled => ("merge scheduled", Tone::Plain),
-                bump::PartStage::Merged => ("merged", Tone::Good),
-                bump::PartStage::Done => ("done", Tone::Good),
-                bump::PartStage::Failed => ("failed", Tone::Error),
+            let stage = match p.stage {
+                bump::PartStage::Queued => "queued",
+                bump::PartStage::Running => "running",
+                bump::PartStage::Opened => "opened",
+                bump::PartStage::CiPending => "CI pending",
+                bump::PartStage::Scheduled => "merge scheduled",
+                bump::PartStage::Merged => "merged",
+                bump::PartStage::Done => "done",
+                bump::PartStage::Failed => "failed",
+            };
+            // As the rows' waits are toned; muted waiting for nobody.
+            let tone = match (p.stage, p.waits) {
+                (bump::PartStage::Merged | bump::PartStage::Done, _) => Tone::Good,
+                (bump::PartStage::Failed, _) => Tone::Error,
+                (_, Some(Waits::Owner)) => Tone::Owner,
+                (_, Some(Waits::Anyone)) => Tone::Warn,
+                _ => Tone::Plain,
             };
             let name = match p.mr {
                 Some(n) => MrRef::new(&p.name, n).link(),
@@ -1813,8 +1822,49 @@ mod tests {
             name: name.into(),
             mr: None,
             stage,
+            waits: None,
             message: message.into(),
         }
+    }
+
+    #[test]
+    fn a_sub_row_is_toned_by_its_stage_then_whom_it_waits_for() {
+        let waiting = |name: &str, stage, waits| bump::Part {
+            waits: Some(waits),
+            ..part(name, stage, "")
+        };
+        let view = bump::View {
+            relock: part("common relock", bump::PartStage::Done, ""),
+            promotion: part("common promotion", bump::PartStage::Merged, ""),
+            experiments: vec![waiting(
+                "swl-next-x",
+                bump::PartStage::Running,
+                Waits::Anyone,
+            )],
+            consumers: vec![
+                waiting("a", bump::PartStage::Opened, Waits::Owner),
+                waiting("b", bump::PartStage::Scheduled, Waits::Nobody),
+                waiting("c", bump::PartStage::Failed, Waits::Anyone),
+                part("d", bump::PartStage::Queued, ""),
+            ],
+            summary: String::new(),
+        };
+        let toned: Vec<(String, Tone)> = sub_rows(&view, &BTreeMap::new(), Instant::now())
+            .into_iter()
+            .map(|r| (r.stage, r.tone))
+            .collect();
+        assert_eq!(
+            toned,
+            [
+                ("done".to_string(), Tone::Good),
+                ("merged".to_string(), Tone::Good),
+                ("running".to_string(), Tone::Warn),
+                ("opened".to_string(), Tone::Owner),
+                ("merge scheduled".to_string(), Tone::Plain),
+                ("failed".to_string(), Tone::Error),
+                ("queued".to_string(), Tone::Plain),
+            ]
+        );
     }
 
     #[test]
@@ -1846,6 +1896,7 @@ mod tests {
                         name: "beaking-cove".into(),
                         mr: Some(24),
                         stage: bump::PartStage::Scheduled,
+                        waits: Some(Waits::Nobody),
                         message: "beaking-cove#24 waits for CI, then it merges \
                                   (merge when checks succeed)"
                             .into(),
