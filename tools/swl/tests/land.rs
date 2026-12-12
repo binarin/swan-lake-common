@@ -39,6 +39,18 @@ while read old new ref; do
 done
 "#;
 
+/// The consumer as swan-lake declares common, from `@COMMON@`: `common` at
+/// the promotion branch, and the experiment slot `common-next` idle at the
+/// same branch.
+const CONSUMER_WITH_COMMON_NEXT: &str = r#"{
+  inputs.common.url = "git+file://@COMMON@?ref=current";
+  inputs.common-next.url = "git+file://@COMMON@?ref=current";
+  outputs = { self, common, ... }: {
+    value = builtins.readFile ./value.txt + "+" + common.value;
+  };
+}
+"#;
+
 struct Change {
     f: Forge,
     ws: PathBuf,
@@ -53,6 +65,24 @@ impl Change {
     /// swan-lake declares GitHub), and a published change: common#1, a
     /// draft, and the consumer's swan-lake#2 naming it.
     fn new(name: &str) -> Self {
+        Self::make(name, false)
+    }
+
+    /// [`Change::new`] with the consumer declaring common as swan-lake
+    /// does ([`CONSUMER_WITH_COMMON_NEXT`]): as `common`, the input of the
+    /// workspace's `swan-lake-common@common` and of the swl.toml entry, and
+    /// as the idle `common-next`. A consumer checkout of common added to the
+    /// workspace would leave `common-next` not overridden. Its relocks pass
+    /// the pin policy with `SWL_ALLOW_FILE_URLS`.
+    fn with_common_next(name: &str) -> Self {
+        Self::make(name, true)
+    }
+
+    fn make(name: &str, common_next: bool) -> Self {
+        let input = match common_next {
+            true => "common",
+            false => "lib",
+        };
         let f = Forge::new(name);
         f.api.make_private("swan-lake");
         let keys = f.login().display().to_string();
@@ -77,33 +107,30 @@ impl Change {
             1,
         );
         fs::write(f.root.join("repos.toml"), config).unwrap();
-        // The consumer's master declares lib from the mirror.
+        // The consumer's master declares common from the mirror.
         let seed = f.clone_elsewhere("swan-lake", "consumer-seed");
-        let flake = fs::read_to_string(seed.join("flake.nix")).unwrap();
-        fs::write(
-            seed.join("flake.nix"),
-            flake.replace(
+        let flake = match common_next {
+            true => CONSUMER_WITH_COMMON_NEXT.replace("@COMMON@", &mirror.display().to_string()),
+            false => fs::read_to_string(seed.join("flake.nix")).unwrap().replace(
                 &format!("{}/binarin/swan-lake-common", f.forge.display()),
                 &mirror.display().to_string(),
             ),
-        )
-        .unwrap();
+        };
+        fs::write(seed.join("flake.nix"), flake).unwrap();
         stdout(&f.nix(&seed, &["flake", "lock"]));
-        f.git(&seed, &["commit", "-qam", "lib from the mirror"]);
+        f.git(&seed, &["commit", "-qam", "common from the mirror"]);
         f.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
         f.follow_pull_refs("swan-lake-common");
         f.follow_pull_refs("swan-lake");
 
         let work = f.root.join("work");
         fs::create_dir_all(&work).unwrap();
-        stdout(&f.swl(
-            &work,
-            &["start", "SL-0020-land", "swan-lake", "swan-lake-common@lib"],
-        ));
+        let shared = format!("swan-lake-common@{input}");
+        stdout(&f.swl(&work, &["start", "SL-0020-land", "swan-lake", &shared]));
         let ws = work.join("SL-0020-land");
         let t = Self {
             consumer: ws.join("swan-lake"),
-            common: ws.join("swan-lake-common@lib"),
+            common: ws.join(&shared),
             ws,
             mirror,
             keys,
@@ -118,7 +145,7 @@ impl Change {
         t.commit(&t.consumer, "consumer-2");
         fs::write(
             t.consumer.join("swl.toml"),
-            "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+            format!("[inputs.{input}]\nrepo = \"swan-lake-common\"\nmr = 1\n"),
         )
         .unwrap();
         t.f.git(&t.consumer, &["add", "swl.toml"]);
@@ -3391,15 +3418,20 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
 /// Common's MR given with the consumer MR that names it, whose workspace
 /// holds the consumer and common's MR as its entry, on the branch they
 /// share: common's MR lands with the consumer MR, and nothing runs for it
-/// alone (which would add a consumer checkout of common to that
-/// workspace).
+/// alone. Run alone, it would add a consumer checkout of common to that
+/// workspace, which the layout refuses: the consumer locks common also as
+/// `common-next`, which nothing would override.
 #[test]
 fn land_several_changes_lands_a_common_mr_with_the_consumer_mr_that_names_it() {
-    let t = Change::new("land-batch-fold");
+    let t = Change::with_common_next("land-batch-fold");
     t.mirror_at_once();
     let land = |extra: &[&str]| {
         let args = [&["land", "swan-lake-common#1", "swan-lake#2"], extra].concat();
-        t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
+        let env = [
+            ("SWL_FJ_KEYS", t.keys.as_str()),
+            ("SWL_ALLOW_FILE_URLS", "1"),
+        ];
+        t.f.swl_env(&t.f.root, &args, &env)
     };
     let summary_of = |log: &str| -> Vec<String> {
         log.rsplit_once("\nswl land: after ")
@@ -3426,6 +3458,11 @@ fn land_several_changes_lands_a_common_mr_with_the_consumer_mr_that_names_it() {
     let log = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(!log.contains("error"), "{log}");
+    assert!(
+        !text(&out).contains("would be a consumer"),
+        "{}",
+        text(&out)
+    );
     assert!(!t.ws.join("swan-lake-common").exists(), "{log}");
     assert!(
         log.contains(
@@ -3449,12 +3486,13 @@ fn land_several_changes_lands_a_common_mr_with_the_consumer_mr_that_names_it() {
 }
 
 /// Common's MR alone, whose branch's workspace holds the consumer MR that
-/// names it: refused, in every form, nothing written, pointing at the
-/// consumer MR; a followed run fails it at once, as running it again would
-/// not clear it.
+/// names it (the consumer locking common as `common` and `common-next`, so
+/// that a consumer checkout of common would not fit the workspace):
+/// refused, in every form, nothing written, pointing at the consumer MR; a
+/// followed run fails it at once, as running it again would not clear it.
 #[test]
 fn land_refuses_a_common_mr_alone_that_lands_with_the_consumer_mr_of_its_workspace() {
-    let t = Change::new("land-common-alone");
+    let t = Change::with_common_next("land-common-alone");
     let refs = t.forge_refs();
     let checkouts = || {
         let mut names: Vec<String> = fs::read_dir(&t.ws)
@@ -3496,6 +3534,62 @@ fn land_refuses_a_common_mr_alone_that_lands_with_the_consumer_mr_of_its_workspa
     assert_eq!(checkouts(), before);
     assert_eq!(t.forge_refs(), refs);
     assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+}
+
+/// The consumer MR, whose branch's workspace holds common alone as a
+/// consumer checkout: adding the consumer and its entry
+/// `swan-lake-common@common` would leave the consumer's `common-next` not
+/// overridden, which the layout refuses. Followed, alone or with the
+/// common MR it names, the run fails it at once, as running it again would
+/// not clear it; nothing is written.
+#[test]
+fn land_follow_fails_a_change_at_once_when_its_workspace_layout_is_refused() {
+    let t = Change::with_common_next("land-follow-layout");
+    let ws = t.ws.display().to_string();
+    stdout(&t.f.swl(&t.f.root, &["ws", "remove", &ws, "--force"]));
+    stdout(&t.f.swl(
+        &t.f.root.join("work"),
+        &["start", "SL-0020-land", "swan-lake-common"],
+    ));
+    let checkouts = || {
+        let mut names: Vec<String> = fs::read_dir(&t.ws)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = checkouts();
+    let refs = t.forge_refs();
+    let common = t.ws.join("swan-lake-common").display().to_string();
+    let refusal = format!(
+        "swan-lake: input common-next is locked to swan-lake-common, which is checked out here \
+         as the consumer swan-lake-common, so it is not overridden. Fix: git -C {common} \
+         worktree move {common} {}/swan-lake-common@common-next, then rerun",
+        t.ws.display()
+    );
+    for targets in [
+        &["swan-lake#2", "--follow"][..],
+        &["swan-lake-common#1", "swan-lake#2"],
+    ] {
+        let args = [&["land"], targets, &["--interval", "1", "--timeout", "120"]].concat();
+        let out = t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)]);
+        let log = out_text(&out);
+        assert_eq!(out.status.code(), Some(2), "{log}{}", text(&out));
+        assert!(
+            log.contains(&format!(
+                "swl land: swan-lake#2: error: {refusal} (running it again would not clear it: \
+                 it fails)\n"
+            )),
+            "{log}"
+        );
+        assert!(!log.contains("in a row"), "{log}");
+        assert!(!log.contains("tries again"), "{log}");
+        assert_eq!(log.matches("error: ").count(), 1, "{log}");
+        assert_eq!(checkouts(), before);
+        assert_eq!(t.forge_refs(), refs);
+        assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    }
 }
 
 /// Common's MR alone, whose branch's workspace holds a consumer that does
