@@ -39,4 +39,9 @@ jobs:
       # GC roots for the flake inputs on this builder (ci-gcroot, a builder host command).
       - run: ci-gcroot inputs
       # The out-link is a GC root on this builder, slot named after the entry.
-      - run: ci-gcroot build .#ciMatrix.x86_64-linux.${{ matrix.entry }} --name ${{ matrix.entry }} -L
+      # A system's closure must not hold the flake's own source (common's
+      # check-no-flake-source-leak); other entries are skipped.
+      - run: |
+          out=$(ci-gcroot build ".#ciMatrix.x86_64-linux.${{ matrix.entry }}" --name "${{ matrix.entry }}" --print-out-paths -L)
+          echo "$out"
+          nix run .#check-no-flake-source-leak -- --entry "${{ matrix.entry }}" $out

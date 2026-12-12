@@ -15,7 +15,8 @@
 # ciMatrix.<system> and ciMatrixHeavy.<system> are lib.ciMatrix and
 # lib.ciMatrixHeavy of the flake (../lib/ci-matrix.nix): CI builds each entry
 # by its own job, as
-# `ci-gcroot build .#ciMatrix.x86_64-linux.<entry> --name <entry>`.
+# `ci-gcroot build .#ciMatrix.x86_64-linux.<entry> --name <entry>`, and
+# runs check-no-flake-source-leak on its output.
 { self, lib, ... }:
 let
   commonSelf = self;
@@ -62,6 +63,15 @@ let
           {
             legacyPackages.tests = config.tests;
             legacyPackages.heavy = config.heavy;
+
+            # For CI's matrix jobs: `nix run .#check-no-flake-source-leak --
+            # --entry <entry> <output>` (./check-no-flake-source-leak.nix). A
+            # default, so a flake's own app of the same name wins.
+            apps.check-no-flake-source-leak = lib.mapAttrsRecursive (_: lib.mkDefault) {
+              type = "app";
+              program = lib.getExe commonSelf.packages.${system}.check-no-flake-source-leak;
+              meta.description = "Check that a system's closure does not hold the flake's own source";
+            };
 
             checks.eval = pkgs.writeText "ci-matrix-eval" (
               lib.concatLines (
