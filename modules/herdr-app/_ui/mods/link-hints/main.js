@@ -7,16 +7,19 @@
 // terminal.open_link command, which modules/herdr-app/link-hints.patch adds.
 //
 // Changes from the example:
-// - Every link links() returns gets a label, files too, one per link on
-//   screen: keyed by where it shows, not by its target, so swl's #cd and #tab
-//   links to one folder stay two.
+// - Every link links() returns gets a label, files too, one per target (kind
+//   and target), as in foot: a link that shows more than once has the same
+//   label at each place. swl's #cd and #tab links to one folder differ in
+//   their fragment, so they stay two. (A link links() gives as a file has lost
+//   its fragment: #cd and #tab file:// links with an empty host would share
+//   one; our swl names the host.)
 // - The links are read once, when the mode starts. It ends on a resize, when
 //   the focused terminal or the keyboard moves elsewhere, and when the
 //   terminal ends; it doesn't follow new output.
-// - Opening runs terminal.open_link on the link's first cell, so it goes
-//   where Ctrl+click on that cell goes (link_handlers mods such as swl-links,
-//   else the desktop), never xdg-open.
-// - props.action "copy" copies the link's target instead (an OSC 8 link's URI,
+// - Opening runs terminal.open_link on the first cell of the link's
+//   bottom-most place, so it goes where Ctrl+click on that cell goes
+//   (link_handlers mods such as swl-links, else the desktop), never xdg-open.
+// - props.action "copy" copies the shared target instead (an OSC 8 link's URI,
 //   a file's full path). Ctrl+Shift+Y opens it so through the link-hints-copy
 //   mod, since keys.json's mod.open passes no props.
 // - Labels show in capitals, as foot's, black on yellow; letters typed so far
@@ -65,7 +68,7 @@ export default class LinkHints extends View {
     this.action = props().action === "copy" ? "copy" : "open";
     this.typed = "";
     this.showTargets = false;
-    this.hints = []; // { label, link }, bottom first
+    this.hints = []; // { label, places }: places are the links to one target; both bottom first
     this.terminal = focused()?.terminal ?? null;
     if (!this.terminal) {
       notify({ title: "No focused terminal", level: "info", timeout: 2000 });
@@ -86,10 +89,16 @@ export default class LinkHints extends View {
         notify({ title: "No links on screen", level: "info", timeout: 2000 });
         return this.close();
       }
-      // Bottom first: the newest output gets the first labels.
-      const bottomFirst = [...found].reverse();
-      const names = labels(bottomFirst.length);
-      this.hints = bottomFirst.map((link, i) => ({ label: names[i], link }));
+      // Bottom first: the newest output gets the first labels. One label per
+      // target, ordered by the target's bottom-most place.
+      const byTarget = new Map();
+      for (const link of [...found].reverse()) {
+        const key = `${link.kind} ${link.target}`;
+        if (byTarget.has(key)) byTarget.get(key).push(link);
+        else byTarget.set(key, [link]);
+      }
+      const names = labels(byTarget.size);
+      this.hints = [...byTarget.values()].map((places, i) => ({ label: names[i], places }));
       this.size = gridSize(this.terminal);
       this.draw();
       cx.timer.every(WATCH_MS, () => this.watch());
@@ -124,17 +133,17 @@ export default class LinkHints extends View {
     // the text of the one before it on its row.
     const hints = this.hints
       .filter(({ label }) => label.startsWith(this.typed))
-      .map(({ label, link }) => ({
+      .flatMap(({ label, places }) => places.map((link) => ({
         row: link.spans[0].row,
         col: link.spans[0].col,
         text: this.showTargets ? `${label.toUpperCase()} ${printable(link.target)}` : label.toUpperCase(),
         typed: this.typed.length,
-      }))
+      })))
       .sort((a, b) => a.row - b.row || a.col - b.col);
     setTerminalHints(this.terminal, hints).catch(() => {});
   }
 
-  act({ link }, cx) {
+  act({ places: [link] }, cx) {
     if (this.action === "copy") {
       cx.write_to_clipboard(link.target);
       notify({ title: "Copied", body: link.target, level: "info", timeout: 2000 });
