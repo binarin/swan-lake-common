@@ -64,7 +64,7 @@ Tools, reachability, keys and builds are in place before anything changes.
 ** TODO Check jq on web1
 :PROPERTIES:
 :ID: jq-on-web1
-:WHERE: web1:
+:WHERE: /rpc:web1:
 :END:
 The later checks parse the app's JSON there.
 #+begin_src bash :expect contains "/jq"
@@ -113,11 +113,13 @@ The app reads and writes only the new database.
 - **Sensitive:** `:sensitive t` on any block that may print a secret,
   token or key; its output is never stored.
 - **Where:** blocks run on the human's Emacs host ("Where it runs").
-  Steps that run on another host get `:WHERE: host:dir` on their phase
-  (or the step), or `#+PROPERTY: WHERE host:dir` when most of the file
-  runs there; the nearest wins, so a phase can override the file's with
-  a local path such as `~/`. `host:` alone is the home directory there;
-  a TRAMP name (`/sudo::/etc`) works too; no variables in it. One `ssh host '...'` inside a command is still fine;
+  Steps that run on another host get `:WHERE: /rpc:host:dir` on their
+  phase (or the step), or `#+PROPERTY: WHERE /rpc:host:dir` when most of
+  the file runs there; the nearest wins, so a phase can override the
+  file's with a local path such as `~/`. The human's Emacs reaches other
+  hosts with tramp-rpc, so write the `/rpc:` TRAMP name: the short
+  `host:dir` means `/ssh:host:dir`, which does not work there. Other
+  TRAMP names (`/sudo::/etc`) work too; no variables in it. One `ssh host '...'` inside a command is still fine;
   `$x` inside its single quotes expands remotely, so write
   `ssh host "cat '$f'"` to pass a runbook variable.
 - **No state between blocks:** each block starts in a fresh shell, in the

@@ -349,7 +349,7 @@ pick one in the list or the prompt); `check-pin`'s preview shows
 `clientPin`; `touch-key` is a manual checklist; `type-passphrase` asks
 for a value that stays `••••` in the file, the preview of
 `show-values`, the terminal's echo, its results and its log. The last
-step prints `hostname` over ssh on the host of `#+PROPERTY: WHERE` at the
-top of the file, `localhost:/tmp` (it needs ssh to localhost; change it
-to any host you can reach). The first phase overrides it with
+step prints `hostname` over tramp-rpc on the host of `#+PROPERTY: WHERE`
+at the top of the file, `/rpc:claude-nixos-config:/tmp` (change it to
+any host you can reach). The first phase overrides it with
 `:WHERE: ~/`, so its steps run here.

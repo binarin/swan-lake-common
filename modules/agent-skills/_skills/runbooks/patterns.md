@@ -127,7 +127,7 @@ By hand in the firewall's UI: a rule allowing 10.0.1.10 (web1) to 10.0.2.20 (db1
 ** TODO Check web1 reaches db1
 :PROPERTIES:
 :ID: firewall-rule-works
-:WHERE: web1:
+:WHERE: /rpc:web1:
 :END:
 The rule lets the connection through.
 #+begin_src bash :expect contains "reachable"

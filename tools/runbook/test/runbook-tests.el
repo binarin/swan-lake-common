@@ -2073,8 +2073,8 @@ echo \"$sl_row\"
     (let ((resolution (runbook-resolve-step "remote-hostname")))
       (should-not (plist-get resolution :problems))
       (should (equal (plist-get resolution :where)
-                     (list :host "localhost" :directory "/ssh:localhost:/tmp"
-                           :source "#+PROPERTY: WHERE localhost:/tmp" :remote t :given t))))))
+                     (list :host "claude-nixos-config" :directory "/rpc:claude-nixos-config:/tmp"
+                           :source "#+PROPERTY: WHERE /rpc:claude-nixos-config:/tmp" :remote t :given t))))))
 
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

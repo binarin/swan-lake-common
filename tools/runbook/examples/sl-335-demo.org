@@ -1,13 +1,13 @@
 # -*- mode: org; mode: runbook -*-
 #+TITLE: Runbook variables demo: find a FIDO2 key
 #+TODO: TODO NEXT FAIL AGNT | DONE CNCL
-#+PROPERTY: WHERE localhost:/tmp
+#+PROPERTY: WHERE /rpc:claude-nixos-config:/tmp
 
 Read-only: nothing here changes a key.  Run the steps with =C-c C-c=
 on a step's heading and =RET= in the preview.  The steps of the first
-phase run on this host; the last runs over ssh on the host that
-=#+PROPERTY: WHERE= above names (=localhost=, in =/tmp=): change it there
-to try another host.
+phase run on this host; the last runs over tramp-rpc on the host that
+=#+PROPERTY: WHERE= above names (=claude-nixos-config=, in =/tmp=):
+change it there to the host the agent runs on, or any other.
 
 * Find the key
 :PROPERTIES:
@@ -79,7 +79,7 @@ printf 'key at %s; the passphrase has %d characters: %s\n' "$dev" "${#secret}" "
 #+end_src
 
 * On another host
-Runs over ssh on the host =#+PROPERTY: WHERE= names.
+Runs over tramp-rpc on the host =#+PROPERTY: WHERE= names.
 
 ** TODO Print the host's name
 :PROPERTIES:
