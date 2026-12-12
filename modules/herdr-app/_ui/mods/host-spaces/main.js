@@ -17,13 +17,16 @@
 // where it would land. Letting go over the list moves it there; elsewhere, or
 // on Escape, or a move with no button held (let go outside the window), it
 // stays. Every space row drags on its own, worktrees under a checkout too.
+// A tab with one terminal pane can also be dropped among another space's tabs
+// on the same machine, or on that space's row (last): it moves there, same
+// terminal, program still running, name kept (see moving a tab below).
 //
 // It also sets the instance's window title (see window title below), since it
 // is always in the layout.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, focused, run, openOverlay, exec, hc, theme, shared, setShared, settings, watchFolder, window, layout, readTextFile, appHome, nextCommand, props, closeOverlay, setWindowTitle } from "herdr";
+import { spaces, machines, panes, agents, terminals, focused, run, openOverlay, exec, hc, theme, shared, setShared, settings, watchFolder, window, layout, readTextFile, appHome, nextCommand, props, closeOverlay, setWindowTitle, notify } from "herdr";
 
 // ---- host tags: the same block in host-spaces, host-picker and host-agents; keep them in sync ----
 // A colored [alias] for the machine a space or agent runs on, read from
@@ -195,6 +198,205 @@ function landing(members, from, dy) {
   return to;
 }
 const inBounds = (p, b) => p.x >= b.x && p.y >= b.y && p.x < b.x + b.width && p.y < b.y + b.height;
+// Where a lifted overview tab row lands in another space of its machine. `rows`:
+// the machine's space rows as drawn ({ id, h, head, tabs }: h with its tab rows,
+// head the space row alone, tabs how many), the tab at `tab` of space `from`, moved
+// `dy` px. Its middle over another space's row: that space, last ({ space, to:
+// its tab count, row: true }); over its tab rows: past the middle of one, that
+// one makes room ({ space, to }). Over its own space or past the machine's
+// spaces: null, so it stays among its own tabs. Measured from where the rows
+// rest, as landing() is.
+export function crossLanding(rows, from, tab, dy) {
+  const tops = [];
+  let y = 0;
+  for (const r of rows) { tops.push(y); y += r.h; }
+  const mid = tops[from] + rows[from].head + tab * TAB_ROW + dy + TAB_ROW / 2;
+  const j = rows.findIndex((r, i) => mid >= tops[i] && mid < tops[i] + r.h);
+  if (j < 0 || j === from) return null;
+  const below = mid - tops[j] - rows[j].head;
+  if (below < 0) return { space: j, to: rows[j].tabs, row: true };
+  return { space: j, to: Math.min(Math.round(below / TAB_ROW), rows[j].tabs) };
+}
+// The one pane of tab `tab` when it can move to another space (`ps`: panes()):
+// a terminal pane alone in its tab; null for a split or a mod pane.
+export function movablePane(ps, tab) {
+  const mine = ps.filter((p) => p.tab === tab);
+  return mine.length === 1 && mine[0].terminal ? mine[0] : null;
+}
+
+// ---- moving a tab to another space
+// Herdr has no tab.move into another space, so a move is app commands:
+//   terminal.park  (its pane goes; the terminal keeps running in herdr-core,
+//                   and a space left without tabs closes)
+//   space.select   (show the target space)
+//   terminal.keep  (a pane again: a new tab in the shown space, after its
+//                   selected tab)
+// then the tab's and pane's old names, tab.move to the slot it was dropped on
+// (or, put back in its own space, to where it was), and focus. MOVE_RUNNER
+// runs them as a process of its own, started with exec() and not awaited:
+// Herdr cancels a view's pending host calls when the view goes (a reload, a
+// layout switch), which would stop a move between park and keep and leave the
+// terminal without a pane. Whatever goes wrong that it can see,
+// the runner shows the terminal again (in the target space, else back in its
+// own, else in the space shown) and sends this mod `move-failed <text>`, which
+// shows a toast.
+// It drives this window with the app's own binary (its parent process, else
+// `herdr-app` on PATH: the wrapped instance binaries put none there) over the
+// socket in the app home, passed in as HERDR_APP_HOME. The window runs every
+// command against its own core, so the instance's HC_SESSION is not needed.
+//
+// The park, select, keep and rename route and the order the terminal is put
+// back in are adapted from Vitalini/herdr-mods, mods/move-tab/move.js (commit
+// e185722), Copyright 2026 Vitalii Borovyk, licensed under the Apache License,
+// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Changed: no
+// records or sweep, a lock per terminal only; `herdr-app ls` read by object
+// nesting, not by key order; tab.move to the dropped slot; failures reported
+// through this mod's command.
+//
+// sh -c MOVE_RUNNER host-spaces-move <app home> <terminal> <from space> <to space>
+//   <its index in the target> <its index in its own space> (1-based; past the
+//   end: last) <tab name as JSON, """" = unnamed> <pane name as JSON, "" = none>
+//   <tab label> <target space label>
+// Exit 0: moved. 3: that terminal is being moved already. Else not moved as asked.
+// (No dollar-brace or backquote in it: it is a JS template.)
+export const MOVE_RUNNER = String.raw`
+H=$1 T=$2 FROM=$3 TO=$4 INDEX=$5 BACK=$6 TABNAME=$7 PANENAME=$8 LABEL=$9
+shift 9
+WHERE=$1
+export HERDR_APP_HOME="$H"
+APP=herdr-app
+exe=$(readlink "/proc/$PPID/exe" 2>/dev/null)
+if [ -n "$exe" ] && [ -x "$exe" ]; then
+  case $("$exe" --version 2>/dev/null) in "herdr-app "*) APP=$exe ;; esac
+fi
+SHOW="HERDR_APP_HOME='$H' herdr-app do terminal.keep '{\"terminal\":\"$T\"}'"
+app() { "$APP" do "$@" 2>&1; }
+# A toast in the window (through host-spaces), and stderr.
+say() {
+  printf '%s\n' "$1" >&2
+  "$APP" do "host-spaces.move-failed $1" >/dev/null 2>&1
+}
+# The error a command answered with, else all it printed, on one line.
+why() {
+  e=$(printf '%s\n' "$1" | sed -n 's/^ *"error": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
+  [ -n "$e" ] || e=$(printf '%s' "$1" | tr '\n' ' ')
+  printf '%s' "$e"
+}
+case "$T$FROM$TO" in *'"'*|*'\'*) say "Nothing was moved: an id with a quote."; exit 2 ;; esac
+case $INDEX in *[!0-9]*) INDEX= ;; esac
+case $BACK in *[!0-9]*) BACK= ;; esac
+[ -n "$TABNAME" ] || TABNAME='""'
+
+# One runner per terminal: a second drop of the same tab waits for none.
+DIR=$XDG_RUNTIME_DIR
+[ -n "$DIR" ] || DIR=$TMPDIR
+[ -n "$DIR" ] || DIR=/tmp
+DIR=$DIR/herdr-host-spaces-$(id -u)
+mkdir -p -m 700 "$DIR" 2>/dev/null
+if [ ! -d "$DIR" ] || [ -L "$DIR" ] || [ ! -O "$DIR" ]; then
+  say "Nothing was moved: $DIR is not a folder of this user."
+  exit 1
+fi
+L=$DIR/move-$(printf '%s' "$T" | tr / _).lock
+if ! mkdir "$L" 2>/dev/null; then
+  pid=$(cat "$L/pid" 2>/dev/null)
+  # Without a pid yet, it was made a moment ago (or is a minute old and dead).
+  if { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } \
+    || { [ -z "$pid" ] && [ -z "$(find "$L" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }; then
+    say "«$LABEL» is being moved already."
+    exit 3
+  fi
+  rm -rf "$L"
+  mkdir "$L" 2>/dev/null || { say "«$LABEL» is being moved already."; exit 3; }
+fi
+trap 'rm -rf "$L"' EXIT
+echo $$ > "$L/pid"
+
+# The pane, tab and space (a line each) of terminal $T, from herdr-app ls; nothing
+# when it has no pane, status 2 when the window did not answer. Read by nesting
+# (spaces, their tabs, their terminals: objects 2, 3 and 4 deep), not key order.
+locate() {
+  ls_out=$("$APP" ls 2>/dev/null) || return 2
+  printf '%s\n' "$ls_out" | awk -v t="$T" '
+    function val(s) { sub(/^ *"[a-z_]+": "/, "", s); sub(/",?$/, "", s); return s }
+    /[{]$/ { depth++; if (depth == 4) { pane = ""; term = "" }; next }
+    /^ *[}],?$/ { if (depth == 4 && term == t && pane != "") { print pane; print tab; print space; exit } depth--; next }
+    /^ *"id": "/ { if (depth == 2) space = val($0); else if (depth == 3) tab = val($0); next }
+    depth == 4 && /^ *"pane": "/ { pane = val($0); next }
+    depth == 4 && /^ *"terminal": "/ { term = val($0) }
+  '
+}
+# Reads ls every 0.1 s, at most $2 times, until terminal $T has no pane ($1 =
+# gone) or has one ($1 = here: it is then in P, TAB and SP).
+wait_for() {
+  n=0
+  while [ "$n" -lt "$2" ]; do
+    if at=$(locate); then
+      if [ "$1" = gone ]; then
+        [ -z "$at" ] && return 0
+      elif [ -n "$at" ]; then
+        P=$(printf '%s\n' "$at" | sed -n 1p)
+        TAB=$(printf '%s\n' "$at" | sed -n 2p)
+        SP=$(printf '%s\n' "$at" | sed -n 3p)
+        return 0
+      fi
+    fi
+    sleep 0.1
+    n=$((n + 1))
+  done
+  return 1
+}
+# A pane for terminal $T again: in $TO, else back in $FROM (gone when that was
+# its last tab), else in the space shown. A keep that lands late, after the next
+# space was tried, is still found. Status 2: the terminal has ended.
+show() {
+  for S in "$TO" "$FROM" ""; do
+    if [ -n "$S" ]; then app space.select "{\"id\":\"$S\"}" >/dev/null || continue; fi
+    out=$(app terminal.keep "{\"terminal\":\"$T\"}")
+    case $out in *"no running terminal"*) return 2 ;; esac
+    wait_for here 100 && return 0
+  done
+  return 1
+}
+
+out=$(app terminal.park "{\"terminal\":\"$T\"}") || { say "Nothing was moved: $(why "$out")"; exit 1; }
+# Parking finishes in the background (on another machine, after its core answers).
+if ! wait_for gone 300; then
+  say "«$LABEL» did not leave its space within 30 s; nothing was moved. If it disappears later, show it with: $SHOW"
+  exit 1
+fi
+show
+case $? in
+  2) say "«$LABEL» was not moved: its terminal has ended."; exit 1 ;;
+  1) say "«$LABEL» was taken out of its space but has no pane now. Show it with: $SHOW"; exit 1 ;;
+esac
+# terminal.keep names the new tab after the terminal: the old name back ("" = by its number).
+app tab.rename "{\"id\":\"$TAB\",\"name\":$TABNAME}" >/dev/null
+[ -z "$PANENAME" ] || app pane.rename "{\"pane\":\"$P\",\"name\":$PANENAME}" >/dev/null
+# Its slot: where it was dropped, or where it was when it is back in its own space.
+AT=
+[ "$SP" = "$TO" ] && AT=$INDEX
+[ "$SP" = "$FROM" ] && AT=$BACK
+[ -z "$AT" ] || app tab.move "{\"id\":\"$TAB\",\"index\":$AT}" >/dev/null
+app tab.select "{\"id\":\"$TAB\"}" >/dev/null
+app pane.focus "{\"pane\":\"$P\"}" >/dev/null
+[ "$SP" = "$TO" ] && exit 0
+if [ "$SP" = "$FROM" ]; then say "«$LABEL» could not go to «$WHERE»; it is back in its space."
+else say "«$LABEL» could not go to «$WHERE»; it is in the space that was shown."; fi
+exit 1
+`;
+
+// exec("/bin/sh", ...) arguments that move tab `tab` of space `from` (its one
+// pane `pane`, a terminal) into space `into`, before its tab at `to` (0-based;
+// its tab count: last). `home`: appHome().
+export function moveTabArgs(home, from, tab, pane, into, to) {
+  const back = from.tabs.findIndex((x) => x.id === tab.id) + 1;
+  return ["-c", MOVE_RUNNER, "host-spaces-move", home, pane.terminal, from.id, into.id, String(to + 1), String(back),
+    JSON.stringify(tab.named ? tab.name : ""), pane.name ? JSON.stringify(pane.name) : "", tab.name, into.name];
+}
+// A move takes a few seconds, but its waits can add up: exec's most, not its 30 s.
+const MOVE_LIMIT = { timeout: 600000 };
+// ---- end moving a tab ----
 
 // Set while the C-o prefix popup is open: spaces show the number C-o C-1..9 selects.
 const PREFIX_OPEN = "tmux-prefix.open";
@@ -394,7 +596,10 @@ export default class Spaces extends View {
     startWindowTitle(cx);
     cx.spawn(async (cx) => {
       for (;;) {
-        if ((await nextCommand()) === "toggle") setShared(OVERVIEW, !shared(OVERVIEW));
+        const c = await nextCommand();
+        if (c === "toggle") setShared(OVERVIEW, !shared(OVERVIEW));
+        // From MOVE_RUNNER: what kept a tab from moving as it was dropped.
+        else if (c.startsWith("move-failed ")) notify({ title: "Move tab", body: c.slice("move-failed ".length), level: "error" });
         cx.notify();
       }
     });
@@ -666,14 +871,18 @@ export default class Spaces extends View {
     const drawFrom = (m, mine, at) => {
       let list = mine;
       if (!collapsed) {
-        const members = mine.map((r) => ({ id: r.w.id, h: rowHeight(r) + (overview ? (r.w.tabs ?? []).length * TAB_ROW : 0) }));
+        // head: the space row alone, tabs: its overview tab rows (see crossLanding).
+        const members = mine.map((r) => {
+          const tabs = overview ? (r.w.tabs ?? []).length : 0;
+          return { id: r.w.id, h: rowHeight(r) + tabs * TAB_ROW, head: rowHeight(r), tabs };
+        });
         this.groups.set(dragGroup("space", m), members);
         const d = this.drag?.lifted && this.drag.kind === "space" && this.drag.machine === m ? this.drag : null;
         const from = d ? mine.findIndex((r) => r.w.id === d.id) : -1;
         if (from >= 0) {
           this.liftedCopy = draw(mine[from], true);
           list = mine.filter((_r, j) => j !== from);
-          list.splice(Math.min(d.inside ? d.to : from, list.length), 0, { slot: this.slot(d, members[from].h, t) });
+          list.splice(Math.min(d.inside ? d.to : from, list.length), 0, { slot: this.slot(d, members[from].h, t, Boolean(d.inside)) });
         }
       }
       return list.flatMap((r) => {
@@ -799,6 +1008,8 @@ export default class Spaces extends View {
       .rounded(8)
       .when(on, (el) => el.bg(t.selected))
       .when(lifted && !on, (el) => el.bg(t.hover))
+      // A tab from another space would go here, last.
+      .when(!lifted && this.dropsOn(w.id)?.row === true, (el) => el.border_1().border_color(t.accent))
       // Rows passing under a lifted one don't light up.
       .when(!on && !lifted && !this.drag?.lifted, (el) => el.hover((s) => s.bg(t.hover)))
       .when(!lifted, (el) => el
@@ -827,20 +1038,35 @@ export default class Spaces extends View {
   }
 
   // The overview's rows under a space: one per tab. While one of them is
-  // lifted, it is drawn as the copy, and a slot where it would land.
+  // lifted, it is drawn as the copy, and a slot where it would land; its own
+  // space keeps the slot where it was while it would go to another space,
+  // which opens one among its tabs.
   // `lifted`: the rows of a lifted space's copy.
   tabRows({ w, tree }, t, ps, ags, byAddress, lifted = false) {
     const tabs = w.tabs ?? [];
     const row = (tab, i, copy) => this.tabRow(w, tree, tab, i, t, ps, ags, byAddress, copy);
     if (lifted) return tabs.map((tab, i) => row(tab, i, true));
     this.groups.set(dragGroup("tab", w.id), tabs.map((tab) => ({ id: tab.id, h: TAB_ROW })));
+    const into = this.dropsOn(w.id);
+    if (into && !into.row) {
+      const els = tabs.map((tab, i) => row(tab, i, false));
+      els.splice(into.to, 0, this.slot(this.drag, TAB_ROW, t, true, "tab-slot-into"));
+      return els;
+    }
     const d = this.drag?.lifted && this.drag.kind === "tab" && this.drag.space === w.id ? this.drag : null;
     const from = d ? tabs.findIndex((tab) => tab.id === d.id) : -1;
     if (from < 0) return tabs.map((tab, i) => row(tab, i, false));
     this.liftedCopy = [row(tabs[from], from, true)];
     const els = tabs.flatMap((tab, i) => (i === from ? [] : [row(tab, i, false)]));
-    els.splice(Math.min(d.inside ? d.to : from, els.length), 0, this.slot(d, TAB_ROW, t));
+    els.splice(Math.min(d.inside ? d.to : from, els.length), 0, this.slot(d, TAB_ROW, t, Boolean(d.inside && !d.into)));
     return els;
+  }
+
+  // Where the lifted tab would go when space `id` is another one it is over:
+  // { space, to, row } (see crossLanding), else null.
+  dropsOn(id) {
+    const into = this.drag?.lifted ? this.drag.into : null;
+    return into?.space === id ? into : null;
   }
 
   // One overview tab row; `lifted`: its copy following the pointer, which takes no input.
@@ -870,7 +1096,7 @@ export default class Spaces extends View {
       .when(here || lifted, (el) => el.bg(t.hover))
       .when(!lifted && !this.drag?.lifted, (el) => el.hover((s) => s.bg(t.hover)))
       .when(!lifted, (el) => el
-        .on_mouse_down("left", (e, cx) => this.press(e, cx, { kind: "tab", id: tab.id, space: w.id }))
+        .on_mouse_down("left", (e, cx) => this.press(e, cx, { kind: "tab", id: tab.id, space: w.id, machine: w.machine ?? null }))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "host-spaces", kind: "popup", width: 200, height: 220, props: { contextMenu: true, tab: "tab", target: { id: tab.id, space: w.id } } }); }))
       .child(div().w(12).flex_none().text_size(10.5).text_color(shared(PREFIX_OPEN) && w.active ? t.accent : t.dim).when(Boolean(shared(PREFIX_OPEN)) && w.active, el => el.font_bold()).child(String(i + 1)))
       .child(mark)
@@ -886,7 +1112,7 @@ export default class Spaces extends View {
       .when(tabPanes.length > 1, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${tabPanes.length}▦`)));
   }
 
-  // A left press on a space or overview tab row (`what`: { kind, id, machine | space }).
+  // A left press on a space or overview tab row (`what`: { kind, id, machine, space? }).
   // It stays a click until it moves LIFT px; see follow().
   press(e, cx, what) {
     this.drag = { ...what, down: e.position, bounds: e.bounds ?? null, scrolled: this.scroll.offset().y, lifted: false };
@@ -911,6 +1137,8 @@ export default class Spaces extends View {
       if (!d.bounds || Math.max(Math.abs(e.position.x - d.down.x), Math.abs(e.position.y - d.down.y)) < LIFT * zoom) return;
       d.lifted = true;
       d.pane = focused()?.pane ?? null;
+      // A tab that can go to another space (see movablePane); any other only reorders.
+      d.movable = d.kind === "tab" && Boolean(movablePane(panes(), d.id));
       this.keys.focus();
     }
     const members = this.groups.get(dragGroup(d.kind, d.kind === "tab" ? d.space : d.machine)) ?? [];
@@ -919,13 +1147,16 @@ export default class Spaces extends View {
     const p = e.local_position, b = e.bounds;
     const inside = Boolean(p && b) && p.x >= 0 && p.y >= 0 && p.x < b.width && p.y < b.height;
     const dy = (e.position.y - d.down.y) / zoom + this.scroll.offset().y - d.scrolled;
-    const to = inside ? landing(members, from, dy) : from;
+    const into = inside && d.movable ? this.across(d, dy) : null;
+    const to = inside && !into ? landing(members, from, dy) : from;
     if (released) {
-      if (to !== from) this.move(d, members[to].id);
+      if (into) this.moveAcross(d, into);
+      else if (to !== from) this.move(d, members[to].id);
       return this.drop(cx);
     }
     d.inside = inside;
     d.to = to;
+    d.into = into;
     // The copy keeps the pointer where it took the row.
     d.at = { x: ((p?.x ?? 0) - (d.down.x - d.bounds.x)) / zoom, y: ((p?.y ?? 0) - (d.down.y - d.bounds.y)) / zoom };
     cx.notify();
@@ -951,10 +1182,37 @@ export default class Spaces extends View {
     }
   }
 
-  // Where the lifted row would land: its height, outlined while the pointer is over the list.
-  slot(d, h, t) {
-    return div().id(`${d.kind}-slot`).h(h).flex_none().rounded(d.kind === "tab" ? 6 : 8)
-      .when(Boolean(d.inside), (el) => el.border_1().border_color(t.accent));
+  // The other space of its machine the lifted tab `d` is over, moved `dy` px:
+  // crossLanding()'s answer with the space's id, or null.
+  across(d, dy) {
+    const rows = this.groups.get(dragGroup("space", d.machine)) ?? [];
+    const from = rows.findIndex((r) => r.id === d.space);
+    const tab = (this.groups.get(dragGroup("tab", d.space)) ?? []).findIndex((m) => m.id === d.id);
+    if (from < 0 || tab < 0) return null;
+    const at = crossLanding(rows, from, tab, dy);
+    return at && { ...at, space: rows[at.space].id };
+  }
+
+  // Moves the dragged tab into another space (`into`: { space, to }, see
+  // crossLanding) by starting MOVE_RUNNER, which goes on without this view.
+  moveAcross(d, into) {
+    const sp = spaces();
+    const from = sp.find((s) => s.id === d.space), target = sp.find((s) => s.id === into.space);
+    const tab = from?.tabs.find((x) => x.id === d.id);
+    if (!tab || !target || (target.machine ?? null) !== (from.machine ?? null)) return;
+    const pane = movablePane(panes(), d.id);
+    if (!pane) {
+      notify({ title: "Move tab", body: "Only a tab with one terminal pane can move to another space.", level: "info" });
+      return;
+    }
+    exec("/bin/sh", moveTabArgs(appHome(), from, tab, pane, target, into.to), MOVE_LIMIT)
+      .catch((e) => notify({ title: "Move tab", body: `The move did not start: ${e?.message ?? e}`, level: "error" }));
+  }
+
+  // Where the lifted row would land: its height, outlined (`lit`) while it would go there.
+  slot(d, h, t, lit, id = `${d.kind}-slot`) {
+    return div().id(id).h(h).flex_none().rounded(d.kind === "tab" ? 6 : 8)
+      .when(lit, (el) => el.border_1().border_color(t.accent));
   }
 
   compact({ w, i }, t) {

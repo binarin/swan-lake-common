@@ -305,6 +305,16 @@ pkgs.runCommand "herdr-app-instances" { nativeBuildInputs = [ pkgs.nodejs ]; } '
   EOF
   node "$t/test.mjs"
 
+  # host-spaces' moving of a tab to another space: where a drop lands, which
+  # tabs can move, and its runner against a stand-in herdr-app (the test
+  # writes stand-ins for the modules main.js imports).
+  t=$TMPDIR/host-spaces
+  mkdir -p "$t"
+  cp ${./_ui/mods/host-spaces/main.js} "$t/main.js"
+  cp ${./_host-spaces-test.mjs} "$t/test.mjs"
+  cp ${./_host-spaces-fake-app.mjs} "$t/fake-app.mjs"
+  node "$t/test.mjs"
+
   # The link mod folder step, in a scratch home: a folder of only links goes,
   # one with a user's file stays, a link or a missing folder is left alone,
   # and a dry run changes nothing.
