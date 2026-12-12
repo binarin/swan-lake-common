@@ -2447,67 +2447,107 @@ pub fn run(
     reader: &dyn PrReader,
     fetcher: &Fetcher,
 ) -> Result<()> {
+    let rows = collect_named(ws, config, reader, fetcher)?;
+    crate::status_tree::print(&rows);
+    if let Some(why) = holds_no_change(ws, &rows) {
+        let _ = writeln!(anstream::stdout(), "\n{why}");
+    }
+    print_lines(&behind_promoted_lines(config, fetcher, &consumers(ws)));
+    print_versions(ws);
+    Ok(())
+}
+
+/// The workspace's rows and the lines that `swl status` prints of them,
+/// but the versions of swl: for `swl status --follow`.
+pub fn look(
+    ws: &Workspace,
+    config: &Config,
+    reader: &dyn PrReader,
+    fetcher: &Fetcher,
+) -> Result<(Vec<Row>, Vec<String>)> {
+    let rows = collect_named(ws, config, reader, fetcher)?;
+    let mut lines = crate::status_tree::lines(&rows);
+    if let Some(why) = holds_no_change(ws, &rows) {
+        lines.push(String::new());
+        lines.push(why);
+    }
+    lines.extend(behind_promoted_lines(config, fetcher, &consumers(ws)));
+    Ok((rows, lines))
+}
+
+/// The workspace's rows ([`collect`]), a misnamed checkout noted: on
+/// stderr with the fix, and on the row whose input is not overridden (or
+/// of the shared checkout that overrides nothing) without it.
+fn collect_named(
+    ws: &Workspace,
+    config: &Config,
+    reader: &dyn PrReader,
+    fetcher: &Fetcher,
+) -> Result<Vec<Row>> {
     let mut rows = collect(ws, config, reader, fetcher)?;
-    // On stderr with the fix, and on the row whose input is not overridden
-    // (or of the shared checkout that overrides nothing) without it.
     for m in crate::env::warn_misnamed(ws, config, "swl") {
         if let Some(row) = rows.iter_mut().find(|r| r.name == m.row()) {
             row.details.push(m.text());
         }
     }
-    crate::status_tree::print(&rows);
-    if let Some(why) = holds_no_change(ws, &rows) {
-        let _ = writeln!(anstream::stdout(), "\n{why}");
-    }
-    let consumers: Vec<&str> = ws
-        .checkouts
+    Ok(rows)
+}
+
+/// The workspace's consumer checkouts' names.
+fn consumers(ws: &Workspace) -> Vec<&str> {
+    ws.checkouts
         .iter()
         .filter(|c| c.is_consumer())
         .map(|c| c.name.as_str())
-        .collect();
-    print_behind_promoted(config, fetcher, &consumers);
-    print_versions(ws);
-    Ok(())
+        .collect()
+}
+
+fn print_lines(lines: &[String]) {
+    let mut stdout = anstream::stdout();
+    for l in lines {
+        let _ = writeln!(stdout, "{l}");
+    }
 }
 
 /// After the rows: the consumers `repos` of the change whose base locks
 /// common behind its promotion branch ([`behind_promoted`]), under a
 /// heading, the branch read from them alone, so that no other consumer is
 /// fetched; then common's master ahead of that branch, if it is (read
-/// from the same fetch of common). Nothing when neither, when the change
-/// has no consumer of common, or when that cannot be read: the rows say
-/// what cannot.
-fn print_behind_promoted(config: &Config, fetcher: &Fetcher, repos: &[&str]) {
+/// from the same fetch of common). Each after a blank line. Nothing when
+/// neither, when the change has no consumer of common, or when that cannot
+/// be read: the rows say what cannot.
+fn behind_promoted_lines(config: &Config, fetcher: &Fetcher, repos: &[&str]) -> Vec<String> {
     let repos: Vec<&str> = repos
         .iter()
         .copied()
         .filter(|r| *r != COMMON_REPO)
         .collect();
     if repos.is_empty() {
-        return;
+        return Vec::new();
     }
     let tip = match behind_promoted::promoted_tip_of(config, fetcher, &repos, "swl status") {
         Ok(tip) => tip,
         Err(e) => {
             tracing::debug!(error = %format!("{e:#}"), "no consumer is shown behind the promoted common");
-            return;
+            return Vec::new();
         }
     };
     let bases: Vec<_> = repos
         .iter()
         .map(|r| (r.to_string(), crate::bump::base_lock(config, fetcher, r)))
         .collect();
-    let lines = behind_promoted::base_lines(config, &bases, &tip);
-    let mut stdout = anstream::stdout();
-    if !lines.is_empty() {
-        let _ = writeln!(stdout, "\n{}", behind_promoted::heading(&tip));
-        for l in lines {
-            let _ = writeln!(stdout, "{l}");
-        }
+    let behind = behind_promoted::base_lines(config, &bases, &tip);
+    let mut out = Vec::new();
+    if !behind.is_empty() {
+        out.push(String::new());
+        out.push(behind_promoted::heading(&tip));
+        out.extend(behind);
     }
     if let Some(u) = tip.unpromoted() {
-        let _ = writeln!(stdout, "\n{}", u.line);
+        out.push(String::new());
+        out.push(u.line);
     }
+    out
 }
 
 /// When no consumer checkout of the workspace holds a change, why: each is
@@ -2635,8 +2675,27 @@ pub fn run_from(
 ) -> Result<()> {
     crate::status_tree::print(&collect_from(config, from, reader, fetcher)?);
     let (consumer, _) = parse_from(from)?;
-    print_behind_promoted(config, fetcher, &[consumer.as_str()]);
+    print_lines(&behind_promoted_lines(
+        config,
+        fetcher,
+        &[consumer.as_str()],
+    ));
     Ok(())
+}
+
+/// The rows of the published consumer MR `from` and the lines that `swl
+/// status --from` prints of them: for `swl status --follow`.
+pub fn look_from(
+    config: &Config,
+    from: &str,
+    reader: &dyn PrReader,
+    fetcher: &Fetcher,
+) -> Result<(Vec<Row>, Vec<String>)> {
+    let rows = collect_from(config, from, reader, fetcher)?;
+    let mut lines = crate::status_tree::lines(&rows);
+    let (consumer, _) = parse_from(from)?;
+    lines.extend(behind_promoted_lines(config, fetcher, &[consumer.as_str()]));
+    Ok((rows, lines))
 }
 
 /// The rows of a published consumer MR: one per entry, then the consumer.

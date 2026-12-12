@@ -76,6 +76,9 @@ struct WorkspaceLine {
     /// Its directory, which its name links to.
     root: PathBuf,
     verdict: Verdict,
+    /// The verdicts of all its rows (`verdict` alone when they cannot be
+    /// read), for `swl ls --follow`.
+    verdicts: Vec<Verdict>,
     removable: bool,
     /// Its open MRs, by repo and number, and whether each waits for the
     /// owner.
@@ -261,15 +264,20 @@ fn workspace_line(
                 name,
                 root: dir.to_path_buf(),
                 verdict: unknown(&e),
+                verdicts: vec![unknown(&e)],
                 removable: false,
                 mrs: Vec::new(),
             };
         }
     };
     hold(&ws, config, held);
-    let (verdict, mrs) = match status::collect(&ws, config, reader, fetcher) {
-        Ok(rows) => (summary(&ws, &rows), open_mrs(&rows)),
-        Err(e) => (unknown(&e), Vec::new()),
+    let (verdict, verdicts, mrs) = match status::collect(&ws, config, reader, fetcher) {
+        Ok(rows) => (
+            summary(&ws, &rows),
+            rows.iter().map(|r| r.verdict.clone()).collect(),
+            open_mrs(&rows),
+        ),
+        Err(e) => (unknown(&e), vec![unknown(&e)], Vec::new()),
     };
     let removable = match ws_prune::keep_reason(dir, &ws, config, reader) {
         Ok(None) => true,
@@ -286,6 +294,7 @@ fn workspace_line(
         name,
         root: dir.to_path_buf(),
         verdict,
+        verdicts,
         removable,
         mrs,
     }
@@ -432,14 +441,43 @@ fn joined<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-/// `swl ls [--no-fetch]`. Each workspace's rows come from `swl status`'s
-/// computation, the workspaces on [`WORKERS`] threads, with one fetcher, so
-/// that each source is fetched once; the consumers' base locks and the
-/// forge's open MRs are read beside them. What the threads tell on stderr
-/// comes in the order of reading one after another. `--no-fetch` neither
-/// fetches nor asks the forge, and lists no open MRs. A host that could not
-/// be reached is not asked again, and is named at the end.
+/// What `swl ls` prints, in its order.
+pub(crate) enum Printed {
+    /// A line on stdout.
+    Out(String),
+    /// Lines told on stderr ([`style::replay`]).
+    Told(Vec<String>),
+}
+
+/// One reading of `swl ls`: what it prints, and each workspace's name, the
+/// verdict of its line and the verdicts of all its rows.
+pub(crate) struct Look {
+    pub(crate) printed: Vec<Printed>,
+    pub(crate) workspaces: Vec<(String, Verdict, Vec<Verdict>)>,
+}
+
+/// `swl ls [--no-fetch]`: [`look`], printed.
 pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
+    let mut stdout = anstream::stdout();
+    for p in look(config, no_fetch)?.printed {
+        match p {
+            Printed::Out(line) => {
+                let _ = writeln!(stdout, "{line}");
+            }
+            Printed::Told(lines) => style::replay(lines),
+        }
+    }
+    Ok(())
+}
+
+/// What `swl ls [--no-fetch]` prints. Each workspace's rows come from `swl
+/// status`'s computation, the workspaces on [`WORKERS`] threads, with one
+/// fetcher, so that each source is fetched once; the consumers' base locks
+/// and the forge's open MRs are read beside them. What the threads tell on
+/// stderr comes in the order of reading one after another. `--no-fetch`
+/// neither fetches nor asks the forge, and lists no open MRs. A host that
+/// could not be reached is not asked again, and is named at the end.
+pub(crate) fn look(config: &Config, no_fetch: bool) -> Result<Look> {
     let root = config.workspaces()?;
     let fetcher = Fetcher::memoised(!no_fetch);
     let forge = (!no_fetch).then(|| ForgeReader::from_env().memoised());
@@ -469,99 +507,121 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
         let (bases_told, behind, promoted) = joined(bases);
         (read, bases_told, behind, promoted, listing.map(joined))
     });
+    let mut printed = Vec::new();
+    let out = |printed: &mut Vec<Printed>, line: String| printed.push(Printed::Out(line));
     let mut held = Held::default();
     let mut lines = Vec::new();
     for ((line, h), told) in read {
-        style::replay(told);
+        printed.push(Printed::Told(told));
         for (repo, branches) in h.branches {
             held.branches.entry(repo).or_default().extend(branches);
         }
         held.entries.extend(h.entries);
         lines.push(line);
     }
-    style::replay(bases_told);
-    let mut stdout = anstream::stdout();
+    printed.push(Printed::Told(bases_told));
     if lines.is_empty() {
-        let _ = writeln!(stdout, "no workspaces in {}", root.display());
+        out(&mut printed, format!("no workspaces in {}", root.display()));
     } else {
-        let _ = writeln!(stdout, "workspaces in {}:", root.display());
+        out(&mut printed, format!("workspaces in {}:", root.display()));
         for l in local_lines(&lines, style::stdout_colored(), mr_ref::links()) {
-            let _ = writeln!(stdout, "{l}");
+            out(&mut printed, l);
         }
     }
-    style::replay(behind_told);
+    printed.push(Printed::Told(behind_told));
     if !behind.is_empty() {
-        let _ = writeln!(
-            stdout,
-            "\nexperiments behind common, at the consumers' bases:"
+        out(&mut printed, String::new());
+        out(
+            &mut printed,
+            "experiments behind common, at the consumers' bases:".to_string(),
         );
         for l in behind {
-            let _ = writeln!(stdout, "{l}");
+            out(&mut printed, l);
         }
     }
     if let Some((heading, lines, unpromoted)) = promoted {
         if !lines.is_empty() {
-            let _ = writeln!(stdout, "\n{heading}");
+            out(&mut printed, String::new());
+            out(&mut printed, heading);
             for l in lines {
-                let _ = writeln!(stdout, "{l}");
+                out(&mut printed, l);
             }
         }
         if let Some(line) = unpromoted {
-            let _ = writeln!(stdout, "\n{line}");
+            out(&mut printed, String::new());
+            out(&mut printed, line);
         }
     }
     match listing {
         None => {
-            let _ = writeln!(
-                stdout,
-                "\n{}",
-                paint(DIM, format!("{OFFLINE}: its open MRs are not listed"))
+            out(&mut printed, String::new());
+            out(
+                &mut printed,
+                paint(DIM, format!("{OFFLINE}: its open MRs are not listed")),
             );
         }
         Some((listing, told)) => {
-            style::replay(told);
-            forge_lines(config, &fetcher, listing, &held);
+            printed.push(Printed::Told(told));
+            printed.extend(forge_lines(config, &fetcher, listing, &held));
         }
     }
     if let Some(hint) = unreachable_hint(&remote_hosts::unreachable_hosts()) {
-        style::tell("swl ls", Tone::Warn, hint);
+        printed.push(Printed::Told(vec![style::line("swl ls", Tone::Warn, hint)]));
     }
-    Ok(())
+    let workspaces = lines
+        .into_iter()
+        .map(|l| (l.name, l.verdict, l.verdicts))
+        .collect();
+    Ok(Look {
+        printed,
+        workspaces,
+    })
 }
 
-/// The forge's open MRs that no workspace `held`, grouped by change, on
-/// stdout.
-fn forge_lines(config: &Config, fetcher: &Fetcher, listing: Listing, held: &Held) {
-    let mut stdout = anstream::stdout();
+/// The forge's open MRs that no workspace `held`, grouped by change, as
+/// printed.
+fn forge_lines(config: &Config, fetcher: &Fetcher, listing: Listing, held: &Held) -> Vec<Printed> {
+    let mut printed = vec![Printed::Out(String::new())];
     let groups = open_mrs::groups(listing.mrs.into_iter().filter(|m| !held.holds(m)));
-    let _ = writeln!(stdout);
     if groups.is_empty() && listing.unread.is_empty() {
-        let _ = writeln!(stdout, "no open MR on the forge that no workspace holds");
-        return;
+        printed.push(Printed::Out(
+            "no open MR on the forge that no workspace holds".to_string(),
+        ));
+        return printed;
     }
-    let _ = writeln!(stdout, "open on the forge, in no workspace:");
-    let consumers = if groups.is_empty() {
-        Ok(Vec::new())
-    } else {
-        consumer_names(config, fetcher).map_err(|e| format!("{e:#}"))
-    };
-    let experiments = match groups.is_empty() {
-        true => Default::default(),
-        false => running_experiments(config, fetcher, "swl ls").unwrap_or_else(|e| {
-            tracing::debug!(
-                target: "swl::ls",
-                error = %format!("{e:#}"),
-                "no MR is shown as a running experiment"
-            );
-            Default::default()
-        }),
-    };
+    printed.push(Printed::Out(
+        "open on the forge, in no workspace:".to_string(),
+    ));
+    let ((consumers, experiments), told) = style::captured(|| {
+        let consumers = if groups.is_empty() {
+            Ok(Vec::new())
+        } else {
+            consumer_names(config, fetcher).map_err(|e| format!("{e:#}"))
+        };
+        let experiments = match groups.is_empty() {
+            true => Default::default(),
+            false => running_experiments(config, fetcher, "swl ls").unwrap_or_else(|e| {
+                tracing::debug!(
+                    target: "swl::ls",
+                    error = %format!("{e:#}"),
+                    "no MR is shown as a running experiment"
+                );
+                Default::default()
+            }),
+        };
+        (consumers, experiments)
+    });
+    printed.push(Printed::Told(told));
     for l in open_mrs::lines(&groups, &consumers, &experiments) {
-        let _ = writeln!(stdout, "{l}");
+        printed.push(Printed::Out(l));
     }
     for (repo, why) in &listing.unread {
-        let _ = writeln!(stdout, "  {}: not read ({why})", paint(BOLD, repo));
+        printed.push(Printed::Out(format!(
+            "  {}: not read ({why})",
+            paint(BOLD, repo)
+        )));
     }
+    printed
 }
 
 /// The hint after a run in which hosts (`host:port`) could not be reached:
@@ -782,6 +842,7 @@ mod tests {
                 landable: false,
                 base_lock_moved: false,
             },
+            verdicts: Vec::new(),
             removable,
             mrs: Vec::new(),
         };

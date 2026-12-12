@@ -107,8 +107,14 @@ impl Display {
     /// A plain display that keeps its lines, without styles, for tests.
     #[cfg(test)]
     pub(crate) fn captured() -> Self {
+        Self::captured_for("swl land")
+    }
+
+    /// [`Display::captured`], of `cmd`.
+    #[cfg(test)]
+    pub(crate) fn captured_for(cmd: &'static str) -> Self {
         Self {
-            cmd: "swl land",
+            cmd,
             live: false,
             out: Out::Captured(Vec::new()),
             log: Vec::new(),
@@ -123,9 +129,15 @@ impl Display {
     /// for tests.
     #[cfg(test)]
     pub(crate) fn captured_live() -> Self {
+        Self::captured_live_for("swl land")
+    }
+
+    /// [`Display::captured_live`], of `cmd`.
+    #[cfg(test)]
+    pub(crate) fn captured_live_for(cmd: &'static str) -> Self {
         Self {
             live: true,
-            ..Self::captured()
+            ..Self::captured_for(cmd)
         }
     }
 
@@ -186,7 +198,6 @@ impl Display {
     ) {
         if !self.live {
             if !self.begun {
-                self.begun = true;
                 let changes: Vec<&str> = rows
                     .iter()
                     .filter(|r| r.change)
@@ -204,39 +215,59 @@ impl Display {
                         format!("{}, then {},", changes.join(", "), then.join(", "))
                     }
                 };
-                let line = style::line(
-                    self.cmd,
-                    Tone::Plain,
-                    format!(
-                        "following {names} for up to {}, looking every {}",
-                        duration_text(left),
-                        duration_text(interval)
-                    ),
-                );
-                self.emit(&line);
+                self.begin(&format!(
+                    "following {names} for up to {}, looking every {}",
+                    duration_text(left),
+                    duration_text(interval)
+                ));
             }
             return;
         }
         let size = self.terminal_size();
-        let turn = (self.made.elapsed().as_millis() / TICK.as_millis()) as usize;
-        let status = format!("{} {doing}", SPINNER[turn % SPINNER.len()]);
+        let status = self.status_line(doing);
         let frame = self.frame(rows, left, interval, &status, size, style::stdout_colored());
         self.draw(&frame);
     }
 
-    /// The live frame for a terminal of `rows_n` rows and `cols` columns:
-    /// a header, the `status` line, the table, then the last lines of the
-    /// runs that fit; a
-    /// line shorter than the terminal, so that drawing it from the top does
-    /// not scroll. A table taller than that is cut, saying how many rows
-    /// are not shown.
+    /// Plain: `<cmd>: <text>`, what the run follows, said once. Live:
+    /// nothing, the header says it.
+    pub(crate) fn begin(&mut self, text: &str) {
+        if self.live || self.begun {
+            return;
+        }
+        self.begun = true;
+        let line = style::line(self.cmd, Tone::Plain, text);
+        self.emit(&line);
+    }
+
+    /// Live: `header`, the line of what the run is `doing` now, and `body`
+    /// under it, redrawn as [`Display::table`] draws the table. Plain:
+    /// nothing.
+    pub(crate) fn screen(&mut self, header: &str, body: &[String], doing: &str) {
+        if !self.live {
+            return;
+        }
+        let size = self.terminal_size();
+        let status = self.status_line(doing);
+        let frame = self.screen_frame(header, &status, body, size, style::stdout_colored());
+        self.draw(&frame);
+    }
+
+    /// The spinner, turning each [`TICK`], and what the run is `doing`.
+    fn status_line(&self, doing: &str) -> String {
+        let turn = (self.made.elapsed().as_millis() / TICK.as_millis()) as usize;
+        format!("{} {doing}", SPINNER[turn % SPINNER.len()])
+    }
+
+    /// The live frame of the table ([`Display::screen_frame`]), under a
+    /// header with the changes landed, the deadline and the interval.
     fn frame(
         &self,
         rows: &[TableRow],
         left: Duration,
         interval: Duration,
         status: &str,
-        (rows_n, cols): (usize, usize),
+        size: (usize, usize),
         colour: bool,
     ) -> Vec<String> {
         let header = format!(
@@ -249,8 +280,32 @@ impl Display {
             duration_text(left),
             duration_text(interval)
         );
-        let mut frame = vec![fit(&header, cols), fit(status, cols)];
-        let mut table = table_lines(rows, Some(cols), colour);
+        let table = table_lines(rows, Some(size.1), colour);
+        self.screen_frame(&header, status, &table, size, colour)
+    }
+
+    /// The live frame for a terminal of `rows_n` rows and `cols` columns:
+    /// the `header`, the `status` line, the `body` (a table), then the last
+    /// lines of the runs that fit; each line shorter than the terminal (cut,
+    /// its links kept, else unstyled, when it is not), so that drawing it
+    /// from the top does not scroll. A body taller than that is cut, saying
+    /// how many lines are not shown.
+    fn screen_frame(
+        &self,
+        header: &str,
+        status: &str,
+        body: &[String],
+        (rows_n, cols): (usize, usize),
+        colour: bool,
+    ) -> Vec<String> {
+        let mut frame = vec![fit(header, cols), fit(status, cols)];
+        let mut table: Vec<String> = body
+            .iter()
+            .map(|l| match colour && width(l) < cols {
+                true => l.clone(),
+                false => fit(l, cols),
+            })
+            .collect();
         let fits = rows_n.saturating_sub(3);
         if table.len() > fits {
             let shown = fits.saturating_sub(1);
@@ -321,24 +376,27 @@ impl Display {
     /// The end, `took` after the start: live, the screen is cleared for
     /// every line of the runs; then the table as the summary.
     pub(crate) fn finish(&mut self, rows: &[TableRow], took: Duration) {
+        let counts = match landed(rows) {
+            (_, 0) => String::new(),
+            (landed, changes) => format!(", {landed} of {changes} landed"),
+        };
+        let header = format!("after {}{counts}:", duration_text(took));
+        self.finish_with(&header, &table_lines(rows, None, true));
+    }
+
+    /// The end: live, the screen is cleared for every line of the runs;
+    /// then `<cmd>: <header>` and `body`, the summary.
+    pub(crate) fn finish_with(&mut self, header: &str, body: &[String]) {
         if self.live {
             self.draw(&[]);
             let log = std::mem::take(&mut self.log);
             log.iter().for_each(|l| self.emit(l));
         }
-        let counts = match landed(rows) {
-            (_, 0) => String::new(),
-            (landed, changes) => format!(", {landed} of {changes} landed"),
-        };
-        let header = style::line(
-            self.cmd,
-            Tone::Plain,
-            format!("after {}{counts}:", duration_text(took)),
-        );
+        let header = style::line(self.cmd, Tone::Plain, header);
         self.emit("");
         self.emit(&header);
-        for l in table_lines(rows, None, true) {
-            self.emit(&l);
+        for l in body {
+            self.emit(l);
         }
     }
 

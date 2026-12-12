@@ -45,6 +45,7 @@
 
 mod display;
 pub(crate) mod plan;
+pub(crate) mod read_only;
 
 use std::{
     collections::BTreeSet,
@@ -320,6 +321,23 @@ pub(crate) trait Clock {
 
 /// The system clock.
 pub(crate) struct SystemClock;
+
+/// A clock that moves only when slept on, for tests.
+#[cfg(test)]
+pub(crate) struct FakeClock {
+    pub(crate) now: Instant,
+}
+
+#[cfg(test)]
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
+    fn sleep(&mut self, d: Duration) {
+        self.now += d;
+    }
+}
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
@@ -1220,21 +1238,6 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
-
-    /// A clock that moves only when slept on.
-    struct FakeClock {
-        now: Instant,
-    }
-
-    impl Clock for FakeClock {
-        fn now(&self) -> Instant {
-            self.now
-        }
-
-        fn sleep(&mut self, d: Duration) {
-            self.now += d;
-        }
-    }
 
     /// What each run of an item ends with, in turn (the last one again
     /// once they are used up), and the status it reads: the same until the

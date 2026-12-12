@@ -295,6 +295,73 @@ fn status_follows_a_change_from_local_to_landed() {
         "wait for CI, or request merge when checks succeed",
         "nobody",
     );
+    // Followed, without a terminal: a line per row, then one per change, and
+    // it ends by itself once no row waits for nobody.
+    let ci_reads = || {
+        let requests = t.f.api.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|r| r.path.contains(&format!("/commits/{c2}/status")))
+            .count()
+    };
+    let read_before = ci_reads();
+    let follow = t.f.swl_spawn(
+        &t.f.root,
+        &[
+            "status",
+            "--workspace",
+            &ws_s,
+            "--follow",
+            "--interval",
+            "1",
+            "--timeout",
+            "60",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while ci_reads() == read_before {
+        assert!(std::time::Instant::now() < deadline, "no look in time");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    t.f.api.set_status("swan-lake-common", &c2, "failure");
+    let followed = follow.wait_with_output().unwrap();
+    assert_eq!(
+        followed.status.code(),
+        Some(4),
+        "{}",
+        support::text(&followed)
+    );
+    let log = String::from_utf8_lossy(&followed.stdout).into_owned();
+    assert!(
+        log.starts_with(
+            "swl status: following SL-0010-x until settled, for up to 1m00s, looking every 1s\n"
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "\nswl status: {common}: CI pending, waits: nobody, next: wait for CI, or request \
+             merge when checks succeed\n"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "\nswl status: {common}: CI failing (failure), waits: anyone, next: fix it, then swl \
+             publish swan-lake (after "
+        )),
+        "{log}"
+    );
+    // Then the status as the summary.
+    let summary = log.split_once(", settled:\n").unwrap().1;
+    assert_row(
+        summary,
+        common,
+        "CI failing (failure)",
+        "fix it, then swl publish swan-lake",
+        "anyone",
+    );
     t.f.api.set_status("swan-lake-common", &c2, "failure");
     let out = t.status(true);
     assert_row(

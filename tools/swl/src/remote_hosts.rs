@@ -157,6 +157,23 @@ pub fn unreachable_hosts() -> Vec<String> {
     hosts
 }
 
+/// Forgets which hosts could not be reached and which answered: the next
+/// look of `swl status --follow` or `swl ls --follow` asks each host
+/// again, as a new run would.
+pub fn forget() {
+    HOSTS
+        .unreachable
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    HOSTS
+        .answered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    HOSTS.probes.clear();
+}
+
 /// A proxy from the environment, through which git would connect rather
 /// than directly.
 fn proxied() -> bool {

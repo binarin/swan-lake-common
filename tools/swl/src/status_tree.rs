@@ -192,7 +192,7 @@ fn flatten<'a>(node: &'a Node<'a>, lead: String, cont: &str, out: &mut Vec<Flat<
 }
 
 /// `text` on one line of the row: its line breaks as `; `.
-fn one_line(text: impl std::fmt::Display) -> String {
+pub(crate) fn one_line(text: impl std::fmt::Display) -> String {
     text.to_string()
         .lines()
         .map(str::trim_end)

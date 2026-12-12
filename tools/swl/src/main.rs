@@ -130,6 +130,9 @@ enum Commands {
         force: bool,
     },
     /// Where the change stands: per checkout or MR its stage, the next step and who it waits for
+    #[command(
+        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of the rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too); 2 on errors, also after 3 failed looks in a row. Ctrl-C just stops."
+    )]
     Status {
         /// Workspace name, ticket ID or path (alternative to --workspace); or a published consumer MR, e.g. swan-lake#12, as with --from
         #[arg(
@@ -147,8 +150,28 @@ enum Commands {
         /// Do not fetch; use the refs already known
         #[arg(long)]
         no_fetch: bool,
+        /// Keep reading and redraw it as CI, the mirror and the forge move, with a log of the changes; read-only: it acts on nothing and takes no lock. On a terminal until Ctrl-C (or --timeout); without one, a line per change, until settled
+        #[arg(long)]
+        follow: bool,
+        /// With --follow: stop once nothing can move on its own, when no row waits for nobody; implied without a terminal
+        #[arg(long, requires = "follow")]
+        until_settled: bool,
+        /// With --follow: seconds before it stops [default: none on a terminal, 3600 without]
+        #[arg(long, requires = "follow", value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// With --follow: seconds between looks; at least 1
+        #[arg(
+            long,
+            default_value_t = 10,
+            requires = "follow",
+            value_name = "SECONDS"
+        )]
+        interval: u64,
     },
     /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, those whose locked common is behind its promotion branch (swl bump moves them), and the forge's open MRs that no workspace holds; with --local, each workspace's checkouts from local git only
+    #[command(
+        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of every workspace's rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too); 2 on errors, also after 3 failed looks in a row. Ctrl-C just stops."
+    )]
     Ls {
         /// Do not fetch or ask the forge: the workspaces and the consumers behind common only, from the refs already known
         #[arg(long)]
@@ -156,6 +179,23 @@ enum Commands {
         /// Each workspace's checkouts from local git only: repo, branch, commits not on origin (+N) and uncommitted changes (dirty); no forge, no network, no stage
         #[arg(long, short = 'l', conflicts_with = "no_fetch")]
         local: bool,
+        /// Keep reading and redraw it as CI, the mirror and the forge move, with a log of the changes; read-only: it acts on nothing and takes no lock. On a terminal until Ctrl-C (or --timeout); without one, a line per change, until settled
+        #[arg(long, conflicts_with = "local")]
+        follow: bool,
+        /// With --follow: stop once nothing can move on its own, when no row waits for nobody; implied without a terminal
+        #[arg(long, requires = "follow")]
+        until_settled: bool,
+        /// With --follow: seconds before it stops [default: none on a terminal, 3600 without]
+        #[arg(long, requires = "follow", value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// With --follow: seconds between looks; at least 1
+        #[arg(
+            long,
+            default_value_t = 10,
+            requires = "follow",
+            value_name = "SECONDS"
+        )]
+        interval: u64,
     },
     /// Land the workspace's change, or several changes: once each consumer MR is on its base and its CI green against the shared MRs' heads, merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
@@ -857,10 +897,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
             workspace,
             from,
             no_fetch,
+            follow,
+            until_settled,
+            timeout,
+            interval,
         } => {
             let (workspace_name, from) = positional_mr(workspace_name, from)?;
             let config = Config::load(config_flag)?;
             let workspace = workspace.or(workspace_name);
+            if follow {
+                let target = match from {
+                    Some(from) => follow::read_only::StatusTarget::Mr(from),
+                    None => {
+                        follow::read_only::StatusTarget::Workspace(workspace_location::resolve(
+                            &config,
+                            &workspace_location::current_dir()?,
+                            workspace.as_deref(),
+                        )?)
+                    }
+                };
+                let mut source = follow::read_only::StatusSource::new(&config, target, no_fetch);
+                let flags = follow::read_only::Flags {
+                    until_settled,
+                    timeout,
+                    interval,
+                };
+                let what = source.what();
+                return Ok(follow::read_only::run(
+                    "swl status",
+                    &what,
+                    &mut source,
+                    flags,
+                ));
+            }
             let fetcher = ws_add::Fetcher::memoised(!no_fetch);
             let reader = forge::ForgeReader::from_env().memoised();
             match from {
@@ -877,8 +946,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 )?,
             }
         }
-        Commands::Ls { no_fetch, local } => {
+        Commands::Ls {
+            no_fetch,
+            local,
+            follow,
+            until_settled,
+            timeout,
+            interval,
+        } => {
             let config = Config::load(config_flag)?;
+            if follow {
+                let mut source = follow::read_only::LsSource::new(&config, no_fetch);
+                let flags = follow::read_only::Flags {
+                    until_settled,
+                    timeout,
+                    interval,
+                };
+                return Ok(follow::read_only::run(
+                    "swl ls",
+                    "every workspace",
+                    &mut source,
+                    flags,
+                ));
+            }
             match local {
                 true => ls::run_local(&config)?,
                 false => ls::run(&config, no_fetch)?,

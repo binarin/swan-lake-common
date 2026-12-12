@@ -3802,6 +3802,59 @@ fn a_second_land_or_bump_on_the_repos_of_a_running_land_is_refused() {
     assert!(!text(&out).contains("is being landed"), "{}", text(&out));
 }
 
+#[test]
+fn status_and_ls_follow_beside_a_running_land_which_holds_the_repos() {
+    let t = Change::new("land-lock-follow");
+    t.f.api
+        .on_merge("swan-lake-common", 1, &[MergeReply::Schedule]);
+    let ws = t.ws.display().to_string();
+    let mut child = t.f.swl_spawn(
+        &t.f.root,
+        &[
+            "land",
+            "--workspace",
+            &ws,
+            "--follow",
+            "--interval",
+            "1",
+            "--timeout",
+            "60",
+        ],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    wait_for(&mut child, "common's scheduled merge", || {
+        t.f.api.is_scheduled("swan-lake-common", 1)
+    });
+    // Without a terminal: until settled, or the deadline.
+    let follow = ["--follow", "--interval", "1", "--timeout", "3"];
+    let status: Vec<&str> = ["status", "--workspace", &ws]
+        .into_iter()
+        .chain(follow)
+        .collect();
+    let ls: Vec<&str> = ["ls"].into_iter().chain(follow).collect();
+    for (args, what) in [(status, "SL-0020-land"), (ls, "every workspace")] {
+        let out = t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)]);
+        let log = out_text(&out);
+        assert!(
+            [0, 3, 4, 5].contains(&out.status.code().unwrap()),
+            "{}",
+            text(&out)
+        );
+        assert!(!text(&out).contains("is being landed"), "{}", text(&out));
+        assert!(
+            log.starts_with(&format!(
+                "swl {}: following {what} until settled, for up to 3s",
+                args[0]
+            )),
+            "{log}"
+        );
+    }
+    // The land's lock is still held.
+    failed(&t.land(&[]), 2, "is being landed or bumped by ");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 impl Change {
     /// The consumer MR swan-lake#2's head.
     fn consumer_head(&self) -> String {

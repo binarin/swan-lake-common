@@ -37,6 +37,11 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
             .clone();
         slot.get_or_init(compute).clone()
     }
+
+    /// Forgets every answer: each key is computed again.
+    pub fn clear(&self) {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// `f` of each of `items` on up to `workers` threads, the answers in the
