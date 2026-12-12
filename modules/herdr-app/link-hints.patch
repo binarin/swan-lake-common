@@ -1,7 +1,7 @@
 From 109ad55fbaf8d663ed9b2e93f89212932e361aa6 Mon Sep 17 00:00:00 2001
 From: Paul Middelkoop <1841917+paulmiddelkoop@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 21:58:24 +0100
-Subject: [PATCH 1/4] feat: let mods read the links a terminal shows
+Subject: [PATCH 1/5] feat: let mods read the links a terminal shows
 
 ---
  api/herdr.d.ts                      |  16 ++
@@ -749,7 +749,7 @@ index c97aa5e..2b4a718 100644
 From 1bd2d969106801b077104da844c0f7f12704c8be Mon Sep 17 00:00:00 2001
 From: Paul Middelkoop <1841917+paulmiddelkoop@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 21:58:24 +0100
-Subject: [PATCH 2/4] feat: let mods draw labels on terminal cells
+Subject: [PATCH 2/5] feat: let mods draw labels on terminal cells
 
 ---
  api/herdr.d.ts                      |   8 +++
@@ -1250,7 +1250,7 @@ index 2b4a718..312a389 100644
 From 7f1a8a0a66509674ead8121cd92b7578c7512e80 Mon Sep 17 00:00:00 2001
 From: Alexey Lebedeff <binarin@binarin.info>
 Date: Fri, 11 Dec 2026 20:13:50 +0100
-Subject: [PATCH 3/4] feat: let mods open the link at a cell as ctrl+click does
+Subject: [PATCH 3/5] feat: let mods open the link at a cell as ctrl+click does
 
 ---
  api/herdr.d.ts      |  1 +
@@ -1579,7 +1579,7 @@ index b77f214..291e6d5 100644
 From bee314a395fa9c26bb639d58c4ace252171fccfb Mon Sep 17 00:00:00 2001
 From: Alexey Lebedeff <binarin@binarin.info>
 Date: Sat, 12 Dec 2026 12:32:15 +0100
-Subject: [PATCH 4/4] feat: draw mod labels as bordered badges over a faded
+Subject: [PATCH 4/5] feat: draw mod labels as bordered badges over a faded
  terminal
 
 setTerminalHints labels read as terminal text when they sat flush in
@@ -1787,6 +1787,96 @@ index 6d82740..be4b71a 100644
      #[gpui::test]
      fn terminal_attaches_only_after_its_first_fit(cx: &mut gpui::TestAppContext) {
          use gpui::*;
+-- 
+2.56.1
+
+
+From 816922ba6e733422cd2097d8332a2b5bc9bfacde Mon Sep 17 00:00:00 2001
+From: Alexey Lebedeff <binarin@binarin.info>
+Date: Sat, 12 Dec 2026 13:23:22 +0100
+Subject: [PATCH 5/5] fix: fit mod label letters inside their badge
+
+A label's bold capitals at the terminal's font size are wider than
+their cells (a 14 px font's 8.4 px glyphs in 8 px cells), so with the
+badge's 1 px border the last letter looked clipped. Label text is now
+drawn at 0.75 of the font size, centred in the badge across and down;
+the badge still covers exactly its cells. At 0.8 and up a wide M or W
+still touches the border at 14 px.
+
+The badge pixel test now uses 8 px cells, as the default font's, and
+checks that "MW" keeps a yellow pixel from the border on every side,
+centred within a pixel.
+---
+ src/terminal.rs | 33 +++++++++++++++++++++++++++------
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/src/terminal.rs b/src/terminal.rs
+index be4b71a..45c896f 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -2349,6 +2349,9 @@ const HINT_BORDER_WIDTH: Pixels = px(1.0);
+ const HINT_BORDER: Rgb = Rgb(0x80, 0x60, 0x00);
+ /// How far a badge keeps in from its row's top and bottom, so labels on adjacent rows stay apart.
+ const HINT_ROW_INSET: Pixels = px(1.0);
++/// A label's text against the terminal's font size, so a bold capital clears the badge's border.
++/// At 14 px a cell rounds down to 8 px; at 0.8 and up a wide W or M still touches the border.
++const HINT_TEXT_SCALE: f32 = 0.75;
+ /// While labels show, the terminal's background at this opacity covers the
+ /// rest of the terminal, so only the labels stand out, on light themes and dark.
+ const HINT_FADE_OPACITY: f32 = 0.6;
+@@ -3192,13 +3195,15 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
+         for hint in &hints {
+             let Some(y) = hint.row.checked_sub(top).map(|y| y as usize).filter(|y| *y < frame.rows.len()) else { continue };
+             let runs = hint_runs(hint, cell_font(true, false));
+-            let line = window.text_system().shape_line(hint.text.clone().into(), px(crate::settings::font_size()), &runs, None);
+-            // Rounded: a bold glyph can be a little wider than the cell it takes.
+-            let width = ((line.width / cell.width).round() as usize).clamp(1, cols.max(1));
++            let line = window.text_system().shape_line(hint.text.clone().into(), px(crate::settings::font_size() * HINT_TEXT_SCALE), &runs, None);
++            // The cells the text takes at full size, rounded: a bold glyph can be a little wider than its cell.
++            let width = ((line.width / HINT_TEXT_SCALE / cell.width).round() as usize).clamp(1, cols.max(1));
+             // `col` is a logical column, as links() gives it; with terminal_rtl the cell shows elsewhere.
+             let x = visual_column(hint.col, y as u16).min(cols.saturating_sub(width));
+-            window.paint_quad(hint_badge(snap_box(Bounds::new(at(x, y), size(cell.width * width as f32, cell.height)))));
+-            paint_cell_text(&line, at(x, y), metrics, window, cx);
++            let cells = snap_box(Bounds::new(at(x, y), size(cell.width * width as f32, cell.height)));
++            window.paint_quad(hint_badge(cells));
++            // Centred in the badge, across and down.
++            let _ = line.paint(cells.origin, cells.size.height, TextAlign::Center, Some(cells.size.width), window, cx);
+         }
+     }
+     {
+@@ -3920,7 +3925,8 @@ mod tests {
+             let grid = view.read(cx).grid.clone();
+             {
+                 let mut grid = grid.borrow_mut();
+-                grid.fit(6, 3, size(px(9.), px(18.)), window.scale_factor());
++                // The default 14 px font's cells: 8.4 px glyphs in 8 px cells.
++                grid.fit(6, 3, size(px(8.), px(18.)), window.scale_factor());
+                 let mut theme = vt::theme();
+                 theme.bg = vt::Rgb(255, 255, 255);
+                 grid.vt.set_theme(theme);
+@@ -3961,6 +3967,21 @@ mod tests {
+             let corner = labeled(1., 1., 0.5, 1.5);
+             assert!(corner.iter().all(|c| *c > 200), "a rounded corner shows the faded background: {corner:?}");
+ 
++            // Wide bold capitals keep clear of the border, centred in the badge: the same
++            // badge's yellow pixels, then the ink on them.
++            let cell = grid.borrow().cell;
++            let pixels = || (0..f32::from(cell.height) as i32).flat_map(|y| (0..f32::from(cell.width * 2.) as i32).map(move |x| (x, y)));
++            let inside: Vec<_> = pixels().filter(|&(x, y)| labeled(1., 1., x as f32 + 0.5, y as f32 + 0.5) == yellow).collect();
++            let wide = draw(vec![Hint { row: top + 1, col: 1, text: "MW".into(), typed: 0 }]);
++            let ink: Vec<_> = inside.iter().copied().filter(|&(x, y)| wide(1., 1., x as f32 + 0.5, y as f32 + 0.5) != yellow).collect();
++            let span = |p: &[(i32, i32)], axis: fn(&(i32, i32)) -> i32| (p.iter().map(axis).min().unwrap(), p.iter().map(axis).max().unwrap());
++            for (along, axis) in [("across", (|p: &(i32, i32)| p.0) as fn(&(i32, i32)) -> i32), ("down", |p: &(i32, i32)| p.1)] {
++                let ((in0, in1), (ink0, ink1)) = (span(&inside, axis), span(&ink, axis));
++                let (before, after) = (ink0 - in0, in1 - ink1);
++                assert!(before >= 1 && after >= 1, "the text keeps a yellow pixel from the border {along}: {before}, {after}");
++                assert!((before - after).abs() <= 1, "the text is centred {along}: {before}, {after}");
++            }
++
+             let cleared = draw(Vec::new());
+             assert_eq!(cleared(4.5, 0.5, 0., 0.), red, "the fade goes with the labels");
+         }).unwrap();
 -- 
 2.56.1
 
