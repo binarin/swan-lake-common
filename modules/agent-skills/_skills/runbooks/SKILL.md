@@ -14,10 +14,12 @@ state; don't repeat it in chat.
 Also read, when you need them:
 - `patterns.md` (next to this file): copy-ready steps for variables and
   slots, `:extract`, input steps, manual steps, other hosts, `$sl_tmp`,
-  retries, DNS, commits, deploys, libraries, one-use ids, landing and
+  retries, DNS, commits, deploys, libraries, one-use ids and
   build-ahead.
 - `reading-state.md`: keywords, properties, slots and masked values,
   logs, blocking, fixing a `FAIL`, late steps and placeholder phases.
+
+Project instructions may add conventions; follow them.
 
 ## When to use one
 
@@ -29,19 +31,29 @@ single command stays a fenced block in chat.
 ## Where it lives
 
 `~/runbooks/<ticket>-<topic>/<topic>.org` on your host, such as
-`~/runbooks/SL-304-tofu-rollout/tofu-rollout.org`; not `/tmp`, not a
-worktree. Runs write their logs to `<topic>.d/` next to it. Finished
-runbooks stay there.
+`~/runbooks/OPS-12-db-move/db-move.org`; not `/tmp`, not a worktree.
+Runs write their logs to `<topic>.d/` next to it. Finished runbooks stay
+there.
 
 Write it atomically: write `<topic>.org.tmp` in the same directory, then
 `mv` it over the runbook; the human's Emacs reloads it. The runner writes
 into the file after every run, so read it again right before each edit.
 
+## Where it runs
+
+Every block runs on the human's Emacs host: not on your host, and not
+where the file lives, even when the human opens it over TRAMP. When that
+is not your host, your checkouts, builds and devices are not there, and
+paths such as `~/` mean the human's home. Steps for another host (yours
+included) get `:WHERE:` (see the Where rule below); `$sl_tmp` exists on
+the Emacs host only. A trial run of yours does not catch any of this: it
+runs on your host.
+
 ## File skeleton
 
 ```org
 # -*- mode: org; mode: runbook -*-
-#+TITLE: Deploy the pins to temporal and headscale
+#+TITLE: Move the app to the new database
 #+TODO: TODO NEXT FAIL AGNT | DONE CNCL
 
 One or two sentences: the goal, and what "done" means.
@@ -49,17 +61,18 @@ One or two sentences: the goal, and what "done" means.
 * Preconditions
 Tools, reachability, keys and builds are in place before anything changes.
 
-** TODO Check jq on sitri
+** TODO Check jq on web1
 :PROPERTIES:
-:ID: jq-on-sitri
+:ID: jq-on-web1
+:WHERE: web1:
 :END:
-The later checks parse the daemon's JSON there.
+The later checks parse the app's JSON there.
 #+begin_src bash :expect contains "/jq"
-ssh sitri.home.binarin.info 'command -v jq'
+command -v jq
 #+end_src
 
-* Deploy temporal
-Temporal accepts the worker by its pinned node key.
+* Switch the app to db2
+The app reads and writes only the new database.
 
 ** TODO ...
 ```
@@ -68,8 +81,8 @@ Temporal accepts the worker by its pinned node key.
 
 - **Phases** are top-level headings without a keyword: a one-line goal and
   at most 7 steps. The first is always *Preconditions*: tools on the
-  targets *and on the Emacs host* (`dig` was missing on furfur),
-  reachability, keys plugged in, the right checkout, and a
+  targets *and on the Emacs host*, where every block without `:WHERE:`
+  runs, reachability, keys plugged in, the right checkout, and a
   build-ahead step.
 - **Steps** are headings with `TODO`, a unique `:ID:` (a short kebab slug
   that survives title changes), an imperative title and one sentence of
@@ -78,6 +91,8 @@ Temporal accepts the worker by its pinned node key.
   one command (a pipeline, heredoc or `\` continuation counts as one), at
   most about 5 lines. Related commands go in separate blocks of one step,
   unrelated ones in separate steps.
+- **Removing a block** removes its `#+RESULTS:` with it; left behind, its
+  old output stays in the step and misleads the human and you.
 - **Every changing step ends with its own check block**, with `:expect`,
   right after the change; not in a check phase at the end. A deploy is
   followed by a health check of what it deployed.
@@ -97,16 +112,14 @@ Temporal accepts the worker by its pinned node key.
   never a time window.
 - **Sensitive:** `:sensitive t` on any block that may print a secret,
   token or key; its output is never stored.
-- **Where:** blocks run on the human's Emacs host, even when the file is
-  opened over TRAMP. Steps that run on another host get `:WHERE:
-  host:dir` on their phase (or the step), or `#+PROPERTY: WHERE host:dir`
-  when most of the file runs there; the nearest wins, so a phase can
-  override the file's with a local path such as `~/`. `host:` alone is
-  the home directory there; a TRAMP name (`/sudo::/etc`) works too; no
-  variables in it. One `ssh host '...'` inside a command is still fine;
+- **Where:** blocks run on the human's Emacs host ("Where it runs").
+  Steps that run on another host get `:WHERE: host:dir` on their phase
+  (or the step), or `#+PROPERTY: WHERE host:dir` when most of the file
+  runs there; the nearest wins, so a phase can override the file's with
+  a local path such as `~/`. `host:` alone is the home directory there;
+  a TRAMP name (`/sudo::/etc`) works too; no variables in it. One `ssh host '...'` inside a command is still fine;
   `$x` inside its single quotes expands remotely, so write
-  `ssh host "cat '$f'"` to pass a runbook variable. Host deploys use
-  `deploy -s` (CI ran the checks).
+  `ssh host "cat '$f'"` to pass a runbook variable.
 - **No state between blocks:** each block starts in a fresh shell, in the
   runbook's directory, or in the human's home when the file is remote.
   Use absolute paths; `cd` inside the block where needed. Files that must
@@ -158,6 +171,6 @@ no sensitive output got into it, and re-check or ask about any `DONE` set
 by hand (`:SET_BY: hand`). Then:
 1. Post the outcome comment on the ticket; name the host and the path of
    the runbook. Don't attach it as a tracker document: the file and its
-   `.d/` stay in `~/runbooks/` (archiving them is SL-390).
+   `.d/` stay in `~/runbooks/`.
 2. If the procedure is likely to be repeated, offer to save a copy with
    its results cleared.

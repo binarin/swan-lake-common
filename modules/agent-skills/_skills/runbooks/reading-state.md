@@ -90,7 +90,7 @@ ones by hand: ask which before you rely on them.
    block and the ones after it with `C-c C-c` on each.
 
 To give a step up, set it to `CNCL` and add a sentence to its body saying
-why. A step that creates a one-use resource (a workflow id) must not be
+why. A step that creates a one-use resource (a job name) must not be
 re-run unchanged; derive the id in the block (see `patterns.md`).
 
 ## A DONE set by hand
@@ -107,7 +107,7 @@ tag `:new:`, and you list those step ids in chat in the order to run
 them. The runner removes the tag on the step's first run.
 
 ```org
-** TODO Deploy temporal                                               :new:
+** TODO Deploy web1                                                   :new:
 ```
 
 ## Placeholder phases
@@ -117,12 +117,12 @@ stub step without blocks. It blocks every later step, so the human can't
 skip ahead by accident.
 
 ```org
-* Deploy the pins
-Filled in once tofu's node key is known (step =tofu-node-key=).
+* Point the app at db2
+Filled in once db2's address is known (step =db2-address=).
 
-** AGNT Fill in this phase once tofu's node key is known
+** AGNT Fill in this phase once db2's address is known
 :PROPERTIES:
-:ID: pins-stub
+:ID: point-app-stub
 :END:
 The agent replaces this step with the real ones.
 ```
