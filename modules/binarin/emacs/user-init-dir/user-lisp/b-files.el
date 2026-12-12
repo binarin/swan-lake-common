@@ -2,13 +2,15 @@
 (require 'b-xdg)
 (require 'project)
 
-(setf auto-save-list-file-prefix (file-name-concat b/xdg-runtime-dir))
-
 (savehist-mode t)
 
-;; Mostly do not want to track down which sensitive files should be excluded from backups
-(setf make-backup-files nil)
-(setf create-lockfiles nil)
+;; No copies of buffer contents anywhere: auto-save would otherwise put
+;; remote (even root-owned) files into /tmp, and tracking down which
+;; sensitive files to exclude is not worth it.
+(setf auto-save-default nil
+      auto-save-list-file-prefix nil
+      make-backup-files nil
+      create-lockfiles nil)
 
 (use-package tramp
   :ensure nil
