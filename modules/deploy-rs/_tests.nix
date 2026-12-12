@@ -47,8 +47,9 @@ let
     let
       system = inputs.nixpkgs.lib.nixosSystem {
         modules = [
+          inputs.nixpkgs.nixosModules.readOnlyPkgs
           {
-            nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+            nixpkgs.pkgs = pkgs;
             system.stateVersion = "26.05";
             fileSystems."/" = {
               device = "none";

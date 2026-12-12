@@ -78,9 +78,10 @@
         hostName:
         (inputs.nixpkgs.lib.nixosSystem {
           modules = [
+            inputs.nixpkgs.nixosModules.readOnlyPkgs
             self.nixosModules.hostname-guard
             {
-              nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+              nixpkgs.pkgs = pkgs;
               system.stateVersion = "26.05";
               boot.loader.grub.enable = false;
               fileSystems."/" = {

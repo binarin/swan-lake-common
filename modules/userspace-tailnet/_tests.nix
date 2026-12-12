@@ -13,9 +13,10 @@ let
     extra:
     (inputs.nixpkgs.lib.nixosSystem {
       modules = [
+        inputs.nixpkgs.nixosModules.readOnlyPkgs
         module
         {
-          nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+          nixpkgs.pkgs = pkgs;
           boot.loader.grub.enable = false;
           fileSystems."/" = {
             device = "none";

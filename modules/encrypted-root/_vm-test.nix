@@ -54,6 +54,7 @@ let
   installed =
     (inputs.nixpkgs.lib.nixosSystem {
       modules = [
+        inputs.nixpkgs.nixosModules.readOnlyPkgs
         module
         installedModule
         (
@@ -63,7 +64,7 @@ let
               (modulesPath + "/testing/test-instrumentation.nix")
               (modulesPath + "/profiles/qemu-guest.nix")
             ];
-            nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+            nixpkgs.pkgs = pkgs;
             system.stateVersion = "26.05";
             documentation.enable = false;
             networking.hostName = "encrypted";

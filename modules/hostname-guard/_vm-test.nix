@@ -14,12 +14,13 @@ let
   target =
     (inputs.nixpkgs.lib.nixosSystem {
       modules = [
+        inputs.nixpkgs.nixosModules.readOnlyPkgs
         module
         (
           { modulesPath, ... }:
           {
             imports = [ (modulesPath + "/profiles/minimal.nix") ];
-            nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+            nixpkgs.pkgs = pkgs;
             system.stateVersion = "26.05";
             networking.hostName = "target";
             # No boot loader: the install's `switch-to-configuration boot`

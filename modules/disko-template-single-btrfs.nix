@@ -69,9 +69,10 @@
         extraModules:
         (inputs.nixpkgs.lib.nixosSystem {
           modules = [
+            inputs.nixpkgs.nixosModules.readOnlyPkgs
             self.nixosModules.disko-template-single-btrfs
             {
-              nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+              nixpkgs.pkgs = pkgs;
               system.stateVersion = "26.05";
               disko.devices.disk.main.device = device;
             }

@@ -54,10 +54,26 @@ let
             modules = [
               extraArgsModule
               "${system-manager-src}/nix/modules"
-              {
-                nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
-                build = { inherit toplevel; };
-              }
+              (
+                { config, ... }:
+                {
+                  nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+                  build = { inherit toplevel; };
+                  # `pkgs` is the caller's, used as it is: system-manager would
+                  # silently ignore these, so they are errors, as nixpkgs'
+                  # readOnlyPkgs makes them for NixOS.
+                  assertions = [
+                    {
+                      assertion = config.nixpkgs.overlays == [ ];
+                      message = "nixpkgs.overlays is set, but a system-manager configuration takes the pkgs passed to makeSystemConfig read-only and would ignore it.";
+                    }
+                    {
+                      assertion = config.nixpkgs.config == { };
+                      message = "nixpkgs.config is set, but a system-manager configuration takes the pkgs passed to makeSystemConfig read-only and would ignore it.";
+                    }
+                  ];
+                }
+              )
             ]
             ++ modules;
           }).config;

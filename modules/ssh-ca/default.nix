@@ -44,5 +44,5 @@ in
 
   # The flake's own systems are x86_64-linux only; the CLI is also supported
   # on ARM64 Linux, built from the configured package set for it.
-  flake.packages.aarch64-linux.ssh-ca = mkPackage self.configured-pkgs.aarch64-linux.nixpkgs;
+  flake.packages.aarch64-linux.ssh-ca = mkPackage self.configured-pkgs.aarch64-linux.nixos;
 }

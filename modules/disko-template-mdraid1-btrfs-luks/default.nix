@@ -303,9 +303,10 @@
         extraModules:
         (inputs.nixpkgs.lib.nixosSystem {
           modules = [
+            inputs.nixpkgs.nixosModules.readOnlyPkgs
             self.nixosModules.disko-template-mdraid1-btrfs-luks
             {
-              nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+              nixpkgs.pkgs = pkgs;
               system.stateVersion = "26.05";
               disko.devices.disk.disk0.device = disk0Device;
               disko.devices.disk.disk1.device = disk1Device;

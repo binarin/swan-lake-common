@@ -169,7 +169,7 @@ in
       ...
     }:
     let
-      emacsPkgs = pkgs.extend self.overlays.my-emacs;
+      emacsPkgs = withMyEmacs pkgs;
     in
     {
       packages = {
