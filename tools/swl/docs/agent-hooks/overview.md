@@ -44,10 +44,10 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
 ## Exit status
 
 0 is done, also when a warning was printed; anything else is not. 2 is an
-error or refusal (on stderr, `swl: ...`). Multi-step commands also use 3
-(waits for the owner), 4 (anyone: you), 5 (nobody: CI, a mirror, the
-forge; rerun later). Progress is on stdout; errors and some warnings on
-stderr.
+error or refusal (on stderr, `swl: ...`). Multi-step commands and
+`--follow` also use 3 (waits for the owner), 4 (anyone: you), 5 (nobody:
+CI, a mirror, the forge; rerun later). Progress is on stdout; errors and
+some warnings on stderr.
 
 ## Topics
 

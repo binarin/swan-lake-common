@@ -72,7 +72,7 @@ All work in progress, from anywhere:
 - consumers whose base locks common behind its promotion branch
   (`swan-lake-current`): promoted, not bumped (`swl bump`, the owner's);
 - the forge's open MRs that no workspace holds, grouped by ticket, each
-  with the `swl start --from <consumer>#<MR>` that joins it (as `swl
+  group with the `swl start --from <consumer>#<MR>` that joins it (as `swl
   start <consumer>#<MR>`).
 
 It fetches every source and asks the forge, workspaces read side by side
@@ -82,9 +82,9 @@ printed, and a last stderr line says to try `swl ls --no-fetch`. Exit 0,
 also with `unknown` lines.
 
 `swl ls --local` (`-l`) is quickest: local git only (no forge, fetch or
-stage). Per workspace each checkout's repo and branch (or `(detached)`),
-`+N` for commits on no branch of its remote, `dirty` for uncommitted
-changes:
+stage). A line per workspace: each checkout's repo and branch (or
+`(detached)`), `+N` for commits on no branch of its remote, `dirty` for
+uncommitted changes:
 
 ```
   SL-0060-foo  swan-lake sl-0060-foo +1 dirty  swan-lake-common sl-0060-foo +2
