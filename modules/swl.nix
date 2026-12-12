@@ -15,17 +15,26 @@ in
       src = ../tools/swl;
       # The paths below tools/swl that swl is built from.
       srcPaths = lib.importJSON (src + "/src-fileset.json");
-      # lastModifiedDate is YYYYMMDDHHMMSS, in UTC; swl shows it to the minute.
-      commitTime =
-        d:
-        "${builtins.substring 0 4 d}-${builtins.substring 4 2 d}-${builtins.substring 6 2 d} ${builtins.substring 8 2 d}:${builtins.substring 10 2 d}";
-      # Cargo.toml's version stays 0.0.0: `swl --version` names the commit
-      # by its time and rev instead.
+      # Cargo.toml's version stays 0.0.0: `swl --version` names swl's change
+      # number and time instead.
       version = (builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"))).package.version;
-      # What packages.swl sets as SWL_COMMIT and SWL_COMMIT_DATE; empty when
-      # common has no rev or time. A dirty tree gives HEAD's time.
-      commit = commonSelf.shortRev or commonSelf.dirtyShortRev or "";
-      date = lib.optionalString (commonSelf ? lastModifiedDate) (commitTime commonSelf.lastModifiedDate);
+      # What packages.swl sets as SWL_CHANGE_NUMBER and SWL_CHANGE_TIMESTAMP,
+      # bumped by hand; nothing from common's commit, so that a bump of common
+      # leaves swl's store paths as they are.
+      change =
+        let
+          v = import (src + "/version.nix");
+        in
+        assert lib.assertMsg (
+          lib.isInt v.changeNumber && v.changeNumber > 0
+        ) "tools/swl/version.nix: changeNumber must be a positive integer";
+        assert lib.assertMsg (
+          builtins.match "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z" v.changeTimestamp != null
+        ) "tools/swl/version.nix: changeTimestamp must be YYYY-MM-DDTHH:MM:SSZ (UTC)";
+        {
+          number = toString v.changeNumber;
+          timestamp = v.changeTimestamp;
+        };
       meta = {
         description = "Swan Lake cross-repo workspaces: checkouts, input overrides, nix/nh/deploy shims, manifests and CI checks";
         mainProgram = "swl";
@@ -68,15 +77,14 @@ in
           export SWL_TEST_NIX_STORE=$TMPDIR/swl-test-store
         '';
         meta = meta // {
-          description = "${meta.description} (without the commit of common)";
+          description = "${meta.description} (without its change number)";
         };
       };
-      # swl as it is used: a wrapper around swl-unwrapped, rebuilt cheaply on
-      # every commit of common. `swl --version` names that commit by its time
-      # and rev: a dirty tree gives the `-dirty` rev; a tree without a rev,
-      # `(unknown)`.
+      # swl as it is used: a wrapper around swl-unwrapped, rebuilt cheaply when
+      # tools/swl/version.nix changes. `swl --version` names that change by
+      # its number and time.
       # SWL_SELF is the wrapper itself, which `swl env` pins, so that the
-      # workspace's wrappers and `swl status` see the rev too.
+      # workspace's wrappers and `swl status` see the change number too.
       packages.swl =
         pkgs.runCommand "swl-${version}"
           {
@@ -86,19 +94,16 @@ in
           }
           ''
             makeWrapper ${lib.getExe self'.packages.swl-unwrapped} $out/bin/swl \
-              --set SWL_COMMIT ${lib.escapeShellArg commit} \
-              --set SWL_COMMIT_DATE ${lib.escapeShellArg date} \
+              --set SWL_CHANGE_NUMBER ${lib.escapeShellArg change.number} \
+              --set SWL_CHANGE_TIMESTAMP ${lib.escapeShellArg change.timestamp} \
               --set SWL_SELF $out/bin/swl
           '';
       apps.swl = mkApp self'.packages.swl;
-      # That the wrapper's `swl --version` names common's commit time and rev.
+      # That the wrapper's `swl --version` names the change number and time of
+      # tools/swl/version.nix.
       tests.swl-wrapper =
         let
-          expected =
-            if commit == "" then
-              "swl (unknown)"
-            else
-              "swl ${lib.optionalString (date != "") "${date} "}(${commit})";
+          expected = "swl change ${change.number} (${change.timestamp})";
         in
         pkgs.runCommand "swl-wrapper-test" { } ''
           actual=$(${lib.getExe self'.packages.swl} --version)

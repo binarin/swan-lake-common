@@ -811,7 +811,7 @@ fn the_wrappers_exec_the_package_wrapper_that_swl_self_names() {
     fs::write(
         &pkg,
         format!(
-            "#!/bin/sh\nexport SWL_COMMIT=abc1234 SWL_COMMIT_DATE='2026-11-26 10:05' SWL_SELF={}\nexec {} \"$@\"\n",
+            "#!/bin/sh\nexport SWL_CHANGE_NUMBER=12 SWL_CHANGE_TIMESTAMP=2026-12-12T10:31:52Z SWL_SELF={}\nexec {} \"$@\"\n",
             q(&pkg),
             q(Path::new(env!("CARGO_BIN_EXE_swl")))
         ),
@@ -823,7 +823,7 @@ fn the_wrappers_exec_the_package_wrapper_that_swl_self_names() {
     fs::create_dir_all(&toolbin).unwrap();
     fs::write(
         toolbin.join("deploy"),
-        "#!/bin/sh\necho \"${SWL_COMMIT-unset} ${SWL_COMMIT_DATE-unset} ${SWL_SELF-unset}\"\n",
+        "#!/bin/sh\necho \"${SWL_CHANGE_NUMBER-unset} ${SWL_CHANGE_TIMESTAMP-unset} ${SWL_SELF-unset}\"\n",
     )
     .unwrap();
     fs::set_permissions(toolbin.join("deploy"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -859,7 +859,7 @@ fn the_wrappers_exec_the_package_wrapper_that_swl_self_names() {
         "{wrapper}"
     );
 
-    let version = "swl 2026-11-26 10:05 (abc1234)";
+    let version = "swl change 12 (2026-12-12T10:31:52Z)";
     let out = run(
         &pkg,
         &f.root,

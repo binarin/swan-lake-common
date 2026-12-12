@@ -1253,17 +1253,19 @@ package's wrapper that `SWL_SELF` names, when set) and the one the wrappers
 exec (see [Version](#version)):
 
 ```
-running swl: swl 2026-11-26 10:05 (abc1234) at /nix/store/…-swl-0.0.0/bin/swl
-wrappers' swl: swl 2026-11-26 10:05 (abc1234) at /nix/store/…-swl-0.0.0/bin/swl
+running swl: swl change 12 (2026-12-12T10:31:52Z) at /nix/store/…-swl-0.0.0/bin/swl
+wrappers' swl: swl change 12 (2026-12-12T10:31:52Z) at /nix/store/…-swl-0.0.0/bin/swl
 ```
 
 The wrappers' swl is the one `<ws>/.swl/bin/nix` execs, and its version is
-what it prints for `--version`. When the two versions differ, or that swl
-does not run (`wrappers' swl: unknown (<reason>)`: it is gone, not
-executable, or its `--version` does not finish in 5 s, after which it is
-killed), a warning on stderr says to rerun `swl env`. Without wrappers
-yet the line says `none yet`, without a warning. `--from` prints neither
-line.
+what it prints for `--version`. When the wrappers' swl is older (a smaller
+change number, or a line that differs and names none), or that swl does not
+run (`wrappers' swl: unknown (<reason>)`: it is gone, not executable, or its
+`--version` does not finish in 5 s, after which it is killed), a warning on
+stderr says to rerun `swl env`. When it is newer (a bigger change number),
+the warning says to run `swl env` with that swl, not the running one.
+Without wrappers yet the line says `none yet`, without a warning. `--from`
+prints neither line.
 
 ## Ls
 
@@ -1481,28 +1483,41 @@ shim`) log nothing unless `SWL_LOG` is set; `SWL_SHIM_LOG` is separate.
 
 ## Version
 
-`swl --version` prints one line: `swl 2026-11-26 10:05 (abc1234)`, the
-commit time (UTC, to the minute) and the short rev of the swan-lake-common
-commit the package is from: the flake's `lastModifiedDate` and `shortRev`,
-which swl reads at runtime from `SWL_COMMIT_DATE` and `SWL_COMMIT`. The
-version in `tools/swl/Cargo.toml` stays `0.0.0` and is not shown: no MR
+`swl --version` prints one line: `swl change 12 (2026-12-12T10:31:52Z)`,
+swl's change number and its time (UTC) from `tools/swl/version.nix`, which
+swl reads at runtime from `SWL_CHANGE_NUMBER` and `SWL_CHANGE_TIMESTAMP`.
+The version in `tools/swl/Cargo.toml` stays `0.0.0` and is not shown: no MR
 bumps it.
+
+`tools/swl/version.nix` is bumped by hand, with no CI to enforce it:
+
+- A change that alters swl's user-visible behaviour (commands, flags,
+  output, the documents of `swl agent-hooks`) raises `changeNumber` by one
+  and sets `changeTimestamp` to the current time in UTC
+  (`date -u +%Y-%m-%dT%H:%M:%SZ`).
+- When a merge or rebase meets a bump on both sides, the bigger value wins:
+  take the larger `changeNumber` (or that plus one) and the later
+  `changeTimestamp`.
 
 `modules/swl.nix` builds the binary as `packages.swl-unwrapped`, from swl's
 sources only (the paths below `tools/swl` that `tools/swl/src-fileset.json`
 lists), so that it is rebuilt only when they change. `packages.swl`, which
 the dev shell, `homeModules.swl` and `nix run .#swl` use, is a wrapper
-around it, remade on every commit of common, that sets `SWL_COMMIT`,
-`SWL_COMMIT_DATE` and `SWL_SELF`, the wrapper's own path. A dirty tree
-shows its HEAD's time and the rev with `-dirty`
-(`swl 2026-11-26 10:05 (abc1234-dirty)`); without a rev, or without the
-wrapper (`swl-unwrapped`, a plain `cargo build`), it is `swl (unknown)`.
+around it that sets `SWL_CHANGE_NUMBER`, `SWL_CHANGE_TIMESTAMP` and
+`SWL_SELF`, the wrapper's own path. Nothing in either comes from common's
+commit, so a commit of common that touches neither swl's sources nor
+`version.nix` leaves both store paths, and every closure with swl in it, as
+they are. `version.nix` is not in the fileset: a bump remakes only the
+wrapper. Without the wrapper (`swl-unwrapped`, a plain `cargo build`) the
+line is `swl (unknown)`.
 `swl env` pins `SWL_SELF` when it is set, else the running executable, so
 that the workspace's wrappers, its GC root and the version in `swl status`
-go through the package's wrapper; `swl status` compares the whole lines,
-so two builds of different commits differ even at the same minute. swl
-removes the three variables from its environment when it starts, so that
-what it runs does not inherit them.
+go through the package's wrapper. `swl status` compares the change numbers
+of the two lines: equal numbers are the same version, and the bigger one is
+the newer swl; a line without a number (`swl (unknown)`, or an swl from
+before change numbers, which printed common's commit time and rev) is
+compared whole. swl removes the three variables from its environment when
+it starts, so that what it runs does not inherit them.
 
 ## Config
 

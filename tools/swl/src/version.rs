@@ -10,23 +10,22 @@ use std::{
 
 use crate::{env::wrapper_target, shim::Tool, workspace::WRAPPER_DIR};
 
-/// What `swl --version` prints after `swl `: the commit time (UTC, to the
-/// minute) and short rev of common that the package's wrapper sets at
-/// runtime (`SWL_COMMIT_DATE`, `SWL_COMMIT`): `2026-11-26 10:05 (abc1234)`.
+/// What `swl --version` prints after `swl `: swl's change number and its
+/// time, from tools/swl/version.nix, that the package's wrapper sets at
+/// runtime (`SWL_CHANGE_NUMBER`, `SWL_CHANGE_TIMESTAMP`):
+/// `change 12 (2026-12-12T10:31:52Z)`.
 pub static VERSION: LazyLock<String> = LazyLock::new(|| {
     let package = crate::package::get();
-    describe(package.commit.as_deref(), package.commit_date.as_deref())
+    describe(package.change_number, package.change_timestamp.as_deref())
 });
 
-/// `<date> (<commit>)`, or `(<commit>)` without a date; without a commit (a
-/// cargo build, run without the package's wrapper) it is `(unknown)`.
-fn describe(commit: Option<&str>, date: Option<&str>) -> String {
-    match (
-        commit.filter(|c| !c.is_empty()),
-        date.filter(|d| !d.is_empty()),
-    ) {
-        (Some(commit), Some(date)) => format!("{date} ({commit})"),
-        (Some(commit), None) => format!("({commit})"),
+/// `change <number> (<timestamp>)`, or `change <number>` without a
+/// timestamp; without a number (a cargo build, run without the package's
+/// wrapper) it is `(unknown)`.
+fn describe(number: Option<u64>, timestamp: Option<&str>) -> String {
+    match (number, timestamp.filter(|t| !t.is_empty())) {
+        (Some(number), Some(timestamp)) => format!("change {number} ({timestamp})"),
+        (Some(number), None) => format!("change {number}"),
         (None, _) => "(unknown)".to_string(),
     }
 }
@@ -34,6 +33,16 @@ fn describe(commit: Option<&str>, date: Option<&str>) -> String {
 /// The `swl --version` line of the running swl.
 pub fn line() -> String {
     format!("swl {}", *VERSION)
+}
+
+/// The change number that a `swl --version` line names: none for
+/// `swl (unknown)` or the line of an swl from before change numbers.
+fn change_number(line: &str) -> Option<u64> {
+    line.strip_prefix("swl change ")?
+        .split(' ')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// The swl that the workspace's wrappers exec, as `<ws>/.swl/bin/nix`
@@ -97,7 +106,9 @@ fn wrapped_within(root: &Path, timeout: Duration) -> Wrapped {
 
 /// The lines `swl status` prints about the running swl (`running`, its
 /// `--version` line, at `exe`) and the wrappers' one, and the warning when
-/// the wrappers' swl differs or does not run.
+/// the wrappers' swl is another version or does not run. When both lines
+/// name a change number, the bigger one is the newer swl and equal numbers
+/// are the same version; otherwise the lines are compared whole.
 pub fn status_lines(running: &str, exe: &Path, wrapped: &Wrapped) -> (Vec<String>, Option<String>) {
     let mut lines = vec![format!("running swl: {running} at {}", exe.display())];
     let warning = match wrapped {
@@ -110,11 +121,17 @@ pub fn status_lines(running: &str, exe: &Path, wrapped: &Wrapped) -> (Vec<String
         }
         Wrapped::Runs { exe, version } => {
             lines.push(format!("wrappers' swl: {version} at {}", exe.display()));
-            (version != running).then(|| {
-                format!(
+            match (change_number(version), change_number(running)) {
+                (Some(wrapped), Some(this)) if wrapped == this => None,
+                (Some(wrapped), Some(this)) if wrapped > this => Some(format!(
+                    "warning: the wrappers exec {version}, newer than the running {running}; \
+                     run swl env with that swl, not this one"
+                )),
+                _ if version == running => None,
+                _ => Some(format!(
                     "warning: the wrappers exec {version}, not the running {running}; rerun swl env"
-                )
-            })
+                )),
+            }
         }
         Wrapped::Broken(reason) => {
             lines.push(format!("wrappers' swl: unknown ({reason})"));
@@ -131,20 +148,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn describe_names_the_commit_time_and_rev_when_the_build_has_them() {
+    fn describe_names_the_change_number_and_time_when_the_build_has_them() {
         assert_eq!(
-            describe(Some("abc1234"), Some("2026-11-26 10:05")),
-            "2026-11-26 10:05 (abc1234)"
+            describe(Some(12), Some("2026-12-12T10:31:52Z")),
+            "change 12 (2026-12-12T10:31:52Z)"
         );
-        assert_eq!(
-            describe(Some("abc1234-dirty"), Some("2026-11-26 10:05")),
-            "2026-11-26 10:05 (abc1234-dirty)"
-        );
-        assert_eq!(describe(Some("abc1234"), None), "(abc1234)");
+        assert_eq!(describe(Some(12), None), "change 12");
+        assert_eq!(describe(Some(12), Some("")), "change 12");
         assert_eq!(describe(None, None), "(unknown)");
-        assert_eq!(describe(Some(""), Some("")), "(unknown)");
-        assert_eq!(describe(None, Some("2026-11-26 10:05")), "(unknown)");
+        assert_eq!(describe(None, Some("2026-12-12T10:31:52Z")), "(unknown)");
         assert!(line().starts_with("swl "));
+    }
+
+    #[test]
+    fn change_number_reads_the_number_of_a_version_line() {
+        assert_eq!(
+            change_number("swl change 12 (2026-12-12T10:31:52Z)"),
+            Some(12)
+        );
+        assert_eq!(change_number("swl change 3"), Some(3));
+        assert_eq!(change_number("swl (unknown)"), None);
+        assert_eq!(change_number("swl 2026-11-26 10:05 (abc1234)"), None);
+        assert_eq!(change_number("swl change x (2026-12-12T10:31:52Z)"), None);
     }
 
     #[test]
@@ -177,8 +202,48 @@ mod tests {
     }
 
     #[test]
+    fn status_compares_change_numbers_and_the_bigger_one_is_newer() {
+        let running = "swl change 5 (2026-12-12T10:31:52Z)";
+        let exe = Path::new("/bin/swl");
+        let runs = |version: &str| Wrapped::Runs {
+            exe: PathBuf::from("/s/swl"),
+            version: version.into(),
+        };
+        // The same number is the same version, whatever the time says.
+        assert_eq!(
+            status_lines(running, exe, &runs("swl change 5 (2026-12-13T08:00:00Z)")).1,
+            None
+        );
+        assert_eq!(
+            status_lines(running, exe, &runs("swl change 4 (2026-12-20T08:00:00Z)")).1,
+            Some(
+                "warning: the wrappers exec swl change 4 (2026-12-20T08:00:00Z), not the running \
+                 swl change 5 (2026-12-12T10:31:52Z); rerun swl env"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            status_lines(running, exe, &runs("swl change 6 (2026-12-01T08:00:00Z)")).1,
+            Some(
+                "warning: the wrappers exec swl change 6 (2026-12-01T08:00:00Z), newer than the \
+                 running swl change 5 (2026-12-12T10:31:52Z); run swl env with that swl, not this one"
+                    .to_string()
+            )
+        );
+        // An swl from before change numbers is another version.
+        assert_eq!(
+            status_lines(running, exe, &runs("swl 2026-11-26 10:05 (abc1234)")).1,
+            Some(
+                "warning: the wrappers exec swl 2026-11-26 10:05 (abc1234), not the running \
+                 swl change 5 (2026-12-12T10:31:52Z); rerun swl env"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn status_warns_only_when_the_wrappers_swl_differs_or_does_not_run() {
-        let running = "swl 2026-11-26 10:05 (abc1234)";
+        let running = "swl change 5 (2026-12-12T10:31:52Z)";
         let exe = Path::new("/bin/swl");
         let runs = |version: &str| Wrapped::Runs {
             exe: PathBuf::from("/s/swl"),
@@ -188,21 +253,23 @@ mod tests {
             status_lines(running, exe, &runs(running)),
             (
                 vec![
-                    "running swl: swl 2026-11-26 10:05 (abc1234) at /bin/swl".to_string(),
-                    "wrappers' swl: swl 2026-11-26 10:05 (abc1234) at /s/swl".to_string(),
+                    "running swl: swl change 5 (2026-12-12T10:31:52Z) at /bin/swl".to_string(),
+                    "wrappers' swl: swl change 5 (2026-12-12T10:31:52Z) at /s/swl".to_string(),
                 ],
                 None
             )
         );
-        let (lines, warning) = status_lines(running, exe, &runs("swl 2026-11-20 08:00 (0123abc)"));
+        // Without a number on either side, the whole lines are compared.
         assert_eq!(
-            lines[1],
-            "wrappers' swl: swl 2026-11-20 08:00 (0123abc) at /s/swl"
+            status_lines("swl (unknown)", exe, &runs("swl (unknown)")).1,
+            None
         );
+        let (lines, warning) = status_lines(running, exe, &runs("swl (unknown)"));
+        assert_eq!(lines[1], "wrappers' swl: swl (unknown) at /s/swl");
         assert_eq!(
             warning.as_deref(),
             Some(
-                "warning: the wrappers exec swl 2026-11-20 08:00 (0123abc), not the running swl 2026-11-26 10:05 (abc1234); rerun swl env"
+                "warning: the wrappers exec swl (unknown), not the running swl change 5 (2026-12-12T10:31:52Z); rerun swl env"
             )
         );
         let (lines, warning) = status_lines(
