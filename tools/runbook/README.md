@@ -7,8 +7,11 @@ same thing.
 
 - `runbook.el`: the minor mode, step resolution, preview, results and logs.
 - `runbook-ghostel.el`: the default runner, a fresh interactive
-  [ghostel](https://github.com/dakra/ghostel) terminal per run.
+  [ghostel](https://github.com/dakra/ghostel) terminal per run, on the
+  Emacs host or over TRAMP on another.
 - `examples/demo.org`: a four-step demo.
+- `examples/sl-335-demo.org`: variables, `:extract`, an input step, a
+  manual step and a step on another host.
 - `test/`: ERT suites, run by `nix build .#legacyPackages.x86_64-linux.tests.runbook`.
 
 ## Turning it on
@@ -30,7 +33,11 @@ the mode (`user-lisp/b-runbook.el`).
 | on a step's src block | `C-c C-c` | preview running only that block |
 | on a step's heading | `C-c C-c` | preview running all its blocks in order |
 | on a step's block or heading | `C-u C-c C-c` | the same, out of order: ahead of unfinished earlier steps |
-| preview | `RET` | run it (re-checks the file first) |
+| preview | `RET` | run it (re-checks the file first); for a manual step, copy its commands |
+| on an input step's heading | `C-c C-c` | ask for its value, fill its slot, mark it `DONE` |
+| on a checkbox of a manual step without blocks | `C-c C-c` | tick it; the last one marks the step `DONE` |
+| on an item of a list of values `:extract` found | `C-c C-c` | pick it (or, when picked, drop it) |
+| `*runbook result*` | `C-c C-c` / `C-c C-k` | finish a manual step as done / as failed |
 | in the step, while its preview shows on another frame | `RET` | run it, as `RET` in the preview does |
 | preview, on `<<ref>>` in the details | `RET` / `e` | jump to that block |
 | preview | `e` | jump to the block at point |
@@ -67,12 +74,32 @@ on myhost:/tmp/
   ▸ details
 ```
 
+With variables, a `:where` and `:extract` it shows those too:
+
+```
+check-pin — Check the key has a PIN    attempt 1
+on myhost:/home/me/ ← :WHERE: ~/ on "Find the key"
+dev = /dev/hidraw3 ← :VAR-dev: on "Find the key", set by find-key
+pin = •••• ← :VAR-pin+sensitive: on "Find the key", set by type-pin
+  ▸ details
+
+    fido2-token -I "$dev"
+    → model into :VAR-model: on "Find the key"
+  ▸ details
+```
+
 Long lines wrap in the preview, as in the terminal, with a wrapped command
 line continuing under its own text. With several blocks each command has a
 `block N` line above it. Defaults
 are not shown (errexit on, not sensitive, the ghostel runner, the shell
-of the block's language); a block that differs gets one line such as
-`⚠ errexit off · sensitive` under its command. Reasons the run is refused,
+of the block's language, the default place); a block that differs gets
+one line such as `⚠ errexit off · sensitive` under its command, and
+`⚠ changed since last run` when its text or a variable it gets changed
+since the step last ran. A `:where` shows on the `on` line with where it
+came from (`← :WHERE: ... on "Phase"`, `← #+PROPERTY: WHERE ...`,
+`← :where ... on the block`); each variable the step gets has a line
+`name = value ← slot`, a sensitive value as `••••`; each `:extract`
+target a line `→ name into slot`. Reasons the run is refused,
 such as an unfinished earlier step that blocks it, are always shown
 (`✗ blocked by step ...`, one line each); a preview made with `C-u C-c C-c`
 says `⚠ OUT OF ORDER: runs before unfinished ...` instead, and `RET` runs
@@ -136,9 +163,20 @@ some-command --flag
   on a block turns that off; the preview shows which applies.
 - **Noweb**: `<<name>>` references to named blocks are always expanded,
   whatever `:noweb` says; the preview shows the expanded command.
-- **Where**: always the Emacs host, never the host of the file (a file
-  opened over TRAMP still runs its blocks locally). The directory is the
-  runbook's own directory, or the home directory when the file is remote.
+- **Where**: by default the Emacs host, never the host of the file (a
+  file opened over TRAMP still runs its blocks locally), in the
+  runbook's own directory, or the home directory when the file is
+  remote. A `:WHERE:` property on the step or an ancestor, or
+  `#+PROPERTY: WHERE` for the file, names another place, the nearest
+  winning; a `:where` header argument on a block wins over them. The
+  blocks of one step run in one terminal, so they must name the same
+  place. `HOST:DIR` is `DIR` on `HOST` over ssh (`/ssh:HOST:DIR`; `HOST:`
+  alone is the home directory there); a TRAMP file name (`/sudo::/etc`,
+  multi-hop) is used as is; any other value is a directory on the Emacs
+  host, relative to the default one. Nothing in it is expanded: `$` is
+  refused. A remote run is a ghostel terminal over TRAMP: the driver
+  script goes to a file on that host that only you can read, and removes
+  itself when it starts; `bash` and the blocks' shells must be there.
 - **`:expect`**: checks the output (without terminal escapes) must pass, all
   of them. A bare string means `contains`. Arguments are Lisp strings, so
   a regexp backslash is written twice.
@@ -148,6 +186,87 @@ some-command --flag
 - **`:sensitive t`**: the output is never stored, neither in the file nor
   in a log; only the exit code and the expect verdict are.
 - Header arguments may also come from `:header-args:` properties.
+
+### Variables
+
+Runbook variables are plain shell variables. A `:VAR-x:` property on a
+heading, or `#+PROPERTY: VAR-x` for the file, declares `x` with the
+value after it. A step sees those on its own heading, its ancestors and
+the file, the nearest winning, as Babel's `:header-args:` do; nothing
+passes between sibling steps. Names are lowercase shell names: `:VAR-X:`,
+`:VAR-sl_tmp:` and other suffixes than `+sensitive` are refused for the
+steps that see them.
+
+A step gets the variables its commands mention (`$x`, `${x...}`, also
+inside single quotes). The runner sets them before each command, as
+`x=value` assignments quoted with `shell-quote-argument`; the terminal
+shows those lines above the command, with sensitive values masked, and
+the log starts with them. The shell gets the real values through its
+environment (not its command line), as plain, unexported variables.
+`:var` and `:dir` header arguments are refused.
+
+- **Slots**: a declaration left empty (`:VAR-dev:`) is a slot, filled by
+  a step: an `:extract` block or an input step writes into the nearest
+  declaration of the name that it sees; with none the step is refused.
+  Declare the slot on a heading above both the producer and the steps
+  that use it (the phase, or the file). An empty slot is unresolved: a
+  step using it is refused, even with `C-u`. A run fills it again. The
+  slot records the step that filled it in `:SET_BY-x:` (for the file
+  `#+PROPERTY: SET_BY-x`), and the preview says so (`set by find-key`).
+  A variable filled by a step is there for the steps after it, not for
+  the step's own blocks.
+- **`:extract (dev "^\\(/dev/hidraw[0-9]+\\)")`**: a block header
+  argument of Lisp lists, one per variable, as `:expect` takes them.
+  The value is what group 1 matched, else the whole match, in the
+  output without escape codes; letter case counts. It runs when the
+  block passed otherwise, also on a `:sensitive` block, from the output
+  in memory, whose slots must then be sensitive. Several distinct values
+  are written under the block's results as a single-select checkbox list
+  (`#+attr_runbook: :extract dev`, then `- [ ] value` items); the slot
+  stays empty until one is ticked with `C-c C-c`, and a `completing-read`
+  offered right away ticks it. No match fails the block (`extract: no
+  match for dev`) and asks for a value; typing one fills the slot and
+  counts the block as passed. For a sensitive slot several values are
+  not listed: the step fails and the prompt offers them.
+- **Input steps**: a step heading with `:INPUT: name` (or
+  `name+sensitive`) and no src block. `C-c C-c` asks for the value
+  (`read-string`, or `read-passwd` when sensitive), fills the slot and
+  marks the step `DONE`; cancelling leaves it as it was. The input and
+  its slot must agree on being sensitive.
+- **Sensitive values**: a slot declared `:VAR-x+sensitive:` shows `••••`
+  in the file once filled; the value is kept on the Emacs host in
+  `$XDG_RUNTIME_DIR/runbook/<hash of the file name>/vars` (mode 0600), so
+  an agent reading the file can't see it, and it is gone after a reboot:
+  the step then says which step to run again. A value an author writes
+  into `:VAR-x+sensitive:` is only masked on display. Sensitive values
+  show as `••••` in the preview, the log's variables and the terminal's
+  echo of the command; only the shell gets them. Wherever a sensitive
+  value of 4 or more characters appears in output, `#+RESULTS:` and the
+  log show `••••` instead. Block hashes cover sensitive values salted
+  with a secret kept next to them.
+- **Generated**: `sl_tmp` is a directory on the Emacs host,
+  `$XDG_RUNTIME_DIR/runbook/<hash>/tmp/`, the same for every step and
+  attempt of the runbook, created when a step using it runs and removed
+  once every step is `DONE` or `CNCL`, or by `M-x runbook-clean-tmp`. A
+  step on another host can't use it. `sl_row` is for matrix rows, which
+  don't exist yet: a step using it is refused.
+
+### The manual runner
+
+`:RUNNER: manual` on a step, an ancestor or `#+PROPERTY: RUNNER manual`
+(or `:runner manual` on its blocks) is for steps Emacs can't run: a
+browser, another device, hardware. The blocks of one step use one
+runner. `RET` in the preview copies the commands, after their variables'
+assignments with the real values, to the kill ring, and opens
+`*runbook result*` where the preview was. Run them, paste the output
+there if you like, then `C-c C-c` to finish the step as done or
+`C-c C-k` as failed (killing the buffer fails it too). `:expect` and
+`:extract` judge the pasted text; with either, an empty paste is
+refused. A manual run writes no `:EXIT:`; its log says it was by hand.
+
+A manual step without a src block is a checklist: `- [ ]` items in its
+body, ticked with `C-c C-c`; the step is `NEXT` while some are ticked
+and `DONE` once all are.
 
 A run covers all blocks of a step, or one of them. All blocks run in one
 terminal, in order, and the run stops at the first block that fails: one
@@ -160,8 +279,10 @@ it ends:
   whole-step run removes the results of blocks it did not reach;
 - `:BLOCKS:` holds each block's latest state, `DONE`,
   `FAIL` or `TODO`, keyed by a short hash of what the block runs: its
-  command after noweb expansion, its language (which picks the shell) and
-  its errexit line (`3f2a1b9c=DONE 9d0e11aa=FAIL`). A block edited since
+  command after noweb expansion, its language (which picks the shell), its
+  errexit line and the names and values of its variables
+  (`3f2a1b9c=DONE 9d0e11aa=FAIL`), so a changed input makes the block
+  `TODO` again. A block edited since
   its last run, a new one, or one a whole-step run did not reach reads as
   `TODO`; reordered blocks keep their states; states of blocks no longer
   in the step are dropped at the next write. Identical blocks share a
@@ -177,12 +298,13 @@ it ends:
   `DONE` step leaves it `DONE` until its next run;
 - `:EXIT:` holds the exit status of the last block that ran (128+N for a
   signal); `:VERDICT:` `pass` or `fail: ...` (`block N: ...` with several
-  blocks) when a block that ran has `:expect`;
+  blocks) when a block that ran has `:expect` or `:extract`;
 - the full output of the run, without terminal escapes, goes to
   `FILE.d/<id>.log` next to the
-  file (for `deploy.org`, `deploy.d/`), one section per block with its
-  shell, exit, verdict and command; the previous attempt's log is kept as
-  `<id>.N.log`. A run of sensitive blocks only writes no log.
+  file (for `deploy.org`, `deploy.d/`), after the values of the variables
+  the run passed, one section per block with its shell, exit, verdict
+  and command; the previous attempt's log is kept as `<id>.N.log`. A run
+  of sensitive blocks only writes no log.
 
 The terminal takes input (PIN prompts, `read`). The run gets `NO_COLOR=1`
 and `CLICOLOR=0`, so tools that honour them print no colours; `TERM` stays
@@ -192,9 +314,6 @@ and type a go or stop token, which the terminal does not echo.
 The buffer follows its file (`auto-revert-mode`, remote files too), reverts
 before every write a run makes and saves right after. Plain Babel
 evaluation is off in a runbook, so nothing runs where the file lives.
-
-`:where`, `:dir`, `:var` and `:runner` other than `ghostel` are refused for
-now.
 
 ## Demo
 
@@ -215,3 +334,22 @@ says and run it again: `:ATTEMPTS:` becomes 2 and
 `/tmp/demo.d/wait-ready.1.log` keeps the first attempt. Opening the
 file over TRAMP (`/ssh:HOST:/tmp/demo.org`) still runs the blocks on the
 Emacs host; the second step prints which host that is.
+
+`examples/sl-335-demo.org` is a read-only, local discovery of FIDO2 keys
+(it needs `fido2-token`, from `libfido2`):
+
+```sh
+cp tools/runbook/examples/sl-335-demo.org /tmp/sl-335-demo.org
+emacsclient -n /tmp/sl-335-demo.org
+```
+
+`find-key` fills `dev` from `fido2-token -L` (with two keys plugged in,
+pick one in the list or the prompt); `check-pin`'s preview shows
+`dev = ... ← :VAR-dev: on "Find the key", set by find-key` and expects
+`clientPin`; `touch-key` is a manual checklist; `type-passphrase` asks
+for a value that stays `••••` in the file, the preview of
+`show-values`, the terminal's echo, its results and its log. The last
+step prints `hostname` over ssh on the host of `#+PROPERTY: WHERE` at the
+top of the file, `localhost:/tmp` (it needs ssh to localhost; change it
+to any host you can reach). The first phase overrides it with
+`:WHERE: ~/`, so its steps run here.

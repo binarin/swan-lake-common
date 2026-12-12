@@ -1,0 +1,91 @@
+# -*- mode: org; mode: runbook -*-
+#+TITLE: Runbook variables demo: find a FIDO2 key
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+#+PROPERTY: WHERE localhost:/tmp
+
+Read-only: nothing here changes a key.  Run the steps with =C-c C-c=
+on a step's heading and =RET= in the preview.  The steps of the first
+phase run on this host; the last runs over ssh on the host that
+=#+PROPERTY: WHERE= above names (=localhost=, in =/tmp=): change it there
+to try another host.
+
+* Find the key
+:PROPERTIES:
+:WHERE: ~/
+:VAR-dev:
+:VAR-secret+sensitive:
+:END:
+The steps below fill =dev= and =secret=, declared empty on this
+phase, so every step of the phase sees them.  This phase runs in your
+home directory on this host; its =:WHERE:= overrides the file's.
+
+** TODO Check fido2-token is here
+:PROPERTIES:
+:ID: has-fido2-token
+:END:
+The other steps run it; =nix shell nixpkgs#libfido2= provides it.
+#+begin_src bash :expect regex "/fido2-token$"
+command -v fido2-token
+#+end_src
+
+** TODO Find the key
+:PROPERTIES:
+:ID: find-key
+:END:
+Lists the keys plugged in; =dev= becomes the device of the one found.
+With two keys a list appears under the results: tick one (=C-c C-c=
+on it), or pick it in the prompt that comes right away.
+#+begin_src bash :extract (dev "^\\(/dev/hidraw[0-9]+\\):")
+fido2-token -L
+#+end_src
+
+** TODO Check the key has a PIN
+:PROPERTIES:
+:ID: check-pin
+:END:
+Reads the key's options; =clientPin= is there once a PIN is set.  The
+preview shows where =dev= came from.
+#+begin_src bash :expect contains "clientPin"
+fido2-token -I "$dev"
+#+end_src
+
+** TODO Touch the key
+:PROPERTIES:
+:ID: touch-key
+:RUNNER: manual
+:END:
+Nothing here can see a touch: tick each box (=C-c C-c= on it) once
+done; ticking the last marks the step done.
+- [ ] The key is still plugged in
+- [ ] Touched it
+
+** TODO Type a passphrase
+:PROPERTIES:
+:ID: type-passphrase
+:INPUT: secret+sensitive
+:END:
+=C-c C-c= here asks for a value and keeps it on this host only; the
+file shows =••••= in its slot.  Type anything of 4 characters or more,
+not a real secret.
+
+** TODO Show what the steps got
+:PROPERTIES:
+:ID: show-values
+:END:
+The terminal shows =secret=••••=; the command prints the value, and
+the results and the log show =••••= in its place.
+#+begin_src bash
+printf 'key at %s; the passphrase has %d characters: %s\n' "$dev" "${#secret}" "$secret"
+#+end_src
+
+* On another host
+Runs over ssh on the host =#+PROPERTY: WHERE= names.
+
+** TODO Print the host's name
+:PROPERTIES:
+:ID: remote-hostname
+:END:
+The preview says where it runs and where that came from.
+#+begin_src bash :expect lines 1
+hostname
+#+end_src

@@ -7,7 +7,7 @@
 ;; or M-x runbook-mode turns it on in the current buffer.
 (use-package runbook
   :ensure nil
-  :commands (runbook-mode runbook-preview runbook-pace))
+  :commands (runbook-mode runbook-preview runbook-pace runbook-clean-tmp))
 
 ;; *runbook* (a step's preview, then its terminal) goes where *compilation*
 ;; goes (b-compilation.el): the window already showing it on a visible

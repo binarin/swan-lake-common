@@ -83,6 +83,8 @@ the driver does, it goes on to the next block only when told go-NONCE."
   (declare (indent 1) (debug t))
   `(let* ((dir (file-name-as-directory (make-temp-file "runbook-test" t)))
           (file (expand-file-name "book.org" dir))
+          ;; Sensitive values and sl_tmp go under the runtime directory.
+          (process-environment (cons (concat "XDG_RUNTIME_DIR=" dir "run") process-environment))
           (runbook-test-runs nil)
           (runbook--live-runs nil)
           (buffer nil))
@@ -93,11 +95,14 @@ the driver does, it goes on to the next block only when told go-NONCE."
            (with-current-buffer buffer
              (runbook-mode 1)
              ,@body))
+       (cancel-function-timers #'runbook--offer-choices)
+       ;; A manual run still open fails when its buffer goes, into the book.
+       (dolist (name (list "*runbook*" runbook-result-buffer-name))
+         (when (get-buffer name)
+           (kill-buffer name)))
        (when (buffer-live-p buffer)
          (with-current-buffer buffer (set-buffer-modified-p nil))
          (kill-buffer buffer))
-       (when (get-buffer "*runbook*")
-         (kill-buffer "*runbook*"))
        (delete-directory dir t))))
 
 (defun runbook-test-run (id output exit)
@@ -297,7 +302,7 @@ print(1)
 :PROPERTIES:
 :ID: elsewhere
 :END:
-#+begin_src sh :where host:/tmp :var x=1 :runner manual
+#+begin_src sh :var x=1 :dir /tmp :runner docker
 true
 #+end_src
 * TODO Bad expect
@@ -324,9 +329,9 @@ echo <<nowhere>>
       (should (string-match-p "^block 2: language python" (problems "two")))
       (should (string-match-p "no block 3" (string-join (plist-get (runbook-resolve-step "two" 3 t) :problems))))
       (should (string-match-p "language python" (problems "python")))
-      (should (string-match-p ":where is not supported" (problems "elsewhere")))
-      (should (string-match-p ":var is not supported" (problems "elsewhere")))
-      (should (string-match-p "runner manual" (problems "elsewhere")))
+      (should (string-match-p ":var is not supported; declare :VAR-name: properties" (problems "elsewhere")))
+      (should (string-match-p ":dir is not supported; use :where" (problems "elsewhere")))
+      (should (string-match-p "runner docker is not supported" (problems "elsewhere")))
       (should (string-match-p "lines needs a count" (problems "bad-expect")))
       (should (string-match-p "noweb" (problems "missing-ref"))))))
 
@@ -794,7 +799,7 @@ echo three
     (should-not (string-match-p "header of block" (runbook-test-disk-text file)))
     (let ((log (runbook-test-disk-text (expand-file-name "book.d/multi.log" dir))))
       (should (string-match-p "^# ==== block 1 of 3: exit 0$" log))
-      (should (string-match-p "^# ==== block 2 of 3: exit 0, expect pass$" log))
+      (should (string-match-p "^# ==== block 2 of 3: exit 0, pass$" log))
       (should (string-match-p "^# shell: bash$" log))
       (should (string-match-p "^# shell: sh, set -eu$" log))
       (should (string-match-p "^one$" log))
@@ -1285,6 +1290,791 @@ Batch Emacs has one frame, so the frame test is replaced."
     (goto-char (runbook-find-step "first"))
     (should-not (member "new" (org-get-tags nil t)))
     (should-not (string-match-p ":new:" (runbook-test-disk-text file)))))
+
+;;; Variables
+
+(defconst runbook-test-vars-book "\
+#+PROPERTY: VAR-greeting hello
+#+PROPERTY: VAR-target
+* Find the key
+:PROPERTIES:
+:VAR-dev:
+:VAR-serial:
+:END:
+** TODO List keys
+:PROPERTIES:
+:ID: find-key
+:END:
+#+begin_src sh :extract (dev \"^\\\\(/dev/hidraw[0-9]+\\\\):\") (serial \"serial \\\\([0-9]+\\\\)\")
+fido2-token -L
+#+end_src
+** TODO Use the key
+:PROPERTIES:
+:ID: use-key
+:END:
+#+begin_src sh
+echo \"$dev ${serial} $greeting $own\"
+#+end_src
+* Elsewhere
+:PROPERTIES:
+:VAR-greeting: hi
+:END:
+** TODO A sibling phase's step
+:PROPERTIES:
+:ID: sibling
+:END:
+#+begin_src sh
+echo \"$greeting $serial\"
+#+end_src
+")
+
+(defun runbook-test-variable (resolution name)
+  "Return the variable NAME of RESOLUTION."
+  (cl-find name (plist-get resolution :variables)
+           :key (lambda (variable) (plist-get variable :name)) :test #'equal))
+
+(defun runbook-test-done (&rest ids)
+  "Mark the steps IDS done, as if they ran."
+  (save-excursion
+    (dolist (id ids)
+      (goto-char (runbook-find-step id))
+      (runbook--set-status "DONE"))))
+
+(ert-deftest runbook-test-variables-follow-babel-scoping ()
+  (runbook-test-with-book runbook-test-vars-book
+    (let ((use (runbook-resolve-step "use-key" nil t))
+          (sibling (runbook-resolve-step "sibling" nil t)))
+      ;; A step gets the variables its commands mention, from its own
+      ;; heading, its ancestors or the file; $own is its own variable.
+      (should (equal (mapcar (lambda (variable) (plist-get variable :name)) (plist-get use :variables))
+                     '("dev" "serial" "greeting")))
+      (should (equal (plist-get (runbook-test-variable use "greeting") :value) "hello"))
+      (should (equal (plist-get (runbook-test-variable use "greeting") :source) "#+PROPERTY: VAR-greeting"))
+      ;; The nearest declaration wins.
+      (should (equal (plist-get (runbook-test-variable sibling "greeting") :value) "hi"))
+      (should (equal (plist-get (runbook-test-variable sibling "greeting") :source)
+                     ":VAR-greeting: on \"Elsewhere\""))
+      ;; Nothing passes between siblings: serial is declared in another phase.
+      (should-not (runbook-test-variable sibling "serial"))
+      (should-not (plist-get sibling :problems))
+      ;; Empty slots are unresolved and refuse the run.
+      (should (equal (plist-get use :problems)
+                     '("dev is unresolved: :VAR-dev: on \"Find the key\" is empty"
+                       "serial is unresolved: :VAR-serial: on \"Find the key\" is empty")))
+      (should-error (runbook-test-run "use-key" "x" 0) :type 'user-error))))
+
+(ert-deftest runbook-test-uppercase-and-generated-declarations-are-refused ()
+  (runbook-test-with-book "\
+* Phase
+:PROPERTIES:
+:VAR-Dev: x
+:VAR-sl_tmp: /tmp
+:VAR-pin+secret: 1
+:END:
+** TODO Step
+:PROPERTIES:
+:ID: step
+:END:
+#+begin_src sh
+true
+#+end_src
+* TODO Outside
+:PROPERTIES:
+:ID: outside
+:END:
+#+begin_src sh
+true
+#+end_src
+"
+    (should (equal (plist-get (runbook-resolve-step "step") :problems)
+                   '(":VAR-Dev: on \"Phase\": runbook variables are lowercase shell names"
+                     ":VAR-sl_tmp: on \"Phase\": sl_tmp is set by the runner, not declared"
+                     ":VAR-pin+secret: on \"Phase\": only +sensitive may follow a variable's name")))
+    ;; Only steps that see them are refused.
+    (should-not (plist-get (runbook-resolve-step "outside" nil t) :problems))))
+
+(ert-deftest runbook-test-extract-fills-the-declared-slot ()
+  (runbook-test-with-book runbook-test-vars-book
+    ;; The preview names the slot each target fills.
+    (runbook-test-preview "find-key")
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p (concat "^    fido2-token -L\n"
+                                      "    → dev into :VAR-dev: on \"Find the key\"\n"
+                                      "    → serial into :VAR-serial: on \"Find the key\"\n")
+                              (runbook-test-visible-text))))
+    (runbook-test-run "find-key" "\e[1m/dev/hidraw3\e[0m: serial 1234 (YubiKey)\r\n" 0)
+    (should (equal (runbook-test-status "find-key") "DONE"))
+    (should (equal (runbook-test-property "find-key" "VERDICT") "pass"))
+    ;; Group 1 of each regexp, from the output without escape codes, into
+    ;; the nearest ancestor that declares it.
+    (let ((disk (runbook-test-disk-text file)))
+      (should (string-match-p "^:VAR-dev: /dev/hidraw3$" disk))
+      (should (string-match-p "^:VAR-serial: 1234$" disk))
+      (should (string-match-p "^:SET_BY-dev: find-key$" disk)))
+    (let* ((use (runbook-resolve-step "use-key"))
+           (dev (runbook-test-variable use "dev")))
+      (should-not (plist-get use :problems))
+      (should (equal (plist-get dev :value) "/dev/hidraw3"))
+      (should (equal (runbook-describe-variable dev)
+                     "dev = /dev/hidraw3 ← :VAR-dev: on \"Find the key\", set by find-key")))
+    ;; The preview names each variable's slot and the step that filled it.
+    (runbook-test-preview "use-key")
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^dev = /dev/hidraw3 ← :VAR-dev: on \"Find the key\", set by find-key$"
+                              (runbook-test-visible-text)))
+      (should (string-match-p "^greeting = hello ← #\\+PROPERTY: VAR-greeting$" (runbook-test-visible-text))))
+    ;; A re-run overwrites the slot.
+    (runbook-test-run "find-key" "/dev/hidraw5: serial 99\n" 0)
+    (should (string-match-p "^:VAR-dev: /dev/hidraw5$" (runbook-test-disk-text file)))
+    (should (string-match-p "^:VAR-serial: 99$" (runbook-test-disk-text file)))))
+
+(ert-deftest runbook-test-extract-whole-match-and-file-slot ()
+  (runbook-test-with-book "\
+#+PROPERTY: VAR-version
+* TODO Read the version
+:PROPERTIES:
+:ID: version
+:END:
+#+begin_src sh :extract (version \"v[0-9.]+\")
+tool --version
+#+end_src
+"
+    (runbook-test-run "version" "tool v1.2.3 (build 7)\n" 0)
+    (should (equal (runbook-test-status "version") "DONE"))
+    (should (string-match-p "^#\\+PROPERTY: VAR-version v1\\.2\\.3$" (runbook-test-disk-text file)))
+    (should (string-match-p "^#\\+PROPERTY: SET_BY-version version$" (runbook-test-disk-text file)))))
+
+(ert-deftest runbook-test-extract-target-needs-a-slot ()
+  (runbook-test-with-book "\
+* TODO No slot
+:PROPERTIES:
+:ID: no-slot
+:END:
+#+begin_src sh :extract (dev \"x\")
+true
+#+end_src
+* TODO Bad extract
+:PROPERTIES:
+:ID: bad
+:VAR-dev:
+:END:
+#+begin_src sh :extract (Dev \"x\") (dev \"\\\\(\")
+true
+#+end_src
+"
+    (should (equal (plist-get (runbook-resolve-step "no-slot") :problems)
+                   '("extract dev: no :VAR-dev: slot on the step, its ancestors or the file; declare it empty where the steps using it see it")))
+    (should (string-match-p "extract Dev: runbook variables are lowercase"
+                            (string-join (plist-get (runbook-resolve-step "bad" nil t) :problems))))
+    (runbook-test-preview "no-slot")
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^✗ extract dev: no :VAR-dev: slot" (runbook-test-visible-text))))))
+
+(ert-deftest runbook-test-parse-extract ()
+  (should (equal (runbook-parse-extract nil) nil))
+  (should (equal (runbook-parse-extract "(dev \"^\\\\(/dev/hidraw[0-9]+\\\\)\") (pin \"[0-9]+\")")
+                 '(("dev" . "^\\(/dev/hidraw[0-9]+\\)") ("pin" . "[0-9]+"))))
+  (should-error (runbook-parse-extract "dev \"x\"") :type 'user-error)
+  (should-error (runbook-parse-extract "(dev \"x\") (dev \"y\")") :type 'user-error)
+  (should-error (runbook-parse-extract "(sl_tmp \"x\")") :type 'user-error)
+  (should-error (runbook-parse-extract "(dev \"\\\\(\")") :type 'user-error)
+  (should (equal (runbook-extract-matches "^\\(/dev/[a-z0-9]+\\)" "/dev/a1 x\n/dev/b2 y\n/dev/a1 z")
+                 '("/dev/a1" "/dev/b2")))
+  (should (equal (runbook-extract-matches "v[0-9]" "v1 v2") '("v1" "v2")))
+  (should (equal (runbook-extract-matches "V[0-9]" "v1") nil)))
+
+(ert-deftest runbook-test-extract-several-matches-make-a-checkbox-list ()
+  (runbook-test-with-book runbook-test-vars-book
+    (runbook-test-run "find-key" "/dev/hidraw3: serial 1\n/dev/hidraw5: serial 1\n" 0)
+    ;; The run passed; dev waits for a choice, serial had one value.
+    (should (equal (runbook-test-status "find-key") "DONE"))
+    (let ((disk (runbook-test-disk-text file)))
+      (should (string-match-p "^:VAR-dev:$" disk))
+      (should (string-match-p "^:VAR-serial: 1$" disk))
+      (should (string-match-p (concat "^#\\+RESULTS:\n: /dev/hidraw3: serial 1\n: /dev/hidraw5: serial 1\n"
+                                      "#\\+attr_runbook: :extract dev\n"
+                                      "- \\[ \\] /dev/hidraw3\n"
+                                      "- \\[ \\] /dev/hidraw5\n")
+                              disk)))
+    (should (string-match-p "dev is unresolved" (string-join (plist-get (runbook-resolve-step "use-key") :problems))))
+    ;; A completing-read is offered at once; picking ticks the item.
+    (should (timer--function (car (cl-remove-if-not (lambda (timer) (eq (timer--function timer) #'runbook--offer-choices))
+                                                    timer-list))))
+    (let ((asked nil))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _) (setq asked collection) "/dev/hidraw5")))
+        (runbook-test-run-timers))
+      (should (equal asked '("/dev/hidraw3" "/dev/hidraw5"))))
+    (let ((disk (runbook-test-disk-text file)))
+      (should (string-match-p "^- \\[ \\] /dev/hidraw3\n- \\[X\\] /dev/hidraw5$" disk))
+      (should (string-match-p "^:VAR-dev: /dev/hidraw5$" disk)))
+    (should-not (plist-get (runbook-resolve-step "use-key") :problems))
+    ;; C-c C-c on another item ticks it instead.
+    (goto-char (point-min))
+    (search-forward "- [ ] /dev/hidraw3")
+    (should (runbook--ctrl-c-ctrl-c))
+    (let ((disk (runbook-test-disk-text file)))
+      (should (string-match-p "^- \\[X\\] /dev/hidraw3\n- \\[ \\] /dev/hidraw5$" disk))
+      (should (string-match-p "^:VAR-dev: /dev/hidraw3$" disk)))
+    ;; On the ticked one it unticks it: the slot is empty again.
+    (goto-char (point-min))
+    (search-forward "- [X] /dev/hidraw3")
+    (should (runbook--ctrl-c-ctrl-c))
+    (should (string-match-p "^:VAR-dev:$" (runbook-test-disk-text file)))
+    ;; A re-run with one match replaces the list.
+    (runbook-test-run "find-key" "/dev/hidraw7: serial 1\n" 0)
+    (let ((disk (runbook-test-disk-text file)))
+      (should-not (string-match-p "attr_runbook" disk))
+      (should (string-match-p "^:VAR-dev: /dev/hidraw7$" disk)))))
+
+(defun runbook-test-run-timers ()
+  "Run the timers that are due."
+  (accept-process-output nil 0.01))
+
+(ert-deftest runbook-test-extract-no-match-asks-for-a-value ()
+  (runbook-test-with-book runbook-test-vars-book
+    ;; Cancelled: the step stays failed.
+    (runbook-test-run "find-key" "/dev/hidraw3: no serial\n" 0)
+    (should (equal (runbook-test-status "find-key") "FAIL"))
+    (should (equal (runbook-test-property "find-key" "VERDICT") "fail: extract: no match for serial"))
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) (signal 'quit nil))))
+      (runbook-test-run-timers))
+    (should (equal (runbook-test-status "find-key") "FAIL"))
+    (should (string-match-p "^:VAR-serial:$" (runbook-test-disk-text file)))
+    ;; A typed value fills the slot, and the step is done.
+    (runbook-test-run "find-key" "/dev/hidraw3: no serial\n" 0)
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "4242")))
+      (runbook-test-run-timers))
+    (should (equal (runbook-test-status "find-key") "DONE"))
+    (should (equal (runbook-test-property "find-key" "VERDICT") "pass"))
+    (should (equal (runbook-test-block-states "find-key") "DONE"))
+    (let ((disk (runbook-test-disk-text file)))
+      (should (string-match-p "^:VAR-serial: 4242$" disk))
+      (should (string-match-p "^:VAR-dev: /dev/hidraw3$" disk)))))
+
+(defconst runbook-test-sensitive-book "\
+* Keys
+:PROPERTIES:
+:VAR-pin+sensitive:
+:VAR-token+sensitive:
+:VAR-name+sensitive: alice-the-admin
+:END:
+** TODO Enter the PIN
+:PROPERTIES:
+:ID: enter-pin
+:INPUT: pin+sensitive
+:END:
+** TODO Make a token
+:PROPERTIES:
+:ID: make-token
+:END:
+#+begin_src bash :sensitive t :extract (token \"^token: \\\\(.*\\\\)$\")
+make-token
+#+end_src
+** TODO Use them
+:PROPERTIES:
+:ID: use
+:END:
+#+begin_src bash
+echo \"pin $pin, token $token, name $name\"
+#+end_src
+")
+
+(ert-deftest runbook-test-input-step-fills-its-slot ()
+  (runbook-test-with-book (concat runbook-test-vars-book "\
+* Ask
+:PROPERTIES:
+:VAR-host:
+:END:
+** TODO Name the host
+:PROPERTIES:
+:ID: name-host
+:INPUT: host
+:END:
+** TODO Use it
+:PROPERTIES:
+:ID: use-host
+:END:
+#+begin_src sh
+ssh \"$host\" true
+#+end_src
+")
+    (runbook-test-done "find-key" "use-key" "sibling")
+    (goto-char (runbook-find-step "name-host"))
+    ;; Cancelling leaves it unchanged.
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) (signal 'quit nil))))
+      (should (eq (condition-case nil (runbook--ctrl-c-ctrl-c) (quit 'quit)) 'quit)))
+    (should (equal (runbook-test-status "name-host") "TODO"))
+    (cl-letf (((symbol-function 'read-string) (lambda (prompt &rest _)
+                                               (should (equal prompt "host (Name the host): "))
+                                               "sitri")))
+      (goto-char (runbook-find-step "name-host"))
+      (should (runbook--ctrl-c-ctrl-c)))
+    (should (equal (runbook-test-status "name-host") "DONE"))
+    (should (string-match-p "^:VAR-host: sitri\n:SET_BY-host: name-host$" (runbook-test-disk-text file)))
+    (should (equal (runbook-describe-variable (runbook-test-variable (runbook-resolve-step "use-host") "host"))
+                   "host = sitri ← :VAR-host: on \"Ask\", set by name-host"))
+    ;; Run again, it overwrites the slot.
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "furfur")))
+      (goto-char (runbook-find-step "name-host"))
+      (runbook--ctrl-c-ctrl-c))
+    (should (string-match-p "^:VAR-host: furfur$" (runbook-test-disk-text file)))))
+
+(ert-deftest runbook-test-input-step-problems ()
+  (runbook-test-with-book "\
+* Keys
+:PROPERTIES:
+:VAR-pin+sensitive:
+:VAR-host:
+:END:
+** TODO Plain into sensitive
+:PROPERTIES:
+:ID: plain
+:INPUT: pin
+:END:
+** TODO Sensitive into plain
+:PROPERTIES:
+:ID: secret
+:INPUT: host+sensitive
+:END:
+** TODO No slot
+:PROPERTIES:
+:ID: none
+:INPUT: user
+:END:
+"
+    (cl-flet ((problems (id) (plist-get (runbook-resolve-step id nil t) :problems)))
+      (should (equal (problems "plain")
+                     '("input pin: its slot :VAR-pin+sensitive: on \"Keys\" is sensitive; write :INPUT: pin+sensitive")))
+      (should (equal (problems "secret")
+                     '("input host: a sensitive value needs a :VAR-host+sensitive: slot, not :VAR-host: on \"Keys\"")))
+      (should (string-match-p "input user: no :VAR-user: slot" (car (problems "none")))))
+    ;; With problems C-c C-c shows them rather than asking.
+    (goto-char (runbook-find-step "plain"))
+    (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (error "Asked"))))
+      (save-current-buffer (runbook--ctrl-c-ctrl-c)))
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^✗ input pin: its slot" (runbook-test-visible-text))))))
+
+(ert-deftest runbook-test-sensitive-values-stay-off-the-file ()
+  (runbook-test-with-book runbook-test-sensitive-book
+    (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (copy-sequence "123456"))))
+      (goto-char (runbook-find-step "enter-pin"))
+      (runbook--ctrl-c-ctrl-c))
+    (should (equal (runbook-test-status "enter-pin") "DONE"))
+    ;; Extracted from a sensitive block, from the output in memory.
+    (runbook-test-run "make-token" "token: tok-very-secret\n" 0)
+    (should (equal (runbook-test-status "make-token") "DONE"))
+    (let ((disk (runbook-test-disk-text file))
+          (store (runbook--store-file (runbook--file-key))))
+      (should (string-match-p "^:VAR-pin\\+sensitive: ••••$" disk))
+      (should (string-match-p "^:VAR-token\\+sensitive: ••••$" disk))
+      (should-not (string-match-p "123456\\|tok-very-secret" disk))
+      ;; The values are kept under XDG_RUNTIME_DIR, for the user only.
+      (should (string-prefix-p (expand-file-name "run/runbook/" dir) store))
+      (should (= (file-modes store) #o600))
+      (should (= (file-modes (file-name-directory store)) #o700))
+      (should (string-match-p "tok-very-secret" (runbook-test-disk-text store))))
+    (let ((use (runbook-resolve-step "use")))
+      (should-not (plist-get use :problems))
+      (should (equal (plist-get (runbook-test-variable use "pin") :value) "123456"))
+      ;; An author's literal value is only masked on display.
+      (should (equal (plist-get (runbook-test-variable use "name") :value) "alice-the-admin"))
+      (should (equal (runbook-describe-variable (runbook-test-variable use "pin"))
+                     "pin = •••• ← :VAR-pin+sensitive: on \"Keys\", set by enter-pin")))
+    (runbook-test-preview "use")
+    (with-current-buffer runbook-buffer-name
+      (let ((text (buffer-string)))
+        (should (string-match-p "^name = •••• ← :VAR-name\\+sensitive: on \"Keys\"$" text))
+        (should-not (string-match-p "123456\\|tok-very-secret\\|alice-the-admin" text))))
+    ;; The block hash tells nothing about the values: it changes with them.
+    (let ((hash (plist-get (car (plist-get (runbook-resolve-step "use") :blocks)) :hash)))
+      (runbook-test-run "use" "pin 123456, token tok-very-secret, name alice-the-admin; 12\n" 0)
+      ;; Output that shows a sensitive value of 4 characters or more is masked.
+      (should (equal (runbook-test-block-results "use" 1) ": pin ••••, token ••••, name ••••; 12\n"))
+      (let ((log (runbook-test-disk-text (expand-file-name "book.d/use.log" dir))))
+        (should (string-match-p "^# variables:\n#   pin=••••\n#   token=••••\n#   name=••••\n" log))
+        (should (string-match-p "^pin ••••, token ••••, name ••••; 12$" log))
+        (should-not (string-match-p "123456\\|tok-very-secret\\|alice-the-admin" log)))
+      (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (copy-sequence "654321"))))
+        (goto-char (runbook-find-step "enter-pin"))
+        (runbook--ctrl-c-ctrl-c))
+      (let ((block (car (plist-get (runbook-resolve-step "use") :blocks))))
+        (should-not (equal (plist-get block :hash) hash))
+        (should (equal (plist-get block :state) "TODO"))
+        (should (plist-get block :changed)))
+      (runbook-test-preview "use")
+      (with-current-buffer runbook-buffer-name
+        (should (string-match-p "^    ⚠ changed since last run$" (runbook-test-visible-text)))))
+    ;; After a reboot the value is gone; the producer must run again.
+    (delete-file (runbook--store-file (runbook--file-key)))
+    (should (member "pin is unresolved: its value is no longer kept on the Emacs host; run enter-pin again"
+                    (plist-get (runbook-resolve-step "use") :problems)))))
+
+(ert-deftest runbook-test-sensitive-extract-needs-a-sensitive-slot ()
+  (runbook-test-with-book "\
+* Keys
+:PROPERTIES:
+:VAR-token:
+:END:
+** TODO Make a token
+:PROPERTIES:
+:ID: make-token
+:END:
+#+begin_src bash :sensitive t :extract (token \"token: \\\\(.*\\\\)\")
+make-token
+#+end_src
+"
+    (should (equal (plist-get (runbook-resolve-step "make-token") :problems)
+                   '("extract token: the block is sensitive, so its slot must be :VAR-token+sensitive:, not :VAR-token: on \"Keys\"")))))
+
+(ert-deftest runbook-test-sensitive-extract-with-several-matches-asks ()
+  (runbook-test-with-book runbook-test-sensitive-book
+    (runbook-test-done "enter-pin")
+    (runbook-test-run "make-token" "token: aaaa1\ntoken: bbbb2\n" 0)
+    ;; The values can't be listed in the file: the step fails until one is picked.
+    (should (equal (runbook-test-status "make-token") "FAIL"))
+    (should-not (string-match-p "aaaa1\\|bbbb2\\|attr_runbook" (runbook-test-disk-text file)))
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "bbbb2")))
+      (runbook-test-run-timers))
+    (should (equal (runbook-test-status "make-token") "DONE"))
+    (should (equal (plist-get (runbook-test-variable (runbook-resolve-step "use" nil t) "token") :value)
+                   "bbbb2"))))
+
+(ert-deftest runbook-test-preamble-in-the-driver ()
+  (runbook-test-with-book runbook-test-sensitive-book
+    (runbook-test-done "enter-pin" "make-token")
+    (goto-char (point-min))
+    (search-forward ":VAR-token+sensitive:")
+    (insert " it's a token")
+    (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (copy-sequence "123456"))))
+      (goto-char (runbook-find-step "enter-pin"))
+      (runbook--ctrl-c-ctrl-c))
+    (let ((runbook-run-function #'runbook-test-deferred-runner))
+      (runbook--start (current-buffer) (runbook-resolve-step "use"))
+      (let* ((run (car runbook-test-runs))
+             (driver (string-remove-prefix "RUNBOOK_DRIVER=" (car (runbook-run-environment run)))))
+        ;; The terminal shows the assignments, sensitive values masked.
+        (should (string-search (shell-quote-argument "    pin=••••\n    token=••••\n    name=••••\n    echo") driver))
+        ;; The shell gets the real ones, quoted, through its environment.
+        (should (string-search (concat "RUNBOOK_VARS="
+                                       (shell-quote-argument "pin=123456\ntoken=it\\'s\\ a\\ token\nname=alice-the-admin\n")
+                                       " bash -c "
+                                       (shell-quote-argument "eval \"$RUNBOOK_VARS\"; unset RUNBOOK_VARS\nset -euo pipefail\necho"))
+                               driver))
+        (runbook-run-finish run 1)))))
+
+(ert-deftest runbook-test-mask-output ()
+  (should (equal (runbook-mask-output "pin 123 is 1234; 12345 too" '("123" "1234" "12345"))
+                 "pin 123 is ••••; •••• too")))
+
+
+;;; Manual runner
+
+(defconst runbook-test-manual-book "\
+#+PROPERTY: VAR-dev /dev/hidraw3
+* Phase
+:PROPERTIES:
+:RUNNER: manual
+:VAR-pin+sensitive: 9876
+:VAR-model:
+:END:
+** TODO Read the key in the browser
+:PROPERTIES:
+:ID: browser
+:END:
+#+begin_src sh :expect contains \"clientPin\" :extract (model \"model: \\\\(.*\\\\)\")
+fido2-token -I \"$dev\" $pin
+#+end_src
+** TODO Touch the key
+:PROPERTIES:
+:ID: touch
+:END:
+- [ ] The key blinks
+- [ ] Touched it
+** TODO Mixed
+:PROPERTIES:
+:ID: mixed
+:END:
+#+begin_src sh
+true
+#+end_src
+#+begin_src sh :runner ghostel
+true
+#+end_src
+")
+
+(ert-deftest runbook-test-manual-run-copies-and-takes-a-paste ()
+  (runbook-test-with-book runbook-test-manual-book
+    (let ((kill-ring nil))
+      (runbook-test-preview "browser")
+      (with-current-buffer runbook-buffer-name
+        (should (string-match-p "RET: copy the commands" header-line-format))
+        (should (string-match-p "^      runner    manual: RET copies the commands" (buffer-string)))
+        (should (string-match-p "^pin = •••• ← :VAR-pin\\+sensitive: on \"Phase\"$" (buffer-string)))
+        (runbook-preview-run))
+      ;; The commands, with the real values, are in the kill ring.
+      (should (equal (car kill-ring) "dev=/dev/hidraw3\npin=9876\nfido2-token -I \"$dev\" $pin\n"))
+      (should (equal (runbook-test-status "browser") "NEXT"))
+      (with-current-buffer runbook-result-buffer-name
+        (should (derived-mode-p 'runbook-result-mode))
+        (should (eq (key-binding (kbd "C-c C-c")) 'runbook-result-done))
+        ;; :expect and :extract need a paste.
+        (should-error (runbook-result-done) :type 'user-error)
+        (insert "options: clientPin\nmodel: YubiKey 5\npin was 9876\n")
+        (runbook-result-done))
+      (should-not (get-buffer runbook-result-buffer-name))
+      (should (equal (runbook-test-status "browser") "DONE"))
+      (should (equal (runbook-test-property "browser" "VERDICT") "pass"))
+      (should-not (runbook-test-property "browser" "EXIT"))
+      (should (equal (runbook-test-block-results "browser" 1)
+                     ": options: clientPin\n: model: YubiKey 5\n: pin was ••••\n"))
+      (should (string-match-p "^:VAR-model: YubiKey 5$" (runbook-test-disk-text file)))
+      (let ((log (runbook-test-disk-text (expand-file-name "book.d/browser.log" dir))))
+        (should (string-match-p "^# run by hand (manual runner); output as pasted$" log))
+        (should (string-match-p "^#   pin=••••$" log))
+        (should (string-match-p "^# ==== block 1 of 1: done, pass$" log))))))
+
+(ert-deftest runbook-test-manual-run-failed-or-not-matching ()
+  (runbook-test-with-book runbook-test-manual-book
+    (let ((kill-ring nil))
+      (runbook--start (current-buffer) (runbook-resolve-step "browser"))
+      (with-current-buffer runbook-result-buffer-name
+        (runbook-result-failed))
+      (should (equal (runbook-test-status "browser") "FAIL"))
+      (should (equal (runbook-test-property "browser" "VERDICT") "fail: marked failed by hand"))
+      ;; The pasted text is judged: a failed :expect fails it.
+      (runbook--start (current-buffer) (runbook-resolve-step "browser"))
+      (with-current-buffer runbook-result-buffer-name
+        (insert "options: none\nmodel: x\n")
+        (runbook-result-done))
+      (should (equal (runbook-test-status "browser") "FAIL"))
+      (should (equal (runbook-test-property "browser" "VERDICT") "fail: missing \"clientPin\""))
+      ;; Killing the result buffer fails the run too.
+      (runbook--start (current-buffer) (runbook-resolve-step "browser"))
+      (kill-buffer runbook-result-buffer-name)
+      (should-not runbook--live-runs)
+      (should (equal (runbook-test-status "browser") "FAIL")))))
+
+(ert-deftest runbook-test-manual-checklist-and-mixed-runners ()
+  (runbook-test-with-book runbook-test-manual-book
+    (should (string-match-p "the blocks mix runners (manual, ghostel)"
+                            (string-join (plist-get (runbook-resolve-step "mixed" nil t) :problems))))
+    (should (eq (plist-get (runbook-resolve-step "touch" nil t) :kind) 'checklist))
+    (goto-char (runbook-find-step "touch"))
+    (should-error (runbook--ctrl-c-ctrl-c) :type 'user-error)
+    (search-forward "- [ ] The key blinks")
+    (should (runbook--ctrl-c-ctrl-c))
+    (should (equal (runbook-test-status "touch") "NEXT"))
+    (search-forward "- [ ] Touched it")
+    (should (runbook--ctrl-c-ctrl-c))
+    (should (equal (runbook-test-status "touch") "DONE"))
+    (should (string-match-p "^\\*\\* DONE Touch the key\n\\(?:.*\n\\)*- \\[X\\] The key blinks\n- \\[X\\] Touched it$"
+                            (runbook-test-disk-text file)))))
+
+
+;;; Where
+
+(ert-deftest runbook-test-where-directory ()
+  (should (equal (runbook-where-directory "sitri:/srv/x" "/base/") "/ssh:sitri:/srv/x"))
+  (should (equal (runbook-where-directory "root@sitri:" "/base/") "/ssh:root@sitri:"))
+  (should (equal (runbook-where-directory "/sudo::/etc" "/base/") "/sudo::/etc"))
+  (should (equal (runbook-where-directory "/ssh:a|sudo:b:/etc" "/base/") "/ssh:a|sudo:b:/etc"))
+  (should (equal (runbook-where-directory "/var/tmp" "/base/") "/var/tmp/"))
+  (should (equal (runbook-where-directory "sub" "/base/") "/base/sub/"))
+  (should-error (runbook-where-directory "sitri:$dir" "/base/") :type 'user-error))
+
+(ert-deftest runbook-test-where-from-properties-and-header ()
+  (runbook-test-with-book "\
+#+PROPERTY: WHERE furfur:/srv
+* Phase
+:PROPERTIES:
+:WHERE: sitri:
+:END:
+** TODO Inherited
+:PROPERTIES:
+:ID: inherited
+:END:
+#+begin_src sh
+echo \"$sl_tmp\"
+#+end_src
+** TODO Header wins
+:PROPERTIES:
+:ID: header
+:END:
+#+begin_src sh :where /var/tmp
+true
+#+end_src
+* TODO File level
+:PROPERTIES:
+:ID: file-level
+:END:
+#+begin_src sh
+true
+#+end_src
+* TODO Two places
+:PROPERTIES:
+:ID: two-places
+:END:
+#+begin_src sh :where /tmp
+true
+#+end_src
+#+begin_src sh
+true
+#+end_src
+* TODO Variable in where
+:PROPERTIES:
+:ID: variable
+:WHERE: host:$dir
+:END:
+#+begin_src sh
+true
+#+end_src
+"
+    (let ((where (plist-get (runbook-resolve-step "inherited" nil t) :where)))
+      (should (equal (plist-get where :directory) "/ssh:sitri:"))
+      (should (equal (plist-get where :host) "sitri"))
+      (should (plist-get where :remote))
+      (should (equal (plist-get where :source) ":WHERE: sitri: on \"Phase\"")))
+    ;; sl_tmp is on the Emacs host.
+    (should (member "sl_tmp is on the Emacs host; not available on sitri"
+                    (plist-get (runbook-resolve-step "inherited" nil t) :problems)))
+    (let ((where (plist-get (runbook-resolve-step "header" nil t) :where)))
+      (should (equal (plist-get where :directory) "/var/tmp/"))
+      (should-not (plist-get where :remote))
+      (should (equal (plist-get where :source) ":where /var/tmp on the block")))
+    (let ((where (plist-get (runbook-resolve-step "file-level" nil t) :where)))
+      (should (equal (plist-get where :directory) "/ssh:furfur:/srv"))
+      (should (equal (plist-get where :source) "#+PROPERTY: WHERE furfur:/srv")))
+    (should (string-match-p "the blocks name different places"
+                            (string-join (plist-get (runbook-resolve-step "two-places" nil t) :problems))))
+    (should (member ":where host:$dir: no variables in :where; it is used as written"
+                    (plist-get (runbook-resolve-step "variable" nil t) :problems)))
+    ;; The preview says where it runs and where that came from.
+    (goto-char (runbook-find-step "file-level"))
+    (let ((current-prefix-arg '(4)))
+      (save-current-buffer (runbook--ctrl-c-ctrl-c)))
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^on /ssh:furfur:/srv ← #\\+PROPERTY: WHERE furfur:/srv$"
+                              (runbook-test-visible-text))))))
+
+(ert-deftest runbook-test-remote-where-writes-a-driver-there ()
+  (runbook-test-with-book "\
+* TODO Remote
+:PROPERTIES:
+:ID: remote
+:WHERE: /mock::/tmp
+:END:
+#+begin_src sh
+hostname
+#+end_src
+"
+    ;; The remote host is stood in for by files and checks on this one.
+    (let ((runbook-run-function #'runbook-test-deferred-runner)
+          (written nil))
+      (cl-letf (((symbol-function 'runbook--run-directory) (lambda (_where) "/mock::/tmp/"))
+                ((symbol-function 'executable-find) (lambda (&rest _) "/bin/sh"))
+                ((symbol-function 'runbook--write-remote-driver)
+                 (lambda (directory script) (setq written (cons directory script)) "/mock::/tmp/runbook-driver-x")))
+        (runbook--start (current-buffer) (runbook-resolve-step "remote")))
+      (let ((run (car runbook-test-runs)))
+        (should (equal (car written) "/mock::/tmp/"))
+        (should (string-prefix-p "rm -f -- \"$0\"\n" (cdr written)))
+        (should (equal (runbook-run-command run) "exec bash /tmp/runbook-driver-x"))
+        (should (equal (runbook-run-environment run) '("NO_COLOR=1" "CLICOLOR=0")))
+        (runbook-run-finish run 1)))))
+
+
+;;; sl_tmp
+
+(ert-deftest runbook-test-sl-tmp-lives-until-the-runbook-is-finished ()
+  (runbook-test-with-book "\
+* TODO Write a file
+:PROPERTIES:
+:ID: write
+:END:
+#+begin_src sh
+echo x > \"$sl_tmp/x\"
+#+end_src
+* TODO Use sl_row
+:PROPERTIES:
+:ID: row
+:END:
+#+begin_src sh
+echo \"$sl_row\"
+#+end_src
+"
+    (let* ((resolution (runbook-resolve-step "write"))
+           (tmp (runbook-test-variable resolution "sl_tmp")))
+      (should (equal (plist-get tmp :value)
+                     (expand-file-name "tmp/" (runbook-runtime-directory (runbook--file-key)))))
+      (should (string-prefix-p (expand-file-name "run/runbook/" dir) (plist-get tmp :value)))
+      (should-not (file-exists-p (plist-get tmp :value)))
+      (should (member "sl_row is unresolved: the step is not in a matrix row"
+                      (plist-get (runbook-resolve-step "row" nil t) :problems)))
+      ;; Created on first use.
+      (runbook-test-run "write" "" 0)
+      (should (file-directory-p (plist-get tmp :value)))
+      (should (= (file-modes (plist-get tmp :value)) #o700))
+      (runbook-clean-tmp)
+      (should-not (file-exists-p (plist-get tmp :value)))
+      (runbook-test-run "write" "" 0)
+      (should (file-directory-p (plist-get tmp :value)))
+      ;; Removed once every step is done or skipped.
+      (goto-char (runbook-find-step "row"))
+      (org-todo "CNCL")
+      (should-not (file-exists-p (plist-get tmp :value))))))
+
+
+;;; The variables demo
+
+(defconst runbook-test-variables-demo
+  (expand-file-name "../examples/sl-335-demo.org"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "The example runbook of variables, input, manual steps and :where.")
+
+(ert-deftest runbook-test-variables-demo-walkthrough ()
+  (runbook-test-with-book (with-temp-buffer
+                            (insert-file-contents runbook-test-variables-demo)
+                            (buffer-string))
+    (runbook-test-run "has-fido2-token" "/run/current-system/sw/bin/fido2-token\n" 0)
+    (should (equal (runbook-test-status "has-fido2-token") "DONE"))
+    (should (equal (plist-get (plist-get (runbook-resolve-step "find-key") :where) :source)
+                   ":WHERE: ~/ on \"Find the key\""))
+    ;; Two keys: a list to pick from.
+    (runbook-test-run "find-key" "/dev/hidraw3: vendor=0x1050, product=0x0407 (Yubico YubiKey OTP+FIDO+CCID)\n/dev/hidraw7: vendor=0x1050, product=0x0407 (Yubico YubiKey OTP+FIDO+CCID)\n" 0)
+    (should (string-match-p "^- \\[ \\] /dev/hidraw3\n- \\[ \\] /dev/hidraw7$" (runbook-test-disk-text file)))
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "/dev/hidraw7")))
+      (runbook-test-run-timers))
+    (runbook-test-preview "check-pin")
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^dev = /dev/hidraw7 ← :VAR-dev: on \"Find the key\", set by find-key$"
+                              (runbook-test-visible-text))))
+    (runbook-test-run "check-pin" "options: rk, up, noplat, clientPin\n" 0)
+    (should (equal (runbook-test-status "check-pin") "DONE"))
+    (goto-char (runbook-find-step "touch-key"))
+    (dolist (item '("- [ ] The key is still plugged in" "- [ ] Touched it"))
+      (search-forward item)
+      (runbook--ctrl-c-ctrl-c))
+    (should (equal (runbook-test-status "touch-key") "DONE"))
+    (cl-letf (((symbol-function 'read-passwd) (lambda (&rest _) (copy-sequence "hunter22"))))
+      (goto-char (runbook-find-step "type-passphrase"))
+      (runbook--ctrl-c-ctrl-c))
+    (should (equal (runbook-test-status "type-passphrase") "DONE"))
+    (runbook-test-preview "show-values")
+    (with-current-buffer runbook-buffer-name
+      (should (string-match-p "^secret = •••• ← :VAR-secret\\+sensitive: on \"Find the key\", set by type-passphrase$"
+                              (runbook-test-visible-text))))
+    (runbook-test-run "show-values" "key at /dev/hidraw7; the passphrase has 8 characters: hunter22\n" 0)
+    (should (equal (runbook-test-block-results "show-values" 1)
+                   ": key at /dev/hidraw7; the passphrase has 8 characters: ••••\n"))
+    (should-not (string-search "hunter22" (runbook-test-disk-text file)))
+    (should-not (string-search "hunter22" (runbook-test-disk-text (expand-file-name "book.d/show-values.log" dir))))
+    (let ((resolution (runbook-resolve-step "remote-hostname")))
+      (should-not (plist-get resolution :problems))
+      (should (equal (plist-get resolution :where)
+                     (list :host "localhost" :directory "/ssh:localhost:/tmp"
+                           :source "#+PROPERTY: WHERE localhost:/tmp" :remote t :given t))))))
 
 (provide 'runbook-tests)
 ;;; runbook-tests.el ends here

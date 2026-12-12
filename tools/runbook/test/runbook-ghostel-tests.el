@@ -328,5 +328,98 @@ printf '\\033[31mred\\033[0m\\n'
       (should (string-match-p "^red$" log))
       (should-not (string-match-p "\e" log)))))
 
+(defconst runbook-ghostel-test-vars-book "\
+* Phase
+:PROPERTIES:
+:VAR-greeting: it's \"quoted\" $HOME
+:VAR-pin+sensitive: 4711-secret
+:END:
+** TODO Uses variables
+:PROPERTIES:
+:ID: uses
+:END:
+#+begin_src bash :expect contains \"greeting=it's \\\"quoted\\\" $HOME\"
+printf 'greeting=%s\\n' \"$greeting\"
+printf 'pin is %s, %d long; exported: %s; vars: %s\\n' \"$pin\" \"${#pin}\" \"$(env | grep -c '^pin=' || true)\" \"${RUNBOOK_VARS-unset}\"
+#+end_src
+")
+
+(ert-deftest runbook-ghostel-test-variables-reach-the-shell-masked ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-vars-book
+    (runbook--start (current-buffer) (runbook-resolve-step "uses"))
+    (runbook-ghostel-test-wait (runbook--file-key) "uses")
+    (should (equal (runbook-test-status "uses") "DONE"))
+    ;; The shell got the real values as plain variables, quoted as written.
+    (should (equal (runbook-test-block-results "uses" 1)
+                   ": greeting=it's \"quoted\" $HOME\n: pin is ••••, 11 long; exported: 0; vars: unset\n"))
+    ;; The terminal shows the assignments with the sensitive value masked;
+    ;; the secret is there only where the command itself printed it.
+    (with-current-buffer runbook-buffer-name
+      (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+        (should (string-match-p "^    greeting=it\\\\'s\\\\ \\\\\"quoted\\\\\"\\\\ \\\\\\$HOME$" text))
+        (should (string-match-p "^    pin=••••$" text))
+        (should (= 1 (cl-count-if (lambda (line) (string-search "4711-secret" line))
+                                  (split-string text "\n"))))))
+    (let ((log (runbook-test-disk-text (expand-file-name "book.d/uses.log" dir))))
+      (should (string-match-p "^#   pin=••••$" log))
+      (should (string-match-p "^pin is ••••, 11 long" log))
+      (should-not (string-search "4711-secret" log)))
+    ;; In the file the value is only where the author wrote it.
+    (should (= 1 (cl-count-if (lambda (line) (string-search "4711-secret" line))
+                              (split-string (runbook-test-disk-text file) "\n"))))))
+
+(defun runbook-ghostel-test-mock-tramp ()
+  "Define the TRAMP method mock: a shell on this host, as if it were remote."
+  (require 'tramp)
+  (add-to-list 'tramp-methods
+               `("mock"
+                 (tramp-login-program ,tramp-default-remote-shell)
+                 (tramp-login-args (("-i")))
+                 (tramp-remote-shell ,tramp-default-remote-shell)
+                 (tramp-remote-shell-args ("-c"))
+                 (tramp-tmpdir ,(directory-file-name temporary-file-directory))
+                 (tramp-connection-timeout 10)))
+  (add-to-list 'tramp-default-host-alist `("\\`mock\\'" nil ,(system-name)))
+  (add-to-list 'tramp-remote-path 'tramp-own-remote-path))
+
+(ert-deftest runbook-ghostel-test-where-runs-over-tramp ()
+  (runbook-ghostel-test-mock-tramp)
+  (let ((tramp-verbose 0))
+    (runbook-ghostel-test-with-book "\
+#+PROPERTY: WHERE /mock::REMOTE
+* TODO On the other host
+:PROPERTIES:
+:ID: remote
+:VAR-x: a b
+:END:
+#+begin_src bash :expect contains \"remote ok\"
+printf 'remote ok in %s, x=%s\\n' \"$PWD\" \"$x\"
+read -r -p 'answer: ' answer; echo \"answer=$answer\"
+#+end_src
+"
+      (let ((remote (expand-file-name "remote" dir))
+            (drivers (lambda () (directory-files temporary-file-directory nil "\\`runbook-driver-"))))
+        (make-directory remote)
+        (runbook-test-replace-in-book "REMOTE" remote)
+        (let ((before (funcall drivers))
+              (where (plist-get (runbook-resolve-step "remote") :where)))
+          (should (equal (plist-get where :directory) (concat "/mock::" remote)))
+          (runbook--start (current-buffer) (runbook-resolve-step "remote"))
+          (with-current-buffer runbook-buffer-name
+            (should (file-remote-p default-directory)))
+          (let ((deadline (time-add (current-time) 10)))
+            (while (and (not (with-current-buffer runbook-buffer-name
+                               (string-search "answer:" (buffer-string))))
+                        (time-less-p (current-time) deadline))
+              (accept-process-output nil 0.05)))
+          (process-send-string (get-buffer-process runbook-buffer-name) "yes\r")
+          (runbook-ghostel-test-wait (runbook--file-key) "remote")
+          (should (equal (runbook-test-status "remote") "DONE"))
+          (let ((results (runbook-test-block-results "remote" 1)))
+            (should (string-prefix-p (format ": remote ok in %s, x=a b\n" remote) results))
+            (should (string-match-p "^: answer=yes$" results)))
+          ;; The driver removed itself.
+          (should (equal (funcall drivers) before)))))))
+
 (provide 'runbook-ghostel-tests)
 ;;; runbook-ghostel-tests.el ends here
