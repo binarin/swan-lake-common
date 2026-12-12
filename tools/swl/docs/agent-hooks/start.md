@@ -3,6 +3,7 @@
 ## A new change
 
 ```
+swl start SL-0122-x swan-lake-common
 swl start SL-0123-short-name swan-lake swan-lake-common@common
 swl start SL-0124-x nixos-config swan-lake-common@common zwanenzang@zwanenzang
 ```
@@ -10,6 +11,10 @@ swl start SL-0124-x nixos-config swan-lake-common@common zwanenzang@zwanenzang
 - Arguments: the workspace name (the ticket and a short name), at least
   one consumer, and the `<repo>@<input>` shared checkouts the change
   touches (`swl agent-hooks show-document workspace` for the naming).
+  A change to common alone has common as its only consumer and no
+  `@common` checkout; a consumer is in the workspace only when the change
+  edits it, or all of them when common is to be tested against every
+  consumer.
 - It works from any directory: the workspace is created below the
   configured `workspaces/` directory. `--workspace <dir>` picks another
   directory instead.
