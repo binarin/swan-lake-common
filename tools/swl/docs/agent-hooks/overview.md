@@ -37,7 +37,9 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
    `swl.toml`. Rerun after new commits.
 4. `swl status`: each checkout's stage, who it waits for, the next step;
    `swl status swan-lake#12` for a published change.
-   `swl ls`: all work in progress.
+   `swl ls`: all work in progress. With `--follow` either keeps
+   watching until nothing moves on its own (read-only: agents may run
+   it).
 
 ## Exit status
 
@@ -56,6 +58,7 @@ stderr.
 | building and testing, the wrappers, testing swl | `swl agent-hooks show-document testing` |
 | `publish`, `swl.toml`, `refresh` | `swl agent-hooks show-document publish` |
 | `status` and `ls`: stages, waits, next steps | `swl agent-hooks show-document status` |
+| watching them: `--follow`, read-only | `swl agent-hooks show-document follow` |
 | forge logins, "must be public" errors | `swl agent-hooks show-document forge` |
 | experiments and forks, dry runs | `swl agent-hooks show-document experiment` |
 
