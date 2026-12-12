@@ -35,9 +35,14 @@ For command syntax follow the project's instructions and
 
 ## Done quietly
 
-Start one async `delegate` subagent on model `claude-sonnet-5-5` with the
-whole batch, together with the visible report. Give it the project's
-tracker rules and the traps below. The batch:
+Start one async `delegate` subagent with the whole batch, together with the
+visible report, on a cheap model picked at random each time from those this
+agent has (e.g. `aperture-anthropic/glm-5.3`,
+`aperture-completions/deepseek-v4-flash`, or a Sonnet-class model such as
+`claude-sonnet-5-5`). If the launch fails on stale auth, a rate or usage
+limit, or an unknown model, retry with another from the list; mention the
+failure only if every model fails. Give it the project's tracker rules and
+the traps below. The batch:
 
 - evidence comments on existing tickets (e.g. a recurring tooling problem
   that already has a ticket);
@@ -85,7 +90,8 @@ Every learning gets a durable home or is dropped.
 
 ## After the answer
 
-- Approved writes go to a `delegate` subagent (or you, without one).
+- Approved writes go to a `delegate` subagent on a cheap model, as for the
+  quiet batch (or you, without one).
   Report back only ticket ids and commit hashes. New tickets get a brief,
   a parent and relations, and are "not authorized" unless the owner said
   otherwise.
