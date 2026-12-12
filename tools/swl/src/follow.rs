@@ -43,7 +43,7 @@
 //! Ctrl-C just stops: rerunning the same command line goes on from where
 //! the change stands.
 
-mod display;
+pub(crate) mod display;
 pub(crate) mod plan;
 pub(crate) mod read_only;
 

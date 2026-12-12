@@ -10,7 +10,7 @@ use crate::{
     experiment::RunningExperiments,
     forge::{PrInfo, PrReader},
     mr_ref::MrRef,
-    style::{BOLD, DIM, OWNER, pad, paint, width},
+    style::{self, BOLD, DIM, OWNER, pad, paint},
     workspace_location::{ticket_in, ticket_spelling},
 };
 
@@ -224,57 +224,136 @@ pub(crate) struct MrLine<'a> {
     pub owner: bool,
 }
 
-/// One line per MR, aligned: `    <repo>#<n>[ <note>]  open [(draft)]  <branch>
-/// <title>`, ending with its URL where there is no colour
-/// ([`MrRef::line_end`]). One that waits for the owner is in the owner's
-/// colour with `colour`, else ends with `waits: owner` before the URL.
-pub(crate) fn mr_lines(items: &[MrLine], colour: bool) -> Vec<String> {
-    let which = |l: &MrLine| match &l.note {
+/// The reference column of an MR's line: `<repo>#<n>[ <note>]`.
+fn which(l: &MrLine) -> String {
+    match &l.note {
         Some(note) => format!("{} {note}", l.mr.mr_ref().link()),
         None => l.mr.mr_ref().link(),
-    };
-    let state = |m: &OpenMr| if m.info.draft { "open (draft)" } else { "open" };
-    let which_w = items.iter().map(|l| width(&which(l))).max().unwrap_or(0);
-    let state_w = items.iter().map(|l| width(state(l.mr))).max().unwrap_or(0);
-    let branch_w = items
-        .iter()
-        .map(|l| width(&l.mr.info.head_ref))
-        .max()
-        .unwrap_or(0);
+    }
+}
+
+/// The state column of an MR's line.
+fn state(m: &OpenMr) -> &'static str {
+    match m.info.draft {
+        true => "open (draft)",
+        false => "open",
+    }
+}
+
+/// The widths of the columns before the title, which every MR of a
+/// listing shares, so that they stay aligned across the whole listing.
+struct Columns {
+    which_w: usize,
+    state_w: usize,
+    branch_w: usize,
+}
+
+impl Columns {
+    fn of(items: &[MrLine]) -> Self {
+        let widest = |w: &dyn Fn(&MrLine) -> usize| items.iter().map(w).max().unwrap_or(0);
+        Self {
+            which_w: widest(&|l| style::width(&which(l))),
+            state_w: widest(&|l| style::width(state(l.mr))),
+            branch_w: widest(&|l| style::width(&l.mr.info.head_ref)),
+        }
+    }
+
+    /// Where the title column starts.
+    fn lead(&self) -> usize {
+        4 + self.which_w + 2 + self.state_w + 2 + self.branch_w + 2
+    }
+}
+
+/// One MR's lines, aligned on `cols`: `    <repo>#<n>[ <note>]  open
+/// [(draft)]  <branch>  <title>`, ending with its URL where there is no
+/// colour ([`MrRef::line_end`]). One that waits for the owner is in the
+/// owner's colour with `colour`, else ends with `waits: owner` before the
+/// URL. With `wrap_width`, a title too long for it wraps onto continuation
+/// lines indented exactly under the title column (one column left free,
+/// so that the terminal does not wrap a line); the suffixes follow the
+/// title's last line.
+fn mr_block(l: &MrLine, cols: &Columns, colour: bool, wrap_width: Option<usize>) -> Vec<String> {
+    let which = which(l);
+    let state = state(l.mr);
+    let branch = &l.mr.info.head_ref;
+    let lead = cols.lead();
+    let room = wrap_width.map(|w| w.saturating_sub(1 + lead));
+    let mut lines: Vec<String> = wrapped(&l.mr.info.title, room)
+        .into_iter()
+        .enumerate()
+        .map(|(i, title)| {
+            let line = match i {
+                0 => format!(
+                    "    {which}{}  {state}{}  {branch}{}  {title}",
+                    pad(cols.which_w, style::width(&which)),
+                    pad(cols.state_w, style::width(state)),
+                    pad(cols.branch_w, style::width(branch)),
+                ),
+                _ => format!("{}{title}", pad(lead, 0)),
+            };
+            line.trim_end().to_string()
+        })
+        .collect();
+    let last = lines.last_mut().expect("a title has one line at least");
+    if l.owner && !colour {
+        last.push_str("  waits: owner");
+    }
+    last.push_str(&l.mr.mr_ref().line_end());
+    match l.owner {
+        true => lines.into_iter().map(|l| paint(OWNER, l)).collect(),
+        false => lines,
+    }
+}
+
+/// Each MR's lines ([`mr_block`]), one block per MR of `items`, in their
+/// order, the columns before the title aligned across them all.
+pub(crate) fn mr_blocks(
+    items: &[MrLine],
+    colour: bool,
+    wrap_width: Option<usize>,
+) -> Vec<Vec<String>> {
+    let cols = Columns::of(items);
     items
         .iter()
-        .map(|l| {
-            let w = which(l);
-            let s = state(l.mr);
-            let b = &l.mr.info.head_ref;
-            let mut line = format!(
-                "    {w}{}  {s}{}  {b}{}  {}",
-                pad(which_w, width(&w)),
-                pad(state_w, width(s)),
-                pad(branch_w, width(b)),
-                l.mr.info.title
-            )
-            .trim_end()
-            .to_string();
-            if l.owner && !colour {
-                line.push_str("  waits: owner");
-            }
-            line.push_str(&l.mr.mr_ref().line_end());
-            match l.owner {
-                true => paint(OWNER, line),
-                false => line,
-            }
-        })
+        .map(|l| mr_block(l, &cols, colour, wrap_width))
         .collect()
 }
 
-/// The groups' lines: the group, then per MR its [`mr_lines`] line, marked
-/// `(bump)` or `(experiment <input> of <consumer>)`, then the `swl start
-/// --from` line.
+/// `text` in lines of at most `room` characters ([`style::width`]), broken
+/// at the last space that fits, else (a word longer than the room) at the
+/// room itself; one line when it fits, or when `room` is `None` or none.
+fn wrapped(text: &str, room: Option<usize>) -> Vec<String> {
+    let Some(room) = room.filter(|room| *room > 0) else {
+        return vec![text.to_string()];
+    };
+    let mut out = Vec::new();
+    let mut rest: Vec<char> = text.trim().chars().collect();
+    while rest.len() > room {
+        let at = rest[..=room]
+            .iter()
+            .rposition(|c| *c == ' ')
+            .filter(|at| *at > 0)
+            .unwrap_or(room);
+        out.push(rest[..at].iter().collect::<String>().trim_end().to_string());
+        let next = rest[at..]
+            .iter()
+            .position(|c| *c != ' ')
+            .map_or(rest.len(), |n| at + n);
+        rest.drain(..next);
+    }
+    out.push(rest.into_iter().collect());
+    out
+}
+
+/// The groups' lines: the group, then per MR its lines ([`mr_block`], the
+/// title wrapped at `wrap_width` when there is one), marked `(bump)` or
+/// `(experiment <input> of <consumer>)`, then the `swl start --from`
+/// line.
 pub(crate) fn lines(
     groups: &[Group],
     consumers: &Result<Vec<String>, String>,
     experiments: &RunningExperiments,
+    wrap_width: Option<usize>,
 ) -> Vec<String> {
     let items: Vec<MrLine> = groups
         .iter()
@@ -296,11 +375,11 @@ pub(crate) fn lines(
             }
         })
         .collect();
-    let mut mr_lines = mr_lines(&items, false).into_iter();
+    let mut blocks = mr_blocks(&items, false, wrap_width).into_iter();
     let mut out = Vec::new();
     for g in groups {
         out.push(format!("  {}", paint(BOLD, g.label())));
-        out.extend(mr_lines.by_ref().take(g.mrs.len()));
+        out.extend(blocks.by_ref().take(g.mrs.len()).flatten());
         out.push(paint(DIM, format!("    {}", start_line(g, consumers))));
     }
     out
@@ -390,5 +469,153 @@ mod tests {
         assert!(!held.holds(&mr("swan-lake-common", 5, "sl-0010-x")));
         assert!(held.holds(&mr("swan-lake-common", 7, "other")));
         assert!(!held.holds(&mr("swan-lake", 8, "other")));
+    }
+
+    /// An MR line's item: `mr`, without a note, not waiting for the owner.
+    fn item(mr: &OpenMr) -> MrLine<'_> {
+        MrLine {
+            mr,
+            note: None,
+            owner: false,
+        }
+    }
+
+    /// swan-lake#4 with a long title, and a draft zwanenzang#12 whose
+    /// columns are wider: the title column starts at 44.
+    fn listing() -> (OpenMr, OpenMr) {
+        let mut long = mr("swan-lake", 4, "sl-0010-x");
+        long.info.title = "Wrap the MR titles of swl ls as a table column".to_string();
+        let mut draft = mr("zwanenzang", 12, "feature-x");
+        draft.info.draft = true;
+        draft.info.title = "WIP: t".to_string();
+        (long, draft)
+    }
+
+    #[test]
+    fn a_long_title_wraps_under_the_title_column_at_the_width() {
+        let (long, draft) = listing();
+        let blocks = mr_blocks(&[item(&long), item(&draft)], false, Some(70));
+        // 70 columns, one left free: 25 for the title after the 44 before
+        // it; the columns aligned across the listing as without a width.
+        assert_eq!(
+            blocks,
+            [
+                vec![
+                    "    swan-lake#4    open          sl-0010-x  Wrap the MR titles of swl"
+                        .to_string(),
+                    format!(
+                        "{}ls as a table column{}",
+                        " ".repeat(44),
+                        long.mr_ref().line_end()
+                    ),
+                ],
+                vec![format!(
+                    "    zwanenzang#12  open (draft)  feature-x  WIP: t{}",
+                    draft.mr_ref().line_end()
+                )],
+            ]
+        );
+        assert!(blocks[0][0].chars().count() < 70);
+    }
+
+    #[test]
+    fn without_a_width_or_room_a_title_stays_on_one_line() {
+        let (long, draft) = listing();
+        let one_line = vec![format!(
+            "    swan-lake#4    open          sl-0010-x  Wrap the MR titles of swl ls as a table \
+             column{}",
+            long.mr_ref().line_end()
+        )];
+        let items = [item(&long), item(&draft)];
+        assert_eq!(mr_blocks(&items, false, None)[0], one_line);
+        // Narrower than the columns before the title: no room to wrap in.
+        assert_eq!(mr_blocks(&items, false, Some(40))[0], one_line);
+    }
+
+    #[test]
+    fn the_suffixes_follow_the_titles_last_line() {
+        let (long, draft) = listing();
+        let owner = || MrLine {
+            owner: true,
+            ..item(&long)
+        };
+        let plain = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| anstream::adapter::strip_str(l).to_string())
+                .collect()
+        };
+        // Without colour, `waits: owner` then the URL end the last line.
+        let blocks = mr_blocks(&[owner(), item(&draft)], false, Some(70));
+        assert_eq!(
+            plain(&blocks[0]),
+            [
+                "    swan-lake#4    open          sl-0010-x  Wrap the MR titles of swl".to_string(),
+                format!(
+                    "{}ls as a table column  waits: owner{}",
+                    " ".repeat(44),
+                    long.mr_ref().line_end()
+                ),
+            ]
+        );
+        // With colour, each line in the owner's colour, and no `waits:
+        // owner`.
+        let blocks = mr_blocks(&[owner(), item(&draft)], true, Some(70));
+        assert!(
+            blocks[0]
+                .iter()
+                .all(|l| *l == paint(OWNER, plain(std::slice::from_ref(l))[0].clone())),
+            "{blocks:?}"
+        );
+        assert_eq!(
+            plain(&blocks[0])[1],
+            format!(
+                "{}ls as a table column{}",
+                " ".repeat(44),
+                long.mr_ref().line_end()
+            )
+        );
+    }
+
+    #[test]
+    fn a_wrapped_mr_keeps_its_link_and_indents_by_its_visible_width() {
+        let (long, draft) = listing();
+        // A note with a link: its escapes take no column.
+        let linked = MrLine {
+            note: Some(style::hyperlink("https://example.org/x", "(x)")),
+            ..item(&long)
+        };
+        let blocks = mr_blocks(&[linked, item(&draft)], false, Some(70));
+        // `swan-lake#4 (x)` is 15 wide: the title column starts at 46,
+        // with 23 columns of room.
+        assert!(
+            blocks[0][0].contains("\x1b]8;;https://example.org/x\x1b\\"),
+            "{blocks:?}"
+        );
+        assert_eq!(
+            style::width(&blocks[0][0]),
+            46 + "Wrap the MR titles of".len()
+        );
+        assert_eq!(
+            blocks[0][1..],
+            [
+                format!("{}swl ls as a table", " ".repeat(46)),
+                format!("{}column{}", " ".repeat(46), long.mr_ref().line_end()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_title_breaks_at_the_last_space_that_fits_else_at_the_room() {
+        assert_eq!(wrapped("aaa bbb ccc", Some(7)), ["aaa bbb", "ccc"]);
+        assert_eq!(wrapped("aaa  bbb   ccc", Some(4)), ["aaa", "bbb", "ccc"]);
+        // A word longer than the room: cut at it, so that the wrap moves on.
+        assert_eq!(
+            wrapped("abcdefghij kl", Some(4)),
+            ["abcd", "efgh", "ij", "kl"]
+        );
+        assert_eq!(wrapped("fits", Some(4)), ["fits"]);
+        assert_eq!(wrapped("no room", Some(0)), ["no room"]);
+        assert_eq!(wrapped("no width", None), ["no width"]);
     }
 }

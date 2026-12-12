@@ -80,7 +80,7 @@ swl ws prune [--dry-run] [--no-fetch]     # drop every landed workspace with not
 swl ws clone [REPO...]                    # each repo's missing source and view made from the config; a source's fetch refspec, git config and master's upstream repaired
 swl env                                   # .envrc.local per consumer, and the wrappers
 swl status [sl-60|swan-lake#12]           # where the change stands, and the next step
-swl ls [--no-fetch]                       # every workspace's stage, and the open MRs in none
+swl ls [--no-fetch] [--width N]           # every workspace's stage, and the open MRs in none
 swl ls --local                            # every workspace's checkouts, from local git only
 swl shim nix --workspace <ws> -- ARGS…    # what the wrappers run
 swl publish swan-lake                     # push, open MRs, write swl.toml
@@ -1274,6 +1274,14 @@ consumers whose experiment of common is behind common, those whose common
 is behind its promotion branch, and what the forge has open that no
 workspace holds. `swl ls --local` (`-l`) lists only the
 workspaces' checkouts, from local git (see the end of this section).
+
+On a terminal the MR titles wrap at its width (`stty size`'s, one column
+left free), each continuation line indented under the title column, so
+that each MR stays one block; the columns before the title stay on one
+line, aligned across the listing, and `waits: owner` and the URL follow
+the title's last line. `--width N` wraps them at N columns, also without
+a terminal; other output (a pipe) keeps one line per MR. `swl ls
+--follow` wraps them so too (a line still too wide is cut, as before).
 
 ```
 workspaces in /home/binarin/personal-workspace/swan-lake-umbrella/workspaces:

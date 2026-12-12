@@ -174,6 +174,87 @@ fn ls_lists_each_workspace_with_its_stage_and_whether_it_is_removable() {
     );
 }
 
+/// The lines of the workspace `name`'s MRs as printed: their padding and
+/// continuation indents kept.
+fn raw_ws_mr_lines<'a>(out: &'a str, name: &str) -> Vec<&'a str> {
+    out.lines()
+        .skip_while(|l| !l.starts_with(&format!("  {name}  ")))
+        .skip(1)
+        .take_while(|l| l.starts_with("    "))
+        .collect()
+}
+
+#[test]
+fn ls_width_wraps_the_mr_titles_under_their_column() {
+    let f = Forge::new("ls-width");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0010-x", "swan-lake"]));
+    fs::write(
+        work.join("SL-0010-x/swan-lake/swl.toml"),
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 11\n",
+    )
+    .unwrap();
+    let title = "Wrap long MR titles under their title column";
+    for (repo, n, branch) in [
+        ("swan-lake-common", 11, "other-x"),
+        ("zwanenzang", 3, "zw-only"),
+    ] {
+        f.api.set_pr(repo, n, "open", branch, SHA, None);
+        f.api.set_pr_title(repo, n, title);
+    }
+
+    // Piped, without --width: one line per MR, as before.
+    let out = stdout(&f.swl(&f.root, &["ls"]));
+    assert_eq!(
+        ws_mr_lines(&out, "SL-0010-x"),
+        [mr_line(
+            "swan-lake-common",
+            11,
+            &format!("open  other-x  {title}")
+        )],
+        "{out}"
+    );
+    assert_eq!(
+        forge_lines(&out)[1],
+        mr_line("zwanenzang", 3, &format!("open  zw-only  {title}")),
+        "{out}"
+    );
+
+    // --width 60: each title wraps under its column (one column left
+    // free), the URL after its last line; each listing's columns as
+    // without it. The workspace's title starts at 40, the forge's at 33.
+    let out = stdout(&f.swl(&f.root, &["ls", "--width", "60"]));
+    assert_eq!(
+        raw_ws_mr_lines(&out, "SL-0010-x"),
+        [
+            "    swan-lake-common#11  open  other-x  Wrap long MR titles".to_string(),
+            format!("{}under their title", " ".repeat(40)),
+            format!(
+                "{}column  {}",
+                " ".repeat(40),
+                mr_url("swan-lake-common", 11)
+            ),
+        ],
+        "{out}"
+    );
+    let forge: Vec<&str> = forge_section(&out).lines().collect();
+    assert_eq!(
+        forge,
+        [
+            "  zw-only".to_string(),
+            "    zwanenzang#3  open  zw-only  Wrap long MR titles under".to_string(),
+            format!(
+                "{}their title column  {}",
+                " ".repeat(33),
+                mr_url("zwanenzang", 3)
+            ),
+            "    only shared-repo MRs: no consumer MR to swl start --from".to_string(),
+        ],
+        "{out}"
+    );
+}
+
 #[test]
 fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
     let f = Forge::new("ls-forge");

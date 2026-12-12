@@ -61,7 +61,7 @@ them)` after a stopped bump, else `not promoted (swl promote …)` (all the
 owner's). Then, for a workspace, the running swl and its wrappers' one;
 if they differ, a warning says to rerun `swl env`.
 
-## `swl ls [--no-fetch]`, `swl ls --local`
+## `swl ls [--no-fetch] [--width N]`, `swl ls --local`
 
 All work in progress, from anywhere:
 - a line per workspace below `workspaces/`: the stage, waits and next step

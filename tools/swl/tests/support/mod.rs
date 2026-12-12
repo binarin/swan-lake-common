@@ -1102,6 +1102,16 @@ impl FakeApi {
             .insert(path, body.to_string());
     }
 
+    /// The title of MR `n`, set with [`FakeApi::set_pr`] before.
+    pub fn set_pr_title(&self, repo: &str, n: u64, title: &str) {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
+        let mut responses = self.responses.lock().unwrap();
+        let pr = responses.get_mut(&path).expect("an MR set before");
+        let mut v: serde_json::Value = serde_json::from_str(pr).unwrap();
+        v["title"] = title.into();
+        *pr = v.to_string();
+    }
+
     /// A new commit status of `sha`, which becomes its combined status:
     /// `pending`, `success`, `failure`. As on Forgejo, the status event of a
     /// `success` merges the MRs at that head whose merge is scheduled.

@@ -29,6 +29,7 @@ use crate::{
     bump::{BaseLock, base_locks_by_repo, consumer_names, running_experiments},
     common_next::{self, CommonLocks},
     config::Config,
+    follow::display,
     forge::{self, CiState, ForgeReader, PrInfo, PrReader},
     git::{git, git_ok},
     manifest::Manifest,
@@ -309,8 +310,14 @@ fn workspace_line(
 /// `<name>  [removable]  <stage>  waits: <who>  next: <step>`, the columns
 /// aligned and coloured as `status` colours a row, the name a link to the
 /// workspace with `links` ([`workspace_link`]); below each, its open MRs'
-/// lines ([`open_mrs::mr_lines`], aligned across the workspaces).
-fn local_lines(lines: &[WorkspaceLine], colour: bool, links: bool) -> Vec<String> {
+/// lines ([`open_mrs::mr_blocks`], aligned across the workspaces, the
+/// titles wrapped at `wrap_width` when there is one).
+fn local_lines(
+    lines: &[WorkspaceLine],
+    colour: bool,
+    links: bool,
+    wrap_width: Option<usize>,
+) -> Vec<String> {
     let items: Vec<MrLine> = lines
         .iter()
         .flat_map(|l| &l.mrs)
@@ -320,7 +327,7 @@ fn local_lines(lines: &[WorkspaceLine], colour: bool, links: bool) -> Vec<String
             owner: *owner,
         })
         .collect();
-    let mut mr_lines = open_mrs::mr_lines(&items, colour).into_iter();
+    let mut mr_blocks = open_mrs::mr_blocks(&items, colour, wrap_width).into_iter();
     let names: Vec<String> = lines
         .iter()
         .map(|l| workspace_link::render(links, &l.root, &l.name))
@@ -362,7 +369,7 @@ fn local_lines(lines: &[WorkspaceLine], colour: bool, links: bool) -> Vec<String
                 v.next.clone()
             },
         ));
-        out.extend(mr_lines.by_ref().take(l.mrs.len()));
+        out.extend(mr_blocks.by_ref().take(l.mrs.len()).flatten());
     }
     out
 }
@@ -462,10 +469,22 @@ pub(crate) struct Look {
     pub(crate) workspaces: Vec<(String, Verdict, Vec<Verdict>)>,
 }
 
-/// `swl ls [--no-fetch]`: [`look`], printed.
-pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
+/// The width `swl ls` wraps its MR titles at: `--width`, else the
+/// terminal's columns when stdout is one ([`display::terminal_size`]);
+/// `None`, wrapping nothing, for other output.
+pub(crate) fn wrap_width(flag: Option<usize>) -> Option<usize> {
+    use std::io::IsTerminal;
+    flag.or_else(|| match std::io::stdout().is_terminal() {
+        true => display::terminal_size().map(|(_, cols)| cols),
+        false => None,
+    })
+}
+
+/// `swl ls [--no-fetch] [--width N]`: [`look`], printed, the MR titles
+/// wrapped at `wrap_width`.
+pub fn run(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -> Result<()> {
     let mut stdout = anstream::stdout();
-    for p in look(config, no_fetch)?.printed {
+    for p in look(config, no_fetch, wrap_width)?.printed {
         match p {
             Printed::Out(line) => {
                 let _ = writeln!(stdout, "{line}");
@@ -482,8 +501,9 @@ pub fn run(config: &Config, no_fetch: bool) -> Result<()> {
 /// and the forge's open MRs are read beside them. What the threads tell on
 /// stderr comes in the order of reading one after another. `--no-fetch`
 /// neither fetches nor asks the forge, and lists no open MRs. A host that
-/// could not be reached is not asked again, and is named at the end.
-pub(crate) fn look(config: &Config, no_fetch: bool) -> Result<Look> {
+/// could not be reached is not asked again, and is named at the end. The
+/// MR titles wrap at `wrap_width` when there is one ([`open_mrs::mr_blocks`]).
+pub(crate) fn look(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -> Result<Look> {
     let root = config.workspaces()?;
     let fetcher = Fetcher::memoised(!no_fetch);
     let forge = (!no_fetch).then(|| ForgeReader::from_env().memoised());
@@ -530,7 +550,7 @@ pub(crate) fn look(config: &Config, no_fetch: bool) -> Result<Look> {
         out(&mut printed, format!("no workspaces in {}", root.display()));
     } else {
         out(&mut printed, format!("workspaces in {}:", root.display()));
-        for l in local_lines(&lines, style::stdout_colored(), mr_ref::links()) {
+        for l in local_lines(&lines, style::stdout_colored(), mr_ref::links(), wrap_width) {
             out(&mut printed, l);
         }
     }
@@ -568,7 +588,7 @@ pub(crate) fn look(config: &Config, no_fetch: bool) -> Result<Look> {
         }
         Some((listing, told)) => {
             printed.push(Printed::Told(told));
-            printed.extend(forge_lines(config, &fetcher, listing, &held));
+            printed.extend(forge_lines(config, &fetcher, listing, &held, wrap_width));
         }
     }
     if let Some(hint) = unreachable_hint(&remote_hosts::unreachable_hosts()) {
@@ -585,8 +605,14 @@ pub(crate) fn look(config: &Config, no_fetch: bool) -> Result<Look> {
 }
 
 /// The forge's open MRs that no workspace `held`, grouped by change, as
-/// printed.
-fn forge_lines(config: &Config, fetcher: &Fetcher, listing: Listing, held: &Held) -> Vec<Printed> {
+/// printed, the titles wrapped at `wrap_width` when there is one.
+fn forge_lines(
+    config: &Config,
+    fetcher: &Fetcher,
+    listing: Listing,
+    held: &Held,
+    wrap_width: Option<usize>,
+) -> Vec<Printed> {
     let mut printed = vec![Printed::Out(String::new())];
     let groups = open_mrs::groups(listing.mrs.into_iter().filter(|m| !held.holds(m)));
     if groups.is_empty() && listing.unread.is_empty() {
@@ -618,7 +644,7 @@ fn forge_lines(config: &Config, fetcher: &Fetcher, listing: Listing, held: &Held
         (consumers, experiments)
     });
     printed.push(Printed::Told(told));
-    for l in open_mrs::lines(&groups, &consumers, &experiments) {
+    for l in open_mrs::lines(&groups, &consumers, &experiments, wrap_width) {
         printed.push(Printed::Out(l));
     }
     for (repo, why) in &listing.unread {
@@ -856,8 +882,8 @@ mod tests {
             line("SL-1-a", Stage::Merged, true),
             line("SL-0002-longer name", Stage::Local, false),
         ];
-        let plain = local_lines(&lines, false, false);
-        let linked = local_lines(&lines, true, true);
+        let plain = local_lines(&lines, false, false, None);
+        let linked = local_lines(&lines, true, true, None);
         let visible: Vec<String> = linked
             .iter()
             .map(|l| anstream::adapter::strip_str(l).to_string())
@@ -893,6 +919,68 @@ mod tests {
             linked[1].contains("/w/SL-0002-longer%20name#tab"),
             "{:?}",
             linked[1]
+        );
+    }
+
+    #[test]
+    fn a_wrapped_title_stays_in_its_mrs_block_under_its_workspace() {
+        let mr = |repo: &str, number: u64, branch: &str, title: &str| OpenMr {
+            repo: repo.into(),
+            info: PrInfo {
+                number,
+                state: forge::PrState::Open,
+                head_sha: "0".repeat(40),
+                head_ref: branch.into(),
+                title: title.into(),
+                draft: false,
+                base_ref: Some("master".into()),
+                head_repo: None,
+                merge_base: None,
+            },
+        };
+        let line = |name: &str, mrs: Vec<(OpenMr, bool)>| WorkspaceLine {
+            name: name.into(),
+            root: PathBuf::from("/w").join(name),
+            verdict: Verdict {
+                stage: Stage::Local,
+                next: "swl publish".into(),
+                waits: Waits::Anyone,
+                landable: false,
+                base_lock_moved: false,
+            },
+            verdicts: Vec::new(),
+            removable: false,
+            mrs,
+        };
+        let long = mr(
+            "swan-lake",
+            4,
+            "sl-1-a",
+            "Wrap the MR titles as a table column",
+        );
+        let short = mr("zwanenzang", 12, "sl-2-b", "t");
+        let lines = [
+            line("SL-1-a", vec![(long.clone(), false)]),
+            line("SL-2-b", vec![(short.clone(), false)]),
+        ];
+        let out: Vec<String> = local_lines(&lines, false, false, Some(50))
+            .iter()
+            .map(|l| anstream::adapter::strip_str(l).to_string())
+            .collect();
+        // The title column starts at 33 for both MRs: 16 columns of room.
+        assert_eq!(
+            out,
+            [
+                "  SL-1-a  local  waits: anyone  next: swl publish".to_string(),
+                "    swan-lake#4    open  sl-1-a  Wrap the MR".to_string(),
+                format!("{}titles as a", " ".repeat(33)),
+                format!("{}table column{}", " ".repeat(33), long.mr_ref().line_end()),
+                "  SL-2-b  local  waits: anyone  next: swl publish".to_string(),
+                format!(
+                    "    zwanenzang#12  open  sl-2-b  t{}",
+                    short.mr_ref().line_end()
+                ),
+            ]
         );
     }
 }

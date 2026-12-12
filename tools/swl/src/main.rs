@@ -196,6 +196,9 @@ enum Commands {
             value_name = "SECONDS"
         )]
         interval: u64,
+        /// Wrap the MR titles at N columns, continuation lines under the title column; on a terminal they wrap at its width without it
+        #[arg(long, conflicts_with = "local", value_name = "N", value_parser = clap::value_parser!(usize))]
+        width: Option<usize>,
     },
     /// Land the workspace's change, or several changes: once each consumer MR is on its base and its CI green against the shared MRs' heads, merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
@@ -954,10 +957,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             until_settled,
             timeout,
             interval,
+            width,
         } => {
             let config = Config::load(config_flag)?;
             if follow {
-                let mut source = follow::read_only::LsSource::new(&config, no_fetch);
+                let mut source = follow::read_only::LsSource::new(&config, no_fetch, width);
                 let flags = follow::read_only::Flags {
                     until_settled,
                     timeout,
@@ -972,7 +976,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             match local {
                 true => ls::run_local(&config)?,
-                false => ls::run(&config, no_fetch)?,
+                false => ls::run(&config, no_fetch, ls::wrap_width(width))?,
             }
         }
         Commands::Land {

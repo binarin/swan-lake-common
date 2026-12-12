@@ -575,18 +575,22 @@ impl Source for StatusSource<'_> {
 
 /// The [`Source`] of `swl ls --follow`: [`ls::look`], fetched (unless
 /// `--no-fetch`) and asked anew each look; a row per workspace, whose
-/// every row counts.
+/// every row counts. Its MR titles wrap as `swl ls`'s ([`ls::wrap_width`]
+/// of `--width`), the terminal's width read again each look.
 pub(crate) struct LsSource<'a> {
     config: &'a Config,
     no_fetch: bool,
+    /// `--width`.
+    width: Option<usize>,
     looked: bool,
 }
 
 impl<'a> LsSource<'a> {
-    pub(crate) fn new(config: &'a Config, no_fetch: bool) -> Self {
+    pub(crate) fn new(config: &'a Config, no_fetch: bool, width: Option<usize>) -> Self {
         Self {
             config,
             no_fetch,
+            width,
             looked: false,
         }
     }
@@ -610,7 +614,8 @@ impl<'a> LsSource<'a> {
 impl Source for LsSource<'_> {
     fn look(&mut self) -> Result<Picture> {
         ask_hosts_again(&mut self.looked);
-        let (read, mut told) = quietly(|| ls::look(self.config, self.no_fetch));
+        let wrap_width = ls::wrap_width(self.width);
+        let (read, mut told) = quietly(|| ls::look(self.config, self.no_fetch, wrap_width));
         let read = read?;
         let mut picture = Picture::default();
         for p in read.printed {
@@ -1082,7 +1087,7 @@ mod tests {
             Waits::Nobody,
         );
         assert!(ls::unread_offline(&unread));
-        let offline = LsSource::new(&config, true);
+        let offline = LsSource::new(&config, true, None);
         assert_eq!(
             standing(&offline.counted(unread.clone())),
             Standing::Waits(Waits::Anyone)
@@ -1090,7 +1095,7 @@ mod tests {
         // Another unknown row still moves: the next look may read it.
         assert_eq!(standing(&offline.counted(unknown())), Standing::Moving);
         // With the forge read, the next look reads it.
-        let online = LsSource::new(&config, false);
+        let online = LsSource::new(&config, false, None);
         assert_eq!(standing(&online.counted(unread)), Standing::Moving);
     }
 
@@ -1169,7 +1174,7 @@ mod tests {
         let config = Config::parse(&text).unwrap();
         let all: BTreeSet<String> = config.repos().map(|(r, _)| r.to_string()).collect();
         let land = run_lock::acquire(&config, &all, "swl land a#1").unwrap();
-        let mut source = LsSource::new(&config, true);
+        let mut source = LsSource::new(&config, true, None);
         let (code, _, lines) = follow(&mut source, opts(Some(60), true));
         assert_eq!(code, 0, "{lines:#?}");
         assert!(

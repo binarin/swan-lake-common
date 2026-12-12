@@ -418,7 +418,7 @@ impl Display {
 }
 
 /// The rows and columns of the controlling terminal, as `stty size` says.
-fn terminal_size() -> Option<(usize, usize)> {
+pub(crate) fn terminal_size() -> Option<(usize, usize)> {
     let tty = std::fs::File::open("/dev/tty").ok()?;
     let out = Command::new("stty")
         .arg("size")
