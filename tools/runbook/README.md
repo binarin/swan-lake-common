@@ -324,9 +324,10 @@ Place this dynamic block directly in the matrix phase, before the rows:
 
 The mode maintains it on run, manual TODO change, edit and revert. Its
 columns are the step titles in first appearance order: titles must be
-unique within a row, but rows need not have identical steps. Click a
-state or use `C-c C-o` to jump to the exact heading **without running**
-it. A dash means not authored, not skipped. The grid reads heading
+unique within a row, but rows need not have identical steps. Each linked
+state uses the same face as its heading's TODO keyword. Click it or use
+`C-c C-o` to jump to the exact heading **without running** it. A dash
+means not authored, not skipped. The grid reads heading
 states, not fresh command hashes: editing a library doesn't reset completed
 cells. A retry resolves the current command. Logs are `<id>@<row>.log`,
 with the previous attempt retained as `<id>@<row>.N.log`.

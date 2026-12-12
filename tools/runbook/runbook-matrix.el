@@ -153,7 +153,24 @@ Step identity stays the authored Org ID; :row is the enclosing row position."
   (goto-char (runbook-find-step id))
   (runbook--show-step (point)))
 
-(org-link-set-parameters "runbook-step" :follow #'runbook--follow-step)
+(defun runbook--fontify-grid-step (start _end _path bracketp)
+  "Give a grid link's description at START the face of its TODO keyword."
+  (when (and bracketp (bound-and-true-p runbook-mode))
+    (save-match-data
+      (save-excursion
+        (goto-char start)
+        (when-let* ((link (org-element-context))
+                    ((eq (org-element-type link) 'link))
+                    (block (org-element-lineage link '(dynamic-block)))
+                    ((equal (downcase (org-element-property :block-name block)) "runbook-grid"))
+                    (beg (org-element-contents-begin link))
+                    (end (org-element-contents-end link))
+                    (status (buffer-substring-no-properties beg end))
+                    ((runbook-step-status-p status)))
+          (add-face-text-property beg end (org-get-todo-face status)))))))
+
+(org-link-set-parameters "runbook-step" :follow #'runbook--follow-step
+                         :activate-func #'runbook--fontify-grid-step)
 
 (provide 'runbook-matrix)
 ;;; runbook-matrix.el ends here
