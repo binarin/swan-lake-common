@@ -61,6 +61,7 @@ some warnings on stderr.
 | watching them: `--follow`, read-only | `swl agent-hooks show-document follow` |
 | forge logins, "must be public" errors | `swl agent-hooks show-document forge` |
 | experiments and forks, dry runs | `swl agent-hooks show-document experiment` |
+| runbooks: landing, views, deploys | `swl agent-hooks show-document runbooks` |
 
 ## Delegating
 
