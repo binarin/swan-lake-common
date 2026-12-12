@@ -12,6 +12,8 @@ trivialBuild {
     root = ./.;
     fileset = lib.fileset.unions [
       ./runbook.el
+      ./runbook-library.el
+      ./runbook-matrix.el
       ./runbook-ghostel.el
     ];
   };

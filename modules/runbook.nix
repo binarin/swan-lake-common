@@ -18,6 +18,7 @@
             emacs --batch -Q -L . -L test \
               --eval "(require 'runbook-ghostel)" \
               -l test/runbook-tests.el \
+              -l test/runbook-matrix-tests.el \
               -l test/runbook-ghostel-tests.el \
               -f ert-run-tests-batch-and-exit
             touch "$out"

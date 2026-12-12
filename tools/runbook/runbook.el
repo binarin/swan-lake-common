@@ -41,6 +41,8 @@
 (require 'ob-core)
 (require 'org-src)
 (require 'autorevert)
+(require 'runbook-matrix)
+(require 'runbook-library)
 
 (defvar runbook-mode)
 
@@ -125,20 +127,7 @@ nil stands for `shell-file-name'.")
   "Return the steps of the current buffer in document order.
 Each step is a plist with :id (nil when the heading has none), :title,
 :status, :attempts and :pos, the position of its heading."
-  (org-with-wide-buffer
-   (goto-char (point-min))
-   (let (steps)
-     (while (re-search-forward org-outline-regexp-bol nil t)
-       (let ((status (org-get-todo-state)))
-         (when (runbook-step-status-p status)
-           (push (list :id (org-entry-get nil "ID")
-                       :title (org-get-heading t t t t)
-                       :status status
-                       :attempts (runbook--attempts)
-                       :pos (line-beginning-position))
-                 steps)))
-       (end-of-line))
-     (nreverse steps))))
+  (plist-get (runbook--layout) :steps))
 
 (defun runbook--attempts ()
   "Return the :ATTEMPTS: of the heading at point as a number."
@@ -159,21 +148,21 @@ Each step is a plist with :id (nil when the heading has none), :title,
   "Return the heading position of the step around point, or nil."
   (save-excursion
     (when (and (ignore-errors (org-back-to-heading t))
-               (runbook-step-status-p (org-get-todo-state)))
+               (runbook-step-status-p (org-get-todo-state))
+               (cl-find (point) (runbook-steps) :key (lambda (s) (plist-get s :pos))))
       (point))))
 
-(defun runbook--entry-src-blocks ()
-  "Return the src blocks in the entry at point, without its subheadings.
-Each is the position of its #+begin_src line."
+(defun runbook--entry-commands ()
+  "Return positions of src blocks and calls in this entry, in authored order."
   (save-excursion
     (org-back-to-heading t)
     (let ((end (save-excursion (outline-next-heading) (point)))
           (case-fold-search t)
           blocks)
       (forward-line 1)
-      (while (re-search-forward "^[ \t]*#\\+begin_src[ \t]" end t)
+      (while (re-search-forward "^[ \t]*#\\+\\(?:begin_src[ \t]\\|call:\\)" end t)
         (let ((element (save-excursion (beginning-of-line) (org-element-at-point))))
-          (when (eq (org-element-type element) 'src-block)
+          (when (memq (org-element-type element) '(src-block babel-call))
             (push (org-element-post-affiliated element) blocks)
             (goto-char (org-element-end element)))))
       (nreverse blocks))))
@@ -339,7 +328,7 @@ which names the scope among the values kept on the Emacs host, and
    (let (scopes)
      (while (progn
               (push (list :pos (point)
-                          :title (org-get-heading t t t t)
+                          :title (substring-no-properties (org-get-heading t t t t))
                           :key (or (org-entry-get nil "ID")
                                    (string-join (org-get-outline-path t) "/"))
                           :properties (runbook--drawer-properties))
@@ -593,7 +582,7 @@ single quotes."
   (when-let* ((directory (runbook-runtime-directory file)))
     (expand-file-name "tmp/" directory)))
 
-(defun runbook--resolve-variables (names declarations store where)
+(defun runbook--resolve-variables (names declarations store where &optional row)
   "Resolve the variables NAMES a block refers to.
 DECLARATIONS are those the block's step sees, STORE the kept sensitive
 values and WHERE where the block runs.  Names that are neither declared
@@ -606,18 +595,18 @@ Return a list of plists :name :value :sensitive :source :stored, and
         (cond
          ((equal name "sl_tmp")
           (let ((directory (runbook--tmp-directory (and buffer-file-name (runbook--file-key)))))
-            (push (append (list :name name :value directory
-                                :source "generated: a directory on the Emacs host")
-                          (cond ((plist-get where :remote)
-                                 (list :value nil
-                                       :problem (format "sl_tmp is on the Emacs host; not available on %s"
-                                                        (plist-get where :host))))
-                                ((null directory)
-                                 (list :problem "sl_tmp is unresolved: XDG_RUNTIME_DIR is not set"))))
+            (when (and directory (runbook--slug-p row))
+              (setq directory (expand-file-name (concat row "/") directory)))
+            (push (list :name name :value directory :tmp-directory directory
+                        :source "generated: a directory on the Emacs host"
+                        :problem (cond ((plist-get where :remote)
+                                        (format "sl_tmp is on the Emacs host; not available on %s"
+                                                (plist-get where :host)))
+                                       ((null directory) "sl_tmp is unresolved: XDG_RUNTIME_DIR is not set")))
                   variables)))
          ((equal name "sl_row")
-          (push (list :name name :value nil :source "generated"
-                      :problem "sl_row is unresolved: the step is not in a matrix row")
+          (push (list :name name :value row :source "generated: row :ID:"
+                      :problem (unless row "sl_row is unresolved: the step is not in a matrix row"))
                 variables))
          (declaration
           (pcase-let ((`(,value . ,problem) (runbook--declaration-value declaration store))
@@ -729,21 +718,51 @@ the file."
 
 ;;; Blocks and steps
 
-(defun runbook--resolve-block (pos &optional declarations)
-  "Resolve the src block at POS.
-DECLARATIONS are the variables its step sees, as `runbook--declarations'
-returns them; they are looked up when not given.  Return
-\(PLIST . PROBLEMS); see `runbook-resolve-step-at' for PLIST.  Problems
-of the variables are in PLIST's :variables, not in PROBLEMS."
+(defun runbook--block-variables (command declarations store where row call)
+  "Bind each formal parameter once, before collecting other shell variables."
+  (let ((defaults (plist-get call :defaults)) bindings)
+    (dolist (default defaults)
+      (let* ((name (car default))
+             (explicit (assoc name (plist-get call :explicit)))
+             (slot (cdr (assoc name declarations)))
+             (binding (cond (explicit (cdr explicit)) (slot (list :reference name)) (t (cdr default))))
+             (origin (cond (explicit "call argument") (slot nil) (t "library default")))
+             (ref (plist-get binding :reference))
+             (var (if ref
+                      (or (car (runbook--resolve-variables (list ref) declarations store where row))
+                          (list :problem (format "%s is unresolved: no runbook variable %s" name ref)
+                                :source ref))
+                    (list :value (plist-get binding :literal)))))
+        (setf (plist-get var :name) name
+              (plist-get var :sensitive) (or (plist-get slot :sensitive) (plist-get var :sensitive))
+              (plist-get var :source) (string-join (delq nil (list origin (plist-get var :source))) " ← "))
+        (push var bindings)))
+    (append (nreverse bindings)
+            (runbook--resolve-variables
+             (cl-remove-if (lambda (name) (assoc name defaults)) (runbook--command-variables command))
+             declarations store where row))))
+
+(defun runbook--resolve-block (pos &optional declarations row)
+  "Resolve the step's source block or library call at POS, never evaluating it."
+  (condition-case err
+      (runbook--resolve-command pos declarations row)
+    (error (cons (list :hash "invalid" :command "" :runner "ghostel"
+                       :where (runbook-default-where buffer-file-name))
+                 (list (error-message-string err))))))
+
+(defun runbook--resolve-command (pos declarations row)
   (save-excursion
     (goto-char pos)
-    (let* ((info (org-babel-get-src-block-info 'light))
-           (params (nth 2 info))
-           (lang (nth 0 info))
+    (let* ((element (org-element-at-point))
+           (call (and (eq (org-element-type element) 'babel-call) (runbook--call-spec element)))
+           (source (or (plist-get call :source) element))
+           (params (if call (plist-get call :params) (runbook--source-params source)))
+           (lang (org-element-property :language source))
+           (body (org-babel--normalize-body source))
            (errexit (assq :errexit params))
            (heading (save-excursion (org-back-to-heading t) (point)))
            (declarations (car (or declarations (runbook--declarations heading))))
-           (sensitive (runbook--flag-true-p (cdr (assq :sensitive params))))
+           (sensitive (if call (plist-get call :sensitive) (runbook--flag-true-p (cdr (assq :sensitive params)))))
            (store (and buffer-file-name (runbook--read-store (runbook--file-key))))
            problems shell command expect targets)
       (if (assoc lang runbook--shells)
@@ -753,11 +772,10 @@ of the variables are in PLIST's :variables, not in PROBLEMS."
               problems))
       (setq command
             (condition-case err
-                (let ((org-babel-noweb-error-all-langs t))
-                  (org-babel-expand-noweb-references info))
+                (runbook--expand-body body nil (equal (cdr (assq :noweb-prefix params)) "no"))
               (error
                (push (format "noweb: %s" (error-message-string err)) problems)
-               (nth 1 info))))
+               body)))
       (setq expect
             (condition-case err
                 (runbook-parse-expect (cdr (assq :expect params)))
@@ -777,13 +795,12 @@ of the variables are in PLIST's :variables, not in PROBLEMS."
           (push (format "runner %s is not supported (one of %s)" runner
                         (string-join runbook--runners ", "))
                 problems))
-        (when (assq :var params)
+        (when (and (not call) (assq :var params))
           (push ":var is not supported; declare :VAR-name: properties" problems))
         (when (assq :dir params)
           (push ":dir is not supported; use :where" problems))
         (pcase-let* ((`(,where . ,where-problem) (runbook--resolve-where heading (cdr (assq :where params))))
-                     (variables (runbook--resolve-variables (runbook--command-variables (or command ""))
-                                                            declarations store where))
+                     (variables (runbook--block-variables command declarations store where row call))
                      (errexit-line (and (or (null errexit) (runbook--flag-true-p (cdr errexit)))
                                         (runbook-errexit-preamble shell))))
           (when where-problem
@@ -791,7 +808,9 @@ of the variables are in PLIST's :variables, not in PROBLEMS."
           (cons (list :lang lang
                       :shell shell
                       :command command
-                      :noweb (runbook--noweb-names (nth 1 info))
+                      :noweb (runbook--noweb-names body)
+                      :library (plist-get call :name)
+                      :setting-sources (plist-get call :sources)
                       :expect expect
                       :extract targets
                       :sensitive sensitive
@@ -831,9 +850,12 @@ and no :BLOCKS: yet, takes the block's state from the step's own status."
 
 (defun runbook--current-block-hashes ()
   "Return the hash of each src block of the step at point, in order."
-  (let ((declarations (runbook--declarations (point))))
-    (mapcar (lambda (position) (plist-get (car (runbook--resolve-block position declarations)) :hash))
-            (runbook--entry-src-blocks))))
+  (let* ((heading (save-excursion (org-back-to-heading t) (point)))
+         (declarations (runbook--declarations heading))
+         (row (runbook--step-row (runbook--layout) heading)))
+    (mapcar (lambda (position)
+              (plist-get (car (runbook--resolve-block position declarations (plist-get row :id))) :hash))
+            (runbook--entry-commands))))
 
 (defun runbook-step-block-states ()
   "Return the latest state of each src block of the step at point, in order.
@@ -884,15 +906,21 @@ text, or a variable it gets, changed."
     (and (not (equal before hash))
          (not (member before hashes)))))
 
+(defun runbook--step-row (layout pos)
+  (when-let* ((step (cl-find pos (plist-get layout :steps) :key (lambda (s) (plist-get s :pos))))
+              (row (plist-get step :row)))
+    (cl-find row (plist-get layout :rows) :key (lambda (r) (plist-get r :pos)))))
+
 (defun runbook-resolve-step-at (pos &optional block out-of-order)
   "Return what running the step whose heading is at POS would do.
 With BLOCK, a 1-based index, only that src block of the step runs;
 without it, all of them in order, stopping at the first that fails.
-Every earlier step not yet done or skipped blocks the run, unless
-OUT-OF-ORDER is non-nil: then the run goes ahead of them on purpose.
+Earlier unfinished steps block the run, except those in other rows of
+this matrix.  OUT-OF-ORDER bypasses ordering but not validation.
 The result is a plist:
 
   :id :title :status  the step
+  :row                enclosing matrix row ID, if any
   :kind               `blocks', a step that runs its src blocks;
                       `input', a step that asks for a value (:INPUT:);
                       `checklist', a manual step without blocks, done
@@ -914,6 +942,8 @@ The result is a plist:
     :errexit            the line run before the command, or nil
                         when the block says `:errexit no'
     :runner :where      its runner and where it runs
+    :library            name of the called block, if any
+    :setting-sources    origins of a library call's settings
     :variables          the runbook variables it gets; each a plist
                         :name :value :sensitive :source :stored, and
                         :problem when it is unresolved
@@ -922,6 +952,8 @@ The result is a plist:
                         or TODO (never run, or changed since)
     :changed            non-nil when it changed since the last run
   :variables          those of the blocks that run, each name once
+  :per-block-bindings non-nil for multiple commands including a call;
+                      read :variables per block for the effective binding
   :where              plist (:host :directory :source), with :remote
                       for a remote directory and :given when it is not
                       the default
@@ -937,14 +969,16 @@ Nothing in the buffer or elsewhere is changed."
    (goto-char pos)
    (let* ((id (org-entry-get nil "ID"))
           (heading-pos (point))
-          (positions (runbook--entry-src-blocks))
+          (layout (runbook--layout))
+          (row (runbook--step-row layout heading-pos))
+          (positions (runbook--entry-commands))
           (declared (runbook--declarations heading-pos))
           (input-value (org-entry-get nil "INPUT"))
           (step-runner (runbook--step-runner heading-pos))
           (kind (cond (input-value 'input)
                       ((and (null positions) (equal step-runner "manual")) 'checklist)
                       (t 'blocks)))
-          (resolved (mapcar (lambda (position) (runbook--resolve-block position declared))
+          (resolved (mapcar (lambda (position) (runbook--resolve-block position declared (plist-get row :id)))
                             positions))
           (hashes (mapcar (lambda (entry) (plist-get (car entry) :hash)) resolved))
           (stored (runbook--stored-block-states hashes))
@@ -953,6 +987,12 @@ Nothing in the buffer or elsewhere is changed."
           problems blocks blocked-by input)
      (unless (and id (not (string-blank-p id)))
        (push "the step has no :ID: property" problems))
+     (unless (cl-find pos (plist-get layout :steps) :key (lambda (s) (plist-get s :pos)))
+       (push "not a runnable step" problems))
+     (dolist (r (plist-get layout :rows))
+       (when (or (eq row r) (and (< (plist-get r :pos) pos)
+                                 (not (equal (plist-get r :phase) (plist-get row :phase)))))
+         (dolist (issue (runbook--row-problems layout r)) (push issue problems))))
      (unless buffer-file-name
        (push "the runbook is not saved to a file" problems))
      (dolist (problem (cdr declared))
@@ -997,11 +1037,14 @@ Nothing in the buffer or elsewhere is changed."
                         problems))))))))
      (setq blocks (nreverse blocks))
      (let ((variables (runbook--run-variables blocks)))
-       (dolist (variable variables)
-         (when-let* ((problem (plist-get variable :problem)))
-           (push problem problems)))
-       (dolist (step (runbook-steps))
-         (when (< (plist-get step :pos) heading-pos)
+       (dolist (entry blocks)
+         (dolist (variable (plist-get entry :variables))
+           (when-let* ((problem (plist-get variable :problem)))
+             (push problem problems))))
+       (dolist (step (plist-get layout :steps))
+         (when (and (< (plist-get step :pos) heading-pos)
+                    (not (and row (equal (plist-get step :phase) (plist-get row :phase))
+                              (not (equal (plist-get step :row) (plist-get row :pos))))))
            (let ((status (plist-get step :status))
                  (name (or (plist-get step :id) (plist-get step :title))))
              (unless (member status runbook--finished-statuses)
@@ -1013,8 +1056,8 @@ Nothing in the buffer or elsewhere is changed."
                                  "run it first, mark it CNCL, or C-u C-c C-c to run out of order"))
                        problems))))))
        (goto-char heading-pos)
-       (list :id id
-             :title (org-get-heading t t t t)
+       (list :id id :row (plist-get row :id)
+             :title (substring-no-properties (org-get-heading t t t t))
              :status (org-get-todo-state)
              :kind kind
              :input input
@@ -1023,6 +1066,7 @@ Nothing in the buffer or elsewhere is changed."
              :block-count count
              :blocks blocks
              :variables variables
+             :per-block-bindings (and (cdr blocks) (cl-some (lambda (b) (plist-get b :library)) blocks) t)
              :where (if blocks (plist-get (car blocks) :where) step-where)
              :runner (if blocks (plist-get (car blocks) :runner) step-runner)
              :by-hand (runbook-step-hand-note)
@@ -1122,6 +1166,7 @@ buffer is left unsaved and a warning is shown."
       (org-with-wide-buffer
        (goto-char (runbook-find-step id))
        (funcall fn))
+      (when runbook-mode (runbook--refresh-grids))
       (if (eq conflict 'conflict)
           (display-warning 'runbook
                            (format "%s changed on disk and has unsaved changes; step %s was updated in the buffer only"
@@ -1132,12 +1177,12 @@ buffer is left unsaved and a warning is shown."
   "Record that the human set the status of the step at point.
 On `org-after-todo-state-change-hook'; the runner's own changes don't
 count, and neither do edits to the file outside Emacs."
-  (when (and (not runbook--runner-writing)
-             (runbook-step-status-p (org-get-todo-state)))
+  (when (and (not runbook--runner-writing) (runbook--step-heading-at-point))
     (org-entry-put nil "SET_BY" "hand")
     (org-entry-put nil "SET_AT" (format-time-string (org-time-stamp-format t t)))
     (runbook--refresh-summaries)
-    (runbook--remove-tmp-when-finished)))
+    (runbook--remove-tmp-when-finished)
+    (runbook--refresh-grids)))
 
 (defun runbook--set-status (keyword)
   "Set the TODO keyword of the heading at point to KEYWORD, without logging."
@@ -1269,7 +1314,7 @@ EXTRACTED holds what each of its :extract targets found, (TARGET . VALUES)."
 (cl-defstruct (runbook-run (:constructor runbook-run--create) (:copier nil))
   "One attempt at running a step, or one block of it.
 MASKS are the sensitive values that results and logs must not show."
-  file buffer id attempt scope block-count blocks directory runner variables masks
+  file buffer id log-id attempt scope block-count blocks directory runner variables per-block-bindings masks
   command shell environment nonce pending current send-function
   started finished terminal step-status verdict exit)
 
@@ -1440,6 +1485,7 @@ A remote one is checked over its connection."
                    :file file
                    :buffer buffer
                    :id id
+                   :log-id (if-let* ((row (plist-get resolution :row))) (concat id "@" row) id)
                    :attempt (plist-get resolution :attempt)
                    :scope (plist-get resolution :scope)
                    :block-count (plist-get resolution :block-count)
@@ -1447,7 +1493,9 @@ A remote one is checked over its connection."
                    :directory directory
                    :runner (plist-get resolution :runner)
                    :variables variables
-                   :masks (runbook--sensitive-values variables)
+                   :per-block-bindings (plist-get resolution :per-block-bindings)
+                   :masks (runbook--sensitive-values
+                           (cl-loop for block in blocks append (runbook-block-run-variables block)))
                    :shell "bash"
                    :command "eval \"$RUNBOOK_DRIVER\""
                    :nonce (runbook--nonce)
@@ -1458,10 +1506,10 @@ A remote one is checked over its connection."
             (dolist (shell (cons "bash" (mapcar #'runbook-block-run-shell blocks)))
               (unless (executable-find shell remote)
                 (user-error "No %s on %s" shell (if remote (file-remote-p directory 'host) "this host"))))))
-        (when-let* ((tmp (cl-find "sl_tmp" variables
-                                  :key (lambda (variable) (plist-get variable :name)) :test #'equal)))
-          (with-file-modes #o700
-            (make-directory (plist-get tmp :value) t)))
+        (dolist (block blocks)
+          (dolist (variable (runbook-block-run-variables block))
+            (when-let* ((tmp (plist-get variable :tmp-directory)))
+              (with-file-modes #o700 (make-directory tmp t)))))
         (cond
          (manual)
          (remote
@@ -1707,7 +1755,7 @@ ERROR-MESSAGE is set when the runner failed to start."
            (buffer (if (buffer-live-p (runbook-run-buffer run))
                        (runbook-run-buffer run)
                      (find-file-noselect file)))
-           (log (runbook-log-file file id))
+           (log (runbook-log-file file (runbook-run-log-id run)))
            (log-written (and ran (not (cl-every #'runbook-block-run-sensitive ran))))
            (verdict (runbook--verdict run error-message))
            (last-exit (and (not (runbook--manual-p run))
@@ -1733,7 +1781,7 @@ ERROR-MESSAGE is set when the runner failed to start."
                ;; results from a run of its old text.  From the last
                ;; block up, so earlier positions stay valid.
                (let ((hashes (runbook--current-block-hashes))
-                     (positions (runbook--entry-src-blocks))
+                     (positions (runbook--entry-commands))
                      targets)
                  (dolist (block blocks)
                    (when-let* ((index (runbook--block-position-index
@@ -1795,6 +1843,13 @@ LOG is the run's log next to the runbook FILE; LOG-WRITTEN says if it exists."
                          (and log-written
                               (file-relative-name log (file-name-directory file))))))
 
+(defun runbook--log-preamble (variables)
+  (if variables
+      (concat "# variables:\n"
+              (replace-regexp-in-string "^" "#   " (string-trim-right (runbook--preamble variables t)))
+              "\n")
+    ""))
+
 (defun runbook--write-log (run exit)
   "Write the output of RUN, whose command ended with EXIT, to the step's log.
 The log starts with the values of the variables the run passed,
@@ -1802,7 +1857,7 @@ sensitive ones masked.  The output is kept without terminal escapes and
 with sensitive values masked, as in the results.  The log of the
 previous attempt is kept under its attempt number."
   (let* ((file (runbook-run-file run))
-         (id (runbook-run-id run))
+         (id (runbook-run-log-id run))
          (count (runbook-run-block-count run))
          (manual (runbook--manual-p run))
          (log (runbook-log-file file id)))
@@ -1819,10 +1874,8 @@ previous attempt is kept under its attempt number."
                 (if manual
                     "# run by hand (manual runner); output as pasted\n"
                   (format "# exit %s\n" exit)))
-        (when-let* ((variables (runbook-run-variables run)))
-          (insert "# variables:\n"
-                  (replace-regexp-in-string "^" "#   " (string-trim-right (runbook--preamble variables t)))
-                  "\n"))
+        (unless (runbook-run-per-block-bindings run)
+          (insert (runbook--log-preamble (runbook-run-variables run))))
         (dolist (block (runbook-run-blocks run))
           (let ((index (runbook-block-run-index block)))
             (insert (format "\n# ==== block %d of %d: " index count))
@@ -1842,6 +1895,9 @@ previous attempt is kept under its attempt number."
                               (if-let* ((errexit (runbook-block-run-errexit block)))
                                   (concat ", " errexit)
                                 ""))
+                      (if (runbook-run-per-block-bindings run)
+                          (runbook--log-preamble (runbook-block-run-variables block))
+                        "")
                       "# command:\n"
                       (replace-regexp-in-string "^" "#   " (runbook-block-run-command block))
                       "\n# output:\n"
@@ -2020,10 +2076,12 @@ and the step's status and verdict are written again."
 (defun runbook-manual-commands (run)
   "Return what the human runs for RUN.
 Those are its variables' assignments, then its commands."
-  (concat (runbook--preamble (runbook-run-variables run))
-          (mapconcat (lambda (block) (string-trim-right (runbook-block-run-command block)))
-                     (runbook-run-blocks run) "\n")
-          "\n"))
+  (let ((separate (runbook-run-per-block-bindings run)))
+    (concat (unless separate (runbook--preamble (runbook-run-variables run)))
+            (mapconcat (lambda (block)
+                         (concat (when separate (runbook--preamble (runbook-block-run-variables block)))
+                                 (string-trim-right (runbook-block-run-command block)) "\n"))
+                       (runbook-run-blocks run) ""))))
 
 (defun runbook-manual-run (run)
   "Start RUN by hand: copy its commands, and open a buffer for their output.
@@ -2411,11 +2469,11 @@ The step left behind folds when it is done or skipped."
   "Return the 1-based index of the src block at point in the step at HEADING-POS.
 Return nil when point is not on one of the step's src blocks."
   (let ((element (org-element-at-point)))
-    (when (eq (org-element-type element) 'src-block)
+    (when (memq (org-element-type element) '(src-block babel-call))
       (let ((position (org-element-post-affiliated element)))
         (save-excursion
           (goto-char heading-pos)
-          (when-let* ((index (cl-position position (runbook--entry-src-blocks))))
+          (when-let* ((index (cl-position position (runbook--entry-commands))))
             (1+ index)))))))
 
 (defun runbook-preview (&optional out-of-order)
@@ -2483,7 +2541,8 @@ where RET runs the step too."
   "Describe where the block NAME is in the runbook buffer SOURCE."
   (with-current-buffer source
     (org-with-wide-buffer
-     (if-let* ((pos (org-babel-find-named-block name)))
+     (if-let* ((block (ignore-errors (runbook--named-source name)))
+               (pos (org-element-post-affiliated block)))
          (progn
            (goto-char pos)
            (format "%s, line %d"
@@ -2552,9 +2611,10 @@ details, except reasons the run is refused."
     (when-let* ((hand (plist-get resolution :by-hand)))
       (insert (propertize (concat "status " hand) 'face 'warning) "\n"))
     (insert (runbook--describe-where where) "\n")
-    (dolist (variable (plist-get resolution :variables))
-      (unless (plist-get variable :problem)
-        (insert (runbook-describe-variable variable) "\n")))
+    (unless (plist-get resolution :per-block-bindings)
+      (dolist (variable (plist-get resolution :variables))
+        (unless (plist-get variable :problem)
+          (insert (runbook-describe-variable variable) "\n"))))
     (when-let* ((input (plist-get resolution :input)))
       (insert (format "asks for %s%s → %s\n" (plist-get input :name)
                       (if (plist-get input :sensitive) " (sensitive)" "")
@@ -2580,8 +2640,15 @@ details, except reasons the run is refused."
         (insert "\n")
         (when (> count 1)
           (insert (propertize (format "block %d" (plist-get block :index)) 'face 'bold) "\n"))
+        (when (plist-get resolution :per-block-bindings)
+          (dolist (variable (plist-get block :variables))
+            (unless (plist-get variable :problem) (insert (runbook-describe-variable variable) "\n"))))
+        (when-let* ((library (plist-get block :library)))
+          (insert "    calls " (propertize library 'runbook-noweb library 'mouse-face 'highlight
+                                           'help-echo "e or RET: jump to this library block") "\n")
+          (runbook--insert-details (list (cons "settings" (string-join (plist-get block :setting-sources) "; ")))))
         (let ((command-start (point)))
-          (insert (runbook--fontify lang (or (plist-get block :command) "")) "\n")
+          (insert (runbook--fontify (and (assoc lang runbook--shells) lang) (or (plist-get block :command) "")) "\n")
           (indent-rigidly command-start (point) 4)
           (add-face-text-property command-start (point) 'org-block t)
           ;; A wrapped command line goes on under its own text.
@@ -2748,11 +2815,9 @@ whose section point is in, else the first block that runs."
     (runbook--select-window (or (get-buffer-window source 'visible) (display-buffer source)))
     (widen)
     (if noweb
-        (let ((pos (org-babel-find-named-block noweb)))
-          (unless pos (user-error "No block named %s" noweb))
-          (goto-char pos))
+        (goto-char (org-element-post-affiliated (runbook--named-source noweb)))
       (goto-char (runbook-find-step id))
-      (when-let* ((block (and index (nth (1- index) (runbook--entry-src-blocks)))))
+      (when-let* ((block (and index (nth (1- index) (runbook--entry-commands)))))
         (goto-char block)))
     (org-fold-show-context 'ancestors)
     (org-fold-show-entry t)))
@@ -2776,7 +2841,9 @@ of a manual step without blocks, toggle it and update the step.  Return
 nil elsewhere, so Org handles the key."
   (let ((step (runbook--step-heading-at-point)))
     (cond
-     ((or (eq (org-element-type (org-element-context)) 'src-block)
+     ((memq (org-element-type (org-element-context)) '(inline-babel-call inline-src-block))
+      (user-error "Inline Babel is not a runbook step"))
+     ((or (memq (org-element-type (org-element-context)) '(src-block babel-call))
           (and (org-at-heading-p) step))
       (runbook-preview current-prefix-arg)
       t)
@@ -2790,9 +2857,17 @@ nil elsewhere, so Org handles the key."
       (runbook--toggle-checklist-item (current-buffer) (org-entry-get step "ID"))
       t))))
 
+(defun runbook--refresh-loaded-grids ()
+  ;; A stale generated view isn't a local user edit.  In particular it must
+  ;; not prevent auto-revert from picking up the next atomic edit on disk.
+  (let ((modified (buffer-modified-p)))
+    (runbook--refresh-grids)
+    (restore-buffer-modified-p modified)))
+
 (defun runbook--after-revert ()
   "Show the step summaries again after the file was reloaded.
 Folding and point are left as they are."
+  (runbook--refresh-loaded-grids)
   (runbook--refresh-summaries))
 
 (defvar-local runbook--enabled-auto-revert nil
@@ -2839,6 +2914,7 @@ so no block runs where the file lives."
         (setq-local org-babel-default-header-args
                     (cons '(:eval . "never")
                           (assq-delete-all :eval (copy-alist org-babel-default-header-args))))
+        (setq-local org-babel-no-eval-on-ctrl-c-ctrl-c t)
         (setq-local org-use-speed-commands t)
         (setq-local org-speed-commands
                     (append '(("n" . runbook-next-unfinished)
@@ -2848,10 +2924,15 @@ so no block runs where the file lives."
         (unless auto-revert-mode
           (setq runbook--enabled-auto-revert t)
           (auto-revert-mode 1))
-        (add-hook 'org-ctrl-c-ctrl-c-hook #'runbook--ctrl-c-ctrl-c nil t)
+        (add-hook 'org-ctrl-c-ctrl-c-hook #'runbook--ctrl-c-ctrl-c -90 t)
+        (add-hook 'post-command-hook #'runbook--refresh-grids nil t)
+        (add-hook 'before-save-hook #'runbook--refresh-grids nil t)
+        (runbook--refresh-loaded-grids)
         (add-hook 'after-revert-hook #'runbook--after-revert nil t)
         (add-hook 'org-after-todo-state-change-hook #'runbook--note-hand-change nil t)
         (runbook-pace))
+    (remove-hook 'post-command-hook #'runbook--refresh-grids t)
+    (remove-hook 'before-save-hook #'runbook--refresh-grids t)
     (remove-hook 'org-ctrl-c-ctrl-c-hook #'runbook--ctrl-c-ctrl-c t)
     (remove-hook 'after-revert-hook #'runbook--after-revert t)
     (remove-hook 'org-after-todo-state-change-hook #'runbook--note-hand-change t)
@@ -2860,7 +2941,7 @@ so no block runs where the file lives."
       (auto-revert-mode -1))
     (remove-overlays (point-min) (point-max) 'runbook-summary t)
     (dolist (var '(org-todo-keyword-faces org-tag-faces org-babel-default-header-args
-                   org-use-speed-commands org-speed-commands auto-revert-remote-files))
+                   org-babel-no-eval-on-ctrl-c-ctrl-c org-use-speed-commands org-speed-commands auto-revert-remote-files))
       (kill-local-variable var))
     (org-set-regexps-and-options)
     (org-set-font-lock-defaults)

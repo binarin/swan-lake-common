@@ -133,7 +133,7 @@ BLOCKS are as for `runbook-test-runner'."
   "Return the #+RESULTS text of block INDEX of step ID, or nil."
   (save-excursion
     (goto-char (runbook-find-step id))
-    (goto-char (nth (1- index) (runbook--entry-src-blocks)))
+    (goto-char (nth (1- index) (runbook--entry-commands)))
     (when-let* ((result (org-babel-where-is-src-block-result)))
       (goto-char result)
       (forward-line 1)
@@ -168,7 +168,7 @@ BLOCKS are as for `runbook-test-runner'."
   "Open the preview of block INDEX of step ID, then make the runbook current."
   (let ((book (current-buffer)))
     (goto-char (runbook-find-step id))
-    (goto-char (nth (1- index) (runbook--entry-src-blocks)))
+    (goto-char (nth (1- index) (runbook--entry-commands)))
     (forward-line 1)
     (runbook-preview)
     (set-buffer book)))
