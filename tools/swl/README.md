@@ -2000,8 +2000,8 @@ pinned to the head the API reported, so the whole job builds one revision. It
 applies the shim's rules: only to the checked-out flake (`.`, a path, or
 `git+file:` of it), store-path calls untouched, `--no-write-lock-file`
 added, and the lock-writing commands and flags refused. Run `swl check`
-before `swl ci env`, or in another job: after it, `nix run .#swl` would
-evaluate the MR's common.
+before `swl ci env`, or in another job, so that the gate is the locked
+common's swl and runs before the wrapper is on PATH.
 
 A consumer's CI, sketched (the switch-over is a separate MR per consumer):
 
@@ -2014,20 +2014,24 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - run: nix run .#swl -- check
+      - run: nix run --no-write-lock-file --inputs-from . common#swl -- check
   flake-check:
     runs-on: native
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - run: nix run .#swl -- ci env
+      - run: nix run --no-write-lock-file --inputs-from . common#swl -- ci env
       - run: nix flake check
 ```
 
-`nix run .#swl` takes swl from the consumer's locked common, through
-common's `flakeModules.default` (or `flakeModules.swl` alone). A common MR
-that changes swl is therefore tested with the previous swl.
+`nix run --no-write-lock-file --inputs-from . common#swl` takes swl from the
+consumer's locked common without evaluating the consumer flake. `nix run
+.#swl` would evaluate it against the locked common before `swl ci env` can
+apply the overrides, so a consumer MR that uses something new from a common
+MR (a new option, a new output) would fail before the wrapper exists. `swl
+ci env` is therefore the first nix step of every job that evaluates the
+consumer. A common MR that changes swl is tested with the previous swl.
 
 ### `swl finalize [DIR] [--wait [--timeout S] [--interval S]]`
 
@@ -3566,9 +3570,9 @@ not deployed: moving them back is the owner's.
   router not decode it, the lookup finds no MR.
 - `swl check` guards against mistakes, not against a hostile MR author: on
   `pull_request` the MR's own workflow runs it, with the swl of the MR's own
-  lock (`nix run .#swl`), so the MR can change both. A hardened setup would
-  run it from `pull_request_target`, with swl from the base branch and no
-  secrets in that job.
+  lock (`nix run --inputs-from . common#swl`), so the MR can change both. A
+  hardened setup would run it from `pull_request_target`, with swl from the
+  base branch and no secrets in that job.
 - `check` refuses moves of inputs that are not GitHub or `https://` git
   sources (tarballs, GitLab, sourcehut, …), even legitimate ones: bump
   those on master directly.
