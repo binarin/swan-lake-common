@@ -5,23 +5,197 @@ examples come from the SL-304 rollout: the swan-lake view is at
 `/home/binarin/personal-workspace/swan-lake-umbrella/swan-lake`, and the
 runbook at `~/runbooks/SL-304-tofu-rollout/tofu-rollout.org`.
 
-## Manual confirmation
+## Variables and slots
 
-For a browser, dashboard or hardware step that nothing can run. The why
-sentence says exactly what to do; the block waits for `yes` and fails on
-anything else. Follow it with a check where one is possible.
+A value known when you write the runbook is a property on the phase
+(or `#+PROPERTY: VAR-x value` for the whole file); its steps use it as
+`"$x"`. A value known only at run time fills a slot: declare it empty on
+the heading above both the step that produces it and the steps that use
+it. Steps in a sibling phase don't see it; declare it on the file if
+several phases need it.
+
+```org
+* Enrol the key on temporal
+:PROPERTIES:
+:VAR-host: temporal.sl.binarin.info
+:VAR-dev:
+:END:
+Temporal accepts the key once its credential is enrolled.
+
+** TODO Find the key
+:PROPERTIES:
+:ID: find-key
+:END:
+=dev= is the device of the key plugged in.
+#+begin_src bash :extract (dev "^\\(/dev/hidraw[0-9]+\\):")
+fido2-token -L
+#+end_src
+
+** TODO Check the key has a PIN
+:PROPERTIES:
+:ID: check-pin
+:END:
+Enrolment needs a PIN on the key.
+#+begin_src bash :expect contains "clientPin"
+fido2-token -I "$dev"
+#+end_src
+```
+
+The runner sets `dev=...` before each command that mentions `$dev`; a
+step whose slot is still empty is refused, so the order is enforced.
+The preview shows `dev = /dev/hidraw3 ← :VAR-dev: on "Enrol the key on
+temporal", set by find-key`.
+
+## Extract a value from the output
+
+`:extract` takes one `(name "regexp")` per variable, Lisp strings as in
+`:expect` (backslashes doubled). The value is group 1, else the whole
+match, letter case counting. Several variables per block are fine:
+`:extract (dev "^\\(/dev/hidraw[0-9]+\\):") (model "(\\(.*\\))$")`.
+Write the regexp so it matches exactly the value you need: several
+distinct matches make the human pick one from a checkbox list, and no
+match fails the step and asks the human to type it.
+
+A one-use id derived in a block is extracted the same way:
+
+```org
+** TODO Start a TofuApply of cloudflare at master
+:PROPERTIES:
+:ID: start-demo
+:END:
+Each run starts a new workflow; nothing applies until you approve.
+#+begin_src bash :expect contains "Running execution" :extract (workflow_id "^workflow id: \\(.*\\)$")
+<<temporal>>
+id=tofu-demo-$(date +%Y%m%d-%H%M%S); echo "workflow id: $id"
+commit=$(git -C /home/binarin/personal-workspace/swan-lake-umbrella/swan-lake rev-parse origin/master)
+temporal workflow start --namespace terraform --type TofuApply --task-queue terraform --workflow-id "$id" --input "{\"commit\": \"$commit\", \"stack\": \"cloudflare\"}"
+#+end_src
+```
+
+with `:VAR-workflow_id:` declared empty on the phase; later steps use
+`--workflow-id "$workflow_id"`.
+
+A secret printed by a command goes into a sensitive slot, from a
+sensitive block: `:VAR-token+sensitive:` on the phase, and
+`#+begin_src bash :sensitive t :extract (token "^token: \\(.*\\)$")`.
+
+## Ask the human for a value
+
+An input step has `:INPUT: name` and no block; `C-c C-c` asks for the
+value and fills the slot. For a secret use `name+sensitive` with a
+`:VAR-name+sensitive:` slot: it is typed without echo, kept on the
+Emacs host only, and masked everywhere (`••••`).
+
+```org
+* Sign in
+:PROPERTIES:
+:VAR-user:
+:VAR-otp+sensitive:
+:END:
+
+** TODO Name the account
+:PROPERTIES:
+:ID: name-user
+:INPUT: user
+:END:
+The account you log in to the dashboard with.
+
+** TODO Type the one-time code
+:PROPERTIES:
+:ID: type-otp
+:INPUT: otp+sensitive
+:END:
+The code your authenticator shows now.
+```
+
+## Manual steps
+
+For a browser, dashboard or hardware step that nothing can run, or
+commands to run on another device. The why sentence says exactly what
+to do. Without a block the step is a checklist: the human ticks each
+item, and the last tick makes it `DONE`. Follow it with a check where
+one is possible.
 
 ```org
 ** TODO Allow tofu to reach Forgejo in the UDM
 :PROPERTIES:
 :ID: udm-rule
+:RUNNER: manual
 :END:
 By hand in the UniFi UI: a policy like deploy-worker's, allowing 10.142.1.50 to 192.168.2.3 TCP 22, above the servers-VLAN-to-home-LAN block.
-#+begin_src bash
-read -rp 'UDM policy for tofu to 192.168.2.3:22 made. Done? [yes] ' a && [ "$a" = yes ]
-#+end_src
+- [ ] Policy made
+- [ ] It sits above the servers-VLAN-to-home-LAN block
+** TODO Check tofu reaches Forgejo
+:PROPERTIES:
+:ID: udm-rule-works
+:END:
+The policy lets the SSH connection through.
 #+begin_src bash :expect contains "reachable"
 ssh sitri.home.binarin.info "incus exec tofu -- timeout 5 bash -c '</dev/tcp/192.168.2.3/22'" && echo reachable
+#+end_src
+```
+
+With blocks, `RET` in the preview copies the commands, after the
+assignments of their variables, for the human to run elsewhere (a
+laptop, a phone's shell); they paste the output into `*runbook result*`
+and finish with `C-c C-c`. `:expect` and `:extract` judge the paste, so
+ask for output that shows success.
+
+```org
+** TODO Read the laptop's SSH key fingerprint
+:PROPERTIES:
+:ID: laptop-fingerprint
+:RUNNER: manual
+:END:
+The key is on the laptop, not this host: run this there and paste what it prints.
+#+begin_src bash :extract (fingerprint "\\(SHA256:[^ ]+\\)")
+ssh-keygen -lf ~/.ssh/id_ed25519.pub
+#+end_src
+```
+
+with `:VAR-fingerprint:` declared empty on the phase.
+
+All blocks of a step use the same runner; split a step that needs both.
+
+## Another host
+
+Steps on another host get `:WHERE:` on their phase; the preview shows
+`on /ssh:HOST:DIR ← :WHERE: HOST:DIR on "Phase"`. The commands run there
+in a terminal over TRAMP, with the step's variables; `bash` must be
+installed there.
+
+```org
+* Check the daemon on sitri
+:PROPERTIES:
+:WHERE: sitri.home.binarin.info:
+:END:
+The daemon answers on the host it runs on.
+
+** TODO Check the daemon is active
+:PROPERTIES:
+:ID: daemon-active
+:END:
+#+begin_src bash :expect contains "active"
+systemctl is-active tofu-daemon
+#+end_src
+```
+
+`/sudo::/etc` (root on the Emacs host) or a multi-hop TRAMP name such
+as `/ssh:sitri|sudo::/root` work as well.
+
+## Files between blocks
+
+`$sl_tmp` is a directory on the Emacs host, the same for every step,
+block and attempt of the runbook, removed when the runbook is finished.
+Use it, not `mktemp` or `/tmp`, for files one block writes and a later
+one reads. It doesn't exist on another host's steps.
+
+```org
+#+begin_src bash
+curl -fsS https://terraform.approve.binarin.info/api/plan > "$sl_tmp/plan.json"
+#+end_src
+#+begin_src bash :expect contains "no changes"
+jq -r .summary "$sl_tmp/plan.json"
 #+end_src
 ```
 
@@ -155,26 +329,10 @@ temporal() {
 ## One-use ids
 
 A step that creates something that can exist only once (a workflow id)
-derives the id in the block, prints it, and saves it under the runbook's
-directory on the Emacs host, so a re-run gets a fresh one. Later steps
-read the saved id; you read it from the results.
-
-```org
-** TODO Start a TofuApply of cloudflare at master
-:PROPERTIES:
-:ID: start-demo
-:END:
-Each run starts a new workflow; nothing applies until you approve.
-#+begin_src bash :expect contains "Running execution"
-<<temporal>>
-id=tofu-demo-$(date +%Y%m%d-%H%M%S); echo "workflow id: $id"
-mkdir -p ~/runbooks/SL-304-tofu-rollout && echo "$id" > ~/runbooks/SL-304-tofu-rollout/workflow-id
-commit=$(git -C /home/binarin/personal-workspace/swan-lake-umbrella/swan-lake rev-parse origin/master)
-temporal workflow start --namespace terraform --type TofuApply --task-queue terraform --workflow-id "$id" --input "{\"commit\": \"$commit\", \"stack\": \"cloudflare\"}"
-#+end_src
-```
-
-A later block uses `--workflow-id "$(cat ~/runbooks/SL-304-tofu-rollout/workflow-id)"`.
+derives the id in the block, prints it, and extracts it into a slot (see
+"Extract a value from the output"), so a re-run gets a fresh one and
+fills the slot again. Later steps use the variable; you read the value
+from the slot or the results.
 
 ## Landing a merge request
 

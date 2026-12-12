@@ -12,11 +12,12 @@ You write the file and read the results from it. The file is the shared
 state; don't repeat it in chat.
 
 Also read, when you need them:
-- `patterns.md` (next to this file): copy-ready steps for manual
-  confirmation, retries, DNS, commits, deploys, libraries, one-use ids,
-  landing and build-ahead.
-- `reading-state.md`: keywords, properties, logs, blocking, fixing a
-  `FAIL`, late steps and placeholder phases.
+- `patterns.md` (next to this file): copy-ready steps for variables and
+  slots, `:extract`, input steps, manual steps, other hosts, `$sl_tmp`,
+  retries, DNS, commits, deploys, libraries, one-use ids, landing and
+  build-ahead.
+- `reading-state.md`: keywords, properties, slots and masked values,
+  logs, blocking, fixing a `FAIL`, late steps and placeholder phases.
 
 ## When to use one
 
@@ -97,27 +98,46 @@ Temporal accepts the worker by its pinned node key.
 - **Sensitive:** `:sensitive t` on any block that may print a secret,
   token or key; its output is never stored.
 - **Where:** blocks run on the human's Emacs host, even when the file is
-  opened over TRAMP. For another host write `ssh host '...'` in the
-  command; `$x` inside single quotes expands remotely. Host deploys use
+  opened over TRAMP. Steps that run on another host get `:WHERE:
+  host:dir` on their phase (or the step), or `#+PROPERTY: WHERE host:dir`
+  when most of the file runs there; the nearest wins, so a phase can
+  override the file's with a local path such as `~/`. `host:` alone is
+  the home directory there; a TRAMP name (`/sudo::/etc`) works too; no
+  variables in it. One `ssh host '...'` inside a command is still fine;
+  `$x` inside its single quotes expands remotely, so write
+  `ssh host "cat '$f'"` to pass a runbook variable. Host deploys use
   `deploy -s` (CI ran the checks).
 - **No state between blocks:** each block starts in a fresh shell, in the
   runbook's directory, or in the human's home when the file is remote.
   Use absolute paths; `cd` inside the block where needed. Files that must
-  outlive a block go under `~/runbooks/<ticket>-<topic>/` on the Emacs host.
-- **No placeholders:** never `<...>`, `XXX` or "fill in". A value known
-  only at run time gets its own step that prints it; then write the
-  literal value into the later steps.
+  outlive a block go into `$sl_tmp`, a directory on the Emacs host kept
+  until the runbook is finished (not on a remote `:where`), instead of
+  `mktemp`.
+- **Variables, not placeholders:** never `<...>`, `XXX` or "fill in". A
+  value known up front is a `:VAR-x:` property on the phase (or
+  `#+PROPERTY: VAR-x value` for the file); a value known only at run time
+  fills an empty slot, `:VAR-x:` declared on the heading above both the
+  step that produces it and the steps that use it, by an `:extract`
+  block or an input step (`:INPUT: x`). Commands use `"$x"`. Names are
+  lowercase; nothing passes between sibling phases. See `patterns.md`.
+- **Secrets** (PIN, token, passphrase) go into `:VAR-x+sensitive:` slots,
+  filled by `:INPUT: x+sensitive` or an `:extract` on a `:sensitive t`
+  block. The file shows `••••`; the value never reaches you. Never write
+  a real secret into the file yourself.
 - **Long prefixes** go into a shell function in a `* Library` heading
   tagged `:library:`, pulled in with `<<name>>` on its own line. No noweb
   inside a line, no `<<name(args)>>`.
-- **Manual steps** (browser, dashboard, hardware): the why sentence says
-  what to do; the block is a `read -rp ... yes` confirmation, followed by
-  a check where possible.
+- **Manual steps** (browser, dashboard, hardware, another device):
+  `:RUNNER: manual` on the step. Without a block it is a checklist of
+  `- [ ]` items the human ticks; with blocks, the human copies the
+  commands (with their variables) from the preview, runs them elsewhere
+  and pastes the output, which `:expect` and `:extract` judge. Follow it
+  with a check where possible. Never a `read -rp ... yes` block.
 - **Plan phase by phase:** write every phase heading and goal up front,
   full steps only for phases whose inputs are known. A phase waiting on
   earlier results holds one `AGNT` stub step (see `reading-state.md`).
-- **Not supported yet:** `:var`, `:where`, `:dir`, `#+CALL`, and runners
-  other than ghostel are refused. Don't use them.
+- **Not supported yet:** `:var`, `:dir`, `#+CALL`, `$sl_row`, matrices
+  and choice steps are refused or don't exist. Don't use them.
 
 ## In chat
 

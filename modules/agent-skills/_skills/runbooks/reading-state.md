@@ -22,13 +22,37 @@ The keyword is recomputed only when a run ends: editing a block of a
 On each step heading:
 - `:ATTEMPTS:`: runs so far, one per run whatever it covered.
 - `:EXIT:`: exit status of the last block that ran (128+N for a signal).
+  A step run by hand (`:RUNNER: manual`) has none.
 - `:VERDICT:`: `pass` or `fail: ...` (`block N: ...` with several
-  blocks), when a block that ran has `:expect`.
+  blocks), when a block that ran has `:expect` or `:extract`, or was run
+  by hand. `extract: no match for x` means the output had no value for
+  `x` and the human typed none; `marked failed by hand` means the human
+  finished a manual step as failed.
 - `:BLOCKS:`: each block's latest state, keyed by a hash of what it runs,
   such as `3f2a1b9c=DONE 9d0e11aa=FAIL`. A block you edited gets a new
   hash and reads as `TODO`.
 - `:SET_BY: hand`: the human set the keyword by hand (with the time); the
   next run clears it.
+
+## Variables and slots
+
+- `:VAR-x: value` on a heading (or `#+PROPERTY: VAR-x value`) is a
+  variable for the steps under it. Empty, it is a slot not filled yet:
+  steps that use `$x` are refused until it is.
+- `:SET_BY-x: step-id` next to it names the step that filled the slot
+  (an `:extract` block, or an input step with `:INPUT: x`). Read the
+  value from the slot; a re-run fills it again.
+- `••••` in a `:VAR-x+sensitive:` slot: the value is set, but kept only
+  on the human's Emacs host; you can't read it, and you don't need to.
+  After a reboot of that host it is gone, and the step that filled it
+  must run again. `••••` in results or logs stands for a sensitive value
+  that the output showed.
+- A list under a block's results, after `#+attr_runbook: :extract x`,
+  holds the values the block found for `x` when it found several: the
+  ticked item (`- [X]`) is the one the human picked, and fills the slot.
+  None ticked means the slot is still empty.
+- A log starts with the values of the variables the run passed,
+  sensitive ones as `••••`.
 
 ## Results and logs
 
@@ -42,6 +66,10 @@ On each step heading:
   stripped from results and logs.
 - A `:sensitive t` block stores no output, only its exit code and
   verdict; a run of only sensitive blocks writes no log.
+- A step run by hand (`:RUNNER: manual`) keeps what the human pasted as
+  its output, with the last block; its log says it was run by hand. A
+  manual step without blocks is a checklist: its `- [X]` items are what
+  the human ticked.
 
 ## Blocking
 
