@@ -14,6 +14,8 @@
   git,
   installShellFiles,
   lib,
+  oniguruma,
+  pkg-config,
   rustPlatform,
   src,
 }:
@@ -28,7 +30,14 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   cargoLock.lockFile = "${finalAttrs.src}/Cargo.lock";
 
-  nativeBuildInputs = [ installShellFiles ];
+  nativeBuildInputs = [
+    installShellFiles
+    pkg-config
+  ];
+
+  # onig_sys links the system oniguruma (nixpkgs' rustPlatform sets
+  # RUSTONIG_SYSTEM_LIBONIG), found through pkg-config.
+  buildInputs = [ oniguruma ];
 
   # The git review tests build a throwaway repository with the real `git`, which
   # the build sandbox does not otherwise provide. Check-time only: the binary
