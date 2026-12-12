@@ -1,10 +1,10 @@
 { ... }:
 {
-  # foot passes file:// URLs of localhost to the opener whole, instead of
-  # stripping them to a bare path. The configuration adds the overlay to its
-  # pkgs; the home module uses pkgs.foot either way.
+  # foot that passes file:// URLs of localhost to the opener whole, instead of
+  # stripping them to a bare path: the terminal of the home module below. A
+  # package beside nixpkgs' foot, whose terminfo the systems keep.
   flake.overlays.foot-no-strip-file-url = _final: prev: {
-    foot = prev.foot.overrideAttrs (old: {
+    foot-no-strip-file-url = prev.foot.overrideAttrs (old: {
       patches = (old.patches or [ ]) ++ [ ./foot-no-strip-file-url.patch ];
     });
   };
@@ -45,7 +45,7 @@
               niri
               jq
               gnugrep
-              foot
+              foot-no-strip-file-url
             ];
             text = ''
               title="$1"
@@ -86,6 +86,7 @@
 
         programs.foot = {
           enable = true;
+          package = pkgs.foot-no-strip-file-url;
           settings = {
             main = {
               font = with config.stylix.fonts; "${monospace.name}:size=${toString sizes.terminal}";
