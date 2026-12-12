@@ -260,6 +260,10 @@ mod tests {
 
     use super::*;
 
+    /// Held by the tests that read or clear the hosts that could not be
+    /// reached, which [`forget`] clears for every test.
+    static UNREACHABLE_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn hosts_of_urls() {
         let h = |u: &str| host_of(u);
@@ -308,6 +312,7 @@ mod tests {
 
     #[test]
     fn a_host_that_refuses_is_unreachable_for_the_rest_of_the_run() {
+        let _held = UNREACHABLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let open = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         assert_eq!(probe(&open), Ok(()));
@@ -323,5 +328,29 @@ mod tests {
         mark_unreachable(&closed, "another reason");
         assert_eq!(unreachable(&closed), Some(why));
         assert_eq!(unreachable(&open), None);
+    }
+    #[test]
+    fn forget_asks_every_host_again() {
+        let _held = UNREACHABLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let host = "forget.test:1";
+        mark_unreachable(host, "refused");
+        permit(host).answered();
+        let probed = HOSTS
+            .probes
+            .get_or(host.to_string(), || Err("refused".to_string()));
+        assert_eq!(probed, Err("refused".to_string()));
+        assert_eq!(unreachable(host).as_deref(), Some("refused"));
+        forget();
+        assert_eq!(unreachable(host), None);
+        assert!(!unreachable_hosts().contains(&host.to_string()));
+        // It answered in the old run, not in this one: a failed request
+        // makes it unreachable again, even past connecting.
+        failed(host, true, "stalled");
+        assert_eq!(unreachable(host).as_deref(), Some("stalled"));
+        // The probe's memo is gone too: the next probe asks anew.
+        forget();
+        let asked = HOSTS.probes.get_or(host.to_string(), || Ok(()));
+        assert_eq!(asked, Ok(()));
+        forget();
     }
 }

@@ -70,6 +70,12 @@ impl PrReader for Offline {
     }
 }
 
+/// Whether `v` is unknown only because `--no-fetch` does not read the forge
+/// ([`Offline`]).
+pub(crate) fn unread_offline(v: &Verdict) -> bool {
+    matches!(&v.stage, Stage::Unknown(why) if why.contains(OFFLINE))
+}
+
 /// One workspace's line.
 struct WorkspaceLine {
     name: String,

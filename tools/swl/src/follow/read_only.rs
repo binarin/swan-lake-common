@@ -11,12 +11,14 @@
 //! implied, and `swl land --follow`'s deadline unless `--timeout`
 //! ([`Options::of`]). A look that fails is tried again at the next
 //! `--interval`; the run fails after [`ERRORS_TO_FAIL`] in a row, or when
-//! the deadline comes while it fails.
+//! the deadline comes while it fails, or at once when no look has read
+//! anything yet. A followed workspace that is gone ends it at once
+//! ([`Source::gone`]): landing removes it, as `swl land --follow` takes it.
 //!
 //! Its exit status, when it ends by itself, is `swl land --follow`'s
 //! ([`exit_code`]) over every row: 0 when nothing waits, 3 when one waits
 //! for the owner, else 4 for anyone, else 5 when the deadline came while
-//! one waited for nobody; 2 when it failed.
+//! one waited for nobody; 2 when it failed; 0 when the workspace is gone.
 
 use std::{
     path::PathBuf,
@@ -64,6 +66,12 @@ pub(crate) struct Picture {
 pub(crate) trait Source {
     /// One look, anew: fetched and asked again.
     fn look(&mut self) -> Result<Picture>;
+
+    /// Why what it follows is gone for good, when it is: asked after a look
+    /// that failed, which is then not tried again.
+    fn gone(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Where a verdict stands, for whether a follow run settled and its exit
@@ -215,6 +223,10 @@ enum End {
     /// Its looks failed [`ERRORS_TO_FAIL`] times in a row, or still at the
     /// deadline: how many, and the last one's error.
     Failed(u32, String),
+    /// Its first look failed: the error.
+    FirstFailed(String),
+    /// What it follows is gone ([`Source::gone`]): why.
+    Gone(String),
 }
 
 /// The engine of `swl status --follow` and `swl ls --follow`.
@@ -262,11 +274,16 @@ impl<'a> ReadOnlyFollow<'a> {
         let end = loop {
             self.show("reading");
             let read = self.busy();
-            self.take(read);
-            if let Some((n, e)) = &self.failing
-                && *n >= ERRORS_TO_FAIL
+            if read.is_err()
+                && let Some(why) = self.source.gone()
             {
-                break End::Failed(*n, e.clone());
+                break End::Gone(why);
+            }
+            self.take(read);
+            match &self.failing {
+                Some((_, e)) if self.shown.is_none() => break End::FirstFailed(e.clone()),
+                Some((n, e)) if *n >= ERRORS_TO_FAIL => break End::Failed(*n, e.clone()),
+                _ => {}
             }
             if self.opts.until_settled
                 && self.failing.is_none()
@@ -293,6 +310,8 @@ impl<'a> ReadOnlyFollow<'a> {
                 format!("after {took}, the look failed ({n} in a row): {e}"),
                 2,
             ),
+            End::FirstFailed(e) => (format!("the first look failed: {e}"), 2),
+            End::Gone(why) => (format!("after {took}, {why}"), 0),
             End::Settled => (format!("after {took}, settled:"), self.code()),
             End::Deadline => (format!("after {took}, at the deadline:"), self.code()),
         };
@@ -327,16 +346,18 @@ impl<'a> ReadOnlyFollow<'a> {
     /// A look's outcome, logged: the changes since the last look that did
     /// not fail (none for the first one on a terminal, which shows it whole;
     /// each of its rows elsewhere), and what it told when that is new; or
-    /// its error, counted.
+    /// its error, counted. A first look that fails is not tried again: it
+    /// would most likely fail again (a repo not in the config).
     fn take(&mut self, read: Result<Picture>) {
         let picture = match read {
             Ok(p) => p,
             Err(e) => {
                 let n = self.failing.as_ref().map_or(0, |(n, _)| *n) + 1;
                 let e = format!("{e:#}");
-                let then = match n >= ERRORS_TO_FAIL {
-                    true => format!("{n} in a row: it fails"),
-                    false => format!(
+                let then = match (self.shown.is_none(), n >= ERRORS_TO_FAIL) {
+                    (true, _) => "the first look: it fails".to_string(),
+                    (false, true) => format!("{n} in a row: it fails"),
+                    (false, false) => format!(
                         "{n} of {ERRORS_TO_FAIL} in a row; tries again in {}",
                         text(self.opts.interval)
                     ),
@@ -540,6 +561,16 @@ impl Source for StatusSource<'_> {
             told,
         })
     }
+
+    /// A followed workspace whose directory is no more: landed, or removed.
+    fn gone(&self) -> Option<String> {
+        match &self.target {
+            StatusTarget::Workspace(root) if !root.exists() => {
+                Some("the workspace is gone (landed or removed)".to_string())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The [`Source`] of `swl ls --follow`: [`ls::look`], fetched (unless
@@ -559,6 +590,21 @@ impl<'a> LsSource<'a> {
             looked: false,
         }
     }
+
+    /// `v` as it counts for settling and the exit status. Under
+    /// `--no-fetch`, a row unknown only because the forge is not read
+    /// ([`ls::unread_offline`]) would never move: it waits for anyone (to
+    /// rerun without `--no-fetch`), as the MR that `swl status --no-fetch`
+    /// does not look up.
+    fn counted(&self, v: Verdict) -> Verdict {
+        match self.no_fetch && ls::unread_offline(&v) {
+            true => Verdict {
+                waits: Waits::Anyone,
+                ..v
+            },
+            false => v,
+        }
+    }
 }
 
 impl Source for LsSource<'_> {
@@ -575,7 +621,9 @@ impl Source for LsSource<'_> {
         }
         for (name, verdict, verdicts) in read.workspaces {
             picture.rows.push((name, verdict));
-            picture.verdicts.extend(verdicts);
+            picture
+                .verdicts
+                .extend(verdicts.into_iter().map(|v| self.counted(v)));
         }
         picture.told = told;
         Ok(picture)
@@ -669,6 +717,8 @@ mod tests {
     struct Script {
         looks: VecDeque<Result<Picture, String>>,
         count: usize,
+        /// What it follows is gone from this look on.
+        gone_from: Option<usize>,
     }
 
     impl Script {
@@ -676,6 +726,7 @@ mod tests {
             Self {
                 looks: looks.into(),
                 count: 0,
+                gone_from: None,
             }
         }
     }
@@ -688,6 +739,12 @@ mod tests {
                 _ => self.looks.pop_front().expect("one look at least"),
             };
             next.map_err(|e| anyhow!(e))
+        }
+
+        fn gone(&self) -> Option<String> {
+            self.gone_from
+                .is_some_and(|n| self.count >= n)
+                .then(|| "the workspace is gone (landed or removed)".to_string())
         }
     }
 
@@ -959,6 +1016,82 @@ mod tests {
         ]);
         let (code, took, _) = follow(&mut source, opts(Some(15), true));
         assert_eq!((code, took), (2, Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn a_first_look_that_fails_fails_the_run_at_once() {
+        let mut source = Script::new(vec![Err("no repo nosuchrepo in the swl config".into())]);
+        let (code, took, lines) = follow(&mut source, opts(Some(3600), true));
+        assert_eq!((code, took, source.count), (2, Duration::ZERO, 1));
+        assert_eq!(
+            lines[1..],
+            [
+                "swl status: error: no repo nosuchrepo in the swl config (the first look: it \
+                 fails)",
+                "",
+                "swl status: the first look failed: no repo nosuchrepo in the swl config",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_followed_workspace_that_is_gone_ends_the_run_at_once_with_0() {
+        let mut source = Script::new(vec![
+            Ok(picture(&[("swan-lake", pending())])),
+            Err("workspace SL-1-x: No such file or directory".into()),
+        ]);
+        source.gone_from = Some(2);
+        let (code, took, lines) = follow(&mut source, opts(Some(3600), true));
+        assert_eq!((code, took, source.count), (0, Duration::from_secs(10), 2));
+        // Not an error, nor tried again.
+        assert!(!lines.iter().any(|l| l.contains("error")), "{lines:#?}");
+        assert_eq!(
+            lines[lines.len() - 3..],
+            [
+                "",
+                "swl status: after 10s, the workspace is gone (landed or removed)",
+                "swan-lake  CI pending",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_status_source_of_a_workspace_is_gone_once_its_directory_is() {
+        let tmp = TempDir::new("swl-read-only-gone").unwrap();
+        let config = Config::parse("").unwrap();
+        let root = tmp.path().join("SL-1-x");
+        std::fs::create_dir(&root).unwrap();
+        let source = StatusSource::new(&config, StatusTarget::Workspace(root.clone()), true);
+        assert_eq!(source.gone(), None);
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(
+            source.gone().as_deref(),
+            Some("the workspace is gone (landed or removed)")
+        );
+        // An MR is never gone: its look says what became of it.
+        let source = StatusSource::new(&config, StatusTarget::Mr("swan-lake#1".into()), true);
+        assert_eq!(source.gone(), None);
+    }
+
+    #[test]
+    fn under_no_fetch_a_row_unknown_as_the_forge_is_not_read_waits_for_anyone() {
+        let config = Config::parse("").unwrap();
+        let unread = verdict(
+            Stage::Unknown("--no-fetch: the forge is not read".into()),
+            "rerun swl status",
+            Waits::Nobody,
+        );
+        assert!(ls::unread_offline(&unread));
+        let offline = LsSource::new(&config, true);
+        assert_eq!(
+            standing(&offline.counted(unread.clone())),
+            Standing::Waits(Waits::Anyone)
+        );
+        // Another unknown row still moves: the next look may read it.
+        assert_eq!(standing(&offline.counted(unknown())), Standing::Moving);
+        // With the forge read, the next look reads it.
+        let online = LsSource::new(&config, false);
+        assert_eq!(standing(&online.counted(unread)), Standing::Moving);
     }
 
     #[test]

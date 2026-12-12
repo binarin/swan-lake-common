@@ -319,8 +319,10 @@ fn status_follows_a_change_from_local_to_landed() {
         ],
         &[("SWL_FJ_KEYS", &t.keys)],
     );
+    // The fake forge records a request before it answers it: once the second
+    // look has asked, the first one has read CI pending.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while ci_reads() == read_before {
+    while ci_reads() < read_before + 2 {
         assert!(std::time::Instant::now() < deadline, "no look in time");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

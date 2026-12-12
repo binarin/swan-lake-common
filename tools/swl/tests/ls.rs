@@ -7,7 +7,7 @@ mod support;
 
 use std::fs;
 
-use support::{Forge, link, mr_url, stdout, visible_text, workspace_link};
+use support::{Forge, link, mr_url, stdout, text, visible_text, workspace_link};
 
 /// The line of workspace `name`, its columns' padding collapsed to two
 /// spaces.
@@ -493,6 +493,50 @@ fn ls_lines_of_published_workspaces_online_and_offline() {
         visible = visible.replace(&format!("  {name} [tab]"), &format!("  {name}"));
     }
     assert_eq!(visible, out);
+}
+
+#[test]
+fn ls_no_fetch_follow_settles_on_rows_unknown_as_the_forge_is_not_read() {
+    let f = Forge::new("ls-no-fetch-follow");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0030-x", "swan-lake", "swan-lake-common@lib"],
+    ));
+    // Both pushed, the consumer's swl.toml naming common's MR #5.
+    let ws = work.join("SL-0030-x");
+    for checkout in ["swan-lake-common@lib", "swan-lake"] {
+        let dir = ws.join(checkout);
+        fs::write(dir.join("value.txt"), "x2").unwrap();
+        if checkout == "swan-lake" {
+            fs::write(
+                dir.join("swl.toml"),
+                "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 5\n",
+            )
+            .unwrap();
+            f.git(&dir, &["add", "swl.toml"]);
+        }
+        f.git(&dir, &["commit", "-qam", "change"]);
+        f.git(&dir, &["push", "-q", "origin", "sl-0030-x"]);
+    }
+    // `ls --no-fetch` does not read swan-lake-common#5: no later look
+    // does, so its row waits for anyone, and the run settles at once.
+    let out = f.swl(
+        &f.root,
+        &[
+            "ls",
+            "--no-fetch",
+            "--follow",
+            "--interval",
+            "1",
+            "--timeout",
+            "10",
+        ],
+    );
+    let log = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(log.contains(", settled:\n"), "{log}");
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
 }
 
 #[test]

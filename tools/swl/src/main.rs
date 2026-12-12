@@ -131,7 +131,7 @@ enum Commands {
     },
     /// Where the change stands: per checkout or MR its stage, the next step and who it waits for
     #[command(
-        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of the rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too); 2 on errors, also after 3 failed looks in a row. Ctrl-C just stops."
+        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of the rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too); 2 on errors, also when the first look fails, after 3 failed looks in a row, or a look still failing at the deadline. A followed workspace that is gone (landed or removed) ends it at once with 0. Ctrl-C just stops."
     )]
     Status {
         /// Workspace name, ticket ID or path (alternative to --workspace); or a published consumer MR, e.g. swan-lake#12, as with --from
@@ -170,7 +170,7 @@ enum Commands {
     },
     /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, those whose locked common is behind its promotion branch (swl bump moves them), and the forge's open MRs that no workspace holds; with --local, each workspace's checkouts from local git only
     #[command(
-        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of every workspace's rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too); 2 on errors, also after 3 failed looks in a row. Ctrl-C just stops."
+        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of every workspace's rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too, but with --no-fetch not one unknown only as the forge is not read, which waits for anyone); 2 on errors, also when the first look fails, after 3 failed looks in a row, or a look still failing at the deadline. Ctrl-C just stops."
     )]
     Ls {
         /// Do not fetch or ask the forge: the workspaces and the consumers behind common only, from the refs already known
