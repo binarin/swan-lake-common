@@ -9,6 +9,9 @@ same thing.
 - `runbook-ghostel.el`: the default runner, a fresh interactive
   [ghostel](https://github.com/dakra/ghostel) terminal per run, on the
   Emacs host or over TRAMP on another.
+- `runbook-library.el`: data-only calls and same-file noweb expansion.
+- `runbook-matrix.el`: row and step discovery, the status grid and its links.
+- `examples/sl-336-demo.org`: a four-key matrix; no hardware needed.
 - `examples/demo.org`: a four-step demo.
 - `examples/sl-335-demo.org`: variables, `:extract`, an input step, a
   manual step and a step on another host.
@@ -30,7 +33,7 @@ the mode (`user-lisp/b-runbook.el`).
 
 | Where | Key | Does |
 |---|---|---|
-| on a step's src block | `C-c C-c` | preview running only that block |
+| on a step's src block or `#+CALL` line | `C-c C-c` | preview running only that block |
 | on a step's heading | `C-c C-c` | preview running all its blocks in order |
 | on a step's block or heading | `C-u C-c C-c` | the same, out of order: ahead of unfinished earlier steps |
 | preview | `RET` | run it (re-checks the file first); for a manual step, copy its commands |
@@ -141,7 +144,7 @@ some-command --flag
   `NEXT` the current step (running, or some of its blocks done), `FAIL`
   failed, `AGNT` waiting on the agent at a review point (reserved for
   review points), `DONE` done, `CNCL` skipped. A step holds one or more
-  src blocks, its commands in order, in `sh`, `bash`, `zsh` or `shell`
+  src blocks or same-file library calls, its commands in order, in `sh`, `bash`, `zsh` or `shell`
   (the latter runs `shell-file-name`). Steps run in document order: every
   earlier step not `DONE` or `CNCL` (so `TODO`, `NEXT`, `FAIL`, `AGNT`)
   blocks a step until it is run, fixed by hand or set to `CNCL`; headings
@@ -203,7 +206,7 @@ inside single quotes). The runner sets them before each command, as
 shows those lines above the command, with sensitive values masked, and
 the log starts with them. The shell gets the real values through its
 environment (not its command line), as plain, unexported variables.
-`:var` and `:dir` header arguments are refused.
+`:var` is reserved for library parameters; `:dir` is refused.
 
 - **Slots**: a declaration left empty (`:VAR-dev:`) is a slot, filled by
   a step: an `:extract` block or an input step writes into the nearest
@@ -248,8 +251,85 @@ environment (not its command line), as plain, unexported variables.
   `$XDG_RUNTIME_DIR/runbook/<hash>/tmp/`, the same for every step and
   attempt of the runbook, created when a step using it runs and removed
   once every step is `DONE` or `CNCL`, or by `M-x runbook-clean-tmp`. A
-  step on another host can't use it. `sl_row` is for matrix rows, which
-  don't exist yet: a step using it is refused.
+  step on another host can't use it. In a matrix, `sl_row` is the row's
+  ID and `sl_tmp` a private subdirectory for that row (`tmp/<row-id>/`).
+  Outside a matrix a step using `sl_row` is refused.
+
+### Library calls
+
+Put named shell blocks under `* Library :library:`. Nothing there is a
+step, even under a heading with a TODO keyword. A call has its own step
+heading and ID; the library gets no results or attempts:
+
+```org
+* TODO Inspect the fixture
+:PROPERTIES:
+:ID: inspect-fixture
+:VAR-key: demo-key
+:END:
+#+CALL: inspect(label=$key) :expect contains "demo-key"
+
+* Library :library:
+#+name: inspect
+#+begin_src sh :var label="fixture" :expect contains "fixture"
+printf '%s\n' "$label"
+#+end_src
+```
+
+Preview with `C-c C-c` on the call or heading. `e` or `RET` on the
+library name visits its definition; `RET` on the command runs the
+preview, after resolving it again. The preview shows the expanded shell
+text, bindings and their sources; the runner supplies values as quoted
+assignments, **not** substitutions into the command text. Only static
+`<<name>>` source references within this file expand, including nested
+references. No `<<name()>>`, external file or Library of Babel lookup.
+
+- Write a `:var name=default` for each library parameter. Explicit
+  `name=value` in the parentheses wins; otherwise the caller's nearest
+  `:VAR-name:` declaration wins; only if none is declared does the
+  default apply. An empty slot blocks the step even with `C-u`.
+- A value is a double-quoted string (including `""`), a simple bare
+  literal (`demo-key`, `42`, `/tmp`), or `$variable` / `${variable}`
+  from the caller's runbook scope. Use quotes for punctuation or spaces.
+  Names in a call must match declared parameters. No positional
+  arguments, Babel table/block references, or evaluated expressions.
+- Pass header overrides after the parentheses, e.g. `:expect lines 1`.
+  A step's `:EXPECT:` property or `:header-args:` can also override the
+  library's check. Sensitive slot bindings stay masked even when passed
+  under a different name. A call **or** library marked `:sensitive t`
+  suppresses output; setting it to `no` on the other cannot undo it.
+
+### Matrix phases
+
+Set `:MATRIX: t` in the phase drawer. Author one subheading per row with
+its own stable, unique `:ID:`; put the TODO step headings and calls
+under it. Row and cell IDs are slugs (ASCII letters, digits, `_`, `-`
+or `.`, beginning with a letter, digit or `_`); step IDs remain unique
+in the runbook. Row titles are for display and need not be unique. Steps
+inherit the row's variables just like any other ancestor's.
+
+Steps wait for unfinished predecessors in their **own** row, not for
+peer rows. A later phase waits for every authored cell to be `DONE` or
+`CNCL` (a keyword on a row does not complete or skip its children).
+`C-u C-c C-c` lists the unfinished steps it would bypass; it doesn't
+bypass malformed calls, missing variables, or an empty row at the
+phase boundary. Empty rows do not hold up their peers.
+
+Place this dynamic block directly in the matrix phase, before the rows:
+
+```org
+#+begin: runbook-grid
+#+end:
+```
+
+The mode maintains it on run, manual TODO change, edit and revert. Its
+columns are the step titles in first appearance order: titles must be
+unique within a row, but rows need not have identical steps. Click a
+state or use `C-c C-o` to jump to the exact heading **without running**
+it. A dash means not authored, not skipped. The grid reads heading
+states, not fresh command hashes: editing a library doesn't reset completed
+cells. A retry resolves the current command. Logs are `<id>@<row>.log`,
+with the previous attempt retained as `<id>@<row>.N.log`.
 
 ### The manual runner
 
@@ -353,3 +433,13 @@ step prints `hostname` over tramp-rpc on the host of `#+PROPERTY: WHERE`
 at the top of the file, `/rpc:claude-nixos-config:/tmp` (change it to
 any host you can reach). The first phase overrides it with
 `:WHERE: ~/`, so its steps run here.
+
+`examples/sl-336-demo.org` uses only fixture labels, local shell commands and
+`sl_tmp`. Copy it to `/tmp/sl-336-demo.org` and open that copy with
+`emacsclient -n`. Run Identify, Record and Check for each row. Backup's
+Check intentionally fails, but you can finish both remaining rows. The
+grid now has eleven `DONE` cells and one `FAIL`; preview Finish to see
+its blocker. In the library's `check-key` block replace the indicated
+`test` line, then retry **only** Backup's Check. Its previous log is
+`/tmp/sl-336-demo.d/backup-check@backup.1.log`; the other rows still
+have one attempt. Run Finish after the grid is all `DONE`.

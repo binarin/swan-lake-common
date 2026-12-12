@@ -1,0 +1,152 @@
+# -*- mode: org; mode: runbook -*-
+#+title: Check four approver keys (local fixtures only)
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+
+Copy this file before running. These are labels, not real devices. In each
+row, run its headings from top to bottom with C-c C-c and RET. Check fails
+for the backup key; leave it failed and finish the other rows. Preview Finish.
+Then fix the one test in the Library as described there and retry only the
+failed cell. Compare its two logs and run Finish.
+
+* Check approver fixtures
+:PROPERTIES:
+:MATRIX: t
+:END:
+#+begin: runbook-grid
+| Row                         | Identify | Record | Check |
+|-----------------------------+----------+--------+-------|
+| hsm-yk-usb-a-5-nfc-fixed    | [[runbook-step:fixed-identify][TODO]]     | [[runbook-step:fixed-record][TODO]]   | [[runbook-step:fixed-check][TODO]]  |
+| hsm-security-a              | [[runbook-step:backup-identify][TODO]]     | [[runbook-step:backup-record][TODO]]   | [[runbook-step:backup-check][TODO]]  |
+| hsm-yk-usb-a-5-nfc-keychain | [[runbook-step:keychain-identify][TODO]]     | [[runbook-step:keychain-record][TODO]]   | [[runbook-step:keychain-check][TODO]]  |
+| hsm-yk-usb-c-5-nfc          | [[runbook-step:usb-c-identify][TODO]]     | [[runbook-step:usb-c-record][TODO]]   | [[runbook-step:usb-c-check][TODO]]  |
+#+end:
+
+** hsm-yk-usb-a-5-nfc-fixed
+:PROPERTIES:
+:ID: fixed
+:VAR-key: hsm-yk-usb-a-5-nfc-fixed
+:END:
+
+*** TODO Identify
+:PROPERTIES:
+:ID: fixed-identify
+:END:
+#+CALL: identify-key()
+
+*** TODO Record
+:PROPERTIES:
+:ID: fixed-record
+:END:
+#+CALL: record-key()
+
+*** TODO Check
+:PROPERTIES:
+:ID: fixed-check
+:END:
+#+CALL: check-key()
+
+** hsm-security-a
+:PROPERTIES:
+:ID: backup
+:VAR-key: hsm-security-a
+:END:
+
+*** TODO Identify
+:PROPERTIES:
+:ID: backup-identify
+:END:
+#+CALL: identify-key()
+
+*** TODO Record
+:PROPERTIES:
+:ID: backup-record
+:END:
+#+CALL: record-key()
+
+*** TODO Check
+:PROPERTIES:
+:ID: backup-check
+:END:
+#+CALL: check-key()
+
+** hsm-yk-usb-a-5-nfc-keychain
+:PROPERTIES:
+:ID: keychain
+:VAR-key: hsm-yk-usb-a-5-nfc-keychain
+:END:
+
+*** TODO Identify
+:PROPERTIES:
+:ID: keychain-identify
+:END:
+#+CALL: identify-key()
+
+*** TODO Record
+:PROPERTIES:
+:ID: keychain-record
+:END:
+#+CALL: record-key()
+
+*** TODO Check
+:PROPERTIES:
+:ID: keychain-check
+:END:
+#+CALL: check-key()
+
+** hsm-yk-usb-c-5-nfc
+:PROPERTIES:
+:ID: usb-c
+:VAR-key: hsm-yk-usb-c-5-nfc
+:END:
+
+*** TODO Identify
+:PROPERTIES:
+:ID: usb-c-identify
+:END:
+#+CALL: identify-key()
+
+*** TODO Record
+:PROPERTIES:
+:ID: usb-c-record
+:END:
+#+CALL: record-key()
+
+*** TODO Check
+:PROPERTIES:
+:ID: usb-c-check
+:END:
+#+CALL: check-key()
+
+* Wrap up
+** TODO Finish
+:PROPERTIES:
+:ID: finish
+:END:
+#+begin_src sh :expect contains "all checked"
+echo "all checked"
+#+end_src
+
+* Library :library:
+#+name: identify-key
+#+begin_src sh :var key="demo" :expect contains "checking"
+echo "checking $key ($sl_row)"
+#+end_src
+
+#+name: record-key
+#+begin_src sh :var key="demo"
+printf '%s\n' "$key" > "$sl_tmp/label"
+#+end_src
+
+#+name: read-label
+#+begin_src sh
+cat "$sl_tmp/label"
+#+end_src
+
+Replace the =test= line below with =test -n "$key"=. Do not edit the rows.
+#+name: check-key
+#+begin_src sh :var key="demo" :expect contains "verified"
+label=$(<<read-label>>)
+test "$label" = "$key"
+test "$key" != hsm-security-a
+echo "verified $key"
+#+end_src

@@ -421,5 +421,47 @@ read -r -p 'answer: ' answer; echo \"answer=$answer\"
           ;; The driver removed itself.
           (should (equal (funcall drivers) before)))))))
 
+(defconst runbook-ghostel-test-matrix-demo
+  (expand-file-name "../examples/sl-336-demo.org" (file-name-directory (or load-file-name buffer-file-name))))
+
+(ert-deftest runbook-ghostel-test-matrix-demo-full-retry ()
+  ;; Drive the UI commands programmatically; each command still runs in a real pty.
+  (runbook-ghostel-test-with-book (runbook-test-disk-text runbook-ghostel-test-matrix-demo)
+    (cl-labels ((execute (id)
+                  (goto-char (runbook-find-step id))
+                  (save-current-buffer (org-ctrl-c-ctrl-c))
+                  (with-current-buffer runbook-buffer-name (runbook-preview-run))
+                  (runbook-ghostel-test-wait file id))
+                (grid () (save-excursion
+                           (goto-char (point-min)) (search-forward "#+begin: runbook-grid")
+                           (buffer-substring-no-properties (point) (progn (search-forward "#+end:") (point))))))
+      (dolist (row '("fixed" "backup" "keychain" "usb-c"))
+        (dolist (task '("identify" "record" "check"))
+          (let ((id (concat row "-" task)))
+            (execute id)
+            (should (equal (runbook-test-status id) (if (equal id "backup-check") "FAIL" "DONE"))))))
+      (should (= (how-many "\\[DONE\\]" (save-excursion (goto-char (point-min)) (search-forward "#+begin: runbook-grid"))
+                           (save-excursion (goto-char (point-min)) (search-forward "#+end:"))) 11))
+      (should (string-search "[[runbook-step:backup-check][FAIL]]" (grid)))
+      (should (equal (plist-get (runbook-resolve-step "finish") :blocked-by) '("backup-check (FAIL)")))
+      (let* ((log (runbook-log-file file "backup-check@backup"))
+             (old (runbook-test-disk-text log))
+             (peer-log (runbook-test-disk-text (runbook-log-file file "fixed-check@fixed"))))
+        (should (string-search "# exit 1" old))
+        (should (string-search "#   label=$(cat" old))
+        (runbook-test-replace-in-book "test \"$key\" != hsm-security-a" "test -n \"$key\"")
+        (should (equal (runbook-test-status "fixed-check") "DONE"))
+        (execute "backup-check")
+        (should-not (string-search "[FAIL]" (grid)))
+        (should (string-search "[[runbook-step:backup-check][DONE]]" (grid)))
+        (should (equal (runbook-test-property "backup-check" "ATTEMPTS") "2"))
+        (should (equal (runbook-test-property "fixed-check" "ATTEMPTS") "1"))
+        (should (equal old (runbook-test-disk-text (runbook-log-file file "backup-check@backup" 1))))
+        (should (equal peer-log (runbook-test-disk-text (runbook-log-file file "fixed-check@fixed"))))
+        (should (string-search "#   test -n \"$key\"" (runbook-test-disk-text log)))
+        (should (equal (runbook-test-block-results "backup-check" 1) ": verified hsm-security-a\n")))
+      (execute "finish")
+      (should (equal (runbook-test-status "finish") "DONE")))))
+
 (provide 'runbook-ghostel-tests)
 ;;; runbook-ghostel-tests.el ends here
