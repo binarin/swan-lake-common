@@ -32,6 +32,9 @@ pub(crate) struct TableRow {
     pub(crate) elapsed: Option<Duration>,
     /// A change that lands, which the counts count (the bump is none).
     pub(crate) change: bool,
+    /// A sub-row under another (a bump part): counted in no heading, named
+    /// by none.
+    pub(crate) sub: bool,
 }
 
 /// How many of the changes of `rows` have landed, of how many; one with
@@ -205,7 +208,7 @@ impl Display {
                     .collect();
                 let then: Vec<&str> = rows
                     .iter()
-                    .filter(|r| !r.change)
+                    .filter(|r| !r.change && !r.sub)
                     .map(|r| r.name.as_str())
                     .collect();
                 let names = match (changes.is_empty(), then.is_empty()) {
@@ -611,6 +614,22 @@ mod tests {
             message: message.into(),
             elapsed: secs.map(Duration::from_secs),
             change: true,
+            sub: false,
+        }
+    }
+
+    /// A sub-row of the bump's ([`sub_rows`] in `follow.rs`): indented
+    /// under it, no lane, not a change.
+    fn sub(name: &str, stage: &str, tone: Tone, message: &str, secs: Option<u64>) -> TableRow {
+        TableRow {
+            name: format!("  {name}"),
+            lane: String::new(),
+            stage: stage.into(),
+            tone,
+            message: message.into(),
+            elapsed: secs.map(Duration::from_secs),
+            change: false,
+            sub: true,
         }
     }
 
@@ -739,6 +758,57 @@ mod tests {
         assert_eq!(
             anstream::adapter::strip_str(&coloured[0]).to_string(),
             "  a#1  waits: owner  3s  approve a#1"
+        );
+    }
+
+    #[test]
+    fn the_bump_expands_into_aligned_sub_rows_of_every_stage() {
+        let mut bump = row("bump", "waits: nobody", "", Some(192));
+        bump.lane = "every repo".into();
+        bump.tone = Tone::Nobody;
+        bump.message = "1/3 consumers merged; beaking-cove#24 waits for CI".into();
+        bump.change = false;
+        let rows = vec![
+            row("swan-lake#10", "landed", "", Some(62)),
+            row("nixos-config#20", "waits: owner", "approve it", None),
+            bump,
+            sub("common relock", "queued", Tone::Plain, "", None),
+            sub("common relock", "running", Tone::Plain, "", Some(45)),
+            sub("common promotion", "opened", Tone::Plain, "", Some(45)),
+            sub(
+                "common promotion",
+                "CI pending",
+                Tone::Plain,
+                "waiting for the mirror",
+                Some(45),
+            ),
+            sub("swl-next-x", "merge scheduled", Tone::Plain, "", Some(45)),
+            sub("beaking-cove#24", "merged", Tone::Good, "", Some(67)),
+            sub("beaking-cove#25", "done", Tone::Good, "", None),
+            sub(
+                "beaking-cove#26",
+                "failed",
+                Tone::Error,
+                "the forge refused: no",
+                Some(67),
+            ),
+        ];
+        assert_eq!(
+            table_lines(&rows, None, false),
+            [
+                "  swan-lake#10        swan-lake     landed           1m02s",
+                "  nixos-config#20     nixos-config  waits: owner            approve it",
+                "  bump                every repo    waits: nobody    3m12s  1/3 consumers merged; \
+                 beaking-cove#24 waits for CI",
+                "    common relock                   queued",
+                "    common relock                   running            45s",
+                "    common promotion                opened             45s",
+                "    common promotion                CI pending         45s  waiting for the mirror",
+                "    swl-next-x                      merge scheduled    45s",
+                "    beaking-cove#24                 merged           1m07s",
+                "    beaking-cove#25                 done",
+                "    beaking-cove#26                 failed           1m07s  the forge refused: no",
+            ]
         );
     }
 

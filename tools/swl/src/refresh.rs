@@ -286,7 +286,6 @@ fn refinalize(
 /// when its head does not contain that tip: [`Step::Done`] when it does,
 /// [`Step::Progress`] once pushed and the forge shows the new head.
 pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
-    let cmd = l.rerun();
     let which = &part.which;
     let branch = part.info.head_ref.as_str();
     let rc = l.config.repo(part.repo)?;
@@ -316,8 +315,9 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         return stop(
             Waits::Nobody,
             format!(
-                "{which}: its head {} cannot be fetched from {remote}; rerun {cmd}",
-                short(head_sha)
+                "{which}: its head {} cannot be fetched from {remote}{}",
+                short(head_sha),
+                l.rerun_tail(";")
             ),
         );
     }
@@ -378,9 +378,10 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         return stop(
             Waits::Nobody,
             format!(
-                "{which}: the forge has its head at {}, {tracking} is at {}; rerun {cmd}",
+                "{which}: the forge has its head at {}, {tracking} is at {}{}",
                 short(head_sha),
-                short(&observed)
+                short(&observed),
+                l.rerun_tail(";")
             ),
         );
     }
@@ -394,9 +395,12 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         return stop(
             Waits::Anyone,
             format!(
-                "{behind}, and its checkout {} is not rebased: {why}; then rerun {cmd} (or swl \
-                 refresh)",
-                dir.display()
+                "{behind}, and its checkout {} is not rebased: {why}{}",
+                dir.display(),
+                match l.rerun_hint().as_str() {
+                    "" => String::new(),
+                    cmd => format!("; then rerun {cmd} (or swl refresh)"),
+                }
             ),
         );
     }
@@ -418,8 +422,9 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
             Waits::Anyone,
             format!(
                 "{behind}, and it has merge commits, which a rebase would not keep (nor what they \
-                 resolve): {}; rebase it by hand, push it, then rerun {cmd}",
-                merges.lines().collect::<Vec<_>>().join(", ")
+                 resolve): {}; rebase it by hand, push it{}",
+                merges.lines().collect::<Vec<_>>().join(", "),
+                l.rerun_tail(", then")
             ),
         );
     }
@@ -478,7 +483,8 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
             Waits::Anyone,
             format!(
                 "{behind}, and rebasing it conflicts in {conflict}; nothing was changed: rebase it \
-                 by hand{by_hand}, push it, then rerun {cmd}"
+                 by hand{by_hand}, push it{}",
+                l.rerun_tail(", then")
             ),
         );
     }
@@ -523,8 +529,9 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
                 Waits::Nobody,
                 format!(
                     "{which}: {tracking} moved since it was read at {}, so the lease refused the \
-                     push; nothing was changed: rerun {cmd}",
-                    short(&observed)
+                     push; nothing was changed{}",
+                    short(&observed),
+                    l.rerun_tail(":")
                 ),
             ),
             Some(Rejection::Refused(reason)) => stop(

@@ -266,7 +266,7 @@ impl Bumper<'_> {
         mirrors: &BTreeSet<String>,
         move_next: bool,
     ) -> Result<Result<String, Step>> {
-        let (cmd, by) = (self.lander.rerun(), self.lander.cmd);
+        let by = self.lander.cmd;
         let rc = self.config.repo(COMMON_REPO)?;
         let src = &rc.source;
         let base = rc.base();
@@ -285,8 +285,9 @@ impl Bumper<'_> {
             return Ok(Err(stop(
                 Waits::Anyone,
                 format!(
-                    "{branch}: not on {remote}, but {} lock it: push it back, then rerun {cmd}",
-                    names(inputs)
+                    "{branch}: not on {remote}, but {} lock it: push it back{}",
+                    names(inputs),
+                    self.lander.rerun_tail(", then")
                 ),
             )?));
         };
@@ -298,10 +299,11 @@ impl Bumper<'_> {
                     format!(
                         "{branch} at {} does not contain {}, which {i} locks: {by} levels \
                          an experiment by merging only; push the branch so that it contains \
-                         {}, then rerun {cmd}",
+                         {}{}",
                         short(&head),
                         short(rev),
-                        short(rev)
+                        short(rev),
+                        self.lander.rerun_tail(", then")
                     ),
                 )?));
             }
@@ -390,15 +392,20 @@ impl Bumper<'_> {
                     Some(Rejection::Moved) => Ok(Err(stop(
                         Waits::Nobody,
                         format!(
-                            "{branch}: {remote}'s {branch} moved since it was fetched; rerun {cmd}"
+                            "{branch}: {remote}'s {branch} moved since it was fetched{}",
+                            self.lander.rerun_tail(";")
                         ),
                     )?)),
                     Some(Rejection::Refused(reason)) => Ok(Err(stop(
                         Waits::Owner,
                         format!(
-                            "push {branch}, levelled: rerun {cmd} as the owner, or git -C {} push \
-                             {remote} {new_head}:refs/heads/{branch} (the push was refused: \
-                             {reason})",
+                            "push {branch}, levelled{} git -C {} push {remote} \
+                             {new_head}:refs/heads/{branch} (the push was refused: {reason})",
+                            match self.opts.land.follow {
+                                true => " as the owner:".to_string(),
+                                false =>
+                                    format!(": rerun {} as the owner, or", self.lander.rerun()),
+                            },
                             src.display()
                         ),
                     )?)),
@@ -442,7 +449,7 @@ impl Bumper<'_> {
         master: &str,
         move_next: bool,
     ) -> Result<Result<Plan, Step>> {
-        let (cmd, by) = (self.lander.rerun(), self.lander.cmd);
+        let by = self.lander.cmd;
         let (t, h) = (short(target), short(head));
         let mut merge = None;
         let mut theirs = None;
@@ -470,8 +477,9 @@ impl Bumper<'_> {
                     format!(
                         "{branch}: merging {master} ({t}) into it at {h} conflicts in {}; {by} \
                          resolves a conflict in flake.lock alone: merge {t} into {branch} \
-                         by hand, push it, then rerun {cmd}",
-                        other.join(", ")
+                         by hand, push it{}",
+                        other.join(", "),
+                        self.lander.rerun_tail(", then")
                     ),
                 )?));
             }
@@ -489,8 +497,8 @@ impl Bumper<'_> {
                         Waits::Anyone,
                         format!(
                             "{branch}: the flake.lock of {master} ({t}) and of the branch ({h}) \
-                             do not merge: {why}; merge {t} into {branch} by hand, push it, then \
-                             rerun {cmd}"
+                             do not merge: {why}; merge {t} into {branch} by hand, push it{}",
+                            self.lander.rerun_tail(", then")
                         ),
                     )?));
                 }
@@ -571,8 +579,9 @@ impl Bumper<'_> {
                 Waits::Anyone,
                 format!(
                     "{branch}: not levelled: {}; swl bump moves an experiment's swan-lake-next \
-                     inputs forward only: set the fork branch (swl fork set), then rerun {cmd}",
-                    blocked.join("; ")
+                     inputs forward only: set the fork branch (swl fork set){}",
+                    blocked.join("; "),
+                    self.lander.rerun_tail(", then")
                 ),
             )?));
         }
@@ -597,10 +606,12 @@ impl Bumper<'_> {
         merge: &LockMerge,
     ) -> Result<Result<String, Step>> {
         let nix = self.nix()?;
-        let cmd = self.lander.rerun();
         let master = base_branch(self.config.base_for(COMMON_REPO));
         let t = short(target);
-        let by_hand = format!("merge {t} into {branch} by hand, push it, then rerun {cmd}");
+        let by_hand = format!(
+            "merge {t} into {branch} by hand, push it{}",
+            self.lander.rerun_tail(", then")
+        );
         let merged = git(
             dir,
             &[

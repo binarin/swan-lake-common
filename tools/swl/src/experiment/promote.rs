@@ -1093,6 +1093,7 @@ pub fn run(
             keep: false,
             direct: false,
             force: false,
+            follow: false,
             timeout: opts.land.timeout,
             interval: opts.land.interval,
         },

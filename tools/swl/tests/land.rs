@@ -3196,6 +3196,8 @@ fn land_follow_waits_for_ci_in_process_until_it_has_landed() {
             <= 1,
         "{log}"
     );
+    // The stop messages name nothing to rerun: the loop does it.
+    assert!(!log.contains("rerun swl"), "{log}");
     assert!(log.contains("every MR of the change is merged"), "{log}");
     let summary: Vec<&str> = log
         .rsplit_once("\nswl land: after ")
@@ -3350,6 +3352,15 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     // nixos-config, which nothing landed common through, was behind the
     // promoted common: the bump moved it there, --direct as the rest.
     assert!(summary[3].starts_with("bump every repo done "), "{log}");
+    // The bump's sub-rows: where each part of it ended, nixos-config's
+    // bump MR, which it merged, as a link; swan-lake, already at the
+    // promoted common, done without one.
+    assert!(summary[4].starts_with("common relock done "), "{log}");
+    assert!(summary[5].starts_with("common promotion merged "), "{log}");
+    assert!(summary[6].starts_with("nixos-config#4 merged "), "{log}");
+    assert!(summary[7].starts_with("swan-lake done "), "{log}");
+    assert_eq!(summary.len(), 8, "{log}");
+    assert!(summary[3].ends_with(" 2/2 consumers merged"), "{log}");
     let (_, bump) = log
         .split_once("swl land: consumers behind current at ")
         .unwrap();

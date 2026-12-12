@@ -687,6 +687,7 @@ fn experiment_options(dry_run: bool, timeout: u64, interval: u64) -> bump::Optio
             keep: false,
             direct: false,
             force: false,
+            follow: false,
             timeout: Duration::from_secs(timeout),
             interval: Duration::from_secs(interval),
         },
@@ -1023,6 +1024,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 keep,
                 direct,
                 force,
+                follow: false,
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
@@ -1152,6 +1154,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 keep: false,
                 direct: false,
                 force: false,
+                follow: false,
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
@@ -1194,6 +1197,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     keep: false,
                     direct: false,
                     force: false,
+                    follow: false,
                     timeout: Duration::from_secs(timeout),
                     interval: Duration::from_secs(interval),
                 },
@@ -1253,6 +1257,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 keep: false,
                 direct: false,
                 force: false,
+                follow: false,
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
@@ -1296,6 +1301,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     keep: false,
                     direct,
                     force: false,
+                    follow: false,
                     timeout: Duration::from_secs(timeout),
                     interval: Duration::from_secs(interval),
                 },

@@ -2489,15 +2489,29 @@ fn bump_follow_waits_for_the_bump_mrs_ci_in_process() {
             )),
         "{log}"
     );
-    let summary = log.rsplit_once("\nswl bump: after ").unwrap().1;
+    // The stop messages name nothing to rerun: the loop does it.
     assert!(
-        summary
-            .lines()
-            .nth(1)
-            .unwrap()
-            .starts_with("  bump  done  "),
+        log.contains("swan-lake#1 waits for CI, then it merges (merge when checks succeed)\n"),
         "{log}"
     );
+    assert!(!log.contains("rerun swl"), "{log}");
+    // The summary: the bump's row with its progress summary, then its
+    // parts' sub-rows, indented under it.
+    let summary: Vec<String> = log
+        .rsplit_once("\nswl bump: after ")
+        .unwrap()
+        .1
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(summary.len(), 6, "{log}");
+    assert!(summary[1].starts_with("bump done "), "{log}");
+    assert!(summary[1].ends_with(" 2/2 consumers merged"), "{log}");
+    assert!(summary[2].starts_with("common relock done "), "{log}");
+    assert!(summary[3].starts_with("common promotion merged "), "{log}");
+    // The consumers, whose bump MRs the earlier runs saw open, merged.
+    assert!(summary[4].starts_with("nixos-config#1 merged "), "{log}");
+    assert!(summary[5].starts_with("swan-lake#1 merged "), "{log}");
     for c in CONSUMERS {
         let master = t.rev(c, "master");
         assert_eq!(t.locked(c, &master, "lib"), bumped);

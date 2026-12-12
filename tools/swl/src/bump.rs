@@ -100,6 +100,144 @@ pub struct Options {
     pub check: bool,
 }
 
+/// One part of a bump, as `swl land --follow`'s table shows its sub-row:
+/// where it stands after a run, [`Bumper::run`] reporting one [`Part`] per
+/// part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Part {
+    /// What the sub-row names: an experiment's branch, or a consumer's
+    /// repo — the relock and the promotion are named by themselves.
+    pub(crate) name: String,
+    /// The consumer's bump MR's number, once it has one, for the sub-row's
+    /// name as a link; `None` for the relock, the promotion, an experiment
+    /// and a consumer still queued.
+    pub(crate) mr: Option<u64>,
+    /// Where it stands.
+    pub(crate) stage: PartStage,
+    /// What it waits on, or why it stopped.
+    pub(crate) message: String,
+}
+
+/// Where one part of a bump stands, as its sub-row's stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartStage {
+    /// Before the bump reaches it.
+    Queued,
+    /// Its work is under way: a relock that a rerun does again, an
+    /// experiment a dry run would level.
+    Running,
+    /// Its MR is open, nothing waiting on it yet.
+    Opened,
+    /// Its CI — the promotion's: its declared source — has not run
+    /// through.
+    CiPending,
+    /// Its merge is requested, waiting for its checks.
+    Scheduled,
+    /// Through, merged.
+    Merged,
+    /// Through without an MR: the relock, a levelled experiment, a
+    /// consumer that needed no bump.
+    Done,
+    /// It stopped needing someone or failing; the reason is in the
+    /// message.
+    Failed,
+}
+
+/// What `swl land --follow`'s table shows of one run of `swl bump`: where
+/// each part of it stands, for the sub-rows under its own row, and that
+/// row's message, a progress summary naming the part it waits for.
+/// [`bump`] returns it alongside the [`Ended`] that drives the follow
+/// engine unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct View {
+    /// Common's relock of its master (step 1).
+    pub(crate) relock: Part,
+    /// Common's promotion to the consumers' branch (step 2).
+    pub(crate) promotion: Part,
+    /// The running experiments (step 3), by branch.
+    pub(crate) experiments: Vec<Part>,
+    /// The consumers (step 4), in the config's order.
+    pub(crate) consumers: Vec<Part>,
+    /// The parent row's message.
+    pub(crate) summary: String,
+}
+
+impl View {
+    /// Every part, in the table's fixed order: the relock, the promotion,
+    /// the experiments, the consumers.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = &Part> {
+        std::iter::once(&self.relock)
+            .chain(std::iter::once(&self.promotion))
+            .chain(self.experiments.iter())
+            .chain(self.consumers.iter())
+    }
+
+    /// Every part queued, as the bump starts them: the running
+    /// `experiments` by branch, the `consumers` by name, in the table's
+    /// fixed order.
+    fn queued(consumers: &[Consumer], experiments: &[&str]) -> Self {
+        let part = |name: &str| Part {
+            name: name.to_string(),
+            mr: None,
+            stage: PartStage::Queued,
+            message: String::new(),
+        };
+        Self {
+            relock: part("common relock"),
+            promotion: part("common promotion"),
+            experiments: experiments.iter().map(|b| part(b)).collect(),
+            consumers: consumers.iter().map(|c| part(&c.name)).collect(),
+            summary: String::new(),
+        }
+    }
+
+    /// The parent row's message: how many consumers are through, and —
+    /// when the run stopped or failed — the most urgent stop's first
+    /// clause, which names the blocking part; the parts it failed are
+    /// named by their own sub-rows.
+    fn summarize(&mut self, stops: &[(Waits, String)], errors: &[String]) {
+        let through = self
+            .consumers
+            .iter()
+            .filter(|p| matches!(p.stage, PartStage::Merged | PartStage::Done))
+            .count();
+        let mut summary = format!("{}/{} consumers merged", through, self.consumers.len());
+        if !errors.is_empty() {
+            summary.push_str(&format!("; {}", errors.join("; ")));
+        } else if let Some((_, msg)) = stops.iter().min_by_key(|(w, _)| land::waits_code(*w)) {
+            summary.push_str(&format!("; {}", msg.split(',').next().unwrap_or(msg)));
+        }
+        self.summary = summary;
+    }
+}
+
+impl View {
+    /// The consumers that `before`, an earlier run's view, showed with
+    /// their bump MR, and that are through now: merged, the MR's link kept.
+    /// A run after the merge finds the consumer at the promoted common
+    /// already, done, and names no MR of its branch, which may be an
+    /// earlier bump's.
+    pub(crate) fn carry_merged(&mut self, before: &View) {
+        for p in &mut self.consumers {
+            let earlier = before.consumers.iter().find(|b| b.name == p.name);
+            if let Some(mr) = earlier.and_then(|b| b.mr)
+                && p.stage == PartStage::Done
+            {
+                p.mr = Some(mr);
+                p.stage = PartStage::Merged;
+            }
+        }
+    }
+}
+
+impl Part {
+    /// At `stage`, saying `message`; its name stays.
+    fn set(&mut self, stage: PartStage, message: impl Into<String>) {
+        self.stage = stage;
+        self.message = message.into();
+    }
+}
+
 /// A worktree of a repo's source, detached at a revision in a scratch
 /// directory, checked out without the source's hooks; removed on drop.
 /// `swl refresh` rebases in one too.
@@ -958,6 +1096,9 @@ pub(crate) struct Bumper<'a> {
     lander: Lander<'a>,
     fetcher: Fetcher,
     nix: std::cell::OnceCell<Nix>,
+    /// The bump MR that this run merged, by consumer: its sub-row, done,
+    /// shows it merged ([`Part`]).
+    merged: std::cell::RefCell<BTreeMap<String, u64>>,
 }
 
 impl<'a> Bumper<'a> {
@@ -979,6 +1120,7 @@ impl<'a> Bumper<'a> {
             lander: Lander::new(cmd, config, reader, writer, &opts.land),
             fetcher: Fetcher::new(true),
             nix: std::cell::OnceCell::new(),
+            merged: Default::default(),
         }
     }
 
@@ -1048,14 +1190,13 @@ impl Bumper<'_> {
                     Waits::Nobody,
                     format!(
                         "{}: {BUMP_BRANCH} (at {}) moves {} to {}, past {}: a later bump, left \
-                         as it is; its MR is open still, and merges when green (swl bump's); \
-                         then rerun {}",
+                         as it is; its MR is open still, and merges when green (swl bump's){}",
                         c.name,
                         short(tip),
                         i.name,
                         short(&at),
                         short(rev),
-                        self.lander.rerun()
+                        self.lander.rerun_tail("; then")
                     ),
                 )
                 .map(Some);
@@ -1075,9 +1216,26 @@ impl Bumper<'_> {
         &self.lander.report
     }
 
+    /// The hint a stop message of the bump itself ends with, `{lead}
+    /// rerun {CMD}` (`lead` as the message reads: `";"`, `", then"`, `""`
+    /// after a colon); nothing under a follow run
+    /// ([`land::Options::follow`]), whose loop reruns the bump on its own,
+    /// so that its rows say nothing to rerun.
+    fn rerun_tail(&self, lead: &str) -> String {
+        match self.opts.land.follow {
+            true => String::new(),
+            false => format!("{lead} rerun {CMD}"),
+        }
+    }
+
     /// Steps 1 and 2: common bumped, promoted to `promoted` and in the
     /// declared sources.
-    fn common(&self, promoted: &str, mirrors: &BTreeSet<String>) -> Result<Common> {
+    fn common(
+        &self,
+        promoted: &str,
+        mirrors: &BTreeSet<String>,
+        view: &mut View,
+    ) -> Result<Common> {
         let rc = self.config.repo(COMMON_REPO)?;
         let src = &rc.source;
         let base = rc.base();
@@ -1103,15 +1261,19 @@ impl Bumper<'_> {
         let current = tracking(promoted)?;
         tracing::debug!(%head, %current, "common's master and its promoted branch");
         if !is_ancestor(src, &current, &head) {
-            return Ok(Common::Stopped(stop(
-                Waits::Owner,
-                format!(
-                    "common: {promoted} at {} has commits that {master} at {} does not; swl bump \
-                     moves {promoted} by fast-forward only",
-                    short(&current),
-                    short(&head)
-                ),
-            )?));
+            return Ok(Common::Stopped(self.part_stop(
+                &mut view.promotion,
+                PartStage::Opened,
+                stop(
+                    Waits::Owner,
+                    format!(
+                        "common: {promoted} at {} has commits that {master} at {} does not; swl \
+                         bump moves {promoted} by fast-forward only",
+                        short(&current),
+                        short(&head)
+                    ),
+                )?,
+            )));
         }
         let unpromoted = git(
             src,
@@ -1125,19 +1287,25 @@ impl Bumper<'_> {
             }
         }
         if !foreign.is_empty() {
-            return Ok(Common::Stopped(stop(
-                Waits::Owner,
-                format!(
-                    "common: {master} at {} has {} commit(s) not promoted to {promoted} that are \
-                     not swl bump's ({}); promote them first (swl promote {head}), then rerun \
-                     {CMD}",
-                    short(&head),
-                    foreign.len(),
-                    foreign.join("; "),
-                ),
-            )?));
+            return Ok(Common::Stopped(self.part_stop(
+                &mut view.promotion,
+                PartStage::Opened,
+                stop(
+                    Waits::Owner,
+                    format!(
+                        "common: {master} at {} has {} commit(s) not promoted to {promoted} that \
+                         are not swl bump's ({}); promote them first (swl promote {head}){}",
+                        short(&head),
+                        foreign.len(),
+                        foreign.join("; "),
+                        self.rerun_tail(", then"),
+                    ),
+                )?,
+            )));
         }
         let target = if !unpromoted.is_empty() {
+            // An earlier run relocked master: this one only promotes it.
+            view.relock.set(PartStage::Done, "");
             self.report().step(format!(
                 "common: {master} at {} has swl bump's commit, not promoted to {promoted} yet",
                 short(&head)
@@ -1145,8 +1313,22 @@ impl Bumper<'_> {
             head
         } else {
             match self.bump_common(src, &remote, master, &head, promoted, mirrors)? {
-                Ok(target) => target,
-                Err(step) => return Ok(Common::Stopped(step)),
+                Ok(target) => {
+                    view.relock.set(PartStage::Done, "");
+                    target
+                }
+                // A dry run would relock: in play, nothing done.
+                Err(Step::Planned(then)) => {
+                    view.relock.set(PartStage::Running, "");
+                    return Ok(Common::Stopped(Step::Planned(then)));
+                }
+                Err(step) => {
+                    return Ok(Common::Stopped(self.part_stop(
+                        &mut view.relock,
+                        PartStage::Running,
+                        step,
+                    )));
+                }
             }
         };
         if target != current {
@@ -1158,16 +1340,48 @@ impl Bumper<'_> {
                     Tone::Good,
                     format!("common: promoted {promoted} to {}", short(&target)),
                 ),
-                step => return Ok(Common::Stopped(step)),
+                step => {
+                    return Ok(Common::Stopped(self.part_stop(
+                        &mut view.promotion,
+                        PartStage::Opened,
+                        step,
+                    )));
+                }
             }
         }
         for url in mirrors {
             match self.lander.mirror(&which, url, promoted, &target)? {
                 Step::Done => {}
-                step => return Ok(Common::Stopped(step)),
+                // Waiting for the declared source: the promotion's CI.
+                step => {
+                    return Ok(Common::Stopped(match &step {
+                        Step::Stop(waits, msg) if *waits == Waits::Nobody => {
+                            view.promotion.set(PartStage::CiPending, msg.clone());
+                            step
+                        }
+                        _ => self.part_stop(&mut view.promotion, PartStage::Opened, step),
+                    }));
+                }
             }
         }
+        view.promotion.set(PartStage::Merged, "");
         Ok(Common::Ready(target))
+    }
+
+    /// The step of the part `p`, stopped as `step`: its message, failed —
+    /// or, waiting for nobody, at `nobody`, the in-play stage the follow
+    /// table's sub-row shows while the loop reruns the bump.
+    fn part_stop(&self, p: &mut Part, nobody: PartStage, step: Step) -> Step {
+        if let Step::Stop(waits, msg) = &step {
+            p.set(
+                match waits {
+                    Waits::Nobody => nobody,
+                    _ => PartStage::Failed,
+                },
+                msg.clone(),
+            );
+        }
+        step
     }
 
     /// Step 1 on common's master at `head`: the forward moves relocked,
@@ -1265,14 +1479,20 @@ impl Bumper<'_> {
                 None => Err(e.context("pushing common's bump")),
                 Some(Rejection::Moved) => Ok(Err(stop(
                     Waits::Nobody,
-                    format!("common: {remote}'s {master} moved since it was fetched; rerun {CMD}"),
+                    format!(
+                        "common: {remote}'s {master} moved since it was fetched{}",
+                        self.rerun_tail(";")
+                    ),
                 )?)),
                 Some(Rejection::Refused(reason)) => Ok(Err(stop(
                     Waits::Owner,
                     format!(
-                        "push common's bump to {master}: rerun {CMD} as the owner, or git -C {} \
-                         push {remote} {new_head}:refs/heads/{master} (the push was refused: \
-                         {reason})",
+                        "push common's bump to {master}{} git -C {} push {remote} \
+                         {new_head}:refs/heads/{master} (the push was refused: {reason})",
+                        match self.opts.land.follow {
+                            true => " as the owner:".to_string(),
+                            false => format!(": rerun {CMD} as the owner, or"),
+                        },
                         src.display()
                     ),
                 )?)),
@@ -1360,7 +1580,6 @@ impl Bumper<'_> {
         first: &Consumer,
         pass_on: &dyn Fn(&Consumer) -> Result<Step>,
     ) -> Result<Step> {
-        let cmd = self.lander.rerun();
         let mut reread: Option<Consumer> = None;
         for pass in 0..=BASE_RESTARTS {
             let c = reread.as_ref().unwrap_or(first);
@@ -1373,7 +1592,11 @@ impl Bumper<'_> {
             if pass == BASE_RESTARTS {
                 return stop(
                     Waits::Nobody,
-                    format!("{moved}, {} times in this run; rerun {cmd}", pass + 1),
+                    format!(
+                        "{moved}, {} times in this run{}",
+                        pass + 1,
+                        self.lander.rerun_tail(";")
+                    ),
                 );
             }
             self.report()
@@ -1534,7 +1757,6 @@ impl Bumper<'_> {
 
     /// One pass of [`Bumper::consumer`] on the base as read in `c`.
     fn consumer_pass(&self, c: &Consumer, targets: &Targets, common_src: &Path) -> Result<Step> {
-        let cmd = self.lander.rerun();
         let _span = tracing::debug_span!("consumer", name = %c.name).entered();
         let name = &c.name;
         let target = targets.rev;
@@ -1602,9 +1824,9 @@ impl Bumper<'_> {
                     Waits::Anyone,
                     format!(
                         "{name}: {BUMP_BRANCH} at {} {why}; swl bump updates that branch only \
-                         while it has nothing but its bump commit: delete it on the forge, then \
-                         rerun {cmd}",
-                        short(tip)
+                         while it has nothing but its bump commit: delete it on the forge{}",
+                        short(tip),
+                        self.lander.rerun_tail(", then")
                     ),
                 );
             }
@@ -1628,10 +1850,10 @@ impl Bumper<'_> {
                     Waits::Owner,
                     format!(
                         "{}, the bump MR of {BUMP_BRANCH} at {}, was closed without merging: \
-                         reopen it, or delete {BUMP_BRANCH} on the forge for a new one; then \
-                         rerun {cmd}",
+                         reopen it, or delete {BUMP_BRANCH} on the forge for a new one{}",
                         mr.link(),
-                        short(tip)
+                        short(tip),
+                        self.lander.rerun_tail("; then")
                     ),
                 );
             }
@@ -1691,7 +1913,10 @@ impl Bumper<'_> {
                     None => Err(e.context(format!("pushing {name}'s bump"))),
                     Some(Rejection::Moved) => stop(
                         Waits::Nobody,
-                        format!("{name}: {BUMP_BRANCH} moved since it was read; rerun {cmd}"),
+                        format!(
+                            "{name}: {BUMP_BRANCH} moved since it was read{}",
+                            self.lander.rerun_tail(";")
+                        ),
                     ),
                     Some(Rejection::Refused(reason)) => stop(
                         Waits::Owner,
@@ -1745,9 +1970,10 @@ impl Bumper<'_> {
             return stop(
                 Waits::Nobody,
                 format!(
-                    "{which}: the forge has its head at {}, not {} yet; rerun {cmd}",
+                    "{which}: the forge has its head at {}, not {} yet{}",
                     short(&info.head_sha),
-                    short(&head)
+                    short(&head),
+                    self.lander.rerun_tail(";")
                 ),
             );
         }
@@ -1761,13 +1987,23 @@ impl Bumper<'_> {
             self.writer.set_title(name, info.number, &title)?;
             self.writer.set_body(name, info.number, &body)?;
         }
-        let rebase = format!("rerun {cmd}, which rebuilds {BUMP_BRANCH} on {}", c.branch);
+        let rebase = match self.opts.land.follow {
+            // The follow loop's rerun rebuilds the branch: the message says
+            // nothing to rebase.
+            true => String::new(),
+            false => format!(
+                "rerun {}, which rebuilds {BUMP_BRANCH} on {}",
+                self.lander.rerun(),
+                c.branch
+            ),
+        };
         match self.lander.merge(&which, name, &info, &rebase)? {
             Step::Progress => {
                 self.report().end(
                     Tone::Good,
                     format!("{name}: common is at {}", short(target)),
                 );
+                self.merged.borrow_mut().insert(name.clone(), info.number);
                 Ok(Step::Done)
             }
             step => Ok(step),
@@ -1799,7 +2035,6 @@ impl Bumper<'_> {
         target: &str,
         common_src: &Path,
     ) -> Result<Step> {
-        let cmd = self.lander.rerun();
         let name = &c.name;
         let unneeded = format!(
             "{name}: {BUMP_BRANCH} (at {}) is not needed any more",
@@ -1818,10 +2053,11 @@ impl Bumper<'_> {
                 Waits::Nobody,
                 format!(
                     "{name}: {BUMP_BRANCH} (at {}) moves {input} to {}, past {}, which this run \
-                     bumps to: another run's newer bump, maybe; left as it is; rerun {cmd}",
+                     bumps to: another run's newer bump, maybe; left as it is{}",
                     short(tip),
                     short(&rev),
-                    short(target)
+                    short(target),
+                    self.lander.rerun_tail(";")
                 ),
             );
         }
@@ -1842,9 +2078,10 @@ impl Bumper<'_> {
                 return stop(
                     Waits::Nobody,
                     format!(
-                        "{which}: the forge has its head at {}, not {} yet; rerun {cmd}",
+                        "{which}: the forge has its head at {}, not {} yet{}",
                         short(&info.head_sha),
-                        short(tip)
+                        short(tip),
+                        self.lander.rerun_tail(";")
                     ),
                 );
             }
@@ -1877,9 +2114,15 @@ impl Bumper<'_> {
                     return stop(
                         Waits::Owner,
                         format!(
-                            "close {} on the forge (the forge refused: {why}); then rerun \
-                             {cmd}, which deletes {BUMP_BRANCH}",
-                            mr.mention()
+                            "close {} on the forge (the forge refused: {why}){}",
+                            mr.mention(),
+                            match self.opts.land.follow {
+                                true => String::new(),
+                                false => format!(
+                                    "; then rerun {}, which deletes {BUMP_BRANCH}",
+                                    self.lander.rerun()
+                                ),
+                            }
                         ),
                     );
                 }
@@ -1900,7 +2143,10 @@ impl Bumper<'_> {
                 None => Err(e.context(format!("deleting {name}'s {BUMP_BRANCH}"))),
                 Some(Rejection::Moved) => stop(
                     Waits::Nobody,
-                    format!("{name}: {BUMP_BRANCH} moved since it was read; rerun {cmd}"),
+                    format!(
+                        "{name}: {BUMP_BRANCH} moved since it was read{}",
+                        self.lander.rerun_tail(";")
+                    ),
                 ),
                 Some(Rejection::Refused(reason)) => stop(
                     Waits::Owner,
@@ -2186,7 +2432,7 @@ impl Bumper<'_> {
             .collect()
     }
 
-    fn run(&self) -> Result<Ended> {
+    fn run(&self) -> Result<(Ended, View)> {
         let common_rc = self.config.repo(COMMON_REPO)?;
         let consumers = consumers(self.config, &self.fetcher)?;
         let PromotionTarget {
@@ -2198,7 +2444,11 @@ impl Bumper<'_> {
         let running = RunningExperiments::of(self.config, bases, &promoted);
         let experiments: Vec<&str> = running.iter().map(|(b, _)| b.as_str()).collect();
         tracing::debug!(%promoted, ?mirrors, consumers = ?names, ?experiments, "what bump works on");
-        let target = match self.common(&promoted, &mirrors)? {
+        let mut view = View::queued(&consumers, &experiments);
+        let mut stops: Vec<(Waits, String)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut planned = false;
+        let target = match self.common(&promoted, &mirrors, &mut view)? {
             Common::Ready(target) => target,
             Common::Stopped(Step::Planned(then)) => {
                 let level = match experiments.is_empty() {
@@ -2210,23 +2460,28 @@ impl Bumper<'_> {
                     &format!("{then}{level}; then the bump MRs of {}", names.join(", ")),
                 );
                 self.refresh_hints(&consumers, &promoted);
-                return Ok(Ended::Planned);
+                view.summarize(&stops, &errors);
+                return Ok((Ended::Planned, view));
             }
             Common::Stopped(Step::Stop(waits, msg)) => {
                 land::say_waits(self.report(), waits, &msg);
                 self.refresh_hints(&consumers, &promoted);
-                return Ok(self.end(vec![(waits, msg)], &[]));
+                stops.push((waits, msg));
+                view.summarize(&stops, &errors);
+                return Ok((self.end(stops, &errors), view));
             }
             Common::Stopped(step) => bail!("common stopped at an unexpected step: {step:?}"),
         };
-        let mut stops = Vec::new();
-        let mut planned = false;
-        let mut errors = Vec::new();
         let mut levels = BTreeMap::new();
         for (branch, inputs) in running.iter() {
             let step = match self.level_experiment(&consumers, branch, inputs, &target) {
                 Ok(Ok(head)) => {
                     levels.insert(branch.clone(), Level::Ready(head));
+                    view.experiments
+                        .iter_mut()
+                        .find(|p| p.name == *branch)
+                        .expect("queued above")
+                        .set(PartStage::Done, "");
                     continue;
                 }
                 Ok(Err(step)) => step,
@@ -2236,11 +2491,20 @@ impl Bumper<'_> {
                         tracing::debug!(%branch, "levelling the experiment failed: {e:#}");
                         errors.push(format!("{branch}: {e:#}"));
                         levels.insert(branch.clone(), Level::Stopped);
+                        view.experiments
+                            .iter_mut()
+                            .find(|p| p.name == *branch)
+                            .expect("queued above")
+                            .set(PartStage::Failed, format!("{branch}: {e:#}"));
                         continue;
                     }
                 },
             };
             tracing::debug!(%branch, ?step, "the experiment's step");
+            let message = match &step {
+                Step::Stop(_, msg) => msg.clone(),
+                _ => String::new(),
+            };
             let level = match step {
                 Step::Planned(then) => {
                     land::planned(self.report(), &then);
@@ -2254,6 +2518,15 @@ impl Bumper<'_> {
                 }
                 step => bail!("{branch}: levelling stopped at an unexpected step: {step:?}"),
             };
+            if let Some(p) = view.experiments.iter_mut().find(|p| p.name == *branch) {
+                p.set(
+                    match level {
+                        Level::Planned => PartStage::Running,
+                        _ => PartStage::Failed,
+                    },
+                    message,
+                );
+            }
             levels.insert(branch.clone(), level);
         }
         let targets = Targets {
@@ -2269,12 +2542,40 @@ impl Bumper<'_> {
                     None => {
                         tracing::debug!(consumer = %c.name, "the consumer failed: {e:#}");
                         errors.push(format!("{}: {e:#}", c.name));
+                        if let Some(p) = view.consumers.iter_mut().find(|p| p.name == c.name) {
+                            p.set(PartStage::Failed, format!("{}: {e:#}", c.name));
+                        }
                         continue;
                     }
                 },
                 Ok(step) => step,
             };
             tracing::debug!(consumer = %c.name, ?step, "the consumer's step");
+            // Where its sub-row stands: through, or the stage of its
+            // waiting, from the message — a merge's own words.
+            let merged = self.merged.borrow().get(&c.name).copied();
+            let part = match &step {
+                Step::Done if merged.is_some() => (PartStage::Merged, String::new()),
+                Step::Done => (PartStage::Done, String::new()),
+                Step::Progress => (PartStage::Merged, String::new()),
+                // A dry run began nothing: the part stays queued.
+                Step::Planned(then) => (PartStage::Queued, then.clone()),
+                Step::Stop(waits, msg) => match waits {
+                    Waits::Nobody => match () {
+                        _ if msg.contains("waits for CI, then it merges") => {
+                            (PartStage::Scheduled, msg.clone())
+                        }
+                        _ if msg.contains("the forge did not merge it yet") => {
+                            (PartStage::Scheduled, msg.clone())
+                        }
+                        _ if msg.contains("a required status check has not passed yet") => {
+                            (PartStage::CiPending, msg.clone())
+                        }
+                        _ => (PartStage::Opened, msg.clone()),
+                    },
+                    _ => (PartStage::Failed, msg.clone()),
+                },
+            };
             match step {
                 Step::Done | Step::Progress => {}
                 Step::Planned(then) => {
@@ -2285,6 +2586,25 @@ impl Bumper<'_> {
                     land::say_waits(self.report(), waits, &msg);
                     stops.push((waits, msg));
                 }
+            }
+            if let Some(p) = view.consumers.iter_mut().find(|p| p.name == c.name) {
+                // Its open bump MR names the sub-row while it is in play
+                // or stopped, the one this run merged once merged; a
+                // consumer queued or done is named by its repo, as an MR
+                // of the branch then may be an earlier bump's
+                // ([`View::carry_merged`] keeps a link a follow run saw).
+                p.mr = match part.0 {
+                    PartStage::Merged => merged,
+                    PartStage::Queued | PartStage::Done => None,
+                    _ => self
+                        .reader
+                        .pr_of_branch(&c.name, &c.branch, BUMP_BRANCH)
+                        .ok()
+                        .flatten()
+                        .filter(|i| i.state == PrState::Open)
+                        .map(|i| i.number),
+                };
+                p.set(part.0, part.1);
             }
         }
         self.refresh_hints(&consumers, &promoted);
@@ -2303,12 +2623,15 @@ impl Bumper<'_> {
                 "nothing to bump".to_string()
             };
             self.report().say(Tone::Good, msg);
-            return Ok(Ended::Done);
+            view.summarize(&stops, &errors);
+            return Ok((Ended::Done, view));
         }
         if stops.is_empty() && errors.is_empty() {
-            return Ok(Ended::Planned);
+            view.summarize(&stops, &errors);
+            return Ok((Ended::Planned, view));
         }
-        Ok(self.end(stops, &errors))
+        view.summarize(&stops, &errors);
+        Ok((self.end(stops, &errors), view))
     }
 
     /// Step 3 for the running experiment of `branch`, which the consumers'
@@ -2357,16 +2680,106 @@ pub fn run(
     history: &dyn History,
     opts: &Options,
 ) -> Result<ExitCode> {
-    Ok(bump(config, reader, writer, history, opts)?.code(opts.land.dry_run))
+    let (ended, _) = bump(config, reader, writer, history, opts)?;
+    Ok(ended.code(opts.land.dry_run))
 }
 
-/// [`run`], saying how it ended.
+/// [`run`], saying how it ended, with what the follow table shows of it
+/// ([`View`]).
 pub(crate) fn bump(
     config: &Config,
     reader: &dyn PrReader,
     writer: &dyn ForgeWriter,
     history: &dyn History,
     opts: &Options,
-) -> Result<Ended> {
+) -> Result<(Ended, View)> {
     Bumper::new(CMD, config, reader, writer, history, opts).run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(name: &str, mr: Option<u64>, stage: PartStage) -> Part {
+        Part {
+            name: name.into(),
+            mr,
+            stage,
+            message: String::new(),
+        }
+    }
+
+    fn view(consumers: Vec<Part>) -> View {
+        View {
+            relock: part("common relock", None, PartStage::Done),
+            promotion: part("common promotion", None, PartStage::Merged),
+            experiments: Vec::new(),
+            consumers,
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_bumps_summary_counts_the_consumers_through_and_names_the_most_urgent_stop() {
+        let mut v = view(vec![
+            part("swan-lake", None, PartStage::Done),
+            part("beaking-cove", Some(24), PartStage::Scheduled),
+            part("nixos-config", Some(4), PartStage::Failed),
+        ]);
+        v.summarize(
+            &[
+                (
+                    Waits::Nobody,
+                    "beaking-cove#24 waits for CI, then it merges (merge when checks succeed)"
+                        .into(),
+                ),
+                (
+                    Waits::Owner,
+                    "approve nixos-config#4 on the forge (no), then it merges".into(),
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            v.summary,
+            "1/3 consumers merged; approve nixos-config#4 on the forge (no)"
+        );
+        v.summarize(
+            &[(
+                Waits::Nobody,
+                "beaking-cove#24 waits for CI, then it merges (merge when checks succeed)".into(),
+            )],
+            &[],
+        );
+        assert_eq!(
+            v.summary,
+            "1/3 consumers merged; beaking-cove#24 waits for CI"
+        );
+        // An error is said whole, before any stop.
+        v.summarize(&[], &["nixos-config: boom".into()]);
+        assert_eq!(v.summary, "1/3 consumers merged; nixos-config: boom");
+    }
+
+    #[test]
+    fn a_consumer_done_after_its_bump_mr_was_seen_shows_merged_with_its_link() {
+        let before = view(vec![
+            part("swan-lake", Some(7), PartStage::Scheduled),
+            part("nixos-config", None, PartStage::Done),
+            part("beaking-cove", Some(24), PartStage::CiPending),
+        ]);
+        let mut now = view(vec![
+            part("swan-lake", None, PartStage::Done),
+            part("nixos-config", None, PartStage::Done),
+            part("beaking-cove", Some(24), PartStage::Scheduled),
+        ]);
+        now.carry_merged(&before);
+        assert_eq!(
+            now.consumers,
+            [
+                part("swan-lake", Some(7), PartStage::Merged),
+                part("nixos-config", None, PartStage::Done),
+                part("beaking-cove", Some(24), PartStage::Scheduled),
+            ]
+        );
+    }
 }

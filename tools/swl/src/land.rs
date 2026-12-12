@@ -95,6 +95,10 @@ pub struct Options {
     pub direct: bool,
     /// `land --direct --force`: also an MR whose CI is failing.
     pub force: bool,
+    /// The run is one of a follow loop's (`swl land --follow`'s inner
+    /// runs, `swl bump --follow`'s): its stop messages say nothing to
+    /// rerun ([`Lander::rerun_tail`]), which the loop does on its own.
+    pub follow: bool,
     /// How long to wait for the mirror and the forge, and how often to look.
     pub timeout: Duration,
     pub interval: Duration,
@@ -244,17 +248,23 @@ fn schedule_what(which: &str, info: &PrInfo, fate: &str) -> String {
 /// The stop of `--direct` at a marking that the forge refused for `why`:
 /// naming the repo setting "Allow manual merge" only when the forge says
 /// that the merge style is not allowed, as Forgejo does with it off; else
-/// the forge's reason alone (the merge whitelist, a closed MR).
+/// the forge's reason alone (the merge whitelist, a closed MR). `rerun`
+/// is the command that marks it; empty under a follow run, whose loop
+/// marks it, so the hint to rerun is left out.
 fn refused_marking(which: &str, repo: &str, branch: &str, why: &str, rerun: &str) -> String {
+    let marks = match rerun.is_empty() {
+        true => "it is marked".to_string(),
+        false => format!("rerun {rerun}, which marks it"),
+    };
     let lower = why.to_ascii_lowercase();
     match lower.contains("merge style") || lower.contains("manually-merged") {
         true => format!(
             "{which} is in {branch}, but the forge refused to mark it merged ({why}): enable \
-             \"Allow manual merge\" in the settings of {repo}, then rerun {rerun}, which marks it"
+             \"Allow manual merge\" in the settings of {repo}, then {marks}"
         ),
         false => format!(
             "{which} is in {branch}, but the forge refused to mark it merged ({why}); once it \
-             allows that, rerun {rerun}, which marks it"
+             allows that, {marks}"
         ),
     }
 }
@@ -482,6 +492,28 @@ impl Lander<'_> {
         }
     }
 
+    /// The hint a stop message ends with, `{lead} rerun {cmd}` (`lead` as
+    /// the message reads: `";"`, `", then"`, `""` after a colon); nothing
+    /// under a follow run ([`Options::follow`]), whose loop reruns the
+    /// command on its own, so that its rows say nothing to rerun.
+    pub(crate) fn rerun_tail(&self, lead: &str) -> String {
+        match self.opts.follow {
+            true => String::new(),
+            false => format!("{lead} rerun {}", self.rerun()),
+        }
+    }
+
+    /// The command the messages that name it in their own words say to
+    /// rerun ([`refused_marking`]); empty under a follow run
+    /// ([`Options::follow`]), whose loop reruns it on its own, which they
+    /// then leave out.
+    pub(crate) fn rerun_hint(&self) -> String {
+        match self.opts.follow {
+            true => String::new(),
+            false => self.rerun(),
+        }
+    }
+
     /// Says what is (or with `--dry-run` would be) done. `Ok(false)` in a dry
     /// run; a [`Repeated`] error when this run did the same already.
     pub(crate) fn act(&self, key: &str, what: &str) -> Result<bool> {
@@ -491,15 +523,14 @@ impl Lander<'_> {
     /// [`Lander::act`] for a step that is the command `command`, which
     /// follows as a detail.
     fn act_running(&self, key: &str, what: &str, command: Option<&str>) -> Result<bool> {
-        let cmd = self.rerun();
         let full = match command {
             Some(c) => format!("{what}: {c}"),
             None => what.to_string(),
         };
         if !self.opts.dry_run && !self.done.borrow_mut().insert(key.to_string()) {
             return Err(Repeated(format!(
-                "{full}: done once in this run already, but the forge does not show it yet; rerun \
-                 {cmd}"
+                "{full}: done once in this run already, but the forge does not show it yet{}",
+                self.rerun_tail(";")
             ))
             .into());
         }
@@ -608,7 +639,6 @@ impl Lander<'_> {
     /// Marks a draft MR ready by dropping its `WIP:` title prefix. A draft
     /// without one is for someone to mark ready on the forge.
     fn mark_ready(&self, which: &str, repo: &str, info: &PrInfo) -> Result<Option<Step>> {
-        let cmd = self.rerun();
         if !info.draft {
             return Ok(None);
         }
@@ -617,8 +647,8 @@ impl Lander<'_> {
             return stop(
                 Waits::Anyone,
                 format!(
-                    "{which} is a draft without a WIP: title; mark it ready on the forge, then \
-                     rerun {cmd}"
+                    "{which} is a draft without a WIP: title; mark it ready on the forge{}",
+                    self.rerun_tail(", then")
                 ),
             )
             .map(Some);
@@ -643,7 +673,6 @@ impl Lander<'_> {
         (_, path, e): &SharedMr,
         merge: bool,
     ) -> Result<Step> {
-        let cmd = self.rerun();
         let key = format!("{}#{}", e.repo, e.mr);
         let _span = tracing::debug_span!("shared", which = %key, %path).entered();
         let mr = MrRef::new(&e.repo, e.mr);
@@ -653,7 +682,10 @@ impl Lander<'_> {
             .iter()
             .find(|r| r.follows.as_deref() == Some(key.as_str()))
         else {
-            return stop(Waits::Nobody, format!("{which}: no status; rerun {cmd}"));
+            return stop(
+                Waits::Nobody,
+                format!("{which}: no status{}", self.rerun_tail(";")),
+            );
         };
         // Before anything is written for it, its CI runs' cancels too.
         if let Some(step) = refuse_experiment(&which, row, ws) {
@@ -798,7 +830,6 @@ impl Lander<'_> {
         consumer: &str,
         entries: &[Entry],
     ) -> Result<Step> {
-        let cmd = self.rerun();
         let open: Vec<(MrRef, &PrInfo)> = entries
             .iter()
             .filter_map(|e| {
@@ -827,7 +858,10 @@ impl Lander<'_> {
         else {
             return stop(
                 Waits::Nobody,
-                format!("{consumer}: no status before {heads} merge; rerun {cmd}"),
+                format!(
+                    "{consumer}: no status before {heads} merge{}",
+                    self.rerun_tail(";")
+                ),
             );
         };
         let (number, info) = match &f.mr {
@@ -847,8 +881,9 @@ impl Lander<'_> {
                     Waits::Owner,
                     format!(
                         "{} is closed, so its CI cannot gate {heads}, which are not merged: \
-                         reopen it on the forge, then rerun {cmd}",
-                        MrRef::new(consumer, *number).link()
+                         reopen it on the forge{}",
+                        MrRef::new(consumer, *number).link(),
+                        self.rerun_tail(", then")
                     ),
                 );
             }
@@ -869,7 +904,8 @@ impl Lander<'_> {
                     Waits::Anyone,
                     format!(
                         "{consumer} has no MR, whose CI would gate {heads}, which are not \
-                         merged: publish it (swl publish {consumer}), then rerun {cmd}"
+                         merged: publish it (swl publish {consumer}){}",
+                        self.rerun_tail(", then")
                     ),
                 );
             }
@@ -882,7 +918,8 @@ impl Lander<'_> {
                     Waits::Nobody,
                     format!(
                         "{consumer}: its MR cannot be read ({why}), so its CI cannot gate \
-                         {heads}, which are not merged; rerun {cmd}"
+                         {heads}, which are not merged{}",
+                        self.rerun_tail(";")
                     ),
                 );
             }
@@ -926,7 +963,10 @@ impl Lander<'_> {
             Err(e) => {
                 return stop(
                     Waits::Nobody,
-                    format!("{which}: its CI cannot be read ({e:#}); rerun {cmd}"),
+                    format!(
+                        "{which}: its CI cannot be read ({e:#}){}",
+                        self.rerun_tail(";")
+                    ),
                 );
             }
         };
@@ -941,13 +981,17 @@ impl Lander<'_> {
                     Waits::Anyone,
                     format!(
                         "{which}: CI failing ({s}) against {heads}, which are not merged: fix \
-                         it, then rerun {cmd}{force}"
+                         it{}{force}",
+                        self.rerun_tail(", then")
                     ),
                 )
             }
             Some(CiState::Pending) | Some(CiState::None) | None => stop(
                 Waits::Nobody,
-                format!("{which} waits for its CI against {heads} before they merge; rerun {cmd}"),
+                format!(
+                    "{which} waits for its CI against {heads} before they merge{}",
+                    self.rerun_tail(";")
+                ),
             ),
             Some(CiState::Green) => {
                 let age = match self.ci_predates(consumer, number, &info.head_sha, &open) {
@@ -955,7 +999,10 @@ impl Lander<'_> {
                     Err(e) => {
                         return stop(
                             Waits::Nobody,
-                            format!("{which}: its CI runs cannot be read ({e:#}); rerun {cmd}"),
+                            format!(
+                                "{which}: its CI runs cannot be read ({e:#}){}",
+                                self.rerun_tail(";")
+                            ),
                         );
                     }
                 };
@@ -967,8 +1014,9 @@ impl Lander<'_> {
                             "{which}: {shared} has no CI run at its head {} yet, which would \
                              tell whether the CI of {which} is newer (when none comes, Actions \
                              did not start one: an outage, or a path filter that skips it; \
-                             push the head again); rerun {cmd}",
-                            short(head)
+                             push the head again){}",
+                            short(head),
+                            self.rerun_tail(";")
                         ),
                     ),
                     CiAge::Predates(shared, head) => self.rerun_ci(
@@ -1051,7 +1099,6 @@ impl Lander<'_> {
     /// same head, by closing and reopening it (its workflows run on
     /// `reopened`), because `why`; then waits for nobody.
     fn rerun_ci(&self, which: &str, repo: &str, number: u64, why: &str) -> Result<Step> {
-        let cmd = self.rerun();
         if !self.act(
             &format!("rerun ci {which}"),
             &format!("run the CI of {which} again ({why}): close and reopen it"),
@@ -1069,14 +1116,16 @@ impl Lander<'_> {
                 Waits::Owner,
                 format!(
                     "{which}: closing it to run its CI again was refused ({why}); {not_rerun}: \
-                     push to its branch, or close and reopen it on the forge, then rerun {cmd}"
+                     push to its branch, or close and reopen it on the forge{}",
+                    self.rerun_tail(", then")
                 ),
             );
         }
         let reopened = self.writer.reopen_pr(repo, number).with_context(|| {
             format!(
                 "{which} is now closed: it was closed to run its CI again, and reopening it \
-                 failed; reopen it on the forge, then rerun {cmd}"
+                 failed; reopen it on the forge{}",
+                self.rerun_tail(", then")
             )
         })?;
         if let Some(why) = reopened {
@@ -1084,7 +1133,8 @@ impl Lander<'_> {
                 Waits::Owner,
                 format!(
                     "{which} is now closed: reopening it was refused ({why}); reopen it on the \
-                     forge, then rerun {cmd}"
+                     forge{}",
+                    self.rerun_tail(", then")
                 ),
             );
         }
@@ -1092,7 +1142,8 @@ impl Lander<'_> {
             Waits::Nobody,
             format!(
                 "{which} waits for its CI, run again, before the shared MRs merge ({not_rerun}: \
-                 push to its branch, or let swl close and reopen it); rerun {cmd}"
+                 push to its branch, or let swl close and reopen it){}",
+                self.rerun_tail(";")
             ),
         )
     }
@@ -1220,13 +1271,15 @@ impl Lander<'_> {
         if self.opts.direct {
             return self.merge_direct(which, repo, info, rebase);
         }
-        let cmd = self.rerun();
         let ci = self.ci_now(repo, &info.head_sha);
         tracing::debug!(%which, ?ci, "the head's combined commit status before merging");
         if let Some(CiState::Failing(s)) = &ci {
             return stop(
                 Waits::Anyone,
-                format!("{which}: CI failing ({s}); fix it, then rerun {cmd}"),
+                format!(
+                    "{which}: CI failing ({s}); fix it{}",
+                    self.rerun_tail(", then")
+                ),
             );
         }
         if let Some(why) = self.base_missing(repo, info) {
@@ -1257,7 +1310,8 @@ impl Lander<'_> {
             return stop(
                 Waits::Nobody,
                 format!(
-                    "{which} waits for CI, then it merges (merge when checks succeed); rerun {cmd}"
+                    "{which} waits for CI, then it merges (merge when checks succeed){}",
+                    self.rerun_tail(";")
                 ),
             );
         }
@@ -1277,7 +1331,6 @@ impl Lander<'_> {
         rebase: &str,
         scheduled: bool,
     ) -> Result<Step> {
-        let cmd = self.rerun();
         let what = format!(
             "merge {which} at {} now, its checks being green (fast-forward only, {})",
             short(&info.head_sha),
@@ -1290,7 +1343,10 @@ impl Lander<'_> {
         match &outcome {
             MergeOutcome::Scheduled => stop(
                 Waits::Nobody,
-                format!("{which}: the forge did not merge it yet; rerun {cmd}"),
+                format!(
+                    "{which}: the forge did not merge it yet{}",
+                    self.rerun_tail(";")
+                ),
             ),
             MergeOutcome::ChecksPending(_)
             | MergeOutcome::NeedsApproval(_)
@@ -1338,19 +1394,19 @@ impl Lander<'_> {
         outcome: MergeOutcome,
         note: &str,
     ) -> Result<Step> {
-        let cmd = self.rerun();
         match outcome {
             MergeOutcome::ChecksPending(why) => stop(
                 Waits::Nobody,
                 format!(
-                    "{which}: a required status check has not passed yet ({why}); {note}; rerun \
-                     {cmd}"
+                    "{which}: a required status check has not passed yet ({why}); {note}{}",
+                    self.rerun_tail(";")
                 ),
             ),
             MergeOutcome::NeedsApproval(why) => stop(
                 Waits::Owner,
                 format!(
-                    "approve {which} on the forge ({why}); {note}; then rerun {cmd}{}",
+                    "approve {which} on the forge ({why}); {note}{}{}",
+                    self.rerun_tail("; then"),
                     self.direct_hint(repo, number)
                 ),
             ),
@@ -1402,7 +1458,6 @@ impl Lander<'_> {
         outcome: MergeOutcome,
         rebase: &str,
     ) -> Result<Step> {
-        let cmd = self.rerun();
         match outcome {
             MergeOutcome::Merged => {
                 self.report
@@ -1413,7 +1468,8 @@ impl Lander<'_> {
             MergeOutcome::Scheduled => stop(
                 Waits::Nobody,
                 format!(
-                    "{which} waits for CI, then it merges (merge when checks succeed); rerun {cmd}"
+                    "{which} waits for CI, then it merges (merge when checks succeed){}",
+                    self.rerun_tail(";")
                 ),
             ),
             _ if self.merged_now(repo, info.number) => {
@@ -1429,26 +1485,38 @@ impl Lander<'_> {
             ),
             MergeOutcome::ChecksPending(why) => stop(
                 Waits::Nobody,
-                format!("{which}: a required status check has not passed yet ({why}); rerun {cmd}"),
+                format!(
+                    "{which}: a required status check has not passed yet ({why}){}",
+                    self.rerun_tail(";")
+                ),
             ),
             MergeOutcome::NeedsApproval(why) => stop(
                 Waits::Owner,
                 format!(
-                    "approve {which} on the forge ({why}), then rerun {cmd}{}",
+                    "approve {which} on the forge ({why}){}{}",
+                    self.rerun_tail(", then"),
                     self.direct_hint(repo, info.number)
                 ),
             ),
             MergeOutcome::NotFastForward(why) => stop(
                 Waits::Anyone,
-                format!("{rebase} ({which} is not mergeable by fast-forward: {why})"),
+                match rebase.is_empty() {
+                    // A caller under follow (`swl bump`'s, whose rerun
+                    // rebuilds the branch) says nothing to rebase.
+                    true => format!("{which} is not mergeable by fast-forward: {why}"),
+                    false => format!("{rebase} ({which} is not mergeable by fast-forward: {why})"),
+                },
             ),
             MergeOutcome::HeadMoved(why) => stop(
                 Waits::Anyone,
-                format!("{which}: its head moved ({why}); rerun {cmd}"),
+                format!("{which}: its head moved ({why}){}", self.rerun_tail(";")),
             ),
             MergeOutcome::TryLater(why) => stop(
                 Waits::Nobody,
-                format!("{which}: the forge is not ready ({why}); rerun {cmd}"),
+                format!(
+                    "{which}: the forge is not ready ({why}){}",
+                    self.rerun_tail(";")
+                ),
             ),
             MergeOutcome::ServerError(why) => bail!(
                 "{}: merge request: {why}",
@@ -1458,15 +1526,16 @@ impl Lander<'_> {
     }
 
     /// `land`'s step for an MR whose branch is not mergeable by
-    /// fast-forward: a rerun rebases it ([`refresh::refresh`]).
+    /// fast-forward: a rerun rebases it ([`refresh::refresh`]); under a
+    /// follow run, whose loop's rerun rebases it, `swl refresh` alone.
     fn rebase_step(&self, repo: &str, info: &PrInfo) -> String {
         let base = self.config.base_for(repo);
         let base_branch = base.split_once('/').map_or(base, |(_, b)| b);
-        format!(
-            "rebase {} onto {base_branch}: rerun {}, or swl refresh",
-            info.head_ref,
-            self.rerun()
-        )
+        let how = match self.opts.follow {
+            true => "swl refresh".to_string(),
+            false => format!("rerun {}, or swl refresh", self.rerun()),
+        };
+        format!("rebase {} onto {base_branch}: {how}", info.head_ref)
     }
 
     /// `--direct`: lands an open MR without the forge's merge, as the owner
@@ -1536,8 +1605,9 @@ impl Lander<'_> {
                 return stop(
                     Waits::Anyone,
                     format!(
-                        "{which}: CI failing ({s}); fix it, then rerun {cmd} (or add --force \
-                         to merge it anyway)"
+                        "{which}: CI failing ({s}); fix it{} (or add --force \
+                         to merge it anyway)",
+                        self.rerun_tail(", then")
                     ),
                 );
             }
@@ -1576,7 +1646,8 @@ impl Lander<'_> {
                         Waits::Owner,
                         format!(
                             "{which}: cancelling its scheduled merge was refused ({why}); cancel \
-                             it on the forge, then rerun {cmd}"
+                             it on the forge{}",
+                            self.rerun_tail(", then")
                         ),
                     );
                 }
@@ -1603,7 +1674,10 @@ impl Lander<'_> {
                 ))),
                 Some(Rejection::Moved) => stop(
                     Waits::Nobody,
-                    format!("{which}: {remote}'s {branch} moved since it was fetched; rerun {cmd}"),
+                    format!(
+                        "{which}: {remote}'s {branch} moved since it was fetched{}",
+                        self.rerun_tail(";")
+                    ),
                 ),
                 Some(Rejection::Refused(reason)) => stop(
                     Waits::Owner,
@@ -1628,7 +1702,6 @@ impl Lander<'_> {
         info: &PrInfo,
         base: &FetchedBase,
     ) -> Result<Step> {
-        let cmd = self.rerun();
         let (head, branch) = (&info.head_sha, &base.branch);
         self.cancel_landed_runs(which, repo, info.number, Some(head));
         let what = format!(
@@ -1647,16 +1720,16 @@ impl Lander<'_> {
             MarkOutcome::Refused(why) => {
                 return stop(
                     Waits::Owner,
-                    refused_marking(which, repo, branch, &why, &cmd),
+                    refused_marking(which, repo, branch, &why, &self.rerun_hint()),
                 );
             }
             MarkOutcome::Conflict(why) => {
                 return stop(
                     Waits::Nobody,
                     format!(
-                        "{which}: the forge does not find {} in {branch} yet ({why}); rerun \
-                         {cmd}",
-                        short(head)
+                        "{which}: the forge does not find {} in {branch} yet ({why}){}",
+                        short(head),
+                        self.rerun_tail(";")
                     ),
                 );
             }
@@ -1798,9 +1871,8 @@ impl Lander<'_> {
                 Some(Rejection::Moved) => stop(
                     Waits::Nobody,
                     format!(
-                        "promote {which}: {remote}'s {branch} moved since it was fetched; rerun \
-                         {}",
-                        self.rerun()
+                        "promote {which}: {remote}'s {branch} moved since it was fetched{}",
+                        self.rerun_tail(";")
                     ),
                 ),
                 Some(Rejection::Refused(reason)) => stop(
@@ -1820,7 +1892,7 @@ impl Lander<'_> {
             Err(e) => {
                 return stop(
                     Waits::Nobody,
-                    format!("{which}: {e}; rerun {}", self.rerun()),
+                    format!("{which}: {e}{}", self.rerun_tail(";")),
                 );
             }
         };
@@ -1865,7 +1937,6 @@ impl Lander<'_> {
         branch: &str,
         merge_commit: &str,
     ) -> Result<Step> {
-        let cmd = self.rerun();
         let deadline = Instant::now() + self.opts.timeout;
         let refname = format!("refs/heads/{branch}");
         loop {
@@ -1882,8 +1953,9 @@ impl Lander<'_> {
                 return stop(
                     Waits::Nobody,
                     format!(
-                        "{which}: waiting for {url} {branch} to have {} ({why}); rerun {cmd}",
-                        short(merge_commit)
+                        "{which}: waiting for {url} {branch} to have {} ({why}){}",
+                        short(merge_commit),
+                        self.rerun_tail(";")
                     ),
                 );
             }
@@ -1898,14 +1970,16 @@ impl Lander<'_> {
 
     /// Step 3 for one consumer checkout of the workspace at `ws_root`.
     fn consumer(&self, rows: &[Row], ws_root: &Path, c: &Checkout) -> Result<Step> {
-        let cmd = self.rerun();
         let _span = tracing::debug_span!("consumer", name = %c.name).entered();
         self.report.section(&c.name);
         let Some(row) = rows
             .iter()
             .find(|r| r.name == c.name && r.follows.is_none())
         else {
-            return stop(Waits::Nobody, format!("{}: no status; rerun {cmd}", c.name));
+            return stop(
+                Waits::Nobody,
+                format!("{}: no status{}", c.name, self.rerun_tail(";")),
+            );
         };
         if let RowFacts::Consumer(ConsumerFacts {
             mr: MrFacts::Read { number, read },
@@ -1930,7 +2004,10 @@ impl Lander<'_> {
             // is unknown: landing the rest could remove the workspace
             // without it.
             if let Some(why) = &f.branch_mr_error {
-                return stop(Waits::Nobody, format!("{}: {why}; rerun {cmd}", c.name));
+                return stop(
+                    Waits::Nobody,
+                    format!("{}: {why}{}", c.name, self.rerun_tail(";")),
+                );
             }
             // The workspace's open MR is not checked out: landing the rest
             // would remove the workspace without it.
@@ -2076,9 +2153,9 @@ impl Lander<'_> {
                 return stop(
                     Waits::Anyone,
                     format!(
-                        "{}: {MANIFEST_FILE} has no entries; git rm {MANIFEST_FILE}, commit, then \
-                         rerun {cmd}",
-                        c.name
+                        "{}: {MANIFEST_FILE} has no entries; git rm {MANIFEST_FILE}, commit{}",
+                        c.name,
+                        self.rerun_tail(", then")
                     ),
                 );
             }
@@ -2163,9 +2240,9 @@ impl Lander<'_> {
                 return stop(
                     Waits::Nobody,
                     format!(
-                        "{}: cannot look up the open MR of {branch}: {e:#}; rerun {}",
+                        "{}: cannot look up the open MR of {branch}: {e:#}{}",
                         c.name,
-                        self.rerun()
+                        self.rerun_tail(";")
                     ),
                 )
                 .map(Some);
@@ -2226,7 +2303,6 @@ impl Lander<'_> {
         n: u64,
         head: &str,
     ) -> Result<Step> {
-        let cmd = self.rerun();
         let pull = format!("refs/pull/{n}/head");
         let deadline = Instant::now() + self.opts.timeout;
         loop {
@@ -2238,8 +2314,9 @@ impl Lander<'_> {
                 return stop(
                     Waits::Nobody,
                     format!(
-                        "{which}: waiting for the forge to update the MR to {}; rerun {cmd}",
-                        short(head)
+                        "{which}: waiting for the forge to update the MR to {}{}",
+                        short(head),
+                        self.rerun_tail(";")
                     ),
                 );
             }
@@ -2654,7 +2731,7 @@ pub(crate) fn land(
     Ok(ended(
         report,
         Waits::Nobody,
-        &format!("too many steps in one run; rerun {}", lander.rerun()),
+        &format!("too many steps in one run{}", lander.rerun_tail(";")),
     ))
 }
 
@@ -2930,7 +3007,7 @@ fn promote_from(
     Ok(ended(
         report,
         Waits::Nobody,
-        &format!("too many steps in one run; rerun {}", lander.rerun()),
+        &format!("too many steps in one run{}", lander.rerun_tail(";")),
     ))
 }
 
@@ -2984,6 +3061,27 @@ mod tests {
              allowed to merge PR); once it allows that, rerun swl land --direct, which marks it"
         );
         assert!(!msg("HTTP 404: not found").contains("Allow manual merge"));
+    }
+
+    #[test]
+    fn under_follow_a_refused_marking_says_nothing_to_rerun() {
+        // An empty `rerun` is a follow run's ([`Lander::rerun_hint`]): its
+        // loop reruns the command on its own, so the message leaves the
+        // hint out.
+        let msg = |why: &str| refused_marking("c#1", "c", "master", why, "");
+        assert_eq!(
+            msg(
+                "HTTP 405: manually-merged is not allowed an allowed merge style for this repository"
+            ),
+            "c#1 is in master, but the forge refused to mark it merged (HTTP 405: manually-merged \
+             is not allowed an allowed merge style for this repository): enable \"Allow manual \
+             merge\" in the settings of c, then it is marked"
+        );
+        assert_eq!(
+            msg("HTTP 405: User not allowed to merge PR"),
+            "c#1 is in master, but the forge refused to mark it merged (HTTP 405: User not \
+             allowed to merge PR); once it allows that, it is marked"
+        );
     }
 
     #[test]

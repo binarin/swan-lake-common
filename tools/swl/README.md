@@ -2786,6 +2786,23 @@ every minute); a table with the row `bump` on a terminal. A run that fails
 as `land --follow` tries one again: the bump fails after 3 in a row, or at
 the deadline.
 
+In the table, here and where `land` runs a bump, the row `bump` (`every
+repo`) says how far it is, `N/M consumers merged`, and the first clause of
+its most urgent stop (`1/3 consumers merged; beaking-cove#24 waits for
+CI`); under it, indented, a sub-row per part of the bump as its last run
+left it, from the bump's start, in this order: `common relock` (`queued`,
+`running`, `done`, `failed`), `common promotion` (`queued`, `opened`, `CI
+pending`, `merged`, `failed`), each running experiment by its branch
+(`queued`, `running`, `done`, `failed`), and each consumer in the config's
+order, named by its bump MR (a link) while that is open or once the bump
+merged it, by its repo otherwise (`queued`, `opened`, `CI pending`, `merge
+scheduled`, `merged`, `done` when it needed no bump, `failed`); each with
+its message (a failure's reason) and the time since its own work began.
+They count in no `N of M landed`. A followed run's messages (the bump's and
+the changes' alike) say nothing to rerun, as its loop reruns it; the
+spinner's `next look in Ns` says when. `swl land` and `swl bump` without
+`--follow` keep their `rerun …` hints.
+
 1. Common, at its base (`origin/master`): for each root input, the head of
    the ref its lock node's `original` names (the forks' `swan-lake-current`,
    `swan-lake-current/nixos-26.05`, …; the default branch without a ref, as

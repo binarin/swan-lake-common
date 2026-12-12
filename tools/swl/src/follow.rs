@@ -48,7 +48,7 @@ pub(crate) mod plan;
 pub(crate) mod read_only;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc,
@@ -299,9 +299,10 @@ pub(crate) fn exit_code<'a>(states: impl IntoIterator<Item = &'a State>) -> u8 {
 
 /// How the engine lands and reads items: [`LandDriver`], or a test's.
 pub(crate) trait Driver {
-    /// One run of `swl land` for `item`: how it ended, and the lines it
-    /// wrote (stdout's, then stderr's).
-    fn land(&mut self, item: &Item) -> (Result<Ended>, Vec<String>);
+    /// One run of `swl land` for `item`: how it ended, what the follow
+    /// table shows of the bump ([`bump::View`], `None` for an item that is
+    /// no bump), and the lines it wrote (stdout's, then stderr's).
+    fn land(&mut self, item: &Item) -> (Result<Ended>, Option<bump::View>, Vec<String>);
     /// The item's state as `swl status` reads it, as a text that changes
     /// when it does; `None` when it cannot be read.
     fn probe(&mut self, item: &Item) -> Option<String>;
@@ -372,6 +373,13 @@ struct Followed {
     /// Its runs that failed in a row, and the last one's error; `None`
     /// after one that did not.
     failing: Option<(u32, String)>,
+    /// The bump's parts from its last run that reported them
+    /// ([`bump::bump`]'s view), for the sub-rows under its row; `None` for
+    /// an item that is no bump, and before its first such run.
+    bump: Option<bump::View>,
+    /// When each part of the bump's sub-rows began (left "queued") and
+    /// settled (merged, done or failed), by its name, for its elapsed.
+    part_times: BTreeMap<String, (Instant, Option<Instant>)>,
 }
 
 impl Followed {
@@ -481,6 +489,8 @@ impl<'a> Follow<'a> {
                         fingerprint: None,
                         last_run: None,
                         failing: None,
+                        bump: None,
+                        part_times: BTreeMap::new(),
                     }
                 })
                 .collect(),
@@ -596,7 +606,7 @@ impl<'a> Follow<'a> {
             false => format!("landing {}", item.name),
         };
         self.show(Some(i), &doing);
-        let (ended, mut lines) = self.busy(Some(i), &doing, |d| d.land(&item));
+        let (ended, bump, mut lines) = self.busy(Some(i), &doing, |d| d.land(&item));
         let now = self.clock.now();
         let (state, failed) = match ended {
             Ok(Ended::Done | Ended::Planned) => (State::Landed, false),
@@ -611,21 +621,31 @@ impl<'a> Follow<'a> {
                 (state, true)
             }
         };
-        let f = &mut self.items[i];
-        f.state = state;
-        if !failed {
-            f.failing = None;
+        {
+            let f = &mut self.items[i];
+            f.state = state;
+            // A run that reports no view (a failed one) keeps the last.
+            if let Some(mut view) = bump {
+                if let Some(before) = &f.bump {
+                    view.carry_merged(before);
+                }
+                f.bump = Some(view);
+            }
+            if !failed {
+                f.failing = None;
+            }
+            if f.state.settled() {
+                f.settled = Some(now);
+            }
+            if !repeats(&lines, &f.last_lines) {
+                self.display.log(&lines);
+            }
+            f.last_lines = lines;
         }
-        if f.state.settled() {
-            f.settled = Some(now);
-        }
-        if !repeats(&lines, &f.last_lines) {
-            self.display.log(&lines);
-        }
-        f.last_lines = lines;
-        let settled = f.state.settled();
-        let promoted = !f.common_done
-            && match &f.state {
+        self.part_times(i, now);
+        let settled = self.items[i].state.settled();
+        let promoted = !self.items[i].common_done
+            && match &self.items[i].state {
                 s if s.through() => true,
                 State::Waiting(_) if !failed => self.busy(
                     None,
@@ -818,6 +838,33 @@ impl<'a> Follow<'a> {
         self.display.log(&[line]);
     }
 
+    /// The bump item `i`'s sub-rows' times, from its last run's view: a
+    /// part that left "queued" began with that run (which began before the
+    /// part did), and one that is through — merged, done, or failed —
+    /// settled now, its time frozen at that; one that is not any more,
+    /// after a failed part was retried, unsettles.
+    fn part_times(&mut self, i: usize, now: Instant) {
+        let Some(view) = self.items[i].bump.clone() else {
+            return;
+        };
+        let run = self.items[i].last_run.unwrap_or(now);
+        let times = &mut self.items[i].part_times;
+        for p in view.parts() {
+            if p.stage == bump::PartStage::Queued {
+                continue;
+            }
+            let through = matches!(
+                p.stage,
+                bump::PartStage::Merged | bump::PartStage::Done | bump::PartStage::Failed
+            );
+            let (_, settled) = times.entry(p.name.clone()).or_insert((run, None));
+            *settled = match through {
+                true => (*settled).or(Some(now)),
+                false => None,
+            };
+        }
+    }
+
     /// Redraws the table, item `running` (if any) as running now, saying
     /// what the run is `doing`.
     fn show(&mut self, running: Option<usize>, doing: &str) {
@@ -847,47 +894,105 @@ fn queued_for(items: &[Followed], i: usize) -> String {
 }
 
 /// The table's rows of `items` at `now`, item `running` (if any) as
-/// running now.
+/// running now: the bump's row followed by its parts' sub-rows, its
+/// message the progress summary its runs report.
 fn table_rows(items: &[Followed], now: Instant, running: Option<usize>) -> Vec<TableRow> {
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let elapsed = f.began.map(|b| f.settled.unwrap_or(now) - b);
-            let (stage, tone, msg) = match &f.state {
-                _ if running == Some(i) => ("running", Tone::Plain, String::new()),
-                State::Queued => ("queued", Tone::Plain, queued_for(items, i)),
-                State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
-                State::Landed if f.item.is_bump() => ("done", Tone::Good, String::new()),
-                State::Landed => (display::LANDED, Tone::Good, String::new()),
-                State::LandedBefore(why) => (display::LANDED, Tone::Good, why.clone()),
-                State::NothingToLand(why) => (display::NOTHING_TO_LAND, Tone::Plain, why.clone()),
-                State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
-                State::Stuck(_, msg) => ("waits: anyone", Tone::Warn, msg.clone()),
-                State::Failed(e) => ("error", Tone::Error, e.clone()),
-                State::TimedOut(msg) => ("timed out", Tone::Nobody, msg.clone()),
-                State::Skipped(why) => ("skipped", Tone::Warn, why.clone()),
-                State::LandsWith(with) => {
-                    let landed = items
-                        .iter()
-                        .any(|g| g.item.name == *with && g.state.through());
-                    match landed {
-                        true => (display::LANDED, Tone::Good, format!("with {with}")),
-                        false => ("lands with", Tone::Plain, with.clone()),
-                    }
+    let mut out = Vec::new();
+    for (i, f) in items.iter().enumerate() {
+        let elapsed = f.began.map(|b| f.settled.unwrap_or(now) - b);
+        let (stage, tone, msg) = match &f.state {
+            _ if running == Some(i) => ("running", Tone::Plain, String::new()),
+            State::Queued => ("queued", Tone::Plain, queued_for(items, i)),
+            State::Waiting(msg) => ("waits: nobody", Tone::Nobody, msg.clone()),
+            State::Landed if f.item.is_bump() => ("done", Tone::Good, String::new()),
+            State::Landed => (display::LANDED, Tone::Good, String::new()),
+            State::LandedBefore(why) => (display::LANDED, Tone::Good, why.clone()),
+            State::NothingToLand(why) => (display::NOTHING_TO_LAND, Tone::Plain, why.clone()),
+            State::Stuck(Waits::Owner, msg) => ("waits: owner", Tone::Owner, msg.clone()),
+            State::Stuck(_, msg) => ("waits: anyone", Tone::Warn, msg.clone()),
+            State::Failed(e) => ("error", Tone::Error, e.clone()),
+            State::TimedOut(msg) => ("timed out", Tone::Nobody, msg.clone()),
+            State::Skipped(why) => ("skipped", Tone::Warn, why.clone()),
+            State::LandsWith(with) => {
+                let landed = items
+                    .iter()
+                    .any(|g| g.item.name == *with && g.state.through());
+                match landed {
+                    true => (display::LANDED, Tone::Good, format!("with {with}")),
+                    false => ("lands with", Tone::Plain, with.clone()),
                 }
+            }
+        };
+        // The bump's row says its progress summary, naming the part it
+        // waits for: its sub-rows carry the parts' own messages.
+        let msg = match (&f.bump, &f.state) {
+            (
+                Some(view),
+                State::Waiting(_)
+                | State::Stuck(..)
+                | State::Failed(_)
+                | State::TimedOut(_)
+                | State::Landed,
+            ) => view.summary.clone(),
+            _ => msg,
+        };
+        out.push(TableRow {
+            name: f.item.shown_name(),
+            lane: match f.item.is_bump() {
+                true => "every repo".to_string(),
+                false => f.lanes().join(", "),
+            },
+            stage: stage.to_string(),
+            tone,
+            message: msg,
+            elapsed,
+            change: !f.item.is_bump(),
+            sub: false,
+        });
+        if let Some(view) = &f.bump {
+            out.extend(sub_rows(view, &f.part_times, now));
+        }
+    }
+    out
+}
+
+/// The bump's sub-rows, one per part of `view`, indented under its own
+/// row (`name`, `stage`, `elapsed`, `message`; no lane), the columns
+/// aligned with the other rows: the consumer's MR a link once it has one,
+/// its plain repo name while still queued; the tone good through, error
+/// failed, plain otherwise. Counted in no "N of M landed".
+fn sub_rows(
+    view: &bump::View,
+    times: &BTreeMap<String, (Instant, Option<Instant>)>,
+    now: Instant,
+) -> Vec<TableRow> {
+    view.parts()
+        .map(|p| {
+            let (stage, tone) = match p.stage {
+                bump::PartStage::Queued => ("queued", Tone::Plain),
+                bump::PartStage::Running => ("running", Tone::Plain),
+                bump::PartStage::Opened => ("opened", Tone::Plain),
+                bump::PartStage::CiPending => ("CI pending", Tone::Plain),
+                bump::PartStage::Scheduled => ("merge scheduled", Tone::Plain),
+                bump::PartStage::Merged => ("merged", Tone::Good),
+                bump::PartStage::Done => ("done", Tone::Good),
+                bump::PartStage::Failed => ("failed", Tone::Error),
+            };
+            let name = match p.mr {
+                Some(n) => MrRef::new(&p.name, n).link(),
+                None => p.name.clone(),
             };
             TableRow {
-                name: f.item.shown_name(),
-                lane: match f.item.is_bump() {
-                    true => "every repo".to_string(),
-                    false => f.lanes().join(", "),
-                },
+                name: format!("  {name}"),
+                lane: String::new(),
                 stage: stage.to_string(),
                 tone,
-                message: msg,
-                elapsed,
-                change: !f.item.is_bump(),
+                message: p.message.clone(),
+                elapsed: times
+                    .get(&p.name)
+                    .map(|(b, settled)| settled.unwrap_or(now) - *b),
+                change: false,
+                sub: true,
             }
         })
         .collect()
@@ -903,13 +1008,15 @@ fn repeats(lines: &[String], before: &[String]) -> bool {
 
 /// The options of the runs of `land` that a follow run makes: as given,
 /// but each wait for the mirror and the forge a single look, so that the
-/// follow run does the waiting.
+/// follow run does the waiting, and a run of the follow loop
+/// ([`land::Options::follow`]), whose messages say nothing to rerun.
 pub(crate) fn inner_options(opts: &land::Options) -> land::Options {
     land::Options {
         dry_run: opts.dry_run,
         keep: opts.keep,
         direct: opts.direct,
         force: opts.force,
+        follow: true,
         timeout: Duration::ZERO,
         interval: opts.interval,
     }
@@ -987,12 +1094,13 @@ impl<'a> LandDriver<'a> {
 }
 
 impl LandDriver<'_> {
-    /// One run of `swl bump`, with every repo locked; when
-    /// `only_if_behind`, none when no consumer is behind the promotion
-    /// branch and common's master is not ahead of it with `swl bump`'s own
-    /// commits alone (a bump relocked on master but not promoted, which a
-    /// rerun finishes; other commits are `swl promote`'s, said only).
-    fn bump_now(&mut self, only_if_behind: bool) -> Result<Ended> {
+    /// One run of `swl bump`, with every repo locked, and what the follow
+    /// table shows of it; when `only_if_behind`, none when no consumer is
+    /// behind the promotion branch and common's master is not ahead of it
+    /// with `swl bump`'s own commits alone (a bump relocked on master but
+    /// not promoted, which a rerun finishes; other commits are `swl
+    /// promote`'s, said only) — no view then, for a bump that ran nothing.
+    fn bump_now(&mut self, only_if_behind: bool) -> Result<(Ended, Option<bump::View>)> {
         if only_if_behind && !self.bump_begun {
             let (tip, behind) =
                 behind_promoted::consumers_behind(self.config, &Fetcher::new(true), "swl land")?;
@@ -1010,7 +1118,7 @@ impl LandDriver<'_> {
                         short(&tip.rev)
                     ),
                 );
-                return Ok(Ended::Done);
+                return Ok((Ended::Done, None));
             }
             if !behind.is_empty() {
                 style::say("swl land", Tone::Plain, behind_promoted::heading(&tip));
@@ -1020,7 +1128,7 @@ impl LandDriver<'_> {
         if let Some(lock) = &mut self.lock {
             let all = self.config.repos().map(|(r, _)| r.to_string()).collect();
             if let Err(e) = lock.extend(self.config, &all) {
-                return Ok(Ended::Waits(Waits::Nobody, format!("{e:#}")));
+                return Ok((Ended::Waits(Waits::Nobody, format!("{e:#}")), None));
             }
         }
         self.bump_begun = true;
@@ -1028,7 +1136,8 @@ impl LandDriver<'_> {
             land: inner_options(&self.opts),
             check: self.check,
         };
-        bump::bump(self.config, self.reader, self.writer, self.history, &opts)
+        let (ended, view) = bump::bump(self.config, self.reader, self.writer, self.history, &opts)?;
+        Ok((ended, Some(view)))
     }
 
     /// What the bump waits for, as a text that changes when it does:
@@ -1071,18 +1180,26 @@ impl Driver for LandDriver<'_> {
     /// The run's lines: what it told at once (from any thread, the forge
     /// readers' warnings), which the display would otherwise redraw over,
     /// then its progress, then what it told.
-    fn land(&mut self, item: &Item) -> (Result<Ended>, Vec<String>) {
-        let (((ended, told), progress), mut lines) = style::captured_at_once(|| {
+    fn land(&mut self, item: &Item) -> (Result<Ended>, Option<bump::View>, Vec<String>) {
+        let (((run, told), progress), mut lines) = style::captured_at_once(|| {
             style::captured_stdout(|| {
                 style::captured(|| match item.target {
-                    Target::Bump { only_if_behind } => self.bump_now(only_if_behind),
-                    _ => self.land_now(item, &self.opts),
+                    Target::Bump { only_if_behind } => self
+                        .bump_now(only_if_behind)
+                        .map(|(ended, view)| (Ok(ended), view)),
+                    _ => self
+                        .land_now(item, &self.opts)
+                        .map(|ended| (Ok(ended), None)),
                 })
             })
         });
+        let (ended, view) = match run {
+            Ok((ended, view)) => (ended, view),
+            Err(e) => (Err(e), None),
+        };
         lines.extend(progress);
         lines.extend(told);
-        (ended, lines)
+        (ended, view, lines)
     }
 
     fn probe(&mut self, item: &Item) -> Option<String> {
@@ -1259,6 +1376,9 @@ mod tests {
         looks: usize,
         /// The errors of runs that are a [`LastingRefusal`].
         lasting: BTreeSet<String>,
+        /// The bump's view, per item name: what its runs report for the
+        /// table's sub-rows.
+        bumps: BTreeMap<String, bump::View>,
     }
 
     impl Script {
@@ -1279,7 +1399,7 @@ mod tests {
     }
 
     impl Driver for Script {
-        fn land(&mut self, item: &Item) -> (Result<Ended>, Vec<String>) {
+        fn land(&mut self, item: &Item) -> (Result<Ended>, Option<bump::View>, Vec<String>) {
             self.ran.push(item.name.clone());
             if let Some(d) = self.run_takes {
                 let fetch =
@@ -1297,11 +1417,12 @@ mod tests {
                 _ => runs.pop_front().expect("one run at least"),
             };
             let lines = vec![format!("{}: {next:?}", item.name)];
+            let view = self.bumps.get(&item.name).cloned();
             let next = next.map_err(|e| match self.lasting.contains(&e) {
                 true => LastingRefusal(e).into(),
                 false => anyhow!(e),
             });
-            (next, lines)
+            (next, view, lines)
         }
 
         fn common_promoted(&mut self, item: &Item) -> bool {
@@ -1686,6 +1807,92 @@ mod tests {
         );
     }
 
+    /// A part of a bump, for [`Script`]'s views.
+    fn part(name: &str, stage: bump::PartStage, message: &str) -> bump::Part {
+        bump::Part {
+            name: name.into(),
+            mr: None,
+            stage,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn the_bumps_row_expands_into_its_parts_sub_rows() {
+        let mut script = Script::default()
+            .with("a#1", vec![nobody("CI"), nobody("CI"), Ok(Ended::Done)])
+            .changes_after("a#1", 3)
+            .with(
+                "bump",
+                vec![
+                    nobody("the bump MRs' CI"),
+                    nobody("the bump MRs' CI"),
+                    Ok(Ended::Done),
+                ],
+            )
+            .changes_after("bump", 3);
+        script.bumps.insert(
+            "bump".into(),
+            bump::View {
+                relock: part("common relock", bump::PartStage::Done, ""),
+                promotion: part(
+                    "common promotion",
+                    bump::PartStage::CiPending,
+                    "waiting for the mirror (not yet)",
+                ),
+                experiments: vec![part("swl-next-x", bump::PartStage::Running, "")],
+                consumers: vec![
+                    bump::Part {
+                        name: "beaking-cove".into(),
+                        mr: Some(24),
+                        stage: bump::PartStage::Scheduled,
+                        message: "beaking-cove#24 waits for CI, then it merges \
+                                  (merge when checks succeed)"
+                            .into(),
+                    },
+                    part("swan-lake", bump::PartStage::Merged, ""),
+                    part("nixos-config", bump::PartStage::Queued, ""),
+                ],
+                summary: "1/3 consumers merged; beaking-cove#24 waits for CI".into(),
+            },
+        );
+        let items = vec![item("a#1", &[]), Item::bump(true)];
+        let (code, states, _, lines) = follow_lines(&mut script, items, 3600, 10);
+        assert_eq!(code, 0);
+        assert_eq!(states, [State::Landed, State::Landed]);
+        let log = lines.join("\n");
+        let summary: Vec<String> = log
+            .rsplit_once("\nswl land: after ")
+            .unwrap()
+            .1
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        // The bump's row says its progress summary, its sub-rows —
+        // indented under it, the consumer's MR a link — where its parts
+        // stand, their times since their own work began. The bump and its
+        // sub-rows count in no "N of M landed".
+        assert_eq!(summary[0], "40s, 1 of 1 landed:");
+        assert_eq!(summary[1], "a#1 landed 20s");
+        assert_eq!(
+            summary[2],
+            "bump done 20s 1/3 consumers merged; beaking-cove#24 waits for CI"
+        );
+        assert_eq!(summary[3], "common relock done 0s");
+        assert_eq!(
+            summary[4],
+            "common promotion CI pending 20s waiting for the mirror (not yet)"
+        );
+        assert_eq!(summary[5], "swl-next-x running 20s");
+        assert_eq!(
+            summary[6],
+            "beaking-cove#24 merge scheduled 20s beaking-cove#24 waits for CI, then it merges \
+             (merge when checks succeed)"
+        );
+        assert_eq!(summary[7], "swan-lake merged 0s");
+        assert_eq!(summary[8], "nixos-config queued");
+    }
+
     #[test]
     fn a_stuck_item_skips_those_that_need_it_and_the_rest_go_on() {
         let mut script = Script::default()
@@ -1782,6 +1989,8 @@ mod tests {
             fingerprint: None,
             last_run: None,
             failing: None,
+            bump: None,
+            part_times: BTreeMap::new(),
         })
         .collect();
         assert_eq!(runnable(&items), [0]);
