@@ -641,6 +641,34 @@ fn publish_finds_and_opens_its_mrs_beside_an_open_mr_it_cannot_read() {
 }
 
 #[test]
+fn publish_names_the_branch_ticket_in_the_mrs_it_opens() {
+    let w = World::new("publish-ticket");
+    let ws = w.ws.display().to_string();
+    let publish = ["publish", "--workspace", &ws, "swan-lake"];
+    w.git(&w.common, &["branch", "-m", "sl-0349-mr-id"]);
+    w.git(&w.consumer, &["branch", "-m", "sl-0349-mr-id"]);
+    stdout(&w.swl(&w.root, &publish, &[]));
+    // The draft prefix stays first, where the forge looks for it.
+    let mr = w.mr("swan-lake-common", 1);
+    assert_eq!(
+        (&mr["title"], &mr["draft"]),
+        (&"WIP: SL-349: common: c2".into(), &true.into())
+    );
+    let body = mr["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("Ticket: SL-349\n\n- common: c2\n"),
+        "{body}"
+    );
+    let mr = w.mr("swan-lake", 1);
+    assert_eq!(mr["title"], "SL-349: consumer: use c2");
+    let body = mr["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("Ticket: SL-349\n\n- consumer: use c2\n"),
+        "{body}"
+    );
+}
+
+#[test]
 fn publish_takes_the_open_mr_the_forge_has_when_it_refuses_to_open_one() {
     let w = World::new("publish-exists");
     let ws = w.ws.display().to_string();

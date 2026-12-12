@@ -27,6 +27,7 @@ use crate::{
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace},
+    workspace_location::ticket_in,
     ws_add::{Fetcher, behind_warning},
 };
 
@@ -255,19 +256,56 @@ pub(crate) fn title_and_body(
     let range = format!("{}..HEAD", b.base_ref);
     let subjects = git(&c.dir, &["log", "--reverse", "--format=%s", &range])?;
     let subjects: Vec<&str> = subjects.lines().collect();
-    let title = subjects
+    Ok(compose_title_and_body(&b.name, &subjects, extra, opener))
+}
+
+/// The MR title and body for `branch` with commit `subjects`, oldest
+/// first. A ticket ID in the branch name ([`ticket_in`]), written as
+/// `SL-349`, prefixes the title unless the subject starts with it
+/// already, and is a `Ticket:` line before the subjects in the body.
+fn compose_title_and_body(
+    branch: &str,
+    subjects: &[&str],
+    extra: &str,
+    opener: &str,
+) -> (String, String) {
+    let ticket = ticket_in(branch);
+    let subject = subjects
         .iter()
         .find(|s| !s.starts_with("swl: manifest for "))
         .or(subjects.first())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| b.name.clone());
+        .unwrap_or_else(|| branch.to_string());
     let mut body = String::new();
-    for s in &subjects {
+    let title = match &ticket {
+        Some(ticket) => {
+            let id = ticket.to_uppercase();
+            body.push_str(&format!("Ticket: {id}\n\n"));
+            if starts_with_ticket(&subject, ticket) {
+                subject
+            } else {
+                format!("{id}: {subject}")
+            }
+        }
+        None => subject,
+    };
+    for s in subjects {
         body.push_str(&format!("- {s}\n"));
     }
     body.push_str(extra);
     body.push_str(&format!("\nOpened by `{opener}`.\n"));
-    Ok((title, body))
+    (title, body)
+}
+
+/// Whether `text` starts with the ticket ID `ticket` (as [`ticket_in`]
+/// gives it), in any case and zero padding.
+fn starts_with_ticket(text: &str, ticket: &str) -> bool {
+    let lower = text.to_lowercase();
+    let Some(rest) = lower.strip_prefix("sl-") else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    !digits.is_empty() && ticket_in(&format!("sl-{digits}")).as_deref() == Some(ticket)
 }
 
 /// The open MR from the branch into its base, found in the forge's list of
@@ -562,4 +600,50 @@ pub fn run(
         true,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_and_body_name_the_branch_ticket_without_zero_padding() {
+        let (title, body) =
+            compose_title_and_body("sl-0349-foo", &["swl: a", "swl: b"], "", "swl publish");
+        assert_eq!(title, "SL-349: swl: a");
+        assert_eq!(
+            body,
+            "Ticket: SL-349\n\n- swl: a\n- swl: b\n\nOpened by `swl publish`.\n"
+        );
+    }
+
+    #[test]
+    fn title_and_body_are_the_commits_alone_without_a_ticket() {
+        let (title, body) = compose_title_and_body("feature", &["swl: a"], "", "swl publish");
+        assert_eq!(title, "swl: a");
+        assert_eq!(body, "- swl: a\n\nOpened by `swl publish`.\n");
+    }
+
+    #[test]
+    fn title_keeps_a_subject_that_starts_with_the_ticket() {
+        for subject in ["SL-349: x", "sl-0349 x", "Sl-00349-x"] {
+            let (title, body) = compose_title_and_body("sl-0349-foo", &[subject], "", "o");
+            assert_eq!(title, subject);
+            assert!(body.starts_with("Ticket: SL-349\n"), "{body}");
+        }
+        // Another ticket, or the ID later in the subject, is not it.
+        for subject in ["SL-34: x", "SL-3490: x", "x SL-349"] {
+            let (title, _) = compose_title_and_body("sl-0349-foo", &[subject], "", "o");
+            assert_eq!(title, format!("SL-349: {subject}"));
+        }
+    }
+
+    #[test]
+    fn title_skips_the_manifest_commit_and_falls_back_to_the_branch() {
+        let subjects = ["swl: manifest for swan-lake-common#1", "consumer: x"];
+        let (title, _) = compose_title_and_body("feature/SL-7-x", &subjects, "", "o");
+        assert_eq!(title, "SL-7: consumer: x");
+        let (title, _) = compose_title_and_body("sl-0007-x", &[], "", "o");
+        assert_eq!(title, "sl-0007-x");
+    }
 }

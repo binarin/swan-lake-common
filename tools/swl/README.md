@@ -1790,9 +1790,13 @@ From a workspace, for the consumer checkout `<consumer>`:
    head and base branch; an open MR swl cannot read is skipped with a
    warning), or open one as a draft (`POST /repos/{owner}/{repo}/pulls`,
    title `WIP: ` and the first commit's subject, body the commit list).
-   When the forge refuses to open it because it has one already (409 or
-   422), that one is looked up again and used; publish fails only when the
-   list still does not have it.
+   A ticket ID in the branch name (`sl-0123-x`) is named in both, as
+   `SL-123`: the title is `WIP: SL-123: <subject>` (unless the subject
+   starts with that ID already), the body starts with `Ticket: SL-123`.
+   Only a new MR gets them; an existing MR's title and body are left as
+   they are. When the forge refuses to open it because it has one already
+   (409 or 422), that one is looked up again and used; publish fails only
+   when the list still does not have it.
 3. Write `mr = N` entries for its input paths into the consumer's
    `swl.toml` and commit only that file on the consumer branch
    (`swl: manifest for swan-lake-common#24`). With nothing published, an
