@@ -1,9 +1,10 @@
 { ... }:
 {
   # slack with the rest icon for unread and highlight too, launched through
-  # shitty-shit-run: needs overlays.shitty-shit-launcher (wrapShittyShit).
-  flake.overlays.slack = final: prev: {
-    slack =
+  # shitty-shit-run: needs overlays.shitty-shit-launcher (wrapShittyShit). A
+  # package beside nixpkgs' slack; the gui home module installs it.
+  flake.overlays.shitty-shit-slack = final: prev: {
+    shitty-shit-slack =
       let
         slackWithIcons = prev.slack.overrideAttrs (old: {
           installPhase = old.installPhase + ''

@@ -114,7 +114,7 @@
         programs.telegram-desktop.enable = lib.mkEnableOption "Enable telegram";
         programs.slack = {
           enable = lib.mkEnableOption "Enable slack";
-          package = lib.mkPackageOption pkgs [ "slack" ] { };
+          package = lib.mkPackageOption pkgs [ "shitty-shit-slack" ] { };
         };
       };
 
@@ -122,6 +122,7 @@
         lib.mkMerge [
           {
             programs.google-chrome.enable = lib.mkDefault true;
+            programs.google-chrome.package = lib.mkDefault pkgs.shitty-shit-google-chrome;
             programs.slack.enable = lib.mkDefault true;
             programs.shitty-shit-slice.enable =
               lib.mkDefault (config.programs.slack.enable || config.programs.google-chrome.enable);

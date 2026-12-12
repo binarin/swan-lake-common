@@ -20,7 +20,7 @@
         home.packages = [
           # From the configuration's pkgs, so that it asks the configuration's
           # niri for the outputs.
-          (pkgs.callPackage ./packages/_brightnessctl-wrapper.nix { })
+          (pkgs.callPackage ./packages/_brightnessctl-wrapper.nix { niri = pkgs.niri-patched; })
         ];
 
         home.sessionVariables = {

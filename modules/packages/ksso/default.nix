@@ -9,10 +9,16 @@ in
   perSystem =
     { pkgs, ... }:
     {
-      packages.ksso = pkgs.callPackage ./_package.nix { inherit protectedVars; };
+      packages.ksso = pkgs.callPackage ./_package.nix {
+        inherit protectedVars;
+        niri = pkgs.niri-patched;
+      };
     };
 
   flake.overlays.ksso = final: _prev: {
-    ksso = final.callPackage ./_package.nix { inherit protectedVars; };
+    ksso = final.callPackage ./_package.nix {
+      inherit protectedVars;
+      niri = final.niri-patched;
+    };
   };
 }

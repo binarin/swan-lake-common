@@ -28,35 +28,31 @@ let
 
   # What the NixOS machines, guests and tests of every consumer take from pkgs
   # beyond nixpkgs: Emacs builds, the shitty-shit launcher and the desktop
-  # packages wrapped by it, the work tools and wprintidle-c. A package
-  # replacement belongs inline at its use site. Some of these replace one:
-  # slack and google-chrome (wrapped by the launcher), niri (from unstable,
-  # patched) and my-emacs's emacs-git*, which only the configurations that
-  # use them see; imageio-pillow's imageio, which the python packages that
-  # use it must build against.
+  # packages wrapped by it, the work tools and wprintidle-c. These overlays
+  # only add packages, so evaluating any system against the set costs nothing
+  # extra; a package replacement belongs inline at its use site.
   nixosOverlays = [
     inputs.emacs-overlay.overlays.emacs
     self.overlays.ksso
     self.overlays.klaude
     self.overlays.shitty-shit-launcher
-    self.overlays.slack
+    self.overlays.shitty-shit-slack
     self.overlays.my-emacs
-    self.overlays.my-google-chrome
+    self.overlays.shitty-shit-google-chrome
     self.overlays.wprintidle-c
     self.overlays.foot-no-strip-file-url
-    self.overlays.imageio-pillow
-    self.overlays.niri
+    self.overlays.niri-patched
   ];
 
   # system-manager hosts (the bentos and bubuntu baselines): system-manager
-  # itself, nixGL for GL programs on a non-NixOS host, and the host's own
-  # swaylock, which replaces nixpkgs' everywhere because only the
-  # distribution's build authenticates through the host's PAM stack.
+  # itself, nixGL for GL programs on a non-NixOS host, and swaylock-host, the
+  # host's own swaylock: only the distribution's build authenticates through
+  # the host's PAM stack.
   systemManagerOverlays = nixosOverlays ++ [
     inputs.nixgl.overlay
     inputs.system-manager.overlays.default
     (final: _prev: {
-      swaylock = final.writeShellScriptBin "swaylock" ''
+      swaylock-host = final.writeShellScriptBin "swaylock" ''
         exec /usr/bin/swaylock "$@"
       '';
     })

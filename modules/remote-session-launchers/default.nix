@@ -342,14 +342,24 @@
           description = "Environment variable whose presence means the launch already runs inside a uwsm unit.";
         };
 
-        packages = lib.genAttrs [ "foot" "niri" "jq" "openssh" "mosh" "uwsm" ] (
-          p:
-          mkOption {
-            type = types.package;
-            default = pkgs.${p};
-            defaultText = lib.literalExpression "pkgs.${p}";
-          }
-        );
+        packages =
+          lib.mapAttrs
+            (
+              _name: attr:
+              mkOption {
+                type = types.package;
+                default = pkgs.${attr};
+                defaultText = lib.literalExpression "pkgs.${attr}";
+              }
+            )
+            {
+              foot = "foot";
+              niri = "niri-patched";
+              jq = "jq";
+              openssh = "openssh";
+              mosh = "mosh";
+              uwsm = "uwsm";
+            };
 
         tags = mkOption {
           type = types.attrsOf (types.submodule { options = tagOptions; });

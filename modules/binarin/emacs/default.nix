@@ -85,7 +85,7 @@ let
 in
 {
   flake.overlays.my-emacs =
-    final: prev:
+    final: _prev:
     let
       emacsMaker =
         base:
@@ -136,25 +136,7 @@ in
             };
         };
     in
-    (lib.genAttrs [ "emacs-git" "emacs-git-nox" "emacs-git-pgtk" ] (
-      name:
-      prev.${name}.overrideAttrs (old: {
-        # The common overlay owns patch selection. Fail if upstream equivalents regress.
-        postPatch = old.postPatch + ''
-          grep -Fq 'Lisp_Object css = make_formatted_string' src/image.c
-          grep -Fq 'SBYTES (css), NULL);' src/image.c
-          sed -n '/DEFUN ("intern",/,/^}/p' src/lread.c | grep -Fq 'tem = oblookup (obarray,'
-          grep -Fq "(if (fboundp 'trusted-content-p) (trusted-content-p) t)" lisp/progmodes/flymake.el
-          grep -Fq "(function-get backend 'flymake-always-safe)" lisp/progmodes/flymake.el
-          grep -Fq '(rx bos (literal (tramp-build-prefix-format)))' lisp/net/tramp.el
-          grep -Fq 'Not a valid user name:' lisp/net/tramp.el
-          grep -Fq 'Not a valid host name:' lisp/net/tramp.el
-          grep -Fq '(defsubst tramp-get-connection-local-criteria (vec)' lisp/net/tramp.el
-          grep -Fq '(tramp-allow-double-percent . t)' lisp/net/tramp-archive.el
-        '';
-      })
-    ))
-    // {
+    {
       # Match common's own config: released Emacs from the shared unstable pin.
       my-emacs = emacsMaker final.bleeding.emacs-nox;
       my-emacs-nox = emacsMaker final.bleeding.emacs-nox;

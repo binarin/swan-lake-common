@@ -4,11 +4,14 @@
   ...
 }:
 {
-  flake.overlays.niri =
+  # niri from unstable with two patches, beside nixpkgs' niri: the compositor
+  # of the niri module below, and the niri that the home modules' scripts run
+  # `niri msg` with, so they speak its IPC.
+  flake.overlays.niri-patched =
     final: prev:
     lib.optionalAttrs (prev ? bleeding) {
       # from unstable to get 26.04
-      niri = final.bleeding.niri.overrideAttrs (prevAttrs: {
+      niri-patched = final.bleeding.niri.overrideAttrs (prevAttrs: {
         patches = prevAttrs.patches ++ [
           # my experimental patch for tile coords exposure
           (final.fetchpatch {
@@ -49,6 +52,7 @@
       ];
 
       programs.niri.enable = true;
+      programs.niri.package = lib.mkDefault pkgs.niri-patched;
 
       # Route the file chooser to the gtk portal (classic GtkFileChooser with
       # XDG dirs + bookmarks) instead of gnome's Nautilus/GTK4 picker. The niri

@@ -2,9 +2,10 @@
 {
   # google-chrome-stable with --proxy-server=$CHROME_PROXY when that is set,
   # launched through shitty-shit-run: needs overlays.shitty-shit-launcher
-  # (wrapShittyShit).
-  flake.overlays.my-google-chrome = final: prev: {
-    google-chrome =
+  # (wrapShittyShit). A package beside nixpkgs' google-chrome; the gui home
+  # module makes it programs.google-chrome.package.
+  flake.overlays.shitty-shit-google-chrome = final: prev: {
+    shitty-shit-google-chrome =
       let
         chromeWrapper = final.writeShellScriptBin "google-chrome-stable" ''
           if [[ -n "''${CHROME_PROXY:-}" ]]; then

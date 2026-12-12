@@ -83,7 +83,9 @@
 
           # Wrapper that handles both DDC monitors (via ddcutil) and laptop
           # displays; from the configuration's pkgs, for its niri.
-          brightnessctl-wrapper = pkgs.callPackage ../packages/_brightnessctl-wrapper.nix { };
+          brightnessctl-wrapper = pkgs.callPackage ../packages/_brightnessctl-wrapper.nix {
+            niri = pkgs.niri-patched;
+          };
 
           # Helper to create a wrapper script that runs a command only on AC power
           onAcPower =
@@ -118,7 +120,7 @@
             runtimeInputs = [
               config.programs.emacs.package
               pkgs.coreutils
-              pkgs.swaylock
+              config.programs.swaylock.package
             ];
             # swayidle blocks its event loop until this script exits, and
             # emacsclient waits for as long as Emacs is busy: lock first, and
@@ -138,7 +140,7 @@
           lockBattery = onBatteryPower "lock-session" "${lib.getExe' pkgs.systemd "loginctl"} lock-session";
 
           # Wrapped commands for post-lock actions
-          postLockAc = onAcPower "niri-dpms-off" "${lib.getExe pkgs.niri} msg action power-off-monitors";
+          postLockAc = onAcPower "niri-dpms-off" "${lib.getExe pkgs.niri-patched} msg action power-off-monitors";
           postLockBattery = onBatteryPower "suspend" "${lib.getExe' pkgs.systemd "systemctl"} suspend";
         in
         {
@@ -154,7 +156,7 @@
             ];
             events = {
               before-sleep = "${lib.getExe' pkgs.systemd "loginctl"} lock-session";
-              after-resume = "${lib.getExe pkgs.niri} msg action power-on-monitors";
+              after-resume = "${lib.getExe pkgs.niri-patched} msg action power-on-monitors";
               lock = "${lib.getExe doSessionLock}";
             };
             timeouts = [

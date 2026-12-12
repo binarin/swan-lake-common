@@ -42,7 +42,7 @@
           (pkgs.writeShellApplication {
             name = "foot-unique-window";
             runtimeInputs = with pkgs; [
-              niri
+              niri-patched
               jq
               gnugrep
               foot-no-strip-file-url
