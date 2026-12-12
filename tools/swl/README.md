@@ -2074,6 +2074,22 @@ workspace, including a differently cased or zero-padded name (not a ticket-prefi
 search); ambiguity is an error. This is an existing-operation lookup, unlike `start`'s duplicate-name
 refusal.
 
+Common's MR alone (`swl land swan-lake-common#5`, without `--workspace`)
+lands in a consumer checkout of common, `swan-lake-common`, which a
+workspace of another consumer's change on the same branch cannot take
+(its layout refuses a consumer of common that nothing overrides, or the
+branch is checked out there already). So when the workspace found by the
+branch holds other consumers and no `swan-lake-common`: one of them whose
+`swl.toml` names the MR has it as its entry, and the MR lands with that
+change; `land` refuses before it writes anything, exit 2,
+`swan-lake-common#5 lands with swan-lake#12, whose swl.toml names it, in the
+workspace <name>: land swan-lake#12 instead; nothing was changed` (`land
+that workspace instead (swl land <name>)` when the consumer's MR cannot be
+read). When none of them names it, the MR lands in a workspace of its own
+beside that one, `<workspaces>/<branch>-swan-lake-common`, said as `the
+workspace <name> of branch <branch> holds other consumers:
+swan-lake-common#5 lands in <dir>`; rerunning finds that one again.
+
 It is stateless: each run reads the state as `swl status` does (the
 checkouts, the manifests, the forge and the mirror), does what it can, and
 stops at the first step it cannot do, saying what it waits for and for
@@ -2447,7 +2463,11 @@ failing CI) ends it: reported, never prompted. A run that fails (a fetch,
 row; tries again in 10s)`, and runs again at the next `--interval`: the
 change fails (`error`, exit 2) after 3 failed runs in a row, or when the
 deadline comes while its last run failed; a run that does not fail starts
-the count over. `--interval` is at least 1 s when following (0 is taken as
+the count over. A refusal that running again would meet as it is (a
+workspace layout that `swl start` refuses, as a misnamed checkout; common's
+MR alone where it lands with a consumer's change, above) fails the change
+at once, `<change>: error: … (running it again would not clear it: it
+fails)`, the fix in its message. `--interval` is at least 1 s when following (0 is taken as
 1). Before each look the current directory is read: when it is gone
 (removed by another run), every change not done fails with the same
 error as at the start (`error: the current directory is gone …`, exit 2).
@@ -2456,7 +2476,8 @@ On a terminal it clears the screen and shows a table at its top, redrawn
 there each time (so that it stays put, with the runs' lines scrolling
 under it), a row per change: its
 stage (`queued`, `running`, `waits: nobody`, `waits: owner`, `waits:
-anyone`, `landed`, `nothing to land`, `error`, `timed out`, `skipped`), how
+anyone`, `landed`, `nothing to land`, `error`, `timed out`, `skipped`,
+`lands with`), how
 long it has taken, and what it waits on, with the last lines of the runs
 under it. Under the header, a spinner turns (every 125 ms) beside what the
 run does now: `landing <change>` or `bumping`, with the command running
@@ -2493,6 +2514,12 @@ and their `swl.toml` entries, an MR's repo and the entries of its head's
 gone). They land in swl's order, not the given one: common's own changes
 first, then the changes that land an MR of common, then the rest; a change
 after one whose MR its `swl.toml` names; the given order breaks ties.
+Common's MR given alone, when another change's `swl.toml` names it, lands
+with the first such change, as its entry, and nothing runs for it on its
+own (which would join that change's workspace, see above): it says
+`<MR>: lands with <change>, whose swl.toml names it`, and its row is
+`lands with <change>`, then `landed with <change>` once that change has
+landed, counted as that one is. A dry run says the same line for it.
 
 They land in lanes, one per consumer repo (common is one for its own
 changes): in a lane one change after another, the lanes side by side,
@@ -2553,8 +2580,9 @@ take a repo one run at a time; wait for it to end, or stop it, then rerun`.
 
 Exit status: 0 when everything has landed; else the most actionable stop:
 3 (the owner), 4 (anyone), 5 (the deadline came while it waited for
-nobody); 2 on errors, also one change's (after 3 failed runs in a row, or
-one at the deadline). A skipped change counts through
+nobody); 2 on errors, also one change's (after 3 failed runs in a row, one
+at the deadline, or a refusal that running again would not clear). A
+skipped change counts through
 the one it needs. With `--dry-run`, `--follow` does nothing more: one
 pass, as without. Ctrl-C just stops: rerunning the same command line goes
 on from where the changes stand; nothing is kept between runs.

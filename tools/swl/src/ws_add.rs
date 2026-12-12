@@ -748,11 +748,34 @@ fn lock_at_start(
     }
 }
 
+/// A refusal that running the command again does not clear: the layout
+/// of a workspace, or which workspace is used, has to change first, which
+/// its message says how. `swl land --follow` fails an item on it at once
+/// instead of trying again.
+#[derive(Debug)]
+pub struct LastingRefusal(pub String);
+
+impl std::fmt::Display for LastingRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LastingRefusal {}
+
+impl LastingRefusal {
+    /// Whether `e`, or an error it was made from, is one.
+    pub fn is_in(e: &anyhow::Error) -> bool {
+        e.chain().any(|c| c.is::<Self>())
+    }
+}
+
 /// Refuses the layout of the workspace `root` once the checkouts `adding`
 /// are added (each with where it starts) when a checkout in it would
 /// override nothing it is meant to ([`Workspace::misnamed`]): the checkouts
 /// present with their locks, the added ones with their locks where they
-/// start. With `only`, only what involves that checkout is refused.
+/// start. With `only`, only what involves that checkout is refused. The
+/// refusal is a [`LastingRefusal`].
 pub fn check_layout(
     config: &Config,
     root: &Path,
@@ -793,7 +816,7 @@ pub fn check_layout(
         .map(|m| m.refusal(&ws, present.iter().any(|p| p == m.checkout())))
         .collect();
     if !refused.is_empty() {
-        bail!("{}", refused.join("\n"));
+        return Err(LastingRefusal(refused.join("\n")).into());
     }
     Ok(())
 }

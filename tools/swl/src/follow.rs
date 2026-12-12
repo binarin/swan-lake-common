@@ -24,7 +24,13 @@
 //! A run that fails (a fetch, the forge) waits for nobody too, and runs
 //! again at the next `--interval`: the item fails after
 //! [`ERRORS_TO_FAIL`] failed runs in a row, or when the deadline comes
-//! while it fails; a run that does not fail starts the count over.
+//! while it fails; a run that does not fail starts the count over. A
+//! [`LastingRefusal`], which another run would meet as it is, fails the
+//! item at once.
+//!
+//! An MR of common that another item's `swl.toml` names lands with that
+//! item ([`plan::fold`]): nothing runs for it, and its row stands as that
+//! item does.
 //!
 //! An argument whose workspace is gone ([`Target::Gone`]) is taken as
 //! landed: a landing removes the workspace, and rerunning the same command
@@ -64,8 +70,7 @@ use crate::{
     status::{self, Row, Waits},
     style::{self, Tone},
     workspace::Workspace,
-    ws_add::Fetcher,
-    ws_add::base_remote,
+    ws_add::{Fetcher, LastingRefusal, base_remote},
 };
 
 use display::{Display, TableRow};
@@ -126,6 +131,9 @@ pub(crate) struct Item {
     pub(crate) entries: BTreeSet<String>,
     /// Its own MR, `repo#N`, when it is one.
     pub(crate) own: Option<String>,
+    /// The item it lands with, by name ([`plan::fold`]): an MR of common
+    /// that another item's `swl.toml` entries name. Nothing runs for it.
+    pub(crate) lands_with: Option<String>,
 }
 
 impl Item {
@@ -138,6 +146,7 @@ impl Item {
             consumers: BTreeSet::new(),
             entries: BTreeSet::new(),
             own: None,
+            lands_with: None,
         }
     }
 
@@ -153,6 +162,7 @@ impl Item {
             consumers: BTreeSet::new(),
             entries: BTreeSet::new(),
             own: None,
+            lands_with: None,
         }
     }
 
@@ -164,6 +174,7 @@ impl Item {
             consumers: BTreeSet::new(),
             entries: BTreeSet::new(),
             own: None,
+            lands_with: None,
         }
     }
 
@@ -176,6 +187,7 @@ impl Item {
             consumers: BTreeSet::new(),
             entries: BTreeSet::new(),
             own: None,
+            lands_with: None,
         }
     }
 
@@ -238,6 +250,9 @@ pub(crate) enum State {
     TimedOut(String),
     /// Not landed: it needs an MR of an item that did not land.
     Skipped(String),
+    /// Not run: it lands with this item ([`Item::lands_with`]), and stands
+    /// as that one does.
+    LandsWith(String),
 }
 
 impl State {
@@ -247,11 +262,11 @@ impl State {
     }
 
     /// Whether the item is through: landed, before or now, or with nothing
-    /// to land.
+    /// to land; or it lands with another item, which counts instead.
     fn through(&self) -> bool {
         matches!(
             self,
-            State::Landed | State::LandedBefore(_) | State::NothingToLand(_)
+            State::Landed | State::LandedBefore(_) | State::NothingToLand(_) | State::LandsWith(_)
         )
     }
 }
@@ -267,8 +282,9 @@ pub(crate) fn exit_code<'a>(states: impl IntoIterator<Item = &'a State>) -> u8 {
             State::Failed(_) => return 2,
             State::Stuck(waits, _) => waits_code(*waits),
             State::TimedOut(_) | State::Queued | State::Waiting(_) => EXIT_NOBODY,
-            // A skipped one's cause counts.
+            // A skipped one's cause counts, and the item another lands with.
             State::Skipped(_)
+            | State::LandsWith(_)
             | State::Landed
             | State::LandedBefore(_)
             | State::NothingToLand(_) => continue,
@@ -432,9 +448,10 @@ impl<'a> Follow<'a> {
             items: items
                 .into_iter()
                 .map(|item| {
-                    let (state, settled) = match &item.target {
-                        Target::Gone(arg) => (State::LandedBefore(gone(arg)), Some(began)),
-                        _ => (State::Queued, None),
+                    let (state, settled) = match (&item.target, &item.lands_with) {
+                        (_, Some(with)) => (State::LandsWith(with.clone()), Some(began)),
+                        (Target::Gone(arg), None) => (State::LandedBefore(gone(arg)), Some(began)),
+                        (_, None) => (State::Queued, None),
                     };
                     Followed {
                         common_done: !item.lands_common(),
@@ -468,9 +485,16 @@ impl<'a> Follow<'a> {
         let deadline = self.began + self.opts.timeout;
         self.show(None, "starting");
         for i in 0..self.items.len() {
-            if let State::LandedBefore(why) = &self.items[i].state {
-                let why = why.clone();
-                self.note(i, Tone::Good, &format!("landed: {why}"));
+            match &self.items[i].state {
+                State::LandedBefore(why) => {
+                    let why = why.clone();
+                    self.note(i, Tone::Good, &format!("landed: {why}"));
+                }
+                State::LandsWith(with) => {
+                    let line = lands_with(with);
+                    self.note(i, Tone::Plain, &line);
+                }
+                _ => {}
             }
         }
         loop {
@@ -562,11 +586,12 @@ impl<'a> Follow<'a> {
             Ok(Ended::Waits(Waits::Nobody, msg)) => (State::Waiting(msg), false),
             Ok(Ended::Waits(waits, msg)) => (State::Stuck(waits, msg), false),
             // The bump said its errors.
-            Ok(Ended::Failed(e)) => (self.failed_run(i, e, true, &mut lines), true),
-            Err(e) => (
-                self.failed_run(i, format!("{e:#}"), false, &mut lines),
-                true,
-            ),
+            Ok(Ended::Failed(e)) => (self.failed_run(i, e, true, false, &mut lines), true),
+            Err(e) => {
+                let lasting = LastingRefusal::is_in(&e);
+                let state = self.failed_run(i, format!("{e:#}"), false, lasting, &mut lines);
+                (state, true)
+            }
         };
         let f = &mut self.items[i];
         f.state = state;
@@ -604,9 +629,17 @@ impl<'a> Follow<'a> {
 
     /// Item `i`'s run failed with `e`, which it `said` or not: counted, and
     /// said in a line added to `lines`. Its state: failed after
-    /// [`ERRORS_TO_FAIL`] in a row, else a wait for nobody, until the next
-    /// `--interval`.
-    fn failed_run(&mut self, i: usize, e: String, said: bool, lines: &mut Vec<String>) -> State {
+    /// [`ERRORS_TO_FAIL`] in a row, or at once when `e` is `lasting` (a
+    /// [`LastingRefusal`], which another run would meet again), else a
+    /// wait for nobody, until the next `--interval`.
+    fn failed_run(
+        &mut self,
+        i: usize,
+        e: String,
+        said: bool,
+        lasting: bool,
+        lines: &mut Vec<String>,
+    ) -> State {
         let f = &mut self.items[i];
         let n = f.failing.as_ref().map_or(0, |(n, _)| *n) + 1;
         f.failing = Some((n, e.clone()));
@@ -614,9 +647,11 @@ impl<'a> Follow<'a> {
             true => "failed".to_string(),
             false => format!("error: {e}"),
         };
-        let then = match n >= ERRORS_TO_FAIL {
-            true => format!("{n} in a row: it fails"),
-            false => format!(
+        let fails = lasting || n >= ERRORS_TO_FAIL;
+        let then = match (lasting, fails) {
+            (true, _) => "running it again would not clear it: it fails".to_string(),
+            (false, true) => format!("{n} in a row: it fails"),
+            (false, false) => format!(
                 "{n} of {ERRORS_TO_FAIL} in a row; tries again in {}",
                 display::duration_text(self.opts.interval)
             ),
@@ -625,7 +660,7 @@ impl<'a> Follow<'a> {
             self.display
                 .note_line(&f.item.name, Tone::Error, &format!("{what} ({then})")),
         );
-        match n >= ERRORS_TO_FAIL {
+        match fails {
             true => State::Failed(e),
             false => State::Waiting(format!("error: {e}")),
         }
@@ -814,6 +849,15 @@ fn table_rows(items: &[Followed], now: Instant, running: Option<usize>) -> Vec<T
                 State::Failed(e) => ("error", Tone::Error, e.clone()),
                 State::TimedOut(msg) => ("timed out", Tone::Nobody, msg.clone()),
                 State::Skipped(why) => ("skipped", Tone::Warn, why.clone()),
+                State::LandsWith(with) => {
+                    let landed = items
+                        .iter()
+                        .any(|g| g.item.name == *with && g.state.through());
+                    match landed {
+                        true => (display::LANDED, Tone::Good, format!("with {with}")),
+                        false => ("lands with", Tone::Plain, with.clone()),
+                    }
+                }
             };
             TableRow {
                 name: f.item.shown_name(),
@@ -1096,6 +1140,12 @@ fn gone(arg: &str) -> String {
     format!("no workspace {arg}: taken as landed, as landing removes it")
 }
 
+/// What an item that lands with the item `with` ([`Item::lands_with`])
+/// says of it.
+fn lands_with(with: &str) -> String {
+    format!("lands with {with}, whose swl.toml names it")
+}
+
 /// The rows' stages, steps, waits and details, as one text.
 fn fingerprint(rows: &[Row]) -> String {
     rows.iter()
@@ -1121,6 +1171,14 @@ fn fingerprint(rows: &[Row]) -> String {
 pub(crate) fn dry_run(items: &[Item], driver: &LandDriver, opts: &land::Options) -> ExitCode {
     let mut failed = false;
     for item in items {
+        if let Some(with) = &item.lands_with {
+            style::say(
+                &format!("swl land: {}", item.name),
+                Tone::Plain,
+                lands_with(with),
+            );
+            continue;
+        }
         if let Target::Gone(arg) = &item.target {
             style::say(
                 &format!("swl land: {arg}"),
@@ -1196,6 +1254,8 @@ mod tests {
         /// How long each run takes, a git fetch running meanwhile.
         run_takes: Option<Duration>,
         looks: usize,
+        /// The errors of runs that are a [`LastingRefusal`].
+        lasting: BTreeSet<String>,
     }
 
     impl Script {
@@ -1234,7 +1294,11 @@ mod tests {
                 _ => runs.pop_front().expect("one run at least"),
             };
             let lines = vec![format!("{}: {next:?}", item.name)];
-            (next.map_err(|e| anyhow!(e)), lines)
+            let next = next.map_err(|e| match self.lasting.contains(&e) {
+                true => LastingRefusal(e).into(),
+                false => anyhow!(e),
+            });
+            (next, lines)
         }
 
         fn common_promoted(&mut self, item: &Item) -> bool {
@@ -1441,6 +1505,88 @@ mod tests {
                 "swl land: a#1: error: offline (3 in a row: it fails)",
                 "swl land: a#2: skipped: it needs a#1, which did not land",
             ]
+        );
+    }
+
+    #[test]
+    fn a_lasting_refusal_fails_at_once_without_being_tried_again() {
+        let refusal = "the layout refuses it; name the checkout x@y";
+        let mut script = Script::default().with("a#1", vec![Err(refusal.into())]);
+        script.lasting.insert(refusal.into());
+        let (code, states, took, lines) = follow_lines(
+            &mut script,
+            vec![item("a#1", &[]), item("a#2", &["a#1"])],
+            3600,
+            10,
+        );
+        assert_eq!(code, 2);
+        assert_eq!(
+            states,
+            [
+                State::Failed(refusal.into()),
+                State::Skipped("it needs a#1, which did not land".into())
+            ]
+        );
+        assert_eq!(script.ran, ["a#1"]);
+        assert_eq!(took, Duration::ZERO);
+        assert!(
+            lines.contains(&format!(
+                "swl land: a#1: error: {refusal} (running it again would not clear it: it fails)"
+            )),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn an_item_that_lands_with_another_does_not_run_and_stands_as_that_one() {
+        let mut common = item("swan-lake-common#5", &[]);
+        common.lands_with = Some("swan-lake#10".into());
+        let items = || {
+            vec![
+                common.clone(),
+                item("swan-lake#10", &["swan-lake-common#5"]),
+            ]
+        };
+        let summary_of = |lines: &[String]| -> Vec<String> {
+            let at = lines
+                .iter()
+                .position(|l| l.starts_with("swl land: after "))
+                .unwrap();
+            lines[at..]
+                .iter()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        let mut script = Script::default().with("swan-lake#10", vec![Ok(Ended::Done)]);
+        let (code, states, _, lines) = follow_lines(&mut script, items(), 3600, 10);
+        assert_eq!(code, 0);
+        assert_eq!(
+            states,
+            [State::LandsWith("swan-lake#10".into()), State::Landed]
+        );
+        assert_eq!(script.ran, ["swan-lake#10"]);
+        assert!(
+            lines.contains(
+                &"swl land: swan-lake-common#5: lands with swan-lake#10, whose swl.toml names it"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+        let summary = summary_of(&lines);
+        assert!(summary[0].ends_with(", 2 of 2 landed:"), "{lines:#?}");
+        assert_eq!(
+            summary[1],
+            "swan-lake-common#5 swan-lake-common landed with swan-lake#10"
+        );
+        // While that one has not landed, it lands with it.
+        let mut script = Script::default().with("swan-lake#10", vec![Err("offline".into())]);
+        let (code, _, _, lines) = follow_lines(&mut script, items(), 3600, 10);
+        assert_eq!(code, 2);
+        let summary = summary_of(&lines);
+        assert!(summary[0].ends_with(", 0 of 2 landed:"), "{lines:#?}");
+        assert_eq!(
+            summary[1],
+            "swan-lake-common#5 swan-lake-common lands with swan-lake#10"
         );
     }
 

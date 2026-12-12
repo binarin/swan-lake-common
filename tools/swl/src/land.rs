@@ -68,7 +68,7 @@ use crate::{
     style::Tone,
     workspace::{Checkout, Workspace},
     workspace_link,
-    ws_add::{Fetcher, base_remote},
+    ws_add::{Fetcher, LastingRefusal, base_remote},
     ws_prune::{self, Judgement, Removal},
 };
 
@@ -2752,7 +2752,7 @@ pub(crate) fn land_from(
     }
     if opts.dry_run {
         let mr = start::read_consumer_mr(config, &consumer, n, &fetcher)?;
-        let dir = crate::workspace_location::for_land_from(config, cwd, &mr.branch, workspace)?;
+        let dir = land_from_workspace(config, cwd, &from_mr, &mr.branch, workspace, reader)?;
         if dir.exists() {
             return land(&dir, config, reader, writer, opts);
         }
@@ -2793,9 +2793,84 @@ pub(crate) fn land_from(
         return Ok(Ended::Done);
     }
     let mr = start::read_consumer_mr(config, &consumer, n, &fetcher)?;
-    let dir = crate::workspace_location::for_land_from(config, cwd, &mr.branch, workspace)?;
+    let dir = land_from_workspace(config, cwd, &from_mr, &mr.branch, workspace, reader)?;
     let root = start::run_from(config, cwd, from, Some(&dir), &fetcher, reader, swl)?.root;
     land(&root, config, reader, writer, opts)
+}
+
+/// The workspace in which `land --from` lands `mr`, whose branch is
+/// `branch`: [`crate::workspace_location::for_land_from`]'s. But for an MR
+/// of common without `--workspace`, a workspace found by its branch that
+/// holds consumers other than common, which a consumer checkout of common
+/// would not fit: refused, nothing changed, when one of them names the MR
+/// in its `swl.toml`, since the MR lands with that consumer's change (a
+/// [`LastingRefusal`]); else the MR gets a workspace of its own beside it,
+/// `<branch>-<repo>`.
+fn land_from_workspace(
+    config: &Config,
+    cwd: &Path,
+    mr: &MrRef,
+    branch: &str,
+    workspace: Option<&Path>,
+    reader: &dyn PrReader,
+) -> Result<PathBuf> {
+    let dir = crate::workspace_location::for_land_from(config, cwd, branch, workspace)?;
+    if workspace.is_some() || mr.repo != COMMON_REPO || !dir.is_dir() {
+        return Ok(dir);
+    }
+    let ws = Workspace::scan(&dir)?;
+    let consumers: Vec<&Checkout> = ws.checkouts.iter().filter(|c| c.is_consumer()).collect();
+    if consumers.is_empty() || consumers.iter().any(|c| c.name == mr.repo) {
+        return Ok(dir);
+    }
+    let name = workspace_link::name(&dir);
+    for c in consumers {
+        let names_it = Manifest::read(&c.dir)?.is_some_and(|m| {
+            m.inputs
+                .values()
+                .any(|e| e.repo == mr.repo && e.mr == mr.number)
+        });
+        if !names_it {
+            continue;
+        }
+        let instead = match consumer_mr_of(config, c, reader) {
+            Some(consumer) => format!(
+                "{} lands with {}, whose swl.toml names it, in the workspace {name}: land {} \
+                 instead",
+                mr.mention(),
+                consumer.mention(),
+                consumer.link()
+            ),
+            None => format!(
+                "{} lands with the change of the workspace {name}, whose {} names it in its \
+                 swl.toml: land that workspace instead (swl land {})",
+                mr.mention(),
+                c.name,
+                workspace_link::name_of(&dir)
+            ),
+        };
+        return Err(LastingRefusal(format!("{instead}; nothing was changed")).into());
+    }
+    let own = config.workspaces()?.join(format!("{branch}-{}", mr.repo));
+    crate::style::say(
+        CMD,
+        Tone::Plain,
+        format!(
+            "the workspace {name} of branch {branch} holds other consumers: {} lands in {}",
+            mr.link(),
+            own.display()
+        ),
+    );
+    Ok(own)
+}
+
+/// The MR of the consumer checkout `c`, from its branch; `None` when it is
+/// detached or the forge does not say.
+fn consumer_mr_of(config: &Config, c: &Checkout, reader: &dyn PrReader) -> Option<MrRef> {
+    let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let base = crate::bump::base_branch(config.base_for(&c.name));
+    let info = reader.pr_of_branch(&c.name, base, &branch).ok()??;
+    Some(MrRef::new(&c.name, info.number))
 }
 
 /// `land --from` common's merged MR without a workspace: its promotion,

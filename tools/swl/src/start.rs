@@ -675,7 +675,11 @@ pub fn execute(
         if needed.is_empty() {
             return Err(e);
         }
-        bail!("{e:#}\n{}", needed.join("\n"));
+        let text = format!("{e:#}\n{}", needed.join("\n"));
+        return Err(match ws_add::LastingRefusal::is_in(&e) {
+            true => ws_add::LastingRefusal(text).into(),
+            false => anyhow!(text),
+        });
     }
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let root = root.canonicalize()?;

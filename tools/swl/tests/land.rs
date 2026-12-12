@@ -3388,6 +3388,166 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     );
 }
 
+/// Common's MR given with the consumer MR that names it, whose workspace
+/// holds the consumer and common's MR as its entry, on the branch they
+/// share: common's MR lands with the consumer MR, and nothing runs for it
+/// alone (which would add a consumer checkout of common to that
+/// workspace).
+#[test]
+fn land_several_changes_lands_a_common_mr_with_the_consumer_mr_that_names_it() {
+    let t = Change::new("land-batch-fold");
+    t.mirror_at_once();
+    let land = |extra: &[&str]| {
+        let args = [&["land", "swan-lake-common#1", "swan-lake#2"], extra].concat();
+        t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    let summary_of = |log: &str| -> Vec<String> {
+        log.rsplit_once("\nswl land: after ")
+            .unwrap()
+            .1
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    // A dry run says so, and runs nothing for it.
+    let out = land(&["--dry-run"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(
+        log.starts_with(
+            "swl land: swan-lake-common#1: lands with swan-lake#2, whose swl.toml names it\n"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("dry run of swan-lake-common#1"), "{log}");
+    assert!(log.contains("swl land: dry run of swan-lake#2\n"), "{log}");
+
+    let out = land(&["--direct", "--interval", "1", "--timeout", "120"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(!log.contains("error"), "{log}");
+    assert!(!t.ws.join("swan-lake-common").exists(), "{log}");
+    assert!(
+        log.contains(
+            "swl land: swan-lake-common#1: lands with swan-lake#2, whose swl.toml names it\n"
+        ),
+        "{log}"
+    );
+    let summary = summary_of(&log);
+    assert!(summary[0].ends_with(", 2 of 2 landed:"), "{log}");
+    assert_eq!(
+        summary[1], "swan-lake-common#1 swan-lake-common landed with swan-lake#2",
+        "{log}"
+    );
+    assert!(
+        summary[2].starts_with("swan-lake#2 swan-lake landed "),
+        "{log}"
+    );
+    assert!(summary[3].starts_with("bump every repo done "), "{log}");
+    assert!(!t.ws.exists(), "{log}");
+    assert!(log.contains("swan-lake-common#1 is merged"), "{log}");
+}
+
+/// Common's MR alone, whose branch's workspace holds the consumer MR that
+/// names it: refused, in every form, nothing written, pointing at the
+/// consumer MR; a followed run fails it at once, as running it again would
+/// not clear it.
+#[test]
+fn land_refuses_a_common_mr_alone_that_lands_with_the_consumer_mr_of_its_workspace() {
+    let t = Change::new("land-common-alone");
+    let refs = t.forge_refs();
+    let checkouts = || {
+        let mut names: Vec<String> = fs::read_dir(&t.ws)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = checkouts();
+    let refusal = format!(
+        "{} lands with {}, whose swl.toml names it, in the workspace SL-0020-land: land \
+         swan-lake#2 instead; nothing was changed",
+        mention("swan-lake-common", 1),
+        mention("swan-lake", 2)
+    );
+    let land = |args: &[&str]| {
+        let args = [&["land"], args, &["--timeout", "0"]].concat();
+        t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    for args in [
+        &["swan-lake-common#1"][..],
+        &["--from", "swan-lake-common#1"],
+        &["swan-lake-common#1", "--dry-run"],
+    ] {
+        failed(&land(args), 2, &refusal);
+    }
+    let out = land(&["swan-lake-common#1", "--follow", "--interval", "1"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(2), "{log}{}", text(&out));
+    assert!(
+        log.contains(&format!(
+            "swl land: swan-lake-common#1: error: {refusal} (running it again would not clear \
+             it: it fails)\n"
+        )),
+        "{log}"
+    );
+    assert_eq!(log.matches("error: ").count(), 1, "{log}");
+    assert_eq!(checkouts(), before);
+    assert_eq!(t.forge_refs(), refs);
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+}
+
+/// Common's MR alone, whose branch's workspace holds a consumer that does
+/// not name it: it lands in a workspace of its own beside that one, which
+/// stays as it was.
+#[test]
+fn land_lands_a_common_mr_alone_beside_a_workspace_of_another_consumer_on_its_branch() {
+    let t = Change::new("land-common-beside");
+    t.f.api
+        .on_merge("swan-lake-common", 1, &[MergeReply::Schedule]);
+    // The consumer neither names common's MR nor has its branch checked
+    // out beside it.
+    t.f.git(
+        &t.f.source("swan-lake-common"),
+        &["worktree", "remove", "--force", t.common.to_str().unwrap()],
+    );
+    t.f.git(&t.consumer, &["rm", "-q", "swl.toml"]);
+    t.f.git(&t.consumer, &["commit", "-qm", "no manifest"]);
+    let own = t.f.root.join("work/sl-0020-land-swan-lake-common");
+    let beside = format!(
+        "swl land: the workspace SL-0020-land of branch sl-0020-land holds other consumers: \
+         swan-lake-common#1 lands in {}\n",
+        own.display()
+    );
+    let land = |args: &[&str]| {
+        let args = [&["land", "swan-lake-common#1", "--timeout", "0"], args].concat();
+        t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    let out = land(&["--dry-run"]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(log.contains(&beside), "{log}");
+    assert!(
+        log.contains(&format!(
+            "would run swl start --from {} (the workspace {})",
+            mention("swan-lake-common", 1),
+            own.display()
+        )),
+        "{log}"
+    );
+    assert!(!own.exists(), "{log}");
+
+    let out = land(&[]);
+    let log = out_text(&out);
+    assert_ne!(out.status.code(), Some(2), "{log}{}", text(&out));
+    assert!(log.contains(&beside), "{log}");
+    assert!(log.contains("mark swan-lake-common#1 ready"), "{log}");
+    assert!(own.join("swan-lake-common").is_dir(), "{log}");
+    assert!(!t.ws.join("swan-lake-common").exists(), "{log}");
+    assert!(t.consumer.is_dir(), "{log}");
+}
+
 /// Run from a checkout of a change it lands: removing that workspace
 /// leaves the run in the workspaces directory, not in a removed one, and
 /// the next change (`swl start --from`, git, the bump) lands too.
@@ -3447,17 +3607,16 @@ fn land_several_changes_from_inside_a_landed_workspace_goes_on_with_the_next() {
 }
 
 #[test]
-fn land_several_changes_skips_one_that_needs_a_stuck_one_and_lands_the_rest() {
+fn land_several_changes_lands_the_rest_when_one_waits_for_the_owner() {
     let t = Change::new("land-batch-stuck");
     t.mirror_at_once();
     let other = t.other_consumer_mr();
-    // Common's MR as a change of its own: its workspace, made by the run,
-    // takes the branch.
+    // No workspace yet: the run makes swan-lake#2's.
     let c2 = t.common_head();
     let ws = t.ws.display().to_string();
     stdout(&t.f.swl(&t.f.root, &["ws", "remove", &ws, "--force"]));
-    // Common's MR may not be merged: the change waits for the owner, and
-    // so would swan-lake#2, which needs it; nixos-config#3 lands.
+    // Common's MR, which lands with swan-lake#2, may not be merged: that
+    // change waits for the owner; nixos-config#3 lands.
     t.f.api.on_merge(
         "swan-lake-common",
         1,
@@ -3492,13 +3651,13 @@ fn land_several_changes_skips_one_that_needs_a_stuck_one_and_lands_the_rest() {
         .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
     assert!(summary[0].ends_with(", 1 of 3 landed:"), "{log}");
-    assert!(
-        summary[1].starts_with("swan-lake-common#1 swan-lake-common waits: owner ")
-            && summary[1].contains("the forge refused: HTTP 405"),
+    assert_eq!(
+        summary[1], "swan-lake-common#1 swan-lake-common lands with swan-lake#2",
         "{log}"
     );
-    assert_eq!(
-        summary[2], "swan-lake#2 swan-lake skipped it needs swan-lake-common#1, which did not land",
+    assert!(
+        summary[2].starts_with("swan-lake#2 swan-lake waits: owner ")
+            && summary[2].contains("the forge refused: HTTP 405"),
         "{log}"
     );
     assert!(

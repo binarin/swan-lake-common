@@ -75,7 +75,8 @@ fn entries(m: &Manifest) -> impl Iterator<Item = String> + '_ {
     m.inputs.values().map(|e| format!("{}#{}", e.repo, e.mr))
 }
 
-/// The items of `args`, each once, in the order they land ([`order`]).
+/// The items of `args`, each once, in the order they land ([`order`]),
+/// each MR of common that another names folded into it ([`fold`]).
 pub(crate) fn items(
     config: &Config,
     cwd: &Path,
@@ -93,10 +94,39 @@ pub(crate) fn items(
     }
     let order = order(&items);
     let mut slots: Vec<Option<Item>> = items.into_iter().map(Some).collect();
-    Ok(order
+    let mut items: Vec<Item> = order
         .into_iter()
         .map(|i| slots[i].take().expect("each index once"))
-        .collect())
+        .collect();
+    fold(&mut items);
+    Ok(items)
+}
+
+/// Folds each item that is an MR of common, which the `swl.toml` entries
+/// of another item name, into the first of those (in `items`' order): its
+/// [`Item::lands_with`]. That item lands the MR as its entry; landed on
+/// its own, the MR would join that item's workspace (found by the branch
+/// they share) as a consumer checkout of common, which its layout
+/// refuses.
+pub(crate) fn fold(items: &mut [Item]) {
+    for i in 0..items.len() {
+        let Some(own) = items[i].own.clone() else {
+            continue;
+        };
+        if own
+            .rsplit_once('#')
+            .is_none_or(|(repo, _)| repo != COMMON_REPO)
+        {
+            continue;
+        }
+        items[i].lands_with = items
+            .iter()
+            .enumerate()
+            .find(|(j, other)| {
+                *j != i && other.lands_with.is_none() && other.entries.contains(&own)
+            })
+            .map(|(_, other)| other.name.clone());
+    }
 }
 
 /// How early an item lands: common's own change first, then the changes
@@ -204,6 +234,23 @@ mod tests {
         // Needing each other: the rank and the given order.
         let items = [mr("a#1", &["b#2"]), mr("b#2", &["a#1"])];
         assert_eq!(names(&items), ["a#1", "b#2"]);
+    }
+
+    #[test]
+    fn a_common_mr_that_another_names_lands_with_the_first_of_them() {
+        let mut items = [
+            mr("swan-lake-common#5", &[]),
+            mr("swan-lake-common#6", &[]),
+            mr("swan-lake#10", &["swan-lake-common#5"]),
+            mr("nixos-config#20", &["swan-lake-common#5"]),
+            mr("zwanenzang#7", &[]),
+            mr("beaking-cove#3", &["zwanenzang#7"]),
+        ];
+        fold(&mut items);
+        let with: Vec<Option<&str>> = items.iter().map(|i| i.lands_with.as_deref()).collect();
+        // Common's #6, which none names, lands on its own; so does an MR
+        // of another repo that another names (it lands before that one).
+        assert_eq!(with, [Some("swan-lake#10"), None, None, None, None, None]);
     }
 
     #[test]
