@@ -1,4 +1,4 @@
-;;; runbook-cli.el --- The runbook command: state, preview and review -*- lexical-binding: t; -*-
+;;; runbook-cli.el --- The runbook command: state, preview, check and review -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 
@@ -7,6 +7,7 @@
 ;;
 ;;   runbook status FILE [--json]
 ;;   runbook preview FILE [ID[@ROW]]
+;;   runbook check FILE
 ;;   runbook review FILE ID[@ROW] --accept | --reject REASON
 ;;
 ;; It reads the runbook with the same resolution the preview uses, away
@@ -25,19 +26,23 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'org)
+(require 'rx)
 (require 'runbook)
 (require 'runbook-matrix)
 
 (define-error 'runbook-cli-usage "Usage")
+(define-error 'runbook-cli-check-failed "Check failed")
 
 (defconst runbook-cli-usage "\
 usage: runbook status FILE [--json]
        runbook preview FILE [ID[@ROW]]
+       runbook check FILE
        runbook review FILE ID[@ROW] --accept | --reject REASON
 
 status   each step's keyword, attempts, exit, verdict and blockers;
          --json adds results, logs, variables and problems
 preview  what running the step (default: the first one next) would do, as JSON
+check    read-only authoring diagnostics (warnings do not fail the check)
 review   settle a step waiting on the agent (AGNT): --accept makes it DONE,
          --reject REASON makes it FAIL and adds REASON under it
 
@@ -90,6 +95,9 @@ No mode hooks or file-local variables run, so `runbook-mode' stays off."
     (kill-emacs
      (condition-case err
          (progn (princ (runbook-cli-run args)) 0)
+       (runbook-cli-check-failed
+        (princ (cadr err))
+        1)
        (runbook-cli-usage
         (message "runbook: %s\n%s" (cadr err) runbook-cli-usage)
         2)
@@ -100,7 +108,8 @@ No mode hooks or file-local variables run, so `runbook-mode' stays off."
 (defun runbook-cli-run (args)
   "Run the runbook command on ARGS, a list of strings; return its output.
 Signal `runbook-cli-usage' for a malformed command line, and an error
-when the command is refused."
+when the command is refused.  A failed check signals
+`runbook-cli-check-failed' with its sanitized report."
   (let ((runbook-on-emacs-host nil))
     (pcase args
       ((or '("--help") '("-h") '("help")) (concat runbook-cli-usage "\n"))
@@ -109,10 +118,11 @@ when the command is refused."
        (runbook-cli--with-runbook file (runbook-cli--json (runbook-cli-status))))
       (`("preview" ,file . ,(and rest (guard (<= (length rest) 1))))
        (runbook-cli--with-runbook file (runbook-cli--json (runbook-cli-preview (car rest)))))
+      (`("check" ,file) (runbook-cli-check file))
       (`("review" ,file ,target "--accept") (runbook-cli-review file target 'accept))
       (`("review" ,file ,target "--reject" ,reason) (runbook-cli-review file target 'reject reason))
       (`("review" . ,_) (signal 'runbook-cli-usage '("review takes FILE ID[@ROW] and --accept or --reject REASON")))
-      (`(,(and command (or "status" "preview")) . ,_)
+      (`(,(and command (or "status" "preview" "check")) . ,_)
        (signal 'runbook-cli-usage (list (format "wrong arguments for %s" command))))
       ('() (signal 'runbook-cli-usage '("no command")))
       (`(,command . ,_) (signal 'runbook-cli-usage (list (format "unknown command %s" command)))))))
@@ -319,11 +329,12 @@ attempts, oldest first."
                   (< (string-to-number (car (last (split-string a "\\.") 2)))
                      (string-to-number (car (last (split-string b "\\.") 2)))))))))
 
-(defun runbook-cli--steps ()
+(defun runbook-cli--steps (&optional layout)
   "Return each step of the current buffer with what the command reports.
 A list of plists: those of `runbook--layout', with :row-id, the matrix
-row's ID, and :resolution, what `runbook-resolve-step-at' says."
-  (let ((layout (runbook--layout)))
+row's ID, and :resolution, what `runbook-resolve-step-at' says.
+Use LAYOUT when supplied."
+  (let ((layout (or layout (runbook--layout))))
     (mapcar (lambda (step)
               (let ((row (runbook--step-row layout (plist-get step :pos))))
                 (append (list :row-id (plist-get row :id)
@@ -616,6 +627,232 @@ TARGET is ID or ID@ROW; without it, the first step that is next."
                               (error "No step is next: every step is done or skipped"))
                           :pos))))
     (runbook-cli--resolution-json (runbook-resolve-step-at pos))))
+
+
+;;; check
+
+(defconst runbook-cli--check-rules
+  '((displaced-step error "A step heading appears joined to prose before its ID drawer.")
+    (invalid-row error "The matrix row or its cells have invalid IDs, duplicate titles or no steps.")
+    (invalid-declaration error "A runbook variable declaration is invalid.")
+    (missing-step-id error "The step needs an ID.")
+    (duplicate-step-id error "The step ID is not unique.")
+    (step-resolution error "Preview refuses the step; inspect its settings, blocks and bindings locally.")
+    (placeholder error "Replace the unfinished author marker or placeholder.")
+    (unsourced-variable error "Supply the lowercase shell variable before use or declare it in scope.")
+    (long-command warning "The expanded block has more than five nonblank lines.")
+    (multiple-commands warning "The expanded block has several top-level commands; consider separate blocks."))
+  "Check diagnostics, as (RULE SEVERITY MESSAGE) with no authored text.")
+
+(defconst runbook-cli--check-shell-expansion
+  (rx "$" (or (group-n 1 (seq (any "a-zA-Z_") (* (any "a-zA-Z_0-9"))))
+              (seq "{" (? "#") (group-n 2 (seq (any "a-zA-Z_") (* (any "a-zA-Z_0-9")))) "}")
+              (any "0123456789?@*#$!-")))
+  "Shell expansions recognized by the check, with variable names in groups 1 and 2.")
+
+(defun runbook-cli--check-shell-word ()
+  "Read a simple shell word at point as (RAW . REFERENCES), or throw `uncertain'.
+Only unquoted and double-quoted simple expansions are references."
+  (let ((start (point)) double-quoted refs done)
+    (while (not done)
+      (cond
+       ((looking-at (rx "\""))
+        (setq double-quoted (not double-quoted))
+        (forward-char))
+       ((looking-at runbook-cli--check-shell-expansion)
+        (when-let* ((name (or (match-string-no-properties 1) (match-string-no-properties 2))))
+          (push name refs))
+        (goto-char (match-end 0)))
+       ((looking-at (rx "\\" (not (any "\n\r"))))
+        (goto-char (match-end 0)))
+       (double-quoted
+        (if (looking-at (rx (+ (not (any "\"\\$`\n\r")))))
+            (goto-char (match-end 0))
+          (throw 'uncertain nil)))
+       ((looking-at (rx "'" (* (not (any "'\n\r"))) "'"))
+        (goto-char (match-end 0)))
+       ((looking-at (rx (+ (not (any " \t\r\n\"'\\$`#<>;|&(){}")))))
+        (goto-char (match-end 0)))
+       ((and (> (point) start) (eq (char-after) ?\#)) (forward-char))
+       (t (setq done t))))
+    (unless (> (point) start) (throw 'uncertain nil))
+    (cons (buffer-substring-no-properties start (point)) (nreverse refs))))
+
+(defun runbook-cli--check-assignment (word)
+  "Return the variable assigned by a simple assignment WORD, or nil."
+  (when (string-match (rx string-start (group (any "a-zA-Z_") (* (any "a-zA-Z_0-9"))) "=") word)
+    (match-string 1 word)))
+
+(defconst runbook-cli--check-shell-keywords
+  '("if" "then" "elif" "else" "fi" "for" "while" "until" "do" "done" "case" "esac"
+    "select" "function" "time" "coproc" "repeat" "foreach" "end" "always" "noglob" "nocorrect")
+  "Command heads that can have shell grammar beyond simple commands.")
+
+(defun runbook-cli--check-shell-command-head (words)
+  "Return the simple command name after any assignments in WORDS.
+Return nil for assignments only; throw `uncertain' for complex heads."
+  (let ((head (car (cl-find-if-not (lambda (word) (runbook-cli--check-assignment (car word))) words))))
+    (when (and head (or (not (string-match-p (rx string-start (+ (any "a-zA-Z0-9_./:+-")) string-end) head))
+                        (member head runbook-cli--check-shell-keywords)))
+      (throw 'uncertain nil))
+    head))
+
+(defun runbook-cli--check-simple-shell (command)
+  "Recognize a small subset of shell COMMAND, never executing it.
+Return words grouped into commands, and flags for author markers, lists
+or pipelines.  Skip unsupported syntax rather than guessing its meaning."
+  (with-temp-buffer
+    (insert command)
+    (goto-char (point-min))
+    (let ((case-fold-search nil) words commands placeholder joined needs-command (sequences 0))
+      (catch 'uncertain
+        (while (not (eobp))
+          (skip-chars-forward " \t")
+          (cond
+           ((eobp))
+           ((looking-at "#")
+            (when (looking-at "#[ \t]+←") (setq placeholder t))
+            (end-of-line))
+           ((looking-at (rx (or "&&" "||" "|" ";" "\n")))
+            (let* ((separator (match-string-no-properties 0))
+                   (join (member separator '("&&" "||" "|"))))
+              (goto-char (match-end 0))
+              (cond
+               (words
+                (push (nreverse words) commands)
+                (setq words nil needs-command join joined (or joined join))
+                (unless (equal separator "|") (cl-incf sequences)))
+               ((or needs-command (not (equal separator "\n"))) (throw 'uncertain nil)))))
+           ;; Bare angle holes are only recognized where the trailing `>'
+           ;; cannot be a redirect to another shell word.
+           ((looking-at (rx "<" (or "..." (seq (any "a-zA-Z") (* (any "a-zA-Z0-9_-")))) ">"
+                            (group (or (seq (* (any " \t")) (or eol (any ";|&")))
+                                       (seq (+ (any " \t")) "#")))))
+            (push '("XXX") words)
+            (setq placeholder t)
+            (goto-char (match-beginning 1)))
+           (t
+            (let ((word (runbook-cli--check-shell-word)))
+              (when (equal (car word) "XXX") (setq placeholder t))
+              (push word words)))))
+        (cond (words (push (nreverse words) commands) (cl-incf sequences))
+              (needs-command (throw 'uncertain nil)))
+        (setq commands (nreverse commands))
+        (mapc #'runbook-cli--check-shell-command-head commands)
+        (list :commands commands :placeholder placeholder :joined joined :sequences sequences)))))
+
+(defun runbook-cli--check-unsourced-p (commands bindings)
+  "Whether straight-line COMMANDS use an unsourced lowercase variable.
+BINDINGS lists the names preview supplies.  Stop tracking after a command
+that may change the shell's variable environment in an unmodeled way."
+  (let ((case-fold-search nil))
+    (catch 'unsourced
+      (dolist (words commands)
+        (let ((head (runbook-cli--check-shell-command-head words)))
+          (when (or (and head (runbook-cli--check-assignment (caar words)))
+                    (member head '("." "source" "eval" "read" "readarray" "mapfile" "unset" "set"
+                                   "export" "typeset" "declare" "local" "readonly" "getopts" "let"
+                                   "trap" "alias" "unalias" "builtin" "command" "enable" "autoload"
+                                   "hash" "emulate" "setopt" "unsetopt" "vared"))
+                    ;; printf can set a variable with -v. Only reason
+                    ;; about it when the format starts with literal data.
+                    (and (equal head "printf")
+                         (not (string-match-p (rx string-start (? (any "'\""))
+                                                  (not (any "'\"$\\-")))
+                                              (or (caadr words) "")))))
+            (throw 'unsourced nil))
+          (dolist (word words)
+            (dolist (name (cdr word))
+              (when (and (runbook--lowercase-name-p name) (not (member name bindings)))
+                (throw 'unsourced t)))
+            (unless head
+              (push (runbook-cli--check-assignment (car word)) bindings))))))))
+
+(defun runbook-cli--check-block-rules (block)
+  "Return lint rules triggered by a preview BLOCK."
+  (when (assoc (plist-get block :lang) runbook--shells)
+    (let* ((command (plist-get block :command))
+           (analysis (runbook-cli--check-simple-shell command)))
+      (delq nil
+            (list (and (plist-get analysis :placeholder) 'placeholder)
+                  (and (member (plist-get block :lang) '("sh" "bash"))
+                       (not (plist-get analysis :joined))
+                       (runbook-cli--check-unsourced-p (plist-get analysis :commands)
+                                                      (mapcar (lambda (var) (plist-get var :name))
+                                                              (plist-get block :variables)))
+                       'unsourced-variable)
+                  (and (> (cl-count-if-not #'string-blank-p (split-string command "\n")) 5) 'long-command)
+                  (and (> (or (plist-get analysis :sequences) 0) 1) 'multiple-commands))))))
+
+(defun runbook-cli--check-displaced-steps ()
+  "Return positions with a fused heading immediately before a displaced ID drawer.
+A normal property drawer is parsed as `property-drawer', not `drawer'."
+  (org-element-map (org-element-parse-buffer) 'drawer
+    (lambda (drawer)
+      (when (and (string-equal-ignore-case (org-element-property :drawer-name drawer) "PROPERTIES")
+                 (eq (org-element-type (org-element-parent drawer)) 'section))
+        (let ((case-fold-search t)
+              (start (org-element-begin drawer)))
+          (when (org-with-point-at (org-element-contents-begin drawer)
+                  (re-search-forward "^[ \t]*:ID:[ \t]+[^ \t\n]" (org-element-contents-end drawer) t))
+            (org-with-point-at start
+              (forward-line -1)
+              (let ((case-fold-search nil))
+                (when (and (eq (org-element-type (org-element-at-point)) 'paragraph)
+                           (looking-at (concat "[ \t]*[^* \t\n].*\\*+ +" (regexp-opt runbook--statuses t)
+                                               " +[^ \t\n]")))
+                  (point))))))))))
+
+(defun runbook-cli--check-diagnostics ()
+  "Return (POSITION . RULE) diagnostics for the current runbook."
+  (let* ((layout (runbook--layout))
+         (steps (runbook-cli--steps layout))
+         (diagnostics (mapcar (lambda (pos) (cons pos 'displaced-step)) (runbook-cli--check-displaced-steps)))
+         file-problems)
+    (dolist (row (plist-get layout :rows))
+      (when-let* ((problems (runbook--row-problems layout row)))
+        (push (cons (plist-get row :pos) 'invalid-row) diagnostics)
+        (setq file-problems (append problems file-problems))))
+    (dolist (scope (runbook-cli--declaring-scopes))
+      (pcase-dolist (`(,property ,value) (plist-get scope :properties))
+        (when-let* ((decl (runbook--parse-declaration property value scope)))
+          (if-let* ((problem (plist-get decl :problem)))
+              (progn
+                (push (cons (or (plist-get scope :pos) (point-min)) 'invalid-declaration) diagnostics)
+                (push problem file-problems))
+            ;; Preview cannot run with an empty slot yet, but authoring
+            ;; can: later input or extraction may fill the declaration.
+            (when (string-empty-p (plist-get decl :value))
+              (push (cdr (runbook--declaration-value decl nil)) file-problems))))))
+    (dolist (step steps)
+      (let ((pos (plist-get step :pos))
+            (id (plist-get step :id))
+            (resolution (plist-get step :resolution)))
+        (cond ((or (null id) (string-blank-p id)) (push (cons pos 'missing-step-id) diagnostics))
+              ((> (cl-count id steps :key (lambda (s) (plist-get s :id)) :test #'equal) 1)
+               (push (cons pos 'duplicate-step-id) diagnostics)))
+        (when (runbook-cli--step-problems step (cons "the step has no :ID: property" file-problems))
+          (push (cons pos 'step-resolution) diagnostics))
+        (cl-loop for block in (plist-get resolution :blocks)
+                 for block-pos in (org-with-point-at pos (runbook--entry-commands))
+                 do (dolist (rule (runbook-cli--check-block-rules block))
+                      (push (cons block-pos rule) diagnostics)))))
+    (cl-stable-sort (delete-dups (nreverse diagnostics)) #'< :key #'car)))
+
+(defun runbook-cli-check (file)
+  "Check FILE without running steps, reading their logs or changing the file."
+  (pcase-let* ((`(,report . ,failed)
+                (condition-case nil
+                    (let ((runbook-on-emacs-host nil) (inhibit-message t) (message-log-max nil))
+                      (runbook-cli--with-runbook file
+                        (let (lines failed)
+                          (pcase-dolist (`(,pos . ,rule) (runbook-cli--check-diagnostics))
+                            (pcase-let ((`(,_ ,severity ,text) (assq rule runbook-cli--check-rules)))
+                              (when (eq severity 'error) (setq failed t))
+                              (push (format "%d: %s %s: %s\n" (line-number-at-pos pos) severity rule text) lines)))
+                          (cons (if lines (apply #'concat (nreverse lines)) "No authoring issues found.\n") failed))))
+                  (error '("1: error check-unavailable: Could not read or check the runbook.\n" . t)))))
+    (if failed (signal 'runbook-cli-check-failed (list report)) report)))
 
 
 ;;; review

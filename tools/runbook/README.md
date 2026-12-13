@@ -11,7 +11,7 @@ same thing.
   Emacs host or over TRAMP on another.
 - `runbook-library.el`: data-only calls and same-file noweb expansion.
 - `runbook-matrix.el`: row and step discovery, the status grid and its links.
-- `runbook-cli.el`: the `runbook` command (`status`, `preview`, `review`),
+- `runbook-cli.el`: the `runbook` command (`status`, `preview`, `check`, `review`),
   for agents on any host, in `emacs --batch`.
 - `package.nix`: the Emacs package of all but the runner;
   `ghostel-package.nix`: the ghostel runner, which alone needs ghostel.
@@ -427,6 +427,7 @@ path, and the same resolution as the preview.
 ```sh
 runbook status FILE [--json]
 runbook preview FILE [ID[@ROW]]
+runbook check FILE
 runbook review FILE ID[@ROW] --accept | --reject REASON
 ```
 
@@ -444,6 +445,23 @@ runbook review FILE ID[@ROW] --accept | --reject REASON
   commands with `<<noweb>>` and `#+CALL` resolved, where, variables with
   their sources, flags, blockers and problems. Without an id, the first
   step that is next. A cell is `ID@ROW` or its `ID`.
+- `check`: a read-only authoring check over all steps, using the same
+  layout, calls and noweb expansion as preview. Each diagnostic has a
+  1-based line, severity and rule ID; it never includes shell text,
+  values, output or raw preview errors. It reports invalid runbook
+  structure and preview settings, not step ordering or slots that
+  input or extraction can fill later. A visibly unfinished shell
+  marker (`XXX` as a bare word, a `# ←` comment, or a bare angle hole
+  like `<...>` where it cannot be a valid redirect) is an error. For
+  simple straight-line `sh` and `bash`, lowercase references must be
+  supplied by the runbook or assigned earlier in the block. The check
+  does not infer a runtime environment. It skips uncertain syntax
+  (for example compound commands, substitutions, and heredocs) rather
+  than claiming shell correctness. Warnings flag an expanded block over
+  five nonblank lines or several recognized top-level commands.
+  Warnings alone exit 0; errors or an unreadable file exit 1; bad
+  arguments exit 2. The check neither runs the blocks nor reads logs or
+  the sensitive store.
 - `review`: the only write. It refuses a step that is not `AGNT`;
   `--accept` makes it `DONE`, `--reject REASON` makes it `FAIL` and adds
   `Rejected in review by the agent [time]: REASON` under its properties.

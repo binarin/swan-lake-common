@@ -3,7 +3,7 @@
 ;;; Commentary:
 
 ;; Review points (:REVIEW: agent) in the runner, and the batch command
-;; of runbook-cli.el: status, preview and review.  The command runs on
+;; of runbook-cli.el: status, preview, check and review.  The command runs on
 ;; the file the test book saved, away from the Emacs host, as it would on
 ;; the agent's host.
 
@@ -387,6 +387,175 @@ ls \"$sl_tmp\"
       (should (equal (alist-get 'status preview) "DONE"))
       (should-not (alist-get 'hash block))
       (should (equal (alist-get 'state block) "UNKNOWN")))))
+
+
+;;; check
+
+(defun runbook-cli-test-check-book (command)
+  "Return a minimal runbook with one sh block containing COMMAND."
+  (concat "* TODO Check\n:PROPERTIES:\n:ID: check\n:END:\n#+begin_src sh\n"
+          command "\n#+end_src\n"))
+
+(defun runbook-cli-test-check-error (file)
+  "Return the sanitized report of a failing check of FILE."
+  (cadr (should-error (runbook-cli-run (list "check" file)) :type 'runbook-cli-check-failed)))
+
+(ert-deftest runbook-cli-test-check-placeholders-and-unsourced-variables ()
+  (dolist (command '("echo <...>" "echo <target-host>" "echo XXX" "echo ready # ← finish"))
+    (runbook-test-with-book (runbook-cli-test-check-book command)
+      (should (string-match-p "^5: error placeholder:" (runbook-cli-test-check-error file)))))
+  (runbook-test-with-book (runbook-cli-test-check-book
+                          "echo <...>\necho <target-host>\necho XXX\necho ready # ← finish\necho \"$missing\"")
+    (let ((report (runbook-cli-test-check-error file)))
+      (should (string-match-p "^5: error placeholder:" report))
+      (should (string-match-p "^5: error unsourced-variable:" report))
+      (should (string-match-p "^5: warning multiple-commands:" report))
+      (dolist (text '("missing" "target-host" "echo" "XXX" "←"))
+        (should-not (string-search text report))))))
+
+(ert-deftest runbook-cli-test-check-recognizes-only-definite-shell-cases ()
+  (dolist (command '("echo 'XXX' \"<...>\" 'literal $missing' \\$escaped XXXsuffix"
+                     "echo file <INPUT> OUTPUT"
+                     "echo \"# ← not a comment\" # later XXX is only prose"
+                     "echo \"${missing:-fallback}\""
+                     "echo \"$UPPER $1 $?\""
+                     "echo \"$(first; second)\""
+                     "echo first | second"
+                     "if true; then echo \"$missing\"; fi"
+                     "cat <<EOF\nXXX # ← $missing\nEOF"))
+    (runbook-test-with-book (runbook-cli-test-check-book command)
+      (should (equal (runbook-cli-run (list "check" file)) "No authoring issues found.\n"))))
+  (dolist (command '("local_value=ready; echo \"${local_value}\""
+                     "first=ready second=$first; echo \"$second\"" "read -r name\necho \"$name\""
+                     "source setup.sh\necho \"$from_setup\"" "first && second"))
+    (runbook-test-with-book (runbook-cli-test-check-book command)
+      (should (string-match-p "^5: warning multiple-commands:" (runbook-cli-run (list "check" file))))))
+  (runbook-test-with-book (runbook-cli-test-check-book "echo \"${#too_early}\"; too_early=later")
+    (should (string-match-p "^5: error unsourced-variable:" (runbook-cli-test-check-error file)))))
+
+(ert-deftest runbook-cli-test-check-expanded-call-and-noweb-style ()
+  (runbook-test-with-book "* TODO Call it
+:PROPERTIES:
+:ID: call
+:END:
+#+CALL: show(label=\"fixture\")
+* Library :library:
+#+name: show
+#+begin_src sh :var label=default
+<<long>>
+echo \"$label\"
+#+end_src
+#+name: long
+#+begin_src sh
+echo one
+echo two
+echo three
+echo four
+echo five
+#+end_src
+"
+    (let ((report (runbook-cli-run (list "check" file))))
+      (should (string-match-p "^5: warning long-command:" report))
+      (should (string-match-p "^5: warning multiple-commands:" report))
+      (should-not (string-search "fixture" report)))))
+
+(ert-deftest runbook-cli-test-check-honors-slots-and-host-only-bindings ()
+  (runbook-test-with-book "#+PROPERTY: VAR-future
+#+PROPERTY: VAR-kept+sensitive ••••
+* TODO Fill the slot later
+:PROPERTIES:
+:ID: input
+:INPUT: future
+:END:
+* TODO Use the values
+:PROPERTIES:
+:ID: use
+:VAR-empty:
+:END:
+#+CALL: show(label=$future)
+#+begin_src sh
+printf '%s' \"$empty $kept $sl_tmp\"
+#+end_src
+* Library :library:
+#+name: show
+#+begin_src sh :var label=default
+printf '%s' \"$label\"
+#+end_src
+"
+    (cl-letf (((symbol-function 'runbook--read-store)
+               (lambda (&rest _) (ert-fail "Check tried to read the Emacs host's store"))))
+      (should (equal (runbook-cli-run (list "check" file)) "No authoring issues found.\n")))
+    ;; A call argument that is not backed by a slot is actually refused.
+    (runbook-test-replace-in-book "label=$future" "label=$absent")
+    (should (string-match-p "^8: error step-resolution:" (runbook-cli-test-check-error file)))))
+
+(ert-deftest runbook-cli-test-check-displaced-step-regression ()
+  (runbook-test-with-book "* Phase
+** TODO Previous step
+:PROPERTIES:
+:ID: previous
+:END:
+This mentions ** TODO without an attached drawer.
+Previous prose was fused.** TODO The lost step
+:PROPERTIES:
+:ID: lost
+:WHERE: fixture:/srv
+:END:
+#+begin_src sh
+echo ready
+#+end_src
+"
+    (should (string-match-p "^7: error displaced-step:" (runbook-cli-test-check-error file)))
+    (runbook-test-replace-in-book "fused.** TODO" "fused.\n** TODO")
+    ;; The prose example doesn't trigger after putting the real heading back.
+    (runbook-test-replace-in-book "Previous prose was fused." "#+begin_src sh\necho previous\n#+end_src")
+    (should (equal (runbook-cli-run (list "check" file)) "No authoring issues found.\n"))))
+
+(ert-deftest runbook-cli-test-check-source-and-resolver-data-stay-private ()
+  (runbook-test-with-book "* TODO private-title-marker
+:PROPERTIES:
+:ID: private-id-marker
+:VAR-Bad: private-property-value
+:WHERE: $private-host-marker
+:END:
+#+begin_src sh
+printf '%s' private-command-marker
+#+end_src
+#+RESULTS:
+: private-result-marker
+"
+    (let ((before (runbook-cli--file-bytes file)))
+      (cl-letf (((symbol-function 'runbook--read-store) (lambda (&rest _) (ert-fail "Read sensitive store")))
+                ((symbol-function 'runbook-cli--result-tail) (lambda (&rest _) (ert-fail "Read results")))
+                ((symbol-function 'runbook-cli--logs) (lambda (&rest _) (ert-fail "Read logs"))))
+        (let ((report (runbook-cli-test-check-error file)))
+          (should (string-match-p "^1: error invalid-declaration:" report))
+          (should (string-match-p "^1: error step-resolution:" report))
+          (should-not (string-search "private-" report))))
+      (should (equal before (runbook-cli--file-bytes file))))))
+
+(ert-deftest runbook-cli-test-check-batch-exit-status ()
+  (runbook-test-with-book (runbook-cli-test-check-book "echo first; echo second")
+    (cl-letf (((symbol-function 'kill-emacs) (lambda (status &rest _) (throw 'exit status))))
+      (dolist (case `((("check" ,file) 0 "warning multiple-commands")
+                      (("check") 2 "wrong arguments for check")))
+        (pcase-let* ((`(,args ,expected ,text) case)
+                     (command-line-args-left (cons "--" args))
+                     (standard-output (generate-new-buffer " *check output*"))
+                     (message-text nil))
+          (unwind-protect
+              (cl-letf (((symbol-function 'message)
+                         (lambda (pattern &rest fmt-args) (setq message-text (apply #'format pattern fmt-args)))))
+                (should (= (catch 'exit (runbook-cli-batch)) expected))
+                (should (string-search text (or message-text (with-current-buffer standard-output (buffer-string))))))
+            (kill-buffer standard-output))))
+      (runbook-test-replace-in-book "echo first; echo second" "echo XXX")
+      (let ((command-line-args-left (list "--" "check" file)))
+        (should (string-search "error placeholder"
+                               (with-output-to-string (should (= (catch 'exit (runbook-cli-batch)) 1))))))
+      (let ((command-line-args-left (list "--" "check" "private-nonexistent-file-name")))
+        (should (equal (with-output-to-string (should (= (catch 'exit (runbook-cli-batch)) 1)))
+                       "1: error check-unavailable: Could not read or check the runbook.\n"))))))
 
 
 ;;; review
