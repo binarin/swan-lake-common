@@ -60,14 +60,14 @@ pub(crate) const TICK: Duration = Duration::from_millis(125);
 /// The spinner's frames, one per [`TICK`].
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// How often the terminal's size is asked again.
-const SIZE_EVERY: Duration = Duration::from_secs(5);
-
 #[derive(Debug)]
 enum Out {
     Stdout,
     #[cfg(test)]
     Captured(Vec<String>),
+    /// The bytes written, as a terminal gets them.
+    #[cfg(test)]
+    Terminal(String),
 }
 
 /// The display of one follow run of `cmd`.
@@ -81,8 +81,9 @@ pub(crate) struct Display {
     log: Vec<String>,
     /// Whether the screen was cleared for the first frame.
     cleared: bool,
-    /// The terminal's rows and columns, and when they were asked.
-    size: Option<((usize, usize), Instant)>,
+    /// Asks the terminal's rows and columns; each frame does, so that a
+    /// frame after a resize fits the terminal as it is now.
+    measure: fn() -> Option<(usize, usize)>,
     /// Whether the plain display said what it follows.
     begun: bool,
     /// When it was made: the spinner turns from then.
@@ -101,7 +102,7 @@ impl Display {
             out: Out::Stdout,
             log: Vec::new(),
             cleared: false,
-            size: None,
+            measure: terminal_size,
             begun: false,
             made: Instant::now(),
         }
@@ -122,7 +123,7 @@ impl Display {
             out: Out::Captured(Vec::new()),
             log: Vec::new(),
             cleared: false,
-            size: None,
+            measure: terminal_size,
             begun: false,
             made: Instant::now(),
         }
@@ -144,12 +145,32 @@ impl Display {
         }
     }
 
+    /// A live display that keeps the bytes it writes, on a terminal whose
+    /// size `measure` says, for tests.
+    #[cfg(test)]
+    fn on_terminal(measure: fn() -> Option<(usize, usize)>) -> Self {
+        Self {
+            out: Out::Terminal(String::new()),
+            measure,
+            ..Self::captured_live()
+        }
+    }
+
+    /// The bytes written since the last call, of [`Display::on_terminal`].
+    #[cfg(test)]
+    fn written(&mut self) -> String {
+        match &mut self.out {
+            Out::Terminal(text) => std::mem::take(text),
+            _ => String::new(),
+        }
+    }
+
     /// The lines so far, for tests.
     #[cfg(test)]
     pub(crate) fn lines(&self) -> Vec<String> {
         match &self.out {
             Out::Captured(lines) => lines.clone(),
-            Out::Stdout => Vec::new(),
+            Out::Stdout | Out::Terminal(_) => Vec::new(),
         }
     }
 
@@ -161,6 +182,11 @@ impl Display {
             }
             #[cfg(test)]
             Out::Captured(lines) => lines.push(anstream::adapter::strip_str(line).to_string()),
+            #[cfg(test)]
+            Out::Terminal(text) => {
+                text.push_str(line);
+                text.push('\n');
+            }
         }
     }
 
@@ -357,6 +383,8 @@ impl Display {
                     .iter()
                     .map(|l| anstream::adapter::strip_str(l).to_string()),
             ),
+            #[cfg(test)]
+            Out::Terminal(written) => written.push_str(&text),
         }
     }
 
@@ -403,17 +431,11 @@ impl Display {
         }
     }
 
-    /// The terminal's rows and columns, asked again every [`SIZE_EVERY`].
-    fn terminal_size(&mut self) -> (usize, usize) {
-        let now = Instant::now();
-        match self.size {
-            Some((size, at)) if now - at < SIZE_EVERY => size,
-            _ => {
-                let size = terminal_size().unwrap_or((24, 80));
-                self.size = Some((size, now));
-                size
-            }
-        }
+    /// The terminal's rows and columns now: a frame cut to a size it had
+    /// before a resize would be wider or taller than it, and the terminal
+    /// would wrap and scroll its lines, leaving copies above the next frame.
+    fn terminal_size(&self) -> (usize, usize) {
+        (self.measure)().unwrap_or((24, 80))
     }
 }
 
@@ -885,6 +907,144 @@ mod tests {
                 "swl land: after 1m20s, 1 of 1 landed:",
                 "  a#1  landed  1m10s",
             ]
+        );
+    }
+
+    /// A terminal of `rows` by `cols` as far as the live display drives
+    /// it: text, newlines and the cursor moves and erases it writes. It
+    /// wraps a line too wide whatever the line-wrap mode, as a terminal
+    /// that reflows its lines on a resize does; a line scrolled off the
+    /// top goes to `history`, where a redraw cannot erase it.
+    struct Screen {
+        rows: usize,
+        cols: usize,
+        lines: Vec<Vec<char>>,
+        history: Vec<String>,
+        at: (usize, usize),
+    }
+
+    impl Screen {
+        fn new((rows, cols): (usize, usize)) -> Self {
+            Self {
+                rows,
+                cols,
+                lines: vec![Vec::new(); rows],
+                history: Vec::new(),
+                at: (0, 0),
+            }
+        }
+
+        fn resize(&mut self, (rows, cols): (usize, usize)) {
+            self.lines.resize(rows, Vec::new());
+            self.lines.iter_mut().for_each(|l| l.truncate(cols));
+            self.at = (self.at.0.min(rows - 1), self.at.1.min(cols));
+            (self.rows, self.cols) = (rows, cols);
+        }
+
+        fn newline(&mut self) {
+            self.at.1 = 0;
+            if self.at.0 + 1 < self.rows {
+                self.at.0 += 1;
+                return;
+            }
+            let top = self.lines.remove(0);
+            self.history.push(top.into_iter().collect());
+            self.lines.push(Vec::new());
+        }
+
+        fn write(&mut self, text: &str) {
+            for piece in pieces(text) {
+                match piece {
+                    Piece::Escape("\x1b[2J") => self.lines.iter_mut().for_each(Vec::clear),
+                    Piece::Escape("\x1b[H") => self.at = (0, 0),
+                    Piece::Escape("\x1b[K") => self.lines[self.at.0].truncate(self.at.1),
+                    Piece::Escape("\x1b[J") => {
+                        self.lines[self.at.0].truncate(self.at.1);
+                        self.lines[self.at.0 + 1..].iter_mut().for_each(Vec::clear);
+                    }
+                    Piece::Escape(_) => {}
+                    Piece::Shown('\n') => self.newline(),
+                    Piece::Shown(c) => {
+                        if self.at.1 == self.cols {
+                            self.newline();
+                        }
+                        let line = &mut self.lines[self.at.0];
+                        if line.len() <= self.at.1 {
+                            line.resize(self.at.1 + 1, ' ');
+                        }
+                        line[self.at.1] = c;
+                        self.at.1 += 1;
+                    }
+                }
+            }
+        }
+
+        /// The rows shown, without trailing blank ones.
+        fn shown(&self) -> Vec<String> {
+            let mut shown: Vec<String> = self.lines.iter().map(|l| l.iter().collect()).collect();
+            while shown.last().is_some_and(String::is_empty) {
+                shown.pop();
+            }
+            shown
+        }
+    }
+
+    #[test]
+    fn a_frame_after_the_terminal_narrows_fits_it_and_leaves_no_stale_lines() {
+        thread_local! {
+            static SIZE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((12, 120)) };
+        }
+        let mut d = Display::on_terminal(|| Some(SIZE.get()));
+        let rows: Vec<TableRow> = (1..=4)
+            .map(|n| {
+                row(
+                    &format!("swan-lake#{n}"),
+                    "waits: nobody",
+                    &"waiting for CI against the heads of the shared MRs ".repeat(3),
+                    Some(60),
+                )
+            })
+            .collect();
+        d.log(&["swl land: a run's line, long enough to wrap at forty columns".into()]);
+        let (left, every) = (Duration::from_secs(3357), Duration::from_secs(10));
+        let mut screen = Screen::new(SIZE.get());
+        d.table(&rows, left, every, "next look in 7s");
+        screen.write(&d.written());
+        assert!(screen.history.is_empty(), "{:?}", screen.history);
+        assert!(
+            screen.shown().iter().any(|l| l.len() > 40),
+            "{:?}",
+            screen.shown()
+        );
+
+        // Narrower and shorter: the next tick draws for the new size. Every
+        // line drawn is erased by the one after, none wraps or scrolls, and
+        // the header is on the screen once.
+        SIZE.set((8, 40));
+        screen.resize(SIZE.get());
+        for _ in 0..3 {
+            d.table(&rows, left, every, "next look in 6s");
+            let drawn = d.written();
+            screen.write(&drawn);
+            let shown = screen.shown();
+            assert!(screen.history.is_empty(), "{:?}", screen.history);
+            assert_eq!(shown.len(), drawn.matches("\x1b[K\n").count(), "{shown:?}");
+            assert!(shown.len() < 8, "{shown:?}");
+            assert!(shown.iter().all(|l| l.chars().count() < 40), "{shown:?}");
+            assert_eq!(shown[0], "swl land: 0 of 4 landed; deadline in 55");
+            let headers = shown.iter().filter(|l| l.starts_with("swl land: 0 of 4"));
+            assert_eq!(headers.count(), 1, "{shown:?}");
+        }
+
+        // Wider again: the frame takes the room back.
+        SIZE.set((12, 120));
+        screen.resize(SIZE.get());
+        d.table(&rows, left, every, "next look in 5s");
+        screen.write(&d.written());
+        assert!(screen.history.is_empty(), "{:?}", screen.history);
+        assert_eq!(
+            screen.shown()[0],
+            "swl land: 0 of 4 landed; deadline in 55m57s, looking every 10s"
         );
     }
 }
