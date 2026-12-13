@@ -5,6 +5,11 @@
 //! it. A second run that needs one of the repos stops before it writes
 //! anything; the lock goes with the process, also when it is killed. Dry
 //! runs take none.
+//!
+//! A lock is released by unlocking its file, not only by closing it: a
+//! process that another thread is spawning holds a copy of every descriptor
+//! until it execs, and with it the lock, so that closing alone could leave
+//! the repo locked for a while after the run let it go.
 
 use std::{
     collections::BTreeSet,
@@ -24,9 +29,19 @@ pub(crate) const LOCK_FILE: &str = "swl-land.lock";
 #[derive(Debug)]
 pub(crate) struct RunLock {
     /// The repos locked, and their files.
-    held: Vec<(String, File)>,
+    held: Vec<(String, LockedFile)>,
     /// What the files name.
     what: String,
+}
+
+/// A lock file this run has locked; unlocked when dropped.
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl RunLock {
@@ -87,9 +102,11 @@ pub(crate) fn acquire(config: &Config, repos: &BTreeSet<String>, what: &str) -> 
                 return Err(e).with_context(|| format!("locking {}", path.display()));
             }
         }
-        file.set_len(0)
-            .and_then(|()| file.rewind())
-            .and_then(|()| writeln!(file, "pid {} ({what})", std::process::id()))
+        let mut file = LockedFile(file);
+        file.0
+            .set_len(0)
+            .and_then(|()| file.0.rewind())
+            .and_then(|()| writeln!(file.0, "pid {} ({what})", std::process::id()))
             .with_context(|| format!("writing {}", path.display()))?;
         held.push((repo.clone(), file));
     }
@@ -159,5 +176,19 @@ mod tests {
         drop(other);
         land.extend(&config, &set(&["a", "b", "c"])).unwrap();
         assert!(acquire(&config, &set(&["b"]), "swl bump").is_err());
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_descriptor_lives_on() {
+        // A child that another thread is spawning holds a copy of every
+        // descriptor until it execs; the clone stands in for it.
+        let tmp = TempDir::new("swl-run-lock").unwrap();
+        let config = config(&tmp, &["a"]);
+        let first = acquire(&config, &set(&["a"]), "swl land a#1").unwrap();
+        let copy = first.held[0].1.0.try_clone().unwrap();
+        drop(first);
+        let second = acquire(&config, &set(&["a"]), "swl bump").unwrap();
+        drop(copy);
+        drop(second);
     }
 }
