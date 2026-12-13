@@ -100,8 +100,9 @@ fn init_prints_the_agents_paragraph_and_writes_nothing() {
 }
 
 // Checks of the documents' text rather than of swl's code: they fail
-// tests.swl, never the build of swl. `DOCUMENTS` is the table that build.rs
-// generates for every target of the package, so they see the bundle itself.
+// tests.swl-workspace, never the build of swl. `DOCUMENTS` is the table that
+// build.rs generates for every target of the package, so they see the bundle
+// itself.
 include!(concat!(env!("OUT_DIR"), "/agent_hooks.rs"));
 
 /// The command an agent runs to read a bundled document.
