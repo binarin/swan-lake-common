@@ -12,6 +12,8 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
   workspace under the umbrella's `workspaces/`), or
   `swl start <consumer>#<MR>` to join a published change (`--from` is the
   explicit form). No worktrees by hand; not the `wts-*` directories.
+- The umbrella's checkouts on master (views) move only with `swl views`;
+  never `git merge` or `git pull` in them.
 - Build and deploy from the consumer's dev shell in the workspace, so the
   workspace's `nix`, `nh` and `deploy` wrappers apply the overrides. Never
   edit `flake.lock`, or the shared inputs in `flake.nix`, by hand.
