@@ -156,9 +156,10 @@ The app reads and writes only the new database.
 
 ## In chat
 
-- Name the file once when you create it, with its host and path, as a
-  TRAMP path if the human's Emacs is elsewhere
-  (`/ssh:HOST:/home/USER/runbooks/...`).
+- Name the file once when you create it, as its absolute path on your
+  host, printed plain (`/home/USER/runbooks/<ticket>-<topic>/<topic>.org`):
+  pi links it, and the human opens it in Emacs from there. Never a TRAMP
+  name or a bare `~` path.
 - Then keep replies short and name step ids ("fixed `make-cred`, re-run
   it"). Don't paste commands that are in the file.
 - After adding or rewriting steps once the human has started, list the
