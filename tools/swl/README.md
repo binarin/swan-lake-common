@@ -113,9 +113,9 @@ binary at build time, so that they match the swl that runs. `show-document
 <topic>` prints one (`overview` first; an unknown topic lists them, exit 2),
 and `init` prints the paragraph that a project's `AGENTS.md` carries to
 point agents at the overview. Neither needs a config or a workspace, and
-neither writes anything. A test caps their sizes (the overview at 3584
-bytes, the others at 5120) and checks that every `show-document` they
-mention exists.
+neither writes anything. A test in `tests/` (run by `tests.swl`, not by
+the build) caps their sizes (the overview at 3584 bytes, the others at
+5120) and checks that every `show-document` they mention exists.
 
 `start` creates workspaces below the repos config's `workspaces` directory,
 regardless of the current directory (also with `--from`). Its default is
