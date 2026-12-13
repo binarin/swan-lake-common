@@ -62,9 +62,9 @@ on stderr.
 | watching them: `--follow`, read-only | `swl agent-hooks show-document follow` |
 | forge logins, "must be public" errors | `swl agent-hooks show-document forge` |
 | experiments and forks, dry runs | `swl agent-hooks show-document experiment` |
-| runbooks: landing, views, deploys | `swl agent-hooks show-document runbooks` |
+| authoring/reviewing runbooks: hosts, landing, views, deploys | `swl agent-hooks show-document runbooks` |
 
 ## Delegating
 
-When you hand swl work to another agent, paste this overview (and the
-topics it needs) into its task; it need not read the docs again.
+When delegating swl work, paste this overview and the relevant topics
+into the task.

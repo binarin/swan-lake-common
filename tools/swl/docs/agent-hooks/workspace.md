@@ -41,7 +41,9 @@ up below `workspaces/`, ignoring case and leading zeros: `sl-123` finds
 `SL-0123-short-name`. Several matches are an error listing them. For
 `status` and `land` (and `start`), an argument `<consumer>#<MR>`, e.g.
 `swan-lake#12`, is a published consumer MR, as with `--from`, never a
-workspace.
+workspace. A script that starts or joins a workspace should capture its
+actual root with `swl start --print-workspace`, not construct it from
+one of these selectors (`swl agent-hooks show-document start`).
 
 ## Commands
 

@@ -118,6 +118,9 @@ enum Commands {
         /// Do not fetch the sources; use the refs they already have
         #[arg(long)]
         no_fetch: bool,
+        /// On success, print only the absolute workspace directory to stdout; send progress to stderr
+        #[arg(long)]
+        print_workspace: bool,
     },
     /// Write each consumer's .envrc.local and the workspace's nix, nh and deploy wrappers
     Env {
@@ -894,6 +897,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             workspace,
             branch,
             no_fetch,
+            print_workspace,
         } => {
             let (name, from) = positional_mr(name, from)?;
             if let Some(from) = &from {
@@ -935,6 +939,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     &swl,
                 )?,
             };
+            if print_workspace {
+                started.print_workspace()?;
+            }
             if let Some(dir) = &started.cd {
                 hook::write_cd_file("swl start", dir);
             }
@@ -1653,7 +1660,14 @@ fn main() -> ExitCode {
                 command: CiCommands::Shim { .. }
             }
     );
-    style::init(cli.color);
+    let progress_to_stderr = matches!(
+        cli.command,
+        Commands::Start {
+            print_workspace: true,
+            ..
+        }
+    );
+    style::init(cli.color, progress_to_stderr);
     logging::init(shim, style::stderr_colored());
     // A removed current directory fails git and direnv in ways that do not
     // say so: refused at once, but by the shims (nix's to say) and the

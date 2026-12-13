@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::fs;
+use std::{fs, path::Path};
 
 use support::{Forge, failed, mention, stdout, text, workspace_link};
 
@@ -128,6 +128,64 @@ fn start_creates_a_workspace_and_is_rerunnable() {
     let start3 = ["start", "SL-0003", "swan-lake"];
     failed(&f.swl(&work, &start3), 2, "is not a worktree of");
     assert!(!elsewhere.join(".envrc.local").exists());
+}
+
+fn assert_workspace_record(out: &std::process::Output, workspace: &Path) {
+    assert!(out.status.success(), "{}", text(out));
+    let mut record = workspace.as_os_str().as_encoded_bytes().to_vec();
+    record.push(b'\n');
+    assert_eq!(out.stdout, record, "{}", text(out));
+}
+
+#[test]
+fn start_print_workspace_reserves_stdout_and_keeps_the_consumer_cd_file() {
+    let f = Forge::new("start-print-workspace");
+    let ws = f.root.join("Custom Space");
+    let consumer = ws.join("swan-lake");
+    let cd_file = f.root.join("cd-file");
+    let cd_env = [("SWL_CD_FILE", cd_file.to_str().unwrap())];
+    fs::write(
+        f.root.join("fakebin/direnv"),
+        "#!/bin/sh\necho direnv-child-stdout\necho direnv-child-stderr >&2\nexit 1\n",
+    )
+    .unwrap();
+    let start = [
+        "--color",
+        "always",
+        "start",
+        "--print-workspace",
+        "--no-fetch",
+        "--workspace",
+        "./Custom Space",
+        "SL-0001-Foo",
+        "swan-lake",
+    ];
+    for progress in ["new branch sl-0001-foo", "kept, on sl-0001-foo"] {
+        let out = f.swl_env(&f.root, &start, &cd_env);
+        assert_workspace_record(&out, &ws);
+        let err = String::from_utf8_lossy(&out.stderr);
+        for expected in [
+            progress,
+            "direnv-child-stdout",
+            "direnv-child-stderr",
+            "warning: direnv allow",
+        ] {
+            assert!(err.contains(expected), "{err}");
+        }
+        assert_eq!(
+            fs::read(&cd_file).unwrap(),
+            consumer.as_os_str().as_encoded_bytes()
+        );
+    }
+
+    // Fail after checkout progress, leaving the hook's file alone.
+    fs::remove_file(&cd_file).unwrap();
+    fs::write(consumer.join(".envrc.local"), "not made by swl\n").unwrap();
+    let out = f.swl_env(&f.root, &start, &cd_env);
+    failed(&out, 2, ".envrc.local");
+    assert!(out.stdout.is_empty(), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("kept, on sl-0001-foo"));
+    assert!(!cd_file.exists());
 }
 
 #[test]
@@ -283,6 +341,44 @@ fn publish_consumer(f: &Forge, branch: &str, manifest: &str, n: u64) -> String {
         &["update-ref", &format!("refs/pull/{n}/head"), &head],
     );
     head
+}
+
+#[test]
+fn start_print_workspace_joins_and_rejoins_a_published_mr() {
+    let f = Forge::new("start-from-print-workspace");
+    let feature = f.commit_on_forge("swan-lake-common", "feature", "c2");
+    f.api
+        .set_pr("swan-lake-common", 1, "open", "feature", &feature, None);
+    let head = publish_consumer(
+        &f,
+        "sl-0004-print",
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+        5,
+    );
+    let ws = f.root.join("work/sl-0004-print");
+    let cd_file = f.root.join("cd-file");
+    let cd_env = [("SWL_CD_FILE", cd_file.to_str().unwrap())];
+    for mr in [&["swan-lake#5"][..], &["--from", "swan-lake#5"]] {
+        let args = [&["start", "--print-workspace"][..], mr].concat();
+        let out = f.swl_env(&f.root, &args, &cd_env);
+        assert_workspace_record(&out, &ws);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("branch sl-0004-print"), "{err}");
+        let consumer = ws.join("swan-lake");
+        assert_eq!(f.git(&consumer, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            fs::read(&cd_file).unwrap(),
+            consumer.as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(
+            f.git(&ws.join("swan-lake-common@lib"), &["rev-parse", "HEAD"]),
+            feature
+        );
+    }
+
+    let out = f.swl(&f.root, &["start", "--print-workspace", "swan-lake#99"]);
+    failed(&out, 2, "no such MR");
+    assert!(out.stdout.is_empty(), "{}", text(&out));
 }
 
 #[test]

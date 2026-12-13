@@ -1,14 +1,22 @@
 # Runbooks
 
-swan-lake's conventions for runbooks (the runbooks skill) that land,
-build or deploy swan-lake, swan-lake-common or nixos-config.
+Project conventions for authors and reviewers, supplementary to the
+runbooks skill. The operator should need only the runbook: put the actual
+hosts, preconditions, commands and checks in it, not a pointer to this hook.
 
 ## Rules
 
-- Blocks run on the owner's Emacs host, usually furfur. Your workspace
-  is not there; the umbrella's views (checkouts on master, such as
-  `swan-lake` and `nixos-config`) are, in
-  `$HOME/personal-workspace/swan-lake-umbrella/`.
+- Blocks run on the owner's Emacs host, usually furfur, unless the runbook
+  selects a different host. For remote execution in this environment use
+  `:WHERE: /rpc:host:/absolute/directory` on a phase or step (or a file-wide
+  `#+PROPERTY: WHERE /rpc:host:/absolute/directory`); prefer `/rpc:` over
+  `/ssh:` or the `host:dir` shorthand. Name the real host and directory.
+- The author's workspace is not necessarily on the execution host. For
+  pre-landing work there, join the MR there and capture the actual workspace
+  root with `swl start --print-workspace`. Do not guess its spelling or path
+  from the branch, ticket, or the author's checkout. The umbrella's views
+  (checkouts on master) are in `$HOME/personal-workspace/swan-lake-umbrella/`
+  on the owner's host.
 - Landing is the owner's. A step that needs a merged MR holds
   `swl land --watch <consumer>#<MR>`, which the owner runs from the
   runbook (never you): it queues the MR for the lander and watches until
@@ -27,7 +35,40 @@ build or deploy swan-lake, swan-lake-common or nixos-config.
   view, once the view holds what is deployed: in Preconditions, or right
   after the views step when the deploys follow a landing.
 
-## Examples
+## Pre-landing workspace example
+
+Check for the option in `swl start --help` on the execution host before
+relying on it. If that host's approved `swl` lacks it, stop and arrange
+for a version that supports it; do not scrape the `cd` hint or improvise
+an upgrade. Use the returned root only on the same host, before landing.
+For example, for a published `swan-lake#12`:
+
+```org
+* Test the change before landing
+:PROPERTIES:
+:VAR-workspace:
+:END:
+** TODO Join swan-lake#12 and record the workspace
+:PROPERTIES:
+:ID: join-mr
+:END:
+#+begin_src bash :expect contains "--print-workspace"
+command swl start --help | grep -F -- --print-workspace
+#+end_src
+#+begin_src bash :extract (workspace "^SWL_WORKSPACE=\\(/.*\\)$")
+root=$(command swl start --print-workspace 'swan-lake#12') &&
+  printf 'SWL_WORKSPACE=%s\n' "$root"
+#+end_src
+** TODO Check the consumer flake
+:PROPERTIES:
+:ID: check-consumer
+:END:
+#+begin_src bash
+cd "$workspace/swan-lake" && direnv exec . nix flake check
+#+end_src
+```
+
+## Landing and deployment example
 
 ```org
 ** TODO Land the stack's comment fix

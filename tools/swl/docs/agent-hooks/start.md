@@ -65,6 +65,25 @@ swl start swan-lake#12
 Joining needs the forge for MR state; private consumer repos need fj's
 login (`swl agent-hooks show-document forge`).
 
+## Getting the workspace path
+
+For scripts and runbooks, use `--print-workspace` with either form of
+`start`, including reruns. On success stdout is one newline-terminated
+absolute workspace root, with the actual directory spelling, not a
+checkout path. Progress and diagnostics go to stderr; a failed start
+prints no path. Paths containing a newline cannot be printed in this mode.
+
+```sh
+workspace=$(command swl start --print-workspace 'swan-lake#12') &&
+  cd "$workspace/swan-lake"
+```
+
+Check for the option with `swl start --help` on the host running the
+command. Do not construct the path from an MR branch or parse human
+output. `command swl` bypasses the interactive shell function; that
+function still gets its first consumer checkout through `SWL_CD_FILE`,
+not through stdout.
+
 ## Next
 
 Edit and commit in the checkouts, build and test from the consumer

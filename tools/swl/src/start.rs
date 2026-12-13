@@ -5,6 +5,8 @@
 
 use std::{
     collections::BTreeMap,
+    io::{self, Write},
+    os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -614,12 +616,14 @@ fn direnv_allow(consumers: &[PathBuf]) {
         return;
     };
     for dir in consumers {
-        let status = crate::logging::status(
-            Command::new(&direnv)
-                .arg("allow")
-                .arg(dir)
-                .stdin(Stdio::null()),
-        );
+        let status = (|| {
+            let mut command = Command::new(&direnv);
+            command.arg("allow").arg(dir).stdin(Stdio::null());
+            if style::progress_to_stderr() {
+                command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
+            }
+            crate::logging::status(&mut command)
+        })();
         match status {
             Ok(s) if s.success() => style::out(format!("direnv allow {}", dir.display())),
             Ok(s) => style::tell(
@@ -642,6 +646,17 @@ pub struct Started {
     pub root: PathBuf,
     /// The first consumer's checkout, which the `cd` hint names.
     pub cd: Option<PathBuf>,
+}
+
+impl Started {
+    /// A single plain path record, with the actual bytes of the workspace name.
+    pub fn print_workspace(&self) -> Result<()> {
+        let path = self.root.as_os_str().as_encoded_bytes();
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(path)?;
+        stdout.write_all(b"\n")?;
+        Ok(())
+    }
 }
 
 /// Where a new checkout of `target` starts.
@@ -683,6 +698,9 @@ pub fn execute(
     }
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let root = root.canonicalize()?;
+    if style::progress_to_stderr() && root.as_os_str().as_encoded_bytes().contains(&b'\n') {
+        bail!("--print-workspace cannot emit a path containing a newline: {root:?}");
+    }
     let report = Report::new("swl start");
     for hint in needed {
         report.say(Tone::Warn, format!("warning: {hint}"));

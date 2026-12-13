@@ -9,7 +9,10 @@ use std::{
     cell::RefCell,
     fmt::Display,
     io::Write,
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anstream::ColorChoice;
@@ -24,18 +27,25 @@ pub enum ColorWhen {
     Never,
 }
 
-/// Sets the colour choice for every stream of the process, and whether MR
-/// references and workspace names are links: with colour on stdout and
-/// stderr both, so that a message prints its plain URL wherever one of them
-/// has no colour.
-pub fn init(when: ColorWhen) {
+static PROGRESS_TO_STDERR: AtomicBool = AtomicBool::new(false);
+
+/// Sets the progress stream, the colour choice for every stream of the
+/// process, and whether MR references and workspace names are links: only
+/// with colour on both human output streams.
+pub fn init(when: ColorWhen, progress_to_stderr: bool) {
+    PROGRESS_TO_STDERR.store(progress_to_stderr, Ordering::Relaxed);
     match when {
         ColorWhen::Auto => ColorChoice::Auto,
         ColorWhen::Always => ColorChoice::Always,
         ColorWhen::Never => ColorChoice::Never,
     }
     .write_global();
-    crate::mr_ref::set_links(stdout_colored() && stderr_colored());
+    crate::mr_ref::set_links((progress_to_stderr || stdout_colored()) && stderr_colored());
+}
+
+/// Whether stdout is reserved for a machine-readable result.
+pub fn progress_to_stderr() -> bool {
+    PROGRESS_TO_STDERR.load(Ordering::Relaxed)
 }
 
 /// Whether stdout gets colour, as the choice and the stream decide.
@@ -121,7 +131,7 @@ pub fn line(prefix: &str, tone: Tone, msg: impl Display) -> String {
     format!("{}: {}", paint(PREFIX, prefix), paint(tone.style(), msg))
 }
 
-/// `<prefix>: <msg>` on stdout ([`out`]), the message in `tone`.
+/// `<prefix>: <msg>` on the progress stream ([`out`]), the message in `tone`.
 pub fn say(prefix: &str, tone: Tone, msg: impl Display) {
     out(line(prefix, tone, msg));
 }
@@ -133,7 +143,7 @@ thread_local! {
     static CAPTURED_STDOUT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-/// A line of progress on stdout, or kept by the innermost
+/// A line of progress on the configured stream, or kept by the innermost
 /// [`captured_stdout`]: the lines of the multi-step commands
 /// ([`crate::report::Report`]) and of the steps they share (`start`, `env`),
 /// which `swl land --follow` shows in its own display.
@@ -147,7 +157,11 @@ pub fn out(line: impl Display) {
         None => Some(line),
     });
     if let Some(line) = line {
-        let _ = writeln!(anstream::stdout(), "{line}");
+        if progress_to_stderr() {
+            emit(line);
+        } else {
+            let _ = writeln!(anstream::stdout(), "{line}");
+        }
     }
 }
 
