@@ -872,6 +872,44 @@ echo three
     (should (equal (runbook-test-block-results "multi" 1) ": one\n"))
     (should (equal (runbook-test-block-results "multi" 2) ": two\n"))))
 
+(ert-deftest runbook-test-capture-function-sees-output-up-to-each-marker ()
+  (runbook-test-with-book runbook-test-multi-book
+    (let ((runbook-run-function #'runbook-test-deferred-runner)
+          (received "")
+          (chunk "")
+          shown)
+      (runbook--start (current-buffer) (runbook-resolve-step "multi"))
+      (let* ((run (car runbook-test-runs))
+             (nonce (runbook-run-nonce run))
+             (stream (concat "==> header\n" (runbook--marker nonce 'start 1)
+                             "\e[1mone\e[0m\r\n" (runbook--marker nonce 'end 1 0)
+                             "==> header\n" (runbook--marker nonce 'start 2)
+                             "two, cut off\r\n")))
+        (setf (runbook-run-send-function run) #'ignore
+              (runbook-run-capture-function run)
+              (lambda (kind tail)
+                ;; What a terminal fed up to the marker would have got.
+                (push (cons kind (substring (concat received chunk)
+                                            0 (- (+ (length received) (length chunk)) tail)))
+                      shown)
+                (and (eq kind 'end) "captured\n")))
+        (dolist (piece (seq-partition stream 7))
+          (setq chunk piece)
+          (runbook-run-receive run piece)
+          (setq received (concat received piece)
+                chunk ""))
+        (runbook-run-finish run 1)
+        (should (equal (reverse shown)
+                       (list (cons 'start (concat "==> header\n" (runbook--marker nonce 'start 1)))
+                             (cons 'end (concat "==> header\n" (runbook--marker nonce 'start 1)
+                                                "\e[1mone\e[0m\r\n" (runbook--marker nonce 'end 1 0)))
+                             (cons 'start (substring stream 0 (- (length stream) (length "two, cut off\r\n"))))
+                             (cons 'end stream))))
+        ;; Raw output is not kept when the runner captures it.
+        (should-not (cl-some #'runbook-block-run-chunks (runbook-run-blocks run)))))
+    (should (equal (runbook-test-block-results "multi" 1) ": captured\n"))
+    (should (equal (runbook-test-block-results "multi" 2) ": captured\n"))))
+
 (ert-deftest runbook-test-marker-of-another-run-is-output ()
   (runbook-test-with-book runbook-test-book
     (runbook-test-run "first" (concat "hello\n" (runbook--marker "0000" 'end 1 0) "after\n") 0)
@@ -1239,13 +1277,13 @@ Batch Emacs has one frame, so the frame test is replaced."
     (should (equal (runbook-test-status "second") "DONE"))
     (should (equal (runbook-test-status "first") "TODO"))))
 
-(ert-deftest runbook-test-run-sets-no-color ()
+(ert-deftest runbook-test-run-keeps-colours ()
   (runbook-test-with-book runbook-test-book
     (let ((runbook-run-function #'runbook-test-deferred-runner))
       (runbook--start (current-buffer) (runbook-resolve-step "first"))
       (let ((environment (runbook-run-environment (car runbook-test-runs))))
-        (should (member "NO_COLOR=1" environment))
-        (should (member "CLICOLOR=0" environment))
+        (should (equal (length environment) 1))
+        (should (string-prefix-p "RUNBOOK_DRIVER=" (car environment)))
         (should-not (cl-find-if (lambda (entry) (string-prefix-p "TERM=" entry)) environment)))
       (runbook-run-finish (car runbook-test-runs) 1))))
 
@@ -1981,7 +2019,7 @@ hostname
         (should (equal (car written) "/mock::/tmp/"))
         (should (string-prefix-p "rm -f -- \"$0\"\n" (cdr written)))
         (should (equal (runbook-run-command run) "exec bash /tmp/runbook-driver-x"))
-        (should (equal (runbook-run-environment run) '("NO_COLOR=1" "CLICOLOR=0")))
+        (should-not (runbook-run-environment run))
         (runbook-run-finish run 1)))))
 
 

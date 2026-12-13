@@ -180,7 +180,7 @@ some-command --flag
   refused. A remote run is a ghostel terminal over TRAMP: the driver
   script goes to a file on that host that only you can read, and removes
   itself when it starts; `bash` and the blocks' shells must be there.
-- **`:expect`**: checks the output (without terminal escapes) must pass, all
+- **`:expect`**: checks the output (the text the terminal showed) must pass, all
   of them. A bare string means `contains`. Arguments are Lisp strings, so
   a regexp backslash is written twice.
   - `contains "text"`, `not_contains "text"`
@@ -221,7 +221,7 @@ environment (not its command line), as plain, unexported variables.
 - **`:extract (dev "^\\(/dev/hidraw[0-9]+\\)")`**: a block header
   argument of Lisp lists, one per variable, as `:expect` takes them.
   The value is what group 1 matched, else the whole match, in the
-  output without escape codes; letter case counts. It runs when the
+  output as the terminal showed it; letter case counts. It runs when the
   block passed otherwise, also on a `:sensitive` block, from the output
   in memory, whose slots must then be sensitive. Several distinct values
   are written under the block's results as a single-select checkbox list
@@ -380,16 +380,20 @@ it ends:
 - `:EXIT:` holds the exit status of the last block that ran (128+N for a
   signal); `:VERDICT:` `pass` or `fail: ...` (`block N: ...` with several
   blocks) when a block that ran has `:expect` or `:extract`;
-- the full output of the run, without terminal escapes, goes to
+- the full output of the run goes to
   `FILE.d/<id>.log` next to the
   file (for `deploy.org`, `deploy.d/`), after the values of the variables
   the run passed, one section per block with its shell, exit, verdict
   and command; the previous attempt's log is kept as `<id>.N.log`. A run
   of sensitive blocks only writes no log.
 
-The terminal takes input (PIN prompts, `read`). The run gets `NO_COLOR=1`
-and `CLICOLOR=0`, so tools that honour them print no colours; `TERM` stays
-the terminal's, which interactive prompts need. Between blocks the terminal waits for Emacs to judge the block that ended
+The terminal takes input (PIN prompts, `read`), and blocks run with its
+colours and `TERM`, which interactive prompts need. Results, logs and what
+`:expect` and `:extract` see are the text the terminal showed between the
+block's markers, taken from the terminal buffer, without colours. That is
+best effort: output past the scrollback limit, before a screen clear or
+on the alternate screen (full-screen programs) may be lost; a block whose
+output must be kept `tee`s it to a file. Between blocks the terminal waits for Emacs to judge the block that ended
 and type a go or stop token, which the terminal does not echo.
 
 The buffer follows its file (`auto-revert-mode`, remote files too), reverts

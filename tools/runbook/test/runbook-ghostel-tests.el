@@ -306,14 +306,14 @@ echo not-reached
         (should (eq (selected-window) other-window))
         (should (equal (with-current-buffer book (runbook-test-status "passes")) "DONE"))))))
 
-(ert-deftest runbook-ghostel-test-no-color-and-plain-logs ()
+(ert-deftest runbook-ghostel-test-colours-and-plain-logs ()
   (runbook-ghostel-test-with-book "\
 * TODO Colours
 :PROPERTIES:
 :ID: colours
 :END:
 #+begin_src bash
-echo \"no_color=$NO_COLOR clicolor=$CLICOLOR term=$TERM\"
+echo \"no_color=${NO_COLOR-unset} clicolor=${CLICOLOR-unset} term=$TERM\"
 printf '\\033[31mred\\033[0m\\n'
 #+end_src
 "
@@ -322,11 +322,134 @@ printf '\\033[31mred\\033[0m\\n'
     (should (equal (runbook-test-status "colours") "DONE"))
     (let ((results (runbook-test-block-results "colours" 1))
           (log (runbook-test-disk-text (expand-file-name "book.d/colours.log" dir))))
-      (should (string-match-p "^: no_color=1 clicolor=0 term=\\([^ \n]+\\)$" results))
+      (should (string-match-p "^: no_color=unset clicolor=unset term=\\([^ \n]+\\)$" results))
       ;; The terminal's TERM stays, for interactive programs.
       (should-not (string-match-p "term=dumb\\|term=$" results))
       (should (string-match-p "^red$" log))
       (should-not (string-match-p "\e" log)))))
+
+(defconst runbook-ghostel-test-capture-book "\
+* TODO Coloured
+:PROPERTIES:
+:ID: coloured
+:END:
+#+begin_src bash :expect contains \"red plain\"
+printf '\\033[31mred\\033[0m plain\\n'
+printf '\\033[1;38;5;208mbold orange\\033[0m\\n'
+#+end_src
+* TODO Progress
+:PROPERTIES:
+:ID: progress
+:END:
+#+begin_src bash
+for i in 1 2 3; do printf '\\rprogress %d/3' \"$i\"; sleep 0.05; done; printf '\\n'
+#+end_src
+* TODO Cursor moves
+:PROPERTIES:
+:ID: cursor
+:END:
+#+begin_src bash
+printf 'one\\ntwo\\n\\033[1Aanother\\nab\\bc\\n'
+#+end_src
+* TODO Several blocks
+:PROPERTIES:
+:ID: several
+:END:
+#+begin_src bash
+printf '\\033[32mfirst\\033[0m\\n'
+#+end_src
+#+begin_src bash
+printf 'second\\n'
+#+end_src
+* TODO Masked
+:PROPERTIES:
+:ID: masked
+:VAR-pin+sensitive: 4711-secret
+:END:
+#+begin_src bash
+printf 'pin=\\033[1m%s\\033[0m\\n' \"$pin\"
+#+end_src
+* TODO Long line
+:PROPERTIES:
+:ID: long
+:END:
+#+begin_src bash
+printf '%0300d\\n' 0 | tr 0 x
+#+end_src
+* TODO Many lines
+:PROPERTIES:
+:ID: many
+:END:
+#+begin_src bash
+seq 1 100
+#+end_src
+* TODO Cut off
+:PROPERTIES:
+:ID: cut
+:END:
+#+begin_src bash
+echo partial; kill -KILL \"$PPID\"
+#+end_src
+")
+
+(defun runbook-ghostel-test-run-captured (id)
+  "Run step ID of the capture book; return its first block's results."
+  (runbook--start (current-buffer) (runbook-resolve-step id nil t))
+  (runbook-ghostel-test-wait (runbook--file-key) id)
+  (runbook-test-block-results id 1))
+
+(ert-deftest runbook-ghostel-test-captures-coloured-output-as-text ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (should (equal (runbook-ghostel-test-run-captured "coloured") ": red plain\n: bold orange\n"))
+    ;; The :expect looked at the same text.
+    (should (equal (runbook-test-status "coloured") "DONE"))
+    (should (equal (runbook-test-property "coloured" "VERDICT") "pass"))
+    (let ((log (runbook-test-disk-text (expand-file-name "book.d/coloured.log" dir))))
+      (should (string-match-p "^red plain\nbold orange\n\\'" log))
+      (should-not (string-search "\e" log)))))
+
+(ert-deftest runbook-ghostel-test-captures-the-last-progress-line ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (should (equal (runbook-ghostel-test-run-captured "progress") ": progress 3/3\n"))))
+
+(ert-deftest runbook-ghostel-test-captures-rows-as-redrawn ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (should (equal (runbook-ghostel-test-run-captured "cursor") ": one\n: another\n: ac\n"))))
+
+(ert-deftest runbook-ghostel-test-captures-each-block-apart ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (should (equal (runbook-ghostel-test-run-captured "several") ": first\n"))
+    (should (equal (runbook-test-block-states "several") "DONE DONE"))
+    (should (equal (runbook-test-block-results "several" 2) ": second\n"))))
+
+(ert-deftest runbook-ghostel-test-captured-output-is-masked ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (should (equal (runbook-ghostel-test-run-captured "masked") ": pin=••••\n"))
+    (should-not (string-search "4711-secret"
+                               (runbook-test-disk-text (expand-file-name "book.d/masked.log" dir))))))
+
+(ert-deftest runbook-ghostel-test-captured-long-line-is-one-line ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (should (equal (runbook-ghostel-test-run-captured "long")
+                   (concat ": " (make-string 300 ?x) "\n")))))
+
+(ert-deftest runbook-ghostel-test-captures-output-past-the-screen ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (runbook-ghostel-test-run-captured "many")
+    (should (equal (runbook-test-status "many") "DONE"))
+    (should (string-search "[... 80 earlier lines in book.d/many.log]\n81\n"
+                           (runbook-test-disk-text file)))
+    (should (string-suffix-p (concat "\n# output:\n"
+                                     (mapconcat (lambda (n) (format "%d\n" n)) (number-sequence 1 100) ""))
+                             (runbook-test-disk-text (expand-file-name "book.d/many.log" dir))))))
+
+(ert-deftest runbook-ghostel-test-captures-block-cut-off ()
+  (runbook-ghostel-test-with-book runbook-ghostel-test-capture-book
+    (should (equal (runbook-ghostel-test-run-captured "cut") ": partial\n"))
+    (should (equal (runbook-test-status "cut") "FAIL"))
+    ;; Not the footer `ghostel-compile' writes when the command ends.
+    (should-not (string-search "Compilation"
+                               (runbook-test-disk-text (expand-file-name "book.d/cut.log" dir))))))
 
 (defconst runbook-ghostel-test-vars-book "\
 * Phase

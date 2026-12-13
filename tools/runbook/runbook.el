@@ -68,7 +68,9 @@ directory is on the Emacs host, or a remote (TRAMP) directory; the
 command then runs on that host.  It sets `runbook-run-send-function'
 to a function that types a string into the terminal, passes every
 chunk of raw output to `runbook-run-receive', and calls
-`runbook-run-finish' once with the exit status when the command ends."
+`runbook-run-finish' once with the exit status when the command ends.
+It may set `runbook-run-capture-function' to take each block's output
+from its terminal as the terminal showed it."
   :type 'function)
 
 (defconst runbook-todo-keywords '("TODO" "NEXT" "FAIL" "AGNT" "|" "DONE" "CNCL")
@@ -1099,7 +1101,9 @@ Nothing in the buffer or elsewhere is changed."
   "Return RAW terminal output as plain text.
 Drops escape sequences and control characters, turns CRLF into LF and
 keeps only what follows the last carriage return on a line, which is
-what a terminal leaves visible."
+what a terminal leaves visible.  It is the fallback where no terminal
+buffer holds the output: pasted output, and that of a runner that sets
+no `runbook-run-capture-function'."
   (let ((text raw))
     ;; OSC strings end with BEL or ST; CSI sequences end with a final byte.
     (setq text (replace-regexp-in-string "\e][^\a\e]*\\(?:\a\\|\e\\\\\\)" "" text t t))
@@ -1307,15 +1311,24 @@ declarations."
 
 (cl-defstruct (runbook-block-run (:constructor runbook-block-run--create) (:copier nil))
   "One src block within a run: what it runs and how it ended.
+CHUNKS is its raw output, kept when the runner does not capture it;
+OUTPUT is the text its terminal showed, when the runner captures it.
 EXTRACTED holds what each of its :extract targets found, (TARGET . VALUES)."
   index hash lang shell command expect extract sensitive errexit variables
-  chunks exit failures extracted)
+  chunks output exit failures extracted)
 
 (cl-defstruct (runbook-run (:constructor runbook-run--create) (:copier nil))
   "One attempt at running a step, or one block of it.
-MASKS are the sensitive values that results and logs must not show."
+MASKS are the sensitive values that results and logs must not show.
+CAPTURE-FUNCTION, when the runner sets it, takes each block's output from
+the terminal as it shows it.  When `runbook-run-receive' sees a block's
+start or end marker, it is called with `start' or `end' and TAIL, the
+number of characters at the end of the chunk received that follow the
+marker: the terminal must first show everything before them.  At `end'
+it returns the text the terminal shows since the block's start; it is
+also called with `end' and 0 when the command ended within a block."
   file buffer id log-id attempt scope block-count blocks directory runner variables per-block-bindings masks
-  command shell environment nonce pending current send-function
+  command shell environment nonce pending current send-function capture-function
   started finished terminal step-status verdict exit)
 
 (defvar runbook--live-runs nil
@@ -1515,15 +1528,10 @@ A remote one is checked over its connection."
          (remote
           (setq driver (runbook--write-remote-driver directory (runbook--driver-script run t)))
           (setf (runbook-run-shell run) "sh"
-                (runbook-run-command run) (concat "exec bash " (shell-quote-argument (file-local-name driver) t))
-                (runbook-run-environment run) (list "NO_COLOR=1" "CLICOLOR=0")))
+                (runbook-run-command run) (concat "exec bash " (shell-quote-argument (file-local-name driver) t))))
          (t
           (setf (runbook-run-environment run)
-                (list (concat "RUNBOOK_DRIVER=" (runbook--driver-script run))
-                      ;; Output goes into the file and logs: no colours, but
-                      ;; the terminal's TERM stays for interactive prompts.
-                      "NO_COLOR=1"
-                      "CLICOLOR=0"))))
+                (list (concat "RUNBOOK_DRIVER=" (runbook--driver-script run))))))
         (unless (equal runbook--open-step id)
           (runbook--leave-step runbook--open-step))
         (setq runbook--open-step id)
@@ -1567,14 +1575,18 @@ A remote one is checked over its connection."
   "Move pending output of RUN into its blocks; non-nil if a marker was seen."
   (let* ((pending (runbook-run-pending run))
          (current (runbook-run-current run))
+         (capture (runbook-run-capture-function run))
          (prefix (concat (regexp-quote runbook--marker-prefix) (runbook-run-nonce run))))
     (if (null current)
         ;; Between blocks: only the driver's own lines, shown but not kept.
         (if (string-match (concat prefix ":start:\\([0-9]+\\)\a") pending)
-            (let ((index (string-to-number (match-string 1 pending))))
-              (setf (runbook-run-pending run) (substring pending (match-end 0))
+            (let ((index (string-to-number (match-string 1 pending)))
+                  (rest (substring pending (match-end 0))))
+              (setf (runbook-run-pending run) rest
                     (runbook-run-current run)
                     (cl-find index (runbook-run-blocks run) :key #'runbook-block-run-index))
+              (when capture
+                (funcall capture 'start (length rest)))
               t)
           (setf (runbook-run-pending run)
                 (substring pending (runbook--marker-tail-start pending)))
@@ -1582,13 +1594,16 @@ A remote one is checked over its connection."
       (if (string-match (concat prefix ":end:[0-9]+:\\([0-9]+\\)\a") pending)
           (let ((exit (string-to-number (match-string 1 pending)))
                 (rest (substring pending (match-end 0))))
-            (push (substring pending 0 (match-beginning 0)) (runbook-block-run-chunks current))
+            (if capture
+                (setf (runbook-block-run-output current) (funcall capture 'end (length rest)))
+              (push (substring pending 0 (match-beginning 0)) (runbook-block-run-chunks current)))
             (setf (runbook-run-pending run) rest
                   (runbook-run-current run) nil)
             (runbook--end-block run current exit)
             t)
         (let ((keep (runbook--marker-tail-start pending)))
-          (push (substring pending 0 keep) (runbook-block-run-chunks current))
+          (unless capture
+            (push (substring pending 0 keep) (runbook-block-run-chunks current)))
           (setf (runbook-run-pending run) (substring pending keep))
           nil)))))
 
@@ -1596,13 +1611,20 @@ A remote one is checked over its connection."
   "Return all output of BLOCK as decoded text."
   (decode-coding-string (apply #'concat (reverse (runbook-block-run-chunks block))) 'utf-8))
 
+(defun runbook--block-text (block)
+  "Return the output of BLOCK as plain text.
+That is the text its terminal showed when the runner captured it, else
+its raw output without terminal escapes."
+  (or (runbook-block-run-output block)
+      (runbook-clean-output (runbook--block-raw-output block))))
+
 (defun runbook--judge-block (block exit &optional output)
   "Record that BLOCK ended with EXIT; judge its :expect and run its :extract.
-Both look at OUTPUT, by default the block's own output without terminal
-escapes.  Values are extracted only when the block passed otherwise; a
-target that found nothing, or several values for a sensitive slot, which
+Both look at OUTPUT, by default the block's own output as plain text.
+Values are extracted only when the block passed otherwise; a target
+that found nothing, or several values for a sensitive slot, which
 can't be listed in the file, fails the block."
-  (let ((text (or output (runbook-clean-output (runbook--block-raw-output block)))))
+  (let ((text (or output (runbook--block-text block))))
     (setf (runbook-block-run-exit block) exit
           (runbook-block-run-failures block)
           (runbook-judge-expect (runbook-block-run-expect block) text)
@@ -1741,7 +1763,9 @@ ERROR-MESSAGE is set when the runner failed to start."
     (setq runbook--live-runs (delq run runbook--live-runs))
     ;; A block without an end marker ended with the whole command.
     (when-let* ((current (runbook-run-current run)))
-      (push (runbook-run-pending run) (runbook-block-run-chunks current))
+      (if-let* ((capture (runbook-run-capture-function run)))
+          (setf (runbook-block-run-output current) (funcall capture 'end 0))
+        (push (runbook-run-pending run) (runbook-block-run-chunks current)))
       (setf (runbook-run-pending run) nil
             (runbook-run-current run) nil)
       (runbook--judge-block current (if (eql exit 0) 1 (or exit 1))))
@@ -1829,9 +1853,8 @@ is preferred."
 
 (defun runbook--block-output (run block)
   "Return the output of BLOCK of RUN as results and logs keep it.
-Terminal escapes are dropped and sensitive values masked."
-  (runbook-mask-output (runbook-clean-output (runbook--block-raw-output block))
-                       (runbook-run-masks run)))
+That is its plain text with sensitive values masked."
+  (runbook-mask-output (runbook--block-text block) (runbook-run-masks run)))
 
 (defun runbook--block-results (run block log-written log file)
   "Return the #+RESULTS text of BLOCK of RUN.
@@ -1853,8 +1876,8 @@ LOG is the run's log next to the runbook FILE; LOG-WRITTEN says if it exists."
 (defun runbook--write-log (run exit)
   "Write the output of RUN, whose command ended with EXIT, to the step's log.
 The log starts with the values of the variables the run passed,
-sensitive ones masked.  The output is kept without terminal escapes and
-with sensitive values masked, as in the results.  The log of the
+sensitive ones masked.  The output is kept as plain text with sensitive
+values masked, as in the results.  The log of the
 previous attempt is kept under its attempt number."
   (let* ((file (runbook-run-file run))
          (id (runbook-run-log-id run))
