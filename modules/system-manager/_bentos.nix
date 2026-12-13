@@ -1,4 +1,5 @@
-# `common` is swan-lake-common's flake: its system-manager input.
+# `common` is swan-lake-common's flake: its system-manager input and its
+# tramp-rpc-server package.
 common:
 {
   self,
@@ -44,6 +45,7 @@ common:
         environment.systemPackages = with pkgs; [
           system-manager
           zsh
+          common.packages.${pkgs.stdenv.hostPlatform.system}.tramp-rpc-server
         ];
 
         boot.kernel.sysctl = {

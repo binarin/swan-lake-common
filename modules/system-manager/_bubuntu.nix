@@ -1,5 +1,5 @@
-# `common` is swan-lake-common's flake: its generic chrome-policies module
-# and its system-manager input.
+# `common` is swan-lake-common's flake: its generic chrome-policies module,
+# its system-manager input and its tramp-rpc-server package.
 common:
 {
   self,
@@ -120,6 +120,7 @@ common:
       config = {
         environment.systemPackages = [
           pkgs.system-manager
+          common.packages.${pkgs.stdenv.hostPlatform.system}.tramp-rpc-server
         ];
 
         boot.kernel.sysctl = {
