@@ -11,7 +11,8 @@ committed. For the consumer checkout `<consumer>`:
    found or opened as a draft (`WIP: <first commit's subject>`). A HEAD
    already in the base is skipped.
    A ticket ID in the branch name is named in a new MR's title and body
-   (`WIP: SL-123: <subject>`, `Ticket: SL-123`), consumer MRs included.
+   (`WIP: SL-123: <subject>`, `Ticket: SL-123`), consumer MRs included;
+   the title names it once when the subject has it already (`(SL-123)`).
 2. The MRs are written into the consumer's `swl.toml`, committed alone on
    the consumer branch (`swl: manifest for swan-lake-common#24`).
 3. The consumer branch is pushed and its MR found or opened (not a draft;

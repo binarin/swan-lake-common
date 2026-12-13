@@ -261,8 +261,9 @@ pub(crate) fn title_and_body(
 
 /// The MR title and body for `branch` with commit `subjects`, oldest
 /// first. A ticket ID in the branch name ([`ticket_in`]), written as
-/// `SL-349`, prefixes the title unless the subject starts with it
-/// already, and is a `Ticket:` line before the subjects in the body.
+/// `SL-349`, prefixes the title unless the subject names it already
+/// ([`names_ticket`]), and is a `Ticket:` line before the subjects in the
+/// body.
 fn compose_title_and_body(
     branch: &str,
     subjects: &[&str],
@@ -281,7 +282,7 @@ fn compose_title_and_body(
         Some(ticket) => {
             let id = ticket.to_uppercase();
             body.push_str(&format!("Ticket: {id}\n\n"));
-            if starts_with_ticket(&subject, ticket) {
+            if names_ticket(&subject, ticket) {
                 subject
             } else {
                 format!("{id}: {subject}")
@@ -297,15 +298,36 @@ fn compose_title_and_body(
     (title, body)
 }
 
-/// Whether `text` starts with the ticket ID `ticket` (as [`ticket_in`]
-/// gives it), in any case and zero padding.
-fn starts_with_ticket(text: &str, ticket: &str) -> bool {
+/// Whether `text` has the ticket ID `ticket` (as [`ticket_in`] gives it)
+/// as a whole token anywhere, in any case and zero padding: `x (SL-0349)`
+/// names `sl-349`; `SL-3490` and `xSL-349` do not.
+fn names_ticket(text: &str, ticket: &str) -> bool {
     let lower = text.to_lowercase();
-    let Some(rest) = lower.strip_prefix("sl-") else {
-        return false;
-    };
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    !digits.is_empty() && ticket_in(&format!("sl-{digits}")).as_deref() == Some(ticket)
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("sl-").map(|i| i + from) {
+        from = i + 1;
+        if lower[..i]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let rest = &lower[i + 3..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty()
+            || rest[digits.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        if ticket_in(&format!("sl-{digits}")).as_deref() == Some(ticket) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The open MR from the branch into its base, found in the forge's list of
@@ -625,14 +647,30 @@ mod tests {
     }
 
     #[test]
-    fn title_keeps_a_subject_that_starts_with_the_ticket() {
-        for subject in ["SL-349: x", "sl-0349 x", "Sl-00349-x"] {
+    fn title_keeps_a_subject_that_names_the_ticket() {
+        for subject in [
+            "SL-349: x",
+            "sl-0349 x",
+            "Sl-00349-x",
+            "x SL-349",
+            "foo: bar (SL-349)",
+            "foo: bar (SL-0349)",
+            "foo: bar (sl-00349)",
+            "x (SL-3490, SL-349)",
+        ] {
             let (title, body) = compose_title_and_body("sl-0349-foo", &[subject], "", "o");
             assert_eq!(title, subject);
             assert!(body.starts_with("Ticket: SL-349\n"), "{body}");
         }
-        // Another ticket, or the ID later in the subject, is not it.
-        for subject in ["SL-34: x", "SL-3490: x", "x SL-349"] {
+        // Another ticket, or the ID inside a longer token, is not it.
+        for subject in [
+            "SL-34: x",
+            "SL-3490: x",
+            "x (SL-34)",
+            "x (SL-3490)",
+            "xSL-349",
+            "x SL-349a",
+        ] {
             let (title, _) = compose_title_and_body("sl-0349-foo", &[subject], "", "o");
             assert_eq!(title, format!("SL-349: {subject}"));
         }

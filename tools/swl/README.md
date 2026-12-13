@@ -1809,7 +1809,9 @@ From a workspace, for the consumer checkout `<consumer>`:
    title `WIP: ` and the first commit's subject, body the commit list).
    A ticket ID in the branch name (`sl-0123-x`) is named in both, as
    `SL-123`: the title is `WIP: SL-123: <subject>` (unless the subject
-   starts with that ID already), the body starts with `Ticket: SL-123`.
+   names that ID already, anywhere as a whole word, in any case and zero
+   padding: `x (SL-0123)`, not `SL-1234`), the body starts with
+   `Ticket: SL-123`.
    Only a new MR gets them; an existing MR's title and body are left as
    they are. When the forge refuses to open it because it has one already
    (409 or 422), that one is looked up again and used; publish fails only

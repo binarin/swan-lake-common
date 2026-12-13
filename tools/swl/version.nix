@@ -9,6 +9,6 @@
 # both sides, the bigger value wins: take the larger changeNumber (or that
 # plus one) and the later changeTimestamp.
 {
-  changeNumber = 8;
-  changeTimestamp = "2026-12-13T14:44:42Z";
+  changeNumber = 9;
+  changeTimestamp = "2026-12-13T18:22:56Z";
 }
