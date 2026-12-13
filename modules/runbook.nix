@@ -28,11 +28,13 @@
         meta.description = "Read a runbook's state and settle its review points, without Emacs";
       };
 
-      # The ERT suites of tools/runbook, against its sources, in the Emacs
-      # the configuration uses (it carries ghostel and the packaged runbook).
-      # The ghostel suite runs real terminals, which needs a pty; requiring
-      # runbook-ghostel first keeps it from being skipped. Then a smoke test
-      # of the runbook command as packaged, on a copy of the review demo.
+      # The ghostel suite of tools/runbook, against its sources, in the Emacs
+      # the configuration uses (it carries ghostel and the packaged runbook,
+      # whose build runs the in-process suites). It runs real terminals,
+      # which needs a pty; requiring runbook-ghostel first keeps it from
+      # being skipped. It loads runbook-tests.el for its helpers, so a
+      # selector keeps those tests out. Then a smoke test of the runbook
+      # command as packaged, on a copy of the review demo.
       tests.runbook =
         pkgs.runCommand "runbook-tests"
           {
@@ -48,11 +50,8 @@
               cd ${../tools/runbook}
               emacs --batch -Q -L . -L test \
                 --eval "(require 'runbook-ghostel)" \
-                -l test/runbook-tests.el \
-                -l test/runbook-matrix-tests.el \
-                -l test/runbook-cli-tests.el \
                 -l test/runbook-ghostel-tests.el \
-                -f ert-run-tests-batch-and-exit
+                --eval '(ert-run-tests-batch-and-exit "^runbook-ghostel-test-")'
             )
 
             book="$TMPDIR/books/demo.org"

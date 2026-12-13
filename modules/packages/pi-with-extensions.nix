@@ -583,15 +583,10 @@ let
                 data = stripCodeCopyMarkers(data);'
       '';
 
+      # lib/pi-tui-patches-test.mjs runs with node against the patched pi-tui
+      # JS, right before it is compiled, and against a copy of it taken before
+      # patching, which is removed again so that nothing else sees it.
       piPatched = pi.overrideAttrs (old: {
-        preInstall = piTuiPatches + old.preInstall or "";
-      });
-
-      # Runs lib/pi-tui-patches-test.mjs with node against the patched pi-tui
-      # JS that piPatched compiles, from the same source and npm dependencies,
-      # and against a copy of it taken before patching; nothing is compiled.
-      piTuiPatchesTest = pi.overrideAttrs {
-        pname = "pi-tui-patches-test";
         preInstall = ''
           cp -r node_modules/@earendil-works/pi-tui node_modules/@earendil-works/pi-tui-upstream
         ''
@@ -600,14 +595,10 @@ let
           node ${../../lib/pi-tui-patches-test.mjs} \
             node_modules/@earendil-works/pi-tui/dist \
             node_modules/@earendil-works/pi-tui-upstream/dist
-        '';
-        installPhase = ''
-          runHook preInstall
-          touch $out
-        '';
-        doInstallCheck = false;
-        dontFixup = true;
-      };
+          rm -rf node_modules/@earendil-works/pi-tui-upstream
+        ''
+        + old.preInstall or "";
+      });
 
       # A named directory with index.ts gives a short label in Pi's
       # extension list instead of the hashed store file name.
@@ -639,8 +630,58 @@ let
             "exec \"$out/libexec/pi/pi\""
         wrapProgram "$out/bin/pi" \
           --add-flags ${lib.escapeShellArg "--extension ${pi-subagents} --extension ${pi-claude-bridge} --extension ${subagentsClaudeBridge}/subagents-claude-bridge"}
+
+        binary=$out/libexec/pi/pi
+
+        # The binary carries the word-selection joiners # @ : ? = & % (a
+        # single copy of the Set, so no unpatched pi-tui).
+        joiners=$(grep -a -o 'TERMINAL_WORD_SELECTION_JOINERS = new Set([^;]*;' "$binary") || true
+        echo "$joiners"
+        if [ -z "$joiners" ] || [ "$(wc -l <<<"$joiners")" != 1 ]; then
+          echo "expected exactly one TERMINAL_WORD_SELECTION_JOINERS Set" >&2
+          exit 1
+        fi
+        for joiner in '"#"' '"@"' '":"' '"?"' '"="' '"&"' '"%"'; do
+          if ! grep -q -F "$joiner" <<<"$joiners"; then
+            echo "word-selection joiners lack $joiner" >&2
+            exit 1
+          fi
+        done
+
+        # The binary carries, in its only copy of pi-tui, each soft-wrap,
+        # URL-link and Ctrl+click patch point (SL-245), the path-link ones
+        # (SL-417) and the code-block copy label ones (SL-323).
+        for fragment in \
+          'function wrapSingleLine(' \
+          'getActiveSelectionText() {' \
+          'markSoftWrapContinuations(line, wrapped.map(' \
+          'wrapTextWithAnsi(text, Math.max(1, maxWidth)).map(stripSoftWrapMarkers)' \
+          'row > selection.start.row ? findSoftWrapMarker(line)' \
+          'data = stripSoftWrapMarkers(data);' \
+          'const softWrapped = this.getSoftWrappedWordSelection(point);' \
+          'function getJoinedWordRange(line, column)' \
+          'function linkifyPlainUrls(text)' \
+          'text = linkifyPlainUrls(text);' \
+          'function linkifyPlainPaths(text)' \
+          'text = linkifyPlainPaths(text);' \
+          '(event.button & 16) === 0' \
+          'function codeCopyLabel(code, style)' \
+          'codeCopyLabel(token.codeCopyText ?? token.text, (label) => this.theme.bold(this.theme.code(label)))' \
+          'CODE_COPY_LABEL = "[copy]"' \
+          'setCodeCopyTexts(tokens, text);' \
+          'if (setCodeCopyLabelsShown(this.mouseEnabled))' \
+          'getCodeCopyLabelAt(this.getSelectionSourceLine(anchor), anchor.col)' \
+          'if (clickedCodeCopy !== undefined)' \
+          'softWrap?.column ?? 0, getCodeCopyLabelColumn(line))' \
+          'data = stripCodeCopyMarkers(data);'; do
+          count=$(grep -a -o -F "$fragment" "$binary" | wc -l) || true
+          echo "$count $fragment"
+          if [ "$count" != 1 ]; then
+            echo "expected exactly one '$fragment' in the pi binary" >&2
+            exit 1
+          fi
+        done
       '';
-      passthru = { inherit piTuiPatchesTest; };
       meta = piPatched.meta // {
         platforms = lib.intersectLists piPatched.meta.platforms lib.platforms.linux;
       };
@@ -651,95 +692,6 @@ in
     { pkgs, ... }:
     {
       packages.pi-with-extensions = pkgs.pi-with-extensions;
-
-      # The binary that pi-with-extensions runs must carry the word-selection
-      # joiners # @ : ? = & % (a single copy of the Set, so no unpatched
-      # pi-tui).
-      tests.pi-with-extensions-word-joiners =
-        pkgs.runCommand "pi-with-extensions-word-joiners"
-          {
-            binary = "${pkgs.pi-with-extensions}/libexec/pi/pi";
-          }
-          ''
-            grep -a -o 'TERMINAL_WORD_SELECTION_JOINERS = new Set([^;]*;' "$binary" >joiners
-            cat joiners
-            if [ "$(wc -l <joiners)" != 1 ]; then
-              echo "expected exactly one TERMINAL_WORD_SELECTION_JOINERS Set" >&2
-              exit 1
-            fi
-            for joiner in '"#"' '"@"' '":"' '"?"' '"="' '"&"' '"%"'; do
-              grep -q -F "$joiner" joiners || {
-                echo "word-selection joiners lack $joiner" >&2
-                exit 1
-              }
-            done
-            touch $out
-          '';
-
-      # The binary must carry each soft-wrap, URL-link and Ctrl+click patch
-      # point (SL-245) and the path-link ones (SL-417), in its only copy of
-      # pi-tui.
-      tests.pi-with-extensions-soft-wrap-rejoin =
-        pkgs.runCommand "pi-with-extensions-soft-wrap-rejoin"
-          {
-            binary = "${pkgs.pi-with-extensions}/libexec/pi/pi";
-          }
-          ''
-            for fragment in \
-              'function wrapSingleLine(' \
-              'getActiveSelectionText() {' \
-              'markSoftWrapContinuations(line, wrapped.map(' \
-              'wrapTextWithAnsi(text, Math.max(1, maxWidth)).map(stripSoftWrapMarkers)' \
-              'row > selection.start.row ? findSoftWrapMarker(line)' \
-              'data = stripSoftWrapMarkers(data);' \
-              'const softWrapped = this.getSoftWrappedWordSelection(point);' \
-              'function getJoinedWordRange(line, column)' \
-              'function linkifyPlainUrls(text)' \
-              'text = linkifyPlainUrls(text);' \
-              'function linkifyPlainPaths(text)' \
-              'text = linkifyPlainPaths(text);' \
-              '(event.button & 16) === 0'; do
-              count=$(grep -a -o -F "$fragment" "$binary" | wc -l)
-              echo "$count $fragment"
-              if [ "$count" != 1 ]; then
-                echo "expected exactly one '$fragment' in the pi binary" >&2
-                exit 1
-              fi
-            done
-            touch $out
-          '';
-
-      # The binary must carry each code-block copy label patch point (SL-323),
-      # in its only copy of pi-tui.
-      tests.pi-with-extensions-code-copy-label =
-        pkgs.runCommand "pi-with-extensions-code-copy-label"
-          {
-            binary = "${pkgs.pi-with-extensions}/libexec/pi/pi";
-          }
-          ''
-            for fragment in \
-              'function codeCopyLabel(code, style)' \
-              'codeCopyLabel(token.codeCopyText ?? token.text, (label) => this.theme.bold(this.theme.code(label)))' \
-              'CODE_COPY_LABEL = "[copy]"' \
-              'setCodeCopyTexts(tokens, text);' \
-              'if (setCodeCopyLabelsShown(this.mouseEnabled))' \
-              'getCodeCopyLabelAt(this.getSelectionSourceLine(anchor), anchor.col)' \
-              'if (clickedCodeCopy !== undefined)' \
-              'softWrap?.column ?? 0, getCodeCopyLabelColumn(line))' \
-              'data = stripCodeCopyMarkers(data);'; do
-              count=$(grep -a -o -F "$fragment" "$binary" | wc -l)
-              echo "$count $fragment"
-              if [ "$count" != 1 ]; then
-                echo "expected exactly one '$fragment' in the pi binary" >&2
-                exit 1
-              fi
-            done
-            touch $out
-          '';
-
-      # The patched pi-tui behaves as SL-245, SL-323 and SL-417 ask: lib/pi-tui-patches-test.mjs
-      # against the JS that pi-with-extensions compiles.
-      tests.pi-with-extensions-tui-patches = pkgs.pi-with-extensions.piTuiPatchesTest;
     };
 
   flake.overlays.pi-with-extensions = final: prev: {

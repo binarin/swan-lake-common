@@ -157,9 +157,8 @@ common.
 
 ## Validation
 
-The test `test-common-workflow` of the CI matrix builds the package and runs
-its stdlib fixture tests
-(`nix build .#legacyPackages.x86_64-linux.tests.common-workflow`). Run
+The package build runs its stdlib fixture tests
+(`nix build .#common-workflow`). Run
 `nix develop -c python3 tools/common-workflow/integration.py` for disposable,
 real-Nix override and declaration tests (including `common-next` parsing,
 policy and `with-common --input common-next`) without network or activation.

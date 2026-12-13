@@ -13,8 +13,8 @@ let
   # The types the open-file-link desktop entry claims and is the default
   # application for. Each must be one open-file-link sends to Emacs (text/*
   # but text/html, its application/* list, inode/directory), or xdg-open and
-  # the script would hand the file back and forth; tests.open-file-link
-  # tests that.
+  # the script would hand the file back and forth; the open-file-link
+  # package's check tests that.
   openFileLinkMimeTypes = [
     "inode/directory"
     "text/plain"
@@ -139,6 +139,34 @@ in
                       (advice-add (quote native-compile-async) :override (function ignore))
                       (prepare-user-lisp nil "'"$out"'/user-lisp/.user-lisp-autoloads.el" t))'
               '';
+              # The configuration's ERT suites, on a scratch copy laid out as
+              # in the checkout: init-tests.el reads tools/runbook/examples.
+              doCheck = true;
+              checkPhase = ''
+                runHook preCheck
+                checkout=$TMPDIR/checkout
+                initDir=$checkout/modules/binarin/emacs/user-init-dir
+                mkdir -p "$initDir" "$checkout/tools/runbook/examples"
+                cp -r --preserve=timestamps "$out/." "$initDir"
+                chmod -R u+w "$initDir"
+                cp ${../../../tools/runbook/examples/demo.org} "$checkout/tools/runbook/examples/demo.org"
+                export HOME=$TMPDIR/home
+                export XDG_STATE_HOME=$HOME/.local/state XDG_CACHE_HOME=$HOME/.cache XDG_RUNTIME_DIR=$HOME/.run
+                mkdir -p "$HOME"
+                runEmacs() {
+                  ${final.lib.getExe emacsWithPackages} --init-directory "$initDir" --batch \
+                    --directory "$initDir/user-lisp" \
+                    --eval '(advice-add (quote native-compile-async) :override (function ignore))' \
+                    -l "$initDir/early-init.el" \
+                    "$@"
+                }
+                runEmacs -l "$initDir/tests/config-tests.el" -f ert-run-tests-batch-and-exit
+                # Tests that need the whole configuration loaded, as an
+                # interactive Emacs has it.
+                runEmacs --eval '(prepare-user-lisp t)' -l "$initDir/init.el" \
+                  -l "$initDir/tests/init-tests.el" -f ert-run-tests-batch-and-exit
+                runHook postCheck
+              '';
             };
         };
     in
@@ -167,10 +195,6 @@ in
           my-emacs-pgtk
           tramp-rpc-server
           ;
-      };
-
-      tests.open-file-link = import ./_open-file-link/tests.nix {
-        inherit pkgs openFileLinkMimeTypes;
       };
 
       devShells.emacs-test = emacsPkgs.mkShell {
@@ -229,6 +253,9 @@ in
           pkgs.xdg-utils
         ];
         text = builtins.readFile ./_open-file-link/open-file-link;
+        derivationArgs.postCheck = import ./_open-file-link/tests.nix {
+          inherit pkgs openFileLinkMimeTypes;
+        };
       };
       openFileLinkDesktopItem = pkgs.makeDesktopItem {
         name = "open-file-link";

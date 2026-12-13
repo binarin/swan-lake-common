@@ -29,13 +29,11 @@ let
     stub uname '[ "$1" = -n ] || exit 1; echo testhost'
   '';
 in
-pkgs.runCommand "open-file-link-tests"
-  {
-    nativeBuildInputs = [ pkgs.shellcheck ];
-  }
-  ''
-    shellcheck --shell=bash ${./open-file-link}
-
+# The suite, as the check of the open-file-link package, in a subshell so
+# that its PATH of stubs stays there. It runs the script's source with bash:
+# the package's own PATH would put the real commands before the stubs.
+''
+  (
     export LOG=$TMPDIR/log
     export PATH=${stubs}/bin:${
       lib.makeBinPath [
@@ -183,5 +181,5 @@ pkgs.runCommand "open-file-link-tests"
       if run --tramp-prefix "$p" /srv/x 2>/dev/null; then fail "--tramp-prefix $p accepted"; fi
     done
 
-    touch $out
-  ''
+  )
+''

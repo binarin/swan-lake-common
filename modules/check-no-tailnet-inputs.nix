@@ -5,7 +5,62 @@
 { ... }:
 {
   perSystem =
-    { pkgs, self', ... }:
+    { pkgs, ... }:
+    let
+      lockWith = zwanenzangRef: {
+        version = 7;
+        root = "root";
+        nodes = {
+          root.inputs = {
+            nixpkgs = "nixpkgs";
+            zwanenzang = "zwanenzang";
+          };
+          nixpkgs = {
+            locked = {
+              type = "github";
+              owner = "NixOS";
+              repo = "nixpkgs";
+              rev = "0000000000000000000000000000000000000000";
+            };
+            original = {
+              type = "github";
+              owner = "NixOS";
+              repo = "nixpkgs";
+            };
+          };
+          zwanenzang = zwanenzangRef;
+        };
+      };
+      githubRef = {
+        locked = {
+          type = "github";
+          owner = "example";
+          repo = "zwanenzang";
+          rev = "1111111111111111111111111111111111111111";
+        };
+        original = {
+          type = "github";
+          owner = "example";
+          repo = "zwanenzang";
+        };
+      };
+      tailnetUrl = "https://forge.example.ts.net/example/zwanenzang";
+      tailnetRef = {
+        locked = {
+          type = "git";
+          url = tailnetUrl;
+          rev = "1111111111111111111111111111111111111111";
+        };
+        original = {
+          type = "git";
+          url = tailnetUrl;
+        };
+      };
+      originalOnlyRef = githubRef // {
+        original = tailnetRef.original;
+      };
+      toFile = name: lock: pkgs.writeText "${name}.lock" (builtins.toJSON lock);
+    in
     {
       packages.check-no-tailnet-inputs = pkgs.writeShellApplication {
         name = "check-no-tailnet-inputs";
@@ -31,90 +86,30 @@
           fi
           echo "$1: $(jq '.nodes | length' "$1") nodes, none on a tailnet (ts.net) URL"
         '';
-      };
+        # Fixture lock files: accepted, rejected for a tailnet URL in a
+        # locked or original reference, and no lock file at all.
+        derivationArgs.postCheck = ''
+          "$target" ${toFile "github" (lockWith githubRef)}
 
-      tests.check-no-tailnet-inputs =
-        let
-          lockWith = zwanenzangRef: {
-            version = 7;
-            root = "root";
-            nodes = {
-              root.inputs = {
-                nixpkgs = "nixpkgs";
-                zwanenzang = "zwanenzang";
-              };
-              nixpkgs = {
-                locked = {
-                  type = "github";
-                  owner = "NixOS";
-                  repo = "nixpkgs";
-                  rev = "0000000000000000000000000000000000000000";
-                };
-                original = {
-                  type = "github";
-                  owner = "NixOS";
-                  repo = "nixpkgs";
-                };
-              };
-              zwanenzang = zwanenzangRef;
-            };
-          };
-          githubRef = {
-            locked = {
-              type = "github";
-              owner = "example";
-              repo = "zwanenzang";
-              rev = "1111111111111111111111111111111111111111";
-            };
-            original = {
-              type = "github";
-              owner = "example";
-              repo = "zwanenzang";
-            };
-          };
-          tailnetUrl = "https://forge.example.ts.net/example/zwanenzang";
-          tailnetRef = {
-            locked = {
-              type = "git";
-              url = tailnetUrl;
-              rev = "1111111111111111111111111111111111111111";
-            };
-            original = {
-              type = "git";
-              url = tailnetUrl;
-            };
-          };
-          originalOnlyRef = githubRef // {
-            original = tailnetRef.original;
-          };
-          toFile = name: lock: pkgs.writeText "${name}.lock" (builtins.toJSON lock);
-        in
-        pkgs.runCommand "check-no-tailnet-inputs-test"
-          {
-            nativeBuildInputs = [ self'.packages.check-no-tailnet-inputs ];
+          expect_rejected() {
+            if "$target" "$1" 2>err; then
+              echo "accepted $1" >&2
+              exit 1
+            fi
+            cat err
+            grep -qF "zwanenzang: $2.url = ${tailnetUrl}" err
+            if grep -q '^nixpkgs:' err; then
+              echo "flagged nixpkgs" >&2
+              exit 1
+            fi
           }
-          ''
-            check-no-tailnet-inputs ${toFile "github" (lockWith githubRef)}
+          expect_rejected ${toFile "tailnet" (lockWith tailnetRef)} locked
+          expect_rejected ${toFile "tailnet" (lockWith tailnetRef)} original
+          expect_rejected ${toFile "original-only" (lockWith originalOnlyRef)} original
+          if grep -q ': locked\.' err; then echo "flagged a github locked reference" >&2; exit 1; fi
 
-            expect_rejected() {
-              if check-no-tailnet-inputs "$1" 2>err; then
-                echo "accepted $1" >&2
-                exit 1
-              fi
-              cat err
-              grep -qF "zwanenzang: $2.url = ${tailnetUrl}" err
-              if grep -q '^nixpkgs:' err; then
-                echo "flagged nixpkgs" >&2
-                exit 1
-              fi
-            }
-            expect_rejected ${toFile "tailnet" (lockWith tailnetRef)} locked
-            expect_rejected ${toFile "tailnet" (lockWith tailnetRef)} original
-            expect_rejected ${toFile "original-only" (lockWith originalOnlyRef)} original
-            if grep -q ': locked\.' err; then echo "flagged a github locked reference" >&2; exit 1; fi
-
-            if check-no-tailnet-inputs; then echo "accepted no lock file" >&2; exit 1; fi
-            touch $out
-          '';
+          if "$target"; then echo "accepted no lock file" >&2; exit 1; fi
+        '';
+      };
     };
 }

@@ -21,7 +21,10 @@ same thing.
 - `examples/demo.org`: a four-step demo.
 - `examples/sl-335-demo.org`: variables, `:extract`, an input step, a
   manual step and a step on another host.
-- `test/`: ERT suites, run by `nix build .#legacyPackages.x86_64-linux.tests.runbook`.
+- `test/`: ERT suites. The package build runs `runbook-tests.el`,
+  `runbook-matrix-tests.el` and `runbook-cli-tests.el`;
+  `runbook-ghostel-tests.el`, which runs real terminals, and a smoke test of
+  the `runbook` command are `nix build .#legacyPackages.x86_64-linux.tests.runbook`.
 
 ## Turning it on
 
