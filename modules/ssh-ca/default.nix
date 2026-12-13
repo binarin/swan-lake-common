@@ -12,8 +12,13 @@ in
     { pkgs, self', ... }:
     {
       packages.ssh-ca = mkPackage pkgs;
+      # ssh-ca's integration tests (tests/), fmt and clippy; the unit tests
+      # run in the build of ssh-ca.
       tests.ssh-ca = self'.packages.ssh-ca.overrideAttrs (old: {
-        doCheck = true;
+        cargoTestFlags = [
+          "--test"
+          "*"
+        ];
         nativeCheckInputs = old.nativeCheckInputs ++ [
           pkgs.rustfmt
           pkgs.clippy

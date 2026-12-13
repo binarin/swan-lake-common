@@ -1465,14 +1465,15 @@ A workspace without checkouts says `no checkouts`; one that cannot be read,
 
 From a checkout of swan-lake-common:
 
+- `nix build -L .#swl`: the build runs the unit tests in `src/`.
 - `nix build -L .#legacyPackages.x86_64-linux.tests.swl`: `cargo fmt
-  --check`, `cargo clippy --all-targets -- -D warnings` and every test, as
-  CI runs them.
+  --check`, `cargo clippy --all-targets -- -D warnings` and the integration
+  tests in `tests/`, as CI runs them.
 - `nix flake check` only evaluates common's outputs and tests.
 
 The default dev shell has no Rust toolchain (no `cargo`), and its `swl`
-is a built package, so `nix develop` builds swl and runs its tests first:
-build and test swl with the test above.
+is a built package, so `nix develop` builds swl and runs its unit tests
+first: build and test swl with the commands above.
 
 ## Diagnostics
 

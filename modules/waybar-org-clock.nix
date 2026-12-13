@@ -8,8 +8,9 @@ let
       version = "0.1.0";
       src = ../tools/waybar-org-clock;
       cargoLock.lockFile = ../tools/waybar-org-clock/Cargo.lock;
-      # The tests run in tests.waybar-org-clock, not in every build.
-      doCheck = false;
+      # The build runs the unit tests in src/ (waybar-org-clock has no library
+      # target); tests.waybar-org-clock runs fmt and clippy.
+      cargoTestFlags = [ "--bins" ];
       meta.mainProgram = "waybar-org-clock";
     };
 in
@@ -18,15 +19,18 @@ in
     { pkgs, self', ... }:
     {
       packages.waybar-org-clock = pkgs.callPackage packageFn { };
+      # fmt and clippy; waybar-org-clock has no integration tests (tests/), and its
+      # unit tests run in its build.
       tests.waybar-org-clock = self'.packages.waybar-org-clock.overrideAttrs (old: {
-        doCheck = true;
         nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
           pkgs.rustfmt
           pkgs.clippy
         ];
-        preCheck = ''
+        checkPhase = ''
+          runHook preCheck
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
+          runHook postCheck
         '';
       });
 

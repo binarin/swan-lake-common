@@ -9,8 +9,9 @@ let
       version = "0.1.0";
       src = ../tools/niri-desk;
       cargoLock.lockFile = ../tools/niri-desk/Cargo.lock;
-      # The tests run in tests.niri-desk, not in every build.
-      doCheck = false;
+      # The build runs the unit tests in src/ (niri-desk has no library
+      # target); tests.niri-desk runs fmt and clippy.
+      cargoTestFlags = [ "--bins" ];
       meta.mainProgram = "niri-desk";
     };
 in
@@ -19,15 +20,18 @@ in
     { pkgs, self', ... }:
     {
       packages.niri-desk = pkgs.callPackage packageFn { };
+      # fmt and clippy; niri-desk has no integration tests (tests/), and its
+      # unit tests run in its build.
       tests.niri-desk = self'.packages.niri-desk.overrideAttrs (old: {
-        doCheck = true;
         nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
           pkgs.rustfmt
           pkgs.clippy
         ];
-        preCheck = ''
+        checkPhase = ''
+          runHook preCheck
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
+          runHook postCheck
         '';
       });
 

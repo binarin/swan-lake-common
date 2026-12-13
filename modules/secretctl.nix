@@ -22,19 +22,10 @@
           ];
         };
         cargoLock.lockFile = src + "/Cargo.lock";
-        # The tests run in tests.secretctl, not in every build of secretctl.
-        doCheck = false;
+        # The build runs the unit tests in src/ (secretctl has no library
+        # target); tests.secretctl runs the integration tests in tests/.
+        cargoTestFlags = [ "--bins" ];
         nativeBuildInputs = [ pkgs.makeWrapper ];
-        # The integration tests drive real sops, age, age-keygen and
-        # ssh-keygen with throwaway age identities, and gpg with throwaway
-        # GNUPGHOMEs for the PGP keyring check and import.
-        nativeCheckInputs = [
-          pkgs.git
-          pkgs.sops
-          pkgs.age
-          pkgs.openssh
-          pkgs.gnupg
-        ];
         # Prefixed, not replaced: gpg, gpg-agent and age plugins (for example
         # age-plugin-yubikey) still come from the caller's PATH. age-keygen and
         # ssh-keygen generate the keys of `machine add`. SECRETCTL_PGP_KEYS
@@ -56,9 +47,22 @@
           platforms = lib.platforms.linux;
         };
       };
+      # secretctl's integration tests (tests/), fmt and clippy; the unit tests
+      # run in the build of secretctl.
       tests.secretctl = self'.packages.secretctl.overrideAttrs (old: {
-        doCheck = true;
-        nativeCheckInputs = old.nativeCheckInputs ++ [
+        cargoTestFlags = [
+          "--test"
+          "*"
+        ];
+        # The integration tests drive real sops, age, age-keygen and
+        # ssh-keygen with throwaway age identities, and gpg with throwaway
+        # GNUPGHOMEs for the PGP keyring check and import.
+        nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
+          pkgs.git
+          pkgs.sops
+          pkgs.age
+          pkgs.openssh
+          pkgs.gnupg
           pkgs.rustfmt
           pkgs.clippy
         ];

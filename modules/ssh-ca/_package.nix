@@ -20,10 +20,12 @@ pkgs.rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = src + "/Cargo.lock";
-  # The tests run in tests.ssh-ca, not in every build of ssh-ca.
-  doCheck = false;
+  # The build runs the unit tests in src/ (ssh-ca has no library target);
+  # tests.ssh-ca runs the integration tests in tests/.
+  cargoTestFlags = [ "--bins" ];
   nativeBuildInputs = [ pkgs.makeWrapper ];
-  # The integration tests drive real ssh-keygen, ssh-agent and ssh-add.
+  # The unit tests make keys and certificates with real ssh-keygen; the
+  # integration tests also drive ssh-agent and ssh-add.
   nativeCheckInputs = [ pkgs.openssh ];
   postInstall = ''
     wrapProgram "$out/bin/ssh-ca" \

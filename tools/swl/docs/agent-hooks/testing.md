@@ -95,8 +95,9 @@ nix build -L .#legacyPackages.x86_64-linux.tests.swl
 ```
 
 runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
-every test, as CI does. The default dev shell has no cargo. `nix build
-.#swl` builds the binary, run as `./result/bin/swl`. The nix build sees
+the integration tests in `tests/`, as CI does. `nix build .#swl` builds
+the binary, run as `./result/bin/swl`, and runs the unit tests in `src/`
+on the way. The default dev shell has no cargo. The nix build sees
 only the paths that `tools/swl/src-fileset.json` lists, and only tracked
 files: add a new file with `git add` before building.
 

@@ -52,8 +52,9 @@ in
           fileset = lib.fileset.unions (map (p: src + "/${p}") srcPaths);
         };
         cargoLock.lockFile = src + "/Cargo.lock";
-        # The tests run in tests.swl, not in every build of swl.
-        doCheck = false;
+        # The build runs the unit tests in src/ (swl has no library target);
+        # tests.swl runs the integration tests in tests/.
+        cargoTestFlags = [ "--bins" ];
         # swl runs git for worktrees and status, and curl for the forge API.
         # It is not wrapped with a PATH: the shim must find the caller's
         # nix, nh and deploy, and the generated wrappers exec swl by its
@@ -64,20 +65,6 @@ in
         # `publish`, `land`, `bump`) read it from fj's keys.json.
         env.SWL_GIT = lib.getExe pkgs.git;
         env.SWL_CURL = lib.getExe pkgs.curl;
-        # The tests drive real git and nix on throwaway local flakes, with a
-        # store in the build directory, and serve a fake forge API on
-        # 127.0.0.1. In the sandbox swl is not in /nix/store (no GC root is
-        # made) and direnv is absent; the tests that need it fake it. The
-        # tests of `swl hook` run its function in zsh and bash.
-        nativeCheckInputs = [
-          pkgs.git
-          pkgs.nix
-          pkgs.zsh
-          pkgs.bash
-        ];
-        preCheck = ''
-          export SWL_TEST_NIX_STORE=$TMPDIR/swl-test-store
-        '';
         meta = meta // {
           description = "${meta.description} (without its change number)";
         };
@@ -115,13 +102,28 @@ in
           fi
           touch $out
         '';
+      # swl's integration tests (tests/), fmt and clippy; the unit tests run in
+      # the build of swl-unwrapped.
       tests.swl = self'.packages.swl-unwrapped.overrideAttrs (old: {
-        doCheck = true;
-        nativeCheckInputs = old.nativeCheckInputs ++ [
+        cargoTestFlags = [
+          "--test"
+          "*"
+        ];
+        # The tests drive real git and nix on throwaway local flakes, with a
+        # store in the build directory, and serve a fake forge API on
+        # 127.0.0.1. In the sandbox swl is not in /nix/store (no GC root is
+        # made) and direnv is absent; the tests that need it fake it. The
+        # tests of `swl hook` run its function in zsh and bash.
+        nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
+          pkgs.git
+          pkgs.nix
+          pkgs.zsh
+          pkgs.bash
           pkgs.rustfmt
           pkgs.clippy
         ];
-        preCheck = old.preCheck + ''
+        preCheck = ''
+          export SWL_TEST_NIX_STORE=$TMPDIR/swl-test-store
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
         '';
