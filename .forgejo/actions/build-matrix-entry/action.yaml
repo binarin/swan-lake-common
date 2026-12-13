@@ -1,0 +1,20 @@
+name: 'Build CI matrix entry'
+description: 'Build one ciMatrix entry and check its output for a leaked flake source'
+inputs:
+  entry:
+    description: 'Name of the ciMatrix.x86_64-linux entry to build'
+    required: true
+runs:
+  using: composite
+  steps:
+    # The out-link is a GC root on this builder, slot named after the entry.
+    # A system's closure must not hold the flake's own source (common's
+    # check-no-flake-source-leak); other entries are skipped.
+    - name: build ${{ inputs.entry }}
+      shell: bash
+      env:
+        ENTRY: ${{ inputs.entry }}
+      run: |
+        out=$(ci-gcroot build ".#ciMatrix.x86_64-linux.$ENTRY" --name "$ENTRY" --print-out-paths -L)
+        echo "$out"
+        nix run .#check-no-flake-source-leak -- --entry "$ENTRY" $out

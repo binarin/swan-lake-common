@@ -1,0 +1,9 @@
+name: 'ci-gcroot inputs'
+description: 'GC roots for the flake inputs on this builder'
+runs:
+  using: composite
+  steps:
+    # ci-gcroot is a builder host command.
+    - name: ci-gcroot inputs
+      shell: bash
+      run: ci-gcroot inputs

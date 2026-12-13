@@ -1,9 +1,10 @@
 name: Checks
+# Master and dispatch runs; merge requests run the same jobs in pr.yaml
+# (checks.ci-workflow-job-ids keeps their job ids equal).
 on:
   push:
     branches: [master]
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_dispatch: {}
 jobs:
   # `nix flake check` builds only formatting and evaluation; the CI matrix
   # (modules/ci-matrix.nix: packages, dev shells and tests) is built below,
@@ -16,9 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      # GC roots for the flake inputs on this builder (ci-gcroot, a builder host command).
-      - run: ci-gcroot inputs
+          ref: ${{ github.sha }}
+      - uses: ./.forgejo/actions/ci-gcroot-inputs
       - run: nix flake check
       - id: define
         run: |
@@ -36,13 +36,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      # GC roots for the flake inputs on this builder (ci-gcroot, a builder host command).
-      - run: ci-gcroot inputs
-      # The out-link is a GC root on this builder, slot named after the entry.
-      # A system's closure must not hold the flake's own source (common's
-      # check-no-flake-source-leak); other entries are skipped.
+          ref: ${{ github.sha }}
+      - uses: ./.forgejo/actions/ci-gcroot-inputs
+      - uses: ./.forgejo/actions/build-matrix-entry
+        with:
+          entry: ${{ matrix.entry.name }}
+  # The common-workflow tools against real git repositories; their unit
+  # tests are the CI matrix entry test-common-workflow.
+  workflow-tools:
+    name: common-workflow
+    runs-on: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.forgejo/actions/ci-gcroot-inputs
+      - run: nix develop -c python3 tools/common-workflow/integration.py
+  no-tailnet-inputs:
+    name: no tailnet inputs
+    runs-on: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.forgejo/actions/ci-gcroot-inputs
+      # Consumers outside the tailnet lock common's inputs too, so none may
+      # be on a tailnet (ts.net) URL (modules/check-no-tailnet-inputs.nix).
+      # --no-write-lock-file: a flake.lock that is out of date with flake.nix
+      # is checked as committed, not as nix would relock it.
+      - run: nix run --no-write-lock-file .#check-no-tailnet-inputs -- flake.lock
+  # Byte-compiles the Emacs configuration (scripts/test-emacs.sh).
+  byte-compile:
+    runs-on: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.forgejo/actions/ci-gcroot-inputs
       - run: |
-          out=$(ci-gcroot build ".#ciMatrix.x86_64-linux.${{ matrix.entry.name }}" --name "${{ matrix.entry.name }}" --print-out-paths -L)
-          echo "$out"
-          nix run .#check-no-flake-source-leak -- --entry "${{ matrix.entry.name }}" $out
+          ./scripts/test-emacs.sh
