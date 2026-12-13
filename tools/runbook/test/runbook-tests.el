@@ -420,6 +420,8 @@ echo <<nowhere>>
       (should-not (string-match-p "\e" disk)))
     (let ((log (runbook-test-disk-text (expand-file-name "book.d/first.log" dir))))
       (should (string-match-p "^# runbook step first, attempt 1$" log))
+      (should (string-match-p (concat "^# Emacs host: " (regexp-quote (system-name)) "$") log))
+      (should (string-match-p (concat "^# execution location: local " (regexp-quote dir) "$") log))
       (should (string-match-p "^# exit 0$" log))
       (should (string-match-p "^hello$" log))
       (should-not (string-match-p "\e" log)))
@@ -1960,6 +1962,7 @@ true
                      ": options: clientPin\n: model: YubiKey 5\n: pin was ••••\n"))
       (should (string-match-p "^:VAR-model: YubiKey 5$" (runbook-test-disk-text file)))
       (let ((log (runbook-test-disk-text (expand-file-name "book.d/browser.log" dir))))
+        (should (string-match-p "^# configured location: local " log))
         (should (string-match-p "^# run by hand (manual runner); output as pasted$" log))
         (should (string-match-p "^#   pin=••••$" log))
         (should (string-match-p "^# ==== block 1 of 1: done, pass$" log))))))
@@ -2112,6 +2115,32 @@ hostname
         (should (equal (runbook-run-command run) "exec bash /tmp/runbook-driver-x"))
         (should-not (runbook-run-environment run))
         (runbook-run-finish run 1)))))
+
+
+(ert-deftest runbook-test-log-separates-emacs-host-from-tramp-location ()
+  (runbook-test-with-book "\
+* TODO Remote
+:PROPERTIES:
+:ID: remote
+:WHERE: /ssh:fixture-account@runbook-remote.example:/srv/fixture-token
+:VAR-token+sensitive: fixture-token
+:END:
+#+begin_src sh
+echo \"$token\"
+#+end_src
+"
+    ;; Mock only the operations that would need a connection.
+    (cl-letf (((symbol-function 'runbook--run-directory)
+               (lambda (where) (file-name-as-directory (plist-get where :directory))))
+              ((symbol-function 'executable-find) (lambda (&rest _) "/bin/sh"))
+              ((symbol-function 'runbook--write-remote-driver)
+               (lambda (directory _script) (concat directory "runbook-driver-x"))))
+      (runbook-test-run "remote" "fixture-token\n" 0))
+    (let ((log (runbook-test-disk-text (runbook-log-file file "remote"))))
+      (should (string-match-p (concat "^# Emacs host: " (regexp-quote (system-name)) "$") log))
+      (should (string-match-p "^# execution location: TRAMP (ssh) runbook-remote\\.example:/srv/••••/$" log))
+      (should (string-match-p "^••••$" log))
+      (should-not (string-match-p "fixture-account\\|fixture-token" log)))))
 
 
 ;;; sl_tmp

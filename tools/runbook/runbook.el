@@ -1957,12 +1957,18 @@ LOG is the run's log next to the runbook FILE; LOG-WRITTEN says if it exists."
               "\n")
     ""))
 
+(defun runbook--log-location (directory)
+  "Describe the execution DIRECTORY without logging TRAMP user or hop details."
+  (if (file-remote-p directory)
+      (format "TRAMP (%s) %s:%s" (file-remote-p directory 'method)
+              (file-remote-p directory 'host) (file-local-name directory))
+    (concat "local " directory)))
+
 (defun runbook--write-log (run exit)
   "Write the output of RUN, whose command ended with EXIT, to the step's log.
-The log starts with the values of the variables the run passed,
-sensitive ones masked.  The output is kept as plain text with sensitive
-values masked, as in the results.  The log of the
-previous attempt is kept under its attempt number."
+The log distinguishes the Emacs host from the execution location.  It
+keeps the variables and the output with sensitive values masked, as
+in the results.  The previous log is kept under its attempt number."
   (let* ((file (runbook-run-file run))
          (id (runbook-run-log-id run))
          (count (runbook-run-block-count run))
@@ -1975,9 +1981,12 @@ previous attempt is kept under its attempt number."
     (let ((coding-system-for-write 'utf-8-unix))
       (with-temp-file log
         (insert (format "# runbook step %s, attempt %d\n" id (runbook-run-attempt run))
-                (format "# started %s on %s in %s\n"
-                        (format-time-string "%F %T %z" (runbook-run-started run))
-                        (system-name) (runbook-run-directory run))
+                (format "# started %s\n" (format-time-string "%F %T %z" (runbook-run-started run)))
+                (format "# Emacs host: %s\n"
+                        (runbook-mask-output (system-name) (runbook-run-masks run)))
+                (format "# %s location: %s\n" (if manual "configured" "execution")
+                        (runbook-mask-output (runbook--log-location (runbook-run-directory run))
+                                             (runbook-run-masks run)))
                 (if manual
                     "# run by hand (manual runner); output as pasted\n"
                   (format "# exit %s\n" exit)))
