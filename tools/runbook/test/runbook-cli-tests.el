@@ -534,6 +534,73 @@ printf '%s' private-command-marker
           (should-not (string-search "private-" report))))
       (should (equal before (runbook-cli--file-bytes file))))))
 
+(ert-deftest runbook-cli-test-check-results-after-block-removal ()
+  (runbook-test-with-book "* TODO First
+:PROPERTIES:
+:ID: first
+:END:
+#+begin_src sh
+echo unchanged
+#+end_src
+
+#+RESULTS:
+: historical output, not proof of freshness
+* Notes
+#+begin_src sh
+echo now removed
+#+end_src
+
+#+RESULTS[abcdef]:
+: private-orphan-payload
+"
+    (should (equal (runbook-cli-run (list "check" file)) "No authoring issues found.\n"))
+    (runbook-test-replace-in-book "#+begin_src sh\necho now removed\n#+end_src\n\n" "")
+    (let ((before (runbook-cli--file-bytes file)))
+      (cl-letf (((symbol-function 'org-babel-read-result)
+                 (lambda (&rest _) (ert-fail "Check tried to read result payload"))))
+        (let ((report (runbook-cli-run (list "check" file))))
+          (should (string-prefix-p "12: warning orphan-result:" report))
+          (should-not (string-search "private-orphan-payload" report))
+          (should (= (length (split-string report "\n" t)) 1))))
+      (should (equal before (runbook-cli--file-bytes file))))))
+
+(ert-deftest runbook-cli-test-check-results-use-org-names-and-positions ()
+  (runbook-test-with-book "* Sources in a separate section
+#+name: named-source
+#+begin_src sh
+echo named
+#+end_src
+#+name: named-call
+#+CALL: named-source()
+* Results and a call
+#+RESULTS[abc]: NAMED-SOURCE
+: named at a distance
+#+RESULTS[def]: named-source
+: duplicate name could belong to the surviving block
+#+RESULTS: named-call
+: named call at a distance
+
+#+CALL: named-source()
+
+#+RESULTS:
+: anonymous call result
+
+#+begin_example
+#+RESULTS: literal-not-a-marker
+#+end_example
+
+#+RESULTS[abc]: deleted-name
+: a named orphan
+
+#+RESULTS:
+
+Final prose.
+"
+    (let ((report (runbook-cli-run (list "check" file))))
+      (should (string-match-p "^25: warning orphan-result:" report))
+      (should (string-match-p "^28: warning orphan-result:" report))
+      (should (= (length (split-string report "\n" t)) 2)))))
+
 (ert-deftest runbook-cli-test-check-batch-exit-status ()
   (runbook-test-with-book (runbook-cli-test-check-book "echo first; echo second")
     (cl-letf (((symbol-function 'kill-emacs) (lambda (status &rest _) (throw 'exit status))))

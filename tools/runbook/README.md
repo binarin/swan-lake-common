@@ -458,7 +458,10 @@ runbook review FILE ID[@ROW] --accept | --reject REASON
   does not infer a runtime environment. It skips uncertain syntax
   (for example compound commands, substitutions, and heredocs) rather
   than claiming shell correctness. Warnings flag an expanded block over
-  five nonblank lines or several recognized top-level commands.
+  five nonblank lines, several recognized top-level commands, or Org
+  results markers definitely unclaimed by a surviving source block or
+  call. A surviving association does not establish that the results are
+  fresh. The check never reads the payload or removes the marker.
   Warnings alone exit 0; errors or an unreadable file exit 1; bad
   arguments exit 2. The check neither runs the blocks nor reads logs or
   the sensitive store.

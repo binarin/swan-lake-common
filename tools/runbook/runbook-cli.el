@@ -640,6 +640,7 @@ TARGET is ID or ID@ROW; without it, the first step that is next."
     (step-resolution error "Preview refuses the step; inspect its settings, blocks and bindings locally.")
     (placeholder error "Replace the unfinished author marker or placeholder.")
     (unsourced-variable error "Supply the lowercase shell variable before use or declare it in scope.")
+    (orphan-result warning "No surviving source block or call claims this Org results marker.")
     (long-command warning "The expanded block has more than five nonblank lines.")
     (multiple-commands warning "The expanded block has several top-level commands; consider separate blocks."))
   "Check diagnostics, as (RULE SEVERITY MESSAGE) with no authored text.")
@@ -784,10 +785,10 @@ that may change the shell's variable environment in an unmodeled way."
                   (and (> (cl-count-if-not #'string-blank-p (split-string command "\n")) 5) 'long-command)
                   (and (> (or (plist-get analysis :sequences) 0) 1) 'multiple-commands))))))
 
-(defun runbook-cli--check-displaced-steps ()
-  "Return positions with a fused heading immediately before a displaced ID drawer.
+(defun runbook-cli--check-displaced-steps (tree)
+  "Return positions in Org TREE with a fused heading before a displaced ID drawer.
 A normal property drawer is parsed as `property-drawer', not `drawer'."
-  (org-element-map (org-element-parse-buffer) 'drawer
+  (org-element-map tree 'drawer
     (lambda (drawer)
       (when (and (string-equal-ignore-case (org-element-property :drawer-name drawer) "PROPERTIES")
                  (eq (org-element-type (org-element-parent drawer)) 'section))
@@ -803,11 +804,47 @@ A normal property drawer is parsed as `property-drawer', not `drawer'."
                                                " +[^ \t\n]")))
                   (point))))))))))
 
+(defun runbook-cli--check-orphan-results (tree)
+  "Return positions of results markers in Org TREE that no src or CALL claims.
+Use Babel's positional association for anonymous results.  A surviving
+name prevents warning on ambiguous duplicate markers.  Neither says
+anything about the freshness of the results."
+  (let ((names (make-hash-table :test #'equal))
+        (positions (make-hash-table :test #'eql))
+        (case-fold-search t)
+        orphans)
+    (org-element-map tree '(src-block babel-call)
+      (lambda (block)
+        (if-let* ((name (org-element-property :name block)))
+            (puthash (downcase name) t names)
+          (when-let* ((pos (org-with-point-at (org-element-post-affiliated block)
+                            (org-babel-where-is-src-block-result))))
+            (puthash pos t positions)))))
+    (org-element-map tree org-element-all-elements
+      (lambda (element)
+        (let ((keyword (eq (org-element-type element) 'keyword)))
+          (when (or keyword (org-element-property :results element))
+            ;; Look only at the parsed keyword and affiliated headers,
+            ;; never at the result element's body.
+            (let* ((body (org-element-post-affiliated element))
+                   (limit (if keyword (org-with-point-at body (line-end-position)) body)))
+              (org-with-point-at (org-element-begin element)
+                (while (re-search-forward org-babel-result-regexp limit t)
+                  (let ((pos (match-beginning 0))
+                        (name (string-trim-right (buffer-substring-no-properties (point) (line-end-position)))))
+                    (unless (or (gethash pos positions) (gethash (downcase name) names))
+                      (push pos orphans))))))))))
+    (nreverse orphans)))
+
 (defun runbook-cli--check-diagnostics ()
   "Return (POSITION . RULE) diagnostics for the current runbook."
   (let* ((layout (runbook--layout))
          (steps (runbook-cli--steps layout))
-         (diagnostics (mapcar (lambda (pos) (cons pos 'displaced-step)) (runbook-cli--check-displaced-steps)))
+         (tree (org-element-parse-buffer))
+         (diagnostics (append (mapcar (lambda (pos) (cons pos 'displaced-step))
+                                      (runbook-cli--check-displaced-steps tree))
+                              (mapcar (lambda (pos) (cons pos 'orphan-result))
+                                      (runbook-cli--check-orphan-results tree))))
          file-problems)
     (dolist (row (plist-get layout :rows))
       (when-let* ((problems (runbook--row-problems layout row)))
