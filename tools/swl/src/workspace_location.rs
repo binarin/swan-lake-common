@@ -256,6 +256,22 @@ pub fn for_start(config: &Config, cwd: &Path, name: &str, path: Option<&Path>) -
     Ok(target)
 }
 
+/// An implicit MR join reuses a unique equivalent full branch name, never a
+/// ticket-only match. Explicit destinations still follow the named start rules.
+pub fn for_start_from(
+    config: &Config,
+    cwd: &Path,
+    branch: &str,
+    path: Option<&Path>,
+) -> Result<PathBuf> {
+    if path.is_none()
+        && let Some(existing) = lookup(&config.workspaces()?, branch, same_name)?
+    {
+        return Ok(existing);
+    }
+    for_start(config, cwd, branch, path)
+}
+
 /// `land --from` is an existing operation: reuse a unique branch-name match,
 /// otherwise use the same configured destination as `start --from`.
 pub fn for_land_from(
@@ -410,6 +426,21 @@ mod tests {
         assert_eq!(
             for_land_from(&config, tmp.path(), "sl-88", None).unwrap(),
             exact
+        );
+    }
+
+    #[test]
+    fn implicit_start_from_does_not_match_a_ticket_prefix() {
+        let tmp = crate::tempdir::TempDir::new("swl-location-start-from-ticket").unwrap();
+        let config = Config::parse(&format!(
+            "workspaces = {:?}",
+            tmp.path().display().to_string()
+        ))
+        .unwrap();
+        fs::create_dir(tmp.path().join("SL-0088-other")).unwrap();
+        assert_eq!(
+            for_start_from(&config, tmp.path(), "sl-88", None).unwrap(),
+            tmp.path().join("sl-88")
         );
     }
 

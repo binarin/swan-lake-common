@@ -874,7 +874,7 @@ pub fn run_from(
     }
     check_sources(config, &items)?;
     check_detached_revs(config, &consumer, &items, fetcher)?;
-    let root = crate::workspace_location::for_start(config, cwd, &mr.branch, workspace)?;
+    let root = crate::workspace_location::for_start_from(config, cwd, &mr.branch, workspace)?;
     execute(config, &root, &items, &needed, fetcher, swl, true)
 }
 

@@ -479,14 +479,12 @@ fn start_from_joins_an_open_and_a_merged_mr() {
         consumer.display().to_string()
     );
 
-    // A new spelling of the branch's workspace is not silently duplicated.
-    let renamed = work.join("SL-3-JOIN");
-    fs::rename(&ws, &renamed).unwrap();
-    let collision = f.swl_env(&unrelated, &from, &login);
+    // An explicit destination still cannot duplicate a workspace name.
+    let other = work.join("SL-3-JOIN");
+    let args = [&from[..], &["--workspace", other.to_str().unwrap()]].concat();
+    let collision = f.swl_env(&unrelated, &args, &login);
     failed(&collision, 2, "existing workspace");
-    assert!(support::text(&collision).contains("SL-3-JOIN"));
-    assert!(!ws.exists());
-    fs::rename(&renamed, &ws).unwrap();
+    assert!(!other.exists());
 
     // An MR whose head is no branch's head any more: refused.
     let master = f.git(&f.forge_repo("swan-lake"), &["rev-parse", "master"]);
@@ -515,6 +513,56 @@ fn start_from_joins_an_open_and_a_merged_mr() {
         2,
         "no such MR",
     );
+}
+
+#[test]
+fn implicit_start_from_reuses_one_equivalent_workspace_without_switching_branches() {
+    let f = Forge::new("start-from-equivalent");
+    let branch = "sl-54-topic";
+    let head = publish_consumer(&f, branch, "", 5);
+    let work = f.root.join("work");
+    let ws = work.join("SL-0054-TOPIC");
+    let consumer = ws.join("swan-lake");
+    let exact = work.join(branch);
+    stdout(&f.swl(
+        &f.root,
+        &["start", "SL-0054-TOPIC", "swan-lake", "--branch", branch],
+    ));
+    assert_eq!(f.git(&consumer, &["rev-parse", "HEAD"]), head);
+
+    let from = ["start", "--print-workspace", "swan-lake#5"];
+    assert_workspace_record(&f.swl(&f.root, &from), &ws);
+    assert!(!exact.exists());
+    let named = ["start", branch, "swan-lake"];
+    failed(&f.swl(&f.root, &named), 2, "equivalent name");
+    assert!(!exact.exists());
+
+    f.git(&consumer, &["switch", "-qc", "different-branch"]);
+    let out = f.swl(&f.root, &from);
+    failed(&out, 2, "on different-branch, not on sl-54-topic");
+    assert!(out.stdout.is_empty(), "{}", text(&out));
+    assert_eq!(
+        f.git(&consumer, &["symbolic-ref", "--short", "HEAD"]),
+        "different-branch"
+    );
+    assert_eq!(f.git(&consumer, &["rev-parse", "HEAD"]), head);
+    assert!(!exact.exists());
+    f.git(&consumer, &["switch", "-q", branch]);
+
+    // The exact spelling does not break a tie among equivalent names.
+    fs::create_dir(&exact).unwrap();
+    let out = f.swl(&f.root, &from);
+    failed(&out, 2, "ambiguous; candidates:");
+    let err = String::from_utf8_lossy(&out.stderr);
+    for candidate in [&ws, &exact] {
+        assert!(
+            err.lines()
+                .any(|line| line.trim() == candidate.to_str().unwrap()),
+            "{err}"
+        );
+    }
+    assert!(out.stdout.is_empty(), "{}", text(&out));
+    assert_eq!(fs::read_dir(&exact).unwrap().count(), 0);
 }
 
 #[test]

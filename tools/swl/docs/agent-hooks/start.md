@@ -46,12 +46,15 @@ swl start swan-lake#12
   names them. A consumer that is not configured is an error. `#` is
   reserved for this: a new workspace's name or `--branch` with one is
   refused.
-- Reads the consumer MR's head branch and its `swl.toml`, then makes the
-  workspace `workspaces/<consumer branch>`: the consumer on its branch,
-  tracking the remote's, and for each `swl.toml` entry its
-  `<repo>@<input>` checkout, on the entry's MR branch when the MR is open,
-  detached at its merge commit when merged. A closed or unknown MR is an
-  error before anything is added.
+- Reads the consumer MR's head branch and its `swl.toml`. Without
+  `--workspace`, it reuses a workspace whose full directory name matches
+  that branch, ignoring case and ticket zero-padding; several matches are
+  an error. It does not match by ticket alone. If none matches, it makes
+  `workspaces/<consumer branch>`.
+- The consumer tracks its MR branch; each `swl.toml` entry gets its
+  `<repo>@<input>` checkout on the entry's MR branch when open, detached
+  at its merge commit when merged. A closed or unknown MR is an error
+  before anything is added.
 - For a nested entry (`common/zwanenzang`) without a parent entry, it adds
   the parent's checkout too, detached at the rev the consumer locks, as CI
   builds it.
