@@ -3,6 +3,25 @@
 The runner writes everything into the file and next to it. Read the file
 again before you answer about it or edit it.
 
+## The runbook command
+
+```sh
+runbook status FILE            # n/m done, next steps, a line per step
+runbook status FILE --json     # also results, logs, variables, problems
+runbook preview FILE [ID[@ROW]]  # JSON: what running it would do
+runbook review FILE ID[@ROW] --accept | --reject "reason"
+```
+
+- It runs on your host, from the file as it is on disk. `next` lists the
+  unfinished steps nothing earlier blocks; a matrix cell is `ID@ROW`.
+- Sensitive values kept on the human's Emacs host show as `"••••"` with
+  `"resolvable_here": false`, and `$sl_tmp` as `"generated":
+  "emacs-host"`: that is expected, not a problem. Such a block has no
+  `hash`. A step without a remote `:WHERE:` runs on `"emacs-host"`.
+- `review` is its only write: atomic (a temporary file renamed over the
+  runbook), refused for a step that is not `AGNT`. Exit 1 is a refusal,
+  with nothing written; exit 2 a usage error.
+
 ## Keywords
 
 | Keyword | Means |
@@ -10,7 +29,7 @@ again before you answer about it or edit it.
 | `TODO` | not run yet |
 | `NEXT` | running, or some of its blocks are done |
 | `FAIL` | the last run failed, or a block's latest state is `FAIL` |
-| `AGNT` | waiting on you: a placeholder stub (below) |
+| `AGNT` | waiting on you: a review point that passed, or a placeholder stub (below) |
 | `DONE` | every block's latest state is `DONE` |
 | `CNCL` | skipped on purpose |
 
@@ -33,6 +52,9 @@ On each step heading:
   hash and reads as `TODO`.
 - `:SET_BY: hand`: the human set the keyword by hand (with the time); the
   next run clears it.
+- `:REVIEW: agent` (on the step or an ancestor): a review point.
+  `:REVIEWED_BY: agent` and `:REVIEWED_AT:` record your review; the next
+  run clears them.
 
 ## Variables and slots
 
@@ -93,6 +115,21 @@ ones by hand: ask which before you rely on them.
 To give a step up, set it to `CNCL` and add a sentence to its body saying
 why. A step that creates a one-use resource (a job name) must not be
 re-run unchanged; derive the id in the block (see `patterns.md`).
+
+## Review points
+
+A step with `:REVIEW: agent` that passed is `AGNT`: the human's run
+waits on you. Read its results (`runbook status FILE --json`, its
+`result_tail` and `log`), then:
+- `runbook review FILE ID --accept` when the output is what the step
+  needed: the step becomes `DONE` and the next one can run. Tell the
+  human in chat.
+- `runbook review FILE ID --reject "what is wrong"` otherwise: the step
+  becomes `FAIL`, with the reason as a line under it. Fix it as any
+  `FAIL` (above).
+
+Never edit the keyword of a review point yourself, and never accept one
+you have not read.
 
 ## A DONE set by hand
 

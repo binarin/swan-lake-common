@@ -16,8 +16,9 @@ Also read, when you need them:
   slots, `:extract`, input steps, manual steps, other hosts, `$sl_tmp`,
   retries, DNS, commits, deploys, libraries, one-use ids and
   build-ahead.
-- `reading-state.md`: keywords, properties, slots and masked values,
-  logs, blocking, fixing a `FAIL`, late steps and placeholder phases.
+- `reading-state.md`: the `runbook` command, keywords, properties, slots
+  and masked values, logs, blocking, fixing a `FAIL`, review points, late
+  steps and placeholder phases.
 
 Project instructions may add conventions; follow them.
 
@@ -38,6 +39,18 @@ there.
 Write it atomically: write `<topic>.org.tmp` in the same directory, then
 `mv` it over the runbook; the human's Emacs reloads it. The runner writes
 into the file after every run, so read it again right before each edit.
+
+## Reading its state
+
+`runbook status FILE` gives each step's keyword, attempts, exit, verdict
+and blockers, and which steps are next; `--json` adds the last lines of
+results, log paths, variables and problems. `runbook preview FILE
+[ID[@ROW]]` shows, as JSON, what running a step would do: its commands
+expanded, where, its variables and what blocks it. Use them instead of
+parsing the Org yourself; open the file or a log when they don't say
+enough. Values only the Emacs host has (sensitive ones, `$sl_tmp`) are
+masked and not resolvable on your host; that is not a problem. `runbook review` settles a review point
+(below); it is the command's only write and is atomic too.
 
 ## Where it runs
 
@@ -150,6 +163,12 @@ The app reads and writes only the new database.
   commands (with their variables) from the preview, runs them elsewhere
   and pastes the output, which `:expect` and `:extract` judge. Follow it
   with a check where possible. Never a `read -rp ... yes` block.
+- **Review points**, sparingly: `:REVIEW: agent` on a step (or its phase)
+  only where its output needs your interpretation before anything goes
+  on, such as a diff or a plan to judge. A run that passes leaves it
+  `AGNT`, blocking later steps, until you read it and run `runbook review
+  FILE ID --accept`, or `--reject "reason"` (then `FAIL`; fix it as for
+  any `FAIL`). Never for what `:expect` can check.
 - **Plan phase by phase:** write every phase heading and goal up front,
   full steps only for phases whose inputs are known. A phase waiting on
   earlier results holds one `AGNT` stub step (see `reading-state.md`).
