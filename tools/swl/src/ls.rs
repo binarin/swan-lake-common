@@ -554,6 +554,13 @@ pub(crate) fn look(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -
             out(&mut printed, l);
         }
     }
+    let lander = crate::lander::ls_lines(config, style::stdout_colored());
+    if !lander.is_empty() {
+        out(&mut printed, String::new());
+        for l in lander {
+            out(&mut printed, l);
+        }
+    }
     printed.push(Printed::Told(behind_told));
     if !behind.is_empty() {
         out(&mut printed, String::new());
@@ -773,11 +780,18 @@ pub fn run_local(config: &Config) -> Result<()> {
     let mut stdout = anstream::stdout();
     if lines.is_empty() {
         let _ = writeln!(stdout, "no workspaces in {}", root.display());
-        return Ok(());
+    } else {
+        let _ = writeln!(stdout, "workspaces in {}:", root.display());
+        for l in local_listing(&lines, mr_ref::links()) {
+            let _ = writeln!(stdout, "{l}");
+        }
     }
-    let _ = writeln!(stdout, "workspaces in {}:", root.display());
-    for l in local_listing(&lines, mr_ref::links()) {
-        let _ = writeln!(stdout, "{l}");
+    let lander = crate::lander::ls_lines(config, style::stdout_colored());
+    if !lander.is_empty() {
+        let _ = writeln!(stdout);
+        for l in lander {
+            let _ = writeln!(stdout, "{l}");
+        }
     }
     Ok(())
 }

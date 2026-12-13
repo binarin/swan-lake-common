@@ -17,6 +17,7 @@ mod git;
 mod github;
 mod hook;
 mod land;
+mod lander;
 mod lock;
 mod lock_change;
 mod lock_rules;
@@ -200,24 +201,24 @@ enum Commands {
         #[arg(long, conflicts_with = "local", value_name = "N", value_parser = clap::value_parser!(usize))]
         width: Option<usize>,
     },
-    /// Land the workspace's change, or several changes: once each consumer MR is on its base and its CI green against the shared MRs' heads, merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
+    /// Land changes: queue them for the lander, which lands each once its consumer MR is on its base and its CI green against the shared MRs' heads (merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace); or land them in-process (--foreground)
     #[command(
-        after_help = "Several changes land in a lane per consumer repo, side by side; a landing of common holds the later lanes until it is promoted. A run (but a dry run) locks the repos it writes to: another land or bump of them stops. Following, a run that fails (a fetch, the forge) is tried again at the next --interval; the change fails after 3 failures in a row, or when the deadline comes while it fails, or at once on a refusal that running again would not clear (a workspace layout that swl start refuses; common's MR alone that lands with a consumer MR). Common's MR alone, in the workspace of its branch that holds other consumers: refused when one of them names it in its swl.toml (land that consumer MR instead), else landed in a workspace of its own, <workspaces>/<branch>-swan-lake-common. With several changes, an argument naming a workspace that is gone counts as landed when its branch has a merged MR (landing removes the workspace), so that rerunning the same command line resumes; one that names nothing (no workspace, no MR, no merged MR of its branch) fails the run before it lands anything.\n\nExit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
+        after_help = "swl land X... queues the changes for the lander and returns. The lander is a daemon per user and umbrella that swl land starts when none runs (its socket in $XDG_RUNTIME_DIR; its queue and logs in <umbrella>/.swl-lander); it follows the changes as --foreground does, with no deadline. Changes land in a lane per consumer repo, side by side; one queued while others land joins the end of its lane (with --direct or --force, the front; queued already, it takes them from its next run); a landing of common holds the later lanes until it is promoted. A change that stops on the owner or anyone, or fails 3 times in a row, stays in the queue (swl ls shows it) until swl land of it queues it again or --drop removes it; one that landed leaves it (swl land --log shows its lines). Once nothing else is queued, swl bump runs when a consumer is behind common's promotion branch (always, after --bump). notify-send tells each stop and the drained queue. Any swl command starts the lander when its queue has work and none runs; it exits after 10 minutes without work, and a newer swl that queues takes over once its run in flight ends.\n\n--foreground (and --dry-run) lands in-process: one change once (--follow keeps going), several changes followed. Such a run (but a dry run) locks the repos it writes to: another land or bump of them stops, also while the lander holds them. Following, a run that fails (a fetch, the forge) is tried again at the next --interval; the change fails after 3 failures in a row, or when the deadline comes while it fails, or at once on a refusal that running again would not clear (a workspace layout that swl start refuses; common's MR alone that lands with a consumer MR). Common's MR alone, in the workspace of its branch that holds other consumers: refused when one of them names it in its swl.toml (land that consumer MR instead), else landed in a workspace of its own, <workspaces>/<branch>-swan-lake-common. With several changes, an argument naming a workspace that is gone counts as landed when its branch has a merged MR (landing removes the workspace), so that rerunning the same command line resumes; one that names nothing (no workspace, no MR, no merged MR of its branch) fails the run before it lands anything.\n\nExit status: queueing (--drop, --log), 0 when done, 2 on errors; --watch, as --foreground for the changes queued with it (without, every entry). --foreground: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
     )]
     Land {
-        /// Print what would be done; write nothing
+        /// Print what would be done; write nothing (in-process, as --foreground)
         #[arg(long)]
         dry_run: bool,
         /// Keep the workspace when everything has landed
         #[arg(long)]
         keep: bool,
-        /// As the owner: merge each MR by pushing its head to its base, then mark it merged on the forge; does not wait for an MR's own CI (the consumers' gate before shared MRs merge still does)
+        /// As the owner: merge each MR by pushing its head to its base, then mark it merged on the forge; does not wait for an MR's own CI (the consumers' gate before shared MRs merge still does). Queued: first in its lane
         #[arg(long)]
         direct: bool,
         /// Merge also an MR whose CI is failing, and skip the consumers' CI gate; implies --direct
         #[arg(long)]
         force: bool,
-        /// Workspace name, ticket ID or path (alternative to --workspace); or a published MR, e.g. swan-lake#12 (as with --from) or swan-lake-common#5 (common's alone). Several: each lands, common first, then its dependents, the given order breaking ties, as with --follow; an MR of common that another's swl.toml names lands with that one
+        /// Workspace name, ticket ID or path (alternative to --workspace); or a published MR, e.g. swan-lake#12 (as with --from) or swan-lake-common#5 (common's alone). Several: each lands, common first, then its dependents, the given order breaking ties; an MR of common that another's swl.toml names lands with that one. With --drop and --log: the lander's entries
         #[arg(value_name = "WORKSPACE|REPO#MR")]
         targets: Vec<PathBuf>,
         /// Workspace name, ticket ID or path [default: enclosing workspace; with a consumer MR, configured workspaces/<consumer branch>]
@@ -226,18 +227,30 @@ enum Commands {
         /// A published consumer MR, e.g. swan-lake#12: swl start it first (or reuse its workspace); the explicit form of the consumer MR argument
         #[arg(long, value_name = "CONSUMER#MR")]
         from: Option<String>,
-        /// Keep going where the next step waits for nobody (CI, a mirror, the forge), looking again every --interval, until it has landed, a step waits for the owner or anyone, or --timeout; a table on a terminal. At the end, when everything landed and a consumer locks common behind its promotion branch, swl bump, followed too
+        /// Land in-process instead of queueing for the lander, as for tests and debugging; stops where the lander holds the repos
+        #[arg(long)]
+        foreground: bool,
+        /// With --foreground: keep going where the next step waits for nobody (CI, a mirror, the forge), looking again every --interval, until it has landed, a step waits for the owner or anyone, or --timeout; a table on a terminal. At the end, when everything landed and a consumer locks common behind its promotion branch, swl bump, followed too
         #[arg(long)]
         follow: bool,
-        /// Following: swl bump at the end also when no consumer is behind; not with --dry-run
+        /// swl bump at the end also when no consumer is behind: once the lander's queue drains, or at the end of a followed --foreground run; not with --dry-run
         #[arg(long)]
         bump: bool,
-        /// Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]
+        /// With --foreground: seconds to wait for the mirror and the forge [default: 300]; following, for the whole run [default: 3600]
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
-        /// Seconds between checks while waiting; at least 1 when following
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
-        interval: u64,
+        /// With --foreground: seconds between checks while waiting [default: 10]; at least 1 when following
+        #[arg(long, value_name = "SECONDS")]
+        interval: Option<u64>,
+        /// Show the lander's queue live, after queueing the changes given (if any), until it has no work; Ctrl-C ends the watch, not the landings
+        #[arg(long, conflicts_with_all = ["foreground", "dry_run", "drop", "log"])]
+        watch: bool,
+        /// Remove the entries given from the lander's queue
+        #[arg(long, conflicts_with_all = ["foreground", "dry_run", "log", "bump", "direct", "force", "keep"])]
+        drop: bool,
+        /// Print the lander's newest log; with an entry, its lines in every log (kept 30 days)
+        #[arg(long, conflicts_with_all = ["foreground", "dry_run", "bump", "direct", "force", "keep"])]
+        log: bool,
     },
     /// Rebase the change's open MR branches onto their bases and push them with a lease, shared MRs first, then the consumers
     #[command(
@@ -372,6 +385,13 @@ enum Commands {
     AgentHooks {
         #[command(subcommand)]
         command: AgentHooksCommands,
+    },
+    /// The lander, which swl land starts; not for running by hand
+    #[command(hide = true)]
+    LanderDaemon {
+        /// The log, which its stdout and stderr go to too [default: a new one]
+        #[arg(long, value_name = "FILE")]
+        log_file: Option<PathBuf>,
     },
 }
 
@@ -753,6 +773,23 @@ fn run_opt(
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let config_flag = cli.config.as_deref();
+    // Any command but the lander's own, CI's and the printing ones starts
+    // the lander when its queue has work and none runs; `swl land` itself
+    // does when it queues.
+    let starts_lander = !matches!(
+        cli.command,
+        Commands::Shim { .. }
+            | Commands::Ci { .. }
+            | Commands::Check { .. }
+            | Commands::Finalize { .. }
+            | Commands::Hook { .. }
+            | Commands::AgentHooks { .. }
+            | Commands::LanderDaemon { .. }
+            | Commands::Land { .. }
+    );
+    if starts_lander && let Ok(config) = Config::load(config_flag) {
+        lander::client::ensure_running(&config);
+    }
     match cli.command {
         Commands::Ws {
             command:
@@ -987,11 +1024,55 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force,
             workspace,
             from,
+            foreground,
             follow,
             bump,
             timeout,
             interval,
+            watch,
+            drop,
+            log,
         } => {
+            let config = Config::load(config_flag)?;
+            if !(foreground || dry_run) {
+                if let Some(t) = timeout {
+                    bail!(
+                        "--timeout {t} is for --foreground: the lander follows each change until \
+                         it lands or stops"
+                    );
+                }
+                if let Some(i) = interval {
+                    bail!("--interval {i} is for --foreground: the lander looks every 10s");
+                }
+                if follow {
+                    bail!(
+                        "--follow is for --foreground: swl land queues the changes for the lander, \
+                         which follows them; --watch shows its queue live"
+                    );
+                }
+                if !targets.is_empty() && (workspace.is_some() || from.is_some()) {
+                    bail!(
+                        "--workspace and --from name one change: give the changes as arguments \
+                         instead"
+                    );
+                }
+                let request = lander::client::Request {
+                    targets,
+                    workspace,
+                    from,
+                    flags: follow::Flags {
+                        direct: direct || force,
+                        force,
+                        keep,
+                    },
+                    bump,
+                    drop,
+                    watch,
+                    log,
+                };
+                return lander::client::run(&config, request);
+            }
+            let interval = interval.unwrap_or(10);
             let batch = targets.len() > 1;
             if batch {
                 if let Some(w) = &workspace {
@@ -1021,7 +1102,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 true => FOLLOW_TIMEOUT,
                 false => WAIT_TIMEOUT,
             });
-            let config = Config::load(config_flag)?;
             let cwd = workspace_location::current_dir()?;
             let opts = land::Options {
                 dry_run,
@@ -1497,6 +1577,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .map(|p| (p[0].clone(), p[1].clone()))
                 .collect();
             return shim::run_ci(&flake, pairs, args);
+        }
+        Commands::LanderDaemon { log_file } => {
+            return lander::daemon::run(&Config::load(config_flag)?, log_file.as_deref());
         }
         Commands::Hook { shell } => print!("{}", hook::script(shell)),
         Commands::AgentHooks {

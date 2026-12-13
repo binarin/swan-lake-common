@@ -267,6 +267,7 @@ fn land_promotes_a_common_only_change_and_waits_for_the_mirror() {
     let land = |extra: &[&str]| {
         let mut args = vec![
             "land",
+            "--foreground",
             "--workspace",
             &ws_arg,
             "--timeout",
@@ -358,7 +359,14 @@ fn land_promotes_a_common_only_change_and_waits_for_the_mirror() {
         ),
         "{log}"
     );
-    let from = ["land", "--from", "swan-lake-common#1", "--timeout", "0"];
+    let from = [
+        "land",
+        "--foreground",
+        "--from",
+        "swan-lake-common#1",
+        "--timeout",
+        "0",
+    ];
     failed(&t.swl(&work, &from), 5, &waiting);
 
     // Mirrored: landed; land removes the workspace.
@@ -427,6 +435,7 @@ impl Common {
         let ws = ws.display().to_string();
         let args = [
             "land",
+            "--foreground",
             "--workspace",
             &ws,
             "--timeout",

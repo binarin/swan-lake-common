@@ -1670,7 +1670,7 @@ fn a_checkout_on_a_running_experiments_branch_is_an_experiment_and_published_wit
         format!("SL-0108-exp {experiment} waits: anyone next: {push}")
     );
     support::failed(
-        &swl(&["land", "--timeout", "0"]),
+        &swl(&["land", "--foreground", "--timeout", "0"]),
         4,
         &format!("waits for anyone: {common}: {running}; next: {push}\n"),
     );
@@ -1742,7 +1742,7 @@ fn a_checkout_on_a_running_experiments_branch_is_an_experiment_and_published_wit
         format!("SL-0108-exp {experiment} waits: owner next: swl experiment promote")
     );
     support::failed(
-        &swl(&["land", "--timeout", "0"]),
+        &swl(&["land", "--foreground", "--timeout", "0"]),
         3,
         &format!("waits for the owner: {common}: {running}; next: swl experiment promote\n"),
     );

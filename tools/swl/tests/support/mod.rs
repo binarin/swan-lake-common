@@ -1342,6 +1342,11 @@ done
 /// A fake `direnv` that logs its calls.
 const FAKE_DIRENV: &str = "#!/bin/sh\necho \"$*\" >> \"$DIRENV_LOG\"\n";
 
+/// A fake `notify-send` that logs its calls, a line each, without the
+/// `--app-name` option.
+const FAKE_NOTIFY_SEND: &str =
+    "#!/bin/sh\nshift\nprintf '%s | %s\\n' \"$1\" \"$2\" >> \"$NOTIFY_LOG\"\n";
+
 impl Forge {
     /// Zwanenzang, swan-lake-common (master = current) and a locked
     /// consumer swan-lake on the forge, each with its source.
@@ -1382,6 +1387,13 @@ impl Forge {
         fs::create_dir_all(&fakebin).unwrap();
         fs::write(fakebin.join("direnv"), FAKE_DIRENV).unwrap();
         fs::set_permissions(fakebin.join("direnv"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(fakebin.join("notify-send"), FAKE_NOTIFY_SEND).unwrap();
+        fs::set_permissions(
+            fakebin.join("notify-send"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::create_dir_all(f.root.join("run")).unwrap();
         let mut config = format!(
             "workspaces = \"{}\"\nurl_patterns = [\"git+file://{}/binarin/{{repo}}\"]\n",
             f.root.join("work").display(),
@@ -1863,7 +1875,62 @@ impl Forge {
             .env("DIRENV_LOG", &self.direnv_log)
             .env("SWL_FORGE_API", self.api.base())
             // No GitHub source here: nothing may ask the real API.
-            .env("SWL_GITHUB_API", "http://127.0.0.1:9");
+            .env("SWL_GITHUB_API", "http://127.0.0.1:9")
+            // The lander's socket, and its notifications.
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("NOTIFY_LOG", self.root.join("notify.log"))
+            .env("SWL_LANDER_INTERVAL", "1")
+            .env("SWL_LANDER_IDLE", "5");
+    }
+
+    /// The pid of the lander of this umbrella, as its lock names it, while
+    /// one holds it.
+    pub fn lander_pid(&self) -> Option<u32> {
+        let lock = self.root.join(".swl-lander/daemon.lock");
+        let file = fs::File::open(&lock).ok()?;
+        if file.try_lock().is_ok() {
+            let _ = file.unlock();
+            return None;
+        }
+        let text = fs::read_to_string(lock).ok()?;
+        text.trim().strip_prefix("pid ")?.parse().ok()
+    }
+
+    /// swl `exe` (another build of it) with the fake direnv first on PATH.
+    pub fn swl_exe_env(
+        &self,
+        exe: &Path,
+        dir: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        let path = format!("{}:{}", self.root.join("fakebin").display(), self.base_path);
+        let mut c = Command::new(exe);
+        self.env(&mut c, &path);
+        for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        c.current_dir(dir).args(args).output().unwrap()
+    }
+
+    /// Kills the lander, if one runs, and waits until it is gone.
+    pub fn kill_lander(&self) {
+        let Some(pid) = self.lander_pid() else {
+            return;
+        };
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Path::new(&format!("/proc/{pid}/stat")).exists()
+            && !fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// What the fake `notify-send` was called with, a line per call.
+    pub fn notifications(&self) -> String {
+        fs::read_to_string(self.root.join("notify.log")).unwrap_or_default()
     }
 
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
@@ -1950,6 +2017,7 @@ impl Forge {
 
 impl Drop for Forge {
     fn drop(&mut self) {
+        self.kill_lander();
         let _ = fs::remove_dir_all(&self.root);
     }
 }

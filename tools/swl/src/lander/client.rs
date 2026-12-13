@@ -1,0 +1,357 @@
+//! `swl land` without `--foreground`: the changes queued for the lander
+//! (or dropped, or the bump asked for), the lander woken or started; then,
+//! with `--watch`, the queue shown live. `--log` prints the lander's log.
+//! And [`ensure_running`], which any swl command runs.
+
+use std::{
+    fs::OpenOptions,
+    io::{BufRead, BufReader, Write},
+    os::unix::{net::UnixStream, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+
+use crate::{
+    config::Config,
+    follow::{Flags, Item, Target, plan},
+    forge::{self, PrReader},
+    start,
+    style::{self, Tone},
+    workspace_link, workspace_location,
+    ws_add::Fetcher,
+};
+
+use super::{
+    Hello, Reply,
+    log::{self, now_secs},
+    paths::Paths,
+    queue, watch,
+};
+
+/// How long the lander may take to answer a hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+const CMD: &str = "swl land";
+
+/// What `swl land` was asked, without `--foreground`.
+#[derive(Debug, Default)]
+pub(crate) struct Request {
+    /// The changes (workspaces or MRs); the entries' names with `--drop`
+    /// and `--log`.
+    pub(crate) targets: Vec<PathBuf>,
+    pub(crate) workspace: Option<PathBuf>,
+    pub(crate) from: Option<String>,
+    pub(crate) flags: Flags,
+    pub(crate) bump: bool,
+    pub(crate) drop: bool,
+    pub(crate) watch: bool,
+    pub(crate) log: bool,
+}
+
+/// `swl land` with `config`, as `request` asks.
+pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
+    let paths = Paths::of(config)?;
+    let cwd = workspace_location::current_dir()?;
+    if request.log {
+        return show_log(config, &paths, &cwd, &request.targets);
+    }
+    if request.drop {
+        return drop_entries(config, &paths, &cwd, &request.targets);
+    }
+    let reader = forge::ForgeReader::from_env();
+    let targets = targets(config, &cwd, &request, &reader)?;
+    let items = items(config, targets, request.flags, &Fetcher::new(true))?;
+    let mut watched: Vec<String> = Vec::new();
+    if !items.is_empty() || request.bump {
+        // The lander pushes and merges with fj's login: none, nothing is
+        // queued.
+        forge::FjWriter::from_env()?;
+        paths.socket()?;
+        let now = now_secs();
+        let (said, work) = queue::update(&paths, |q| {
+            let mut said = Vec::new();
+            let mut queue_now = Vec::new();
+            for item in &items {
+                match &item.target {
+                    Target::Gone { arg, mr } => {
+                        if let Some(i) = q.find(arg).filter(|&i| !q.entries[i].state.live()) {
+                            let e = q.entries.remove(i);
+                            q.finish(&e.name, "landed", "", now);
+                        }
+                        let text = format!(
+                            "landed: no workspace {arg}: the MR of its branch, {mr}, is merged"
+                        );
+                        said.push((item.name.clone(), Tone::Good, text));
+                    }
+                    _ => queue_now.push(item.clone()),
+                }
+            }
+            said.extend(q.enqueue(&queue_now, now));
+            if request.bump {
+                said.push((queue::BUMP.to_string(), Tone::Plain, q.request_bump()));
+            }
+            (said, q.has_work())
+        })?;
+        for (name, tone, text) in said {
+            style::say(&format!("{CMD}: {name}"), tone, text);
+            watched.push(name);
+        }
+        if work {
+            let woke = wake_or_start(config, &paths)?;
+            style::say(
+                CMD,
+                Tone::Plain,
+                format!("{woke}; swl land --watch shows the queue, swl ls lists it"),
+            );
+        }
+    }
+    match request.watch {
+        true => watch::run(config, &paths, &watched),
+        false => Ok(ExitCode::SUCCESS),
+    }
+}
+
+/// What `request` names to queue: each argument, resolved as `swl land`
+/// resolves it ([`plan::target`]); else the consumer MR of `--from`, or
+/// the workspace of `--workspace` or the current directory; none for
+/// `--watch` or `--bump` alone.
+fn targets(
+    config: &Config,
+    cwd: &Path,
+    request: &Request,
+    reader: &dyn PrReader,
+) -> Result<Vec<Target>> {
+    if !request.targets.is_empty() {
+        return request
+            .targets
+            .iter()
+            .map(|arg| plan::target(config, cwd, &arg.to_string_lossy(), reader))
+            .collect();
+    }
+    let workspace = request
+        .workspace
+        .as_deref()
+        .map(|w| workspace_location::resolve(config, cwd, Some(w)))
+        .transpose()?;
+    if let Some(from) = &request.from {
+        return Ok(vec![Target::Mr {
+            from: from.clone(),
+            workspace,
+        }]);
+    }
+    if let Some(root) = workspace {
+        return Ok(vec![Target::Workspace(root)]);
+    }
+    if request.watch || request.bump {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Target::Workspace(workspace_location::resolve(
+        config, cwd, None,
+    )?)])
+}
+
+/// The items of `targets` with `flags`, each once, in the order they
+/// land ([`plan::order`]).
+fn items(
+    config: &Config,
+    targets: Vec<Target>,
+    flags: Flags,
+    fetcher: &Fetcher,
+) -> Result<Vec<Item>> {
+    let mut items: Vec<Item> = Vec::new();
+    for target in targets {
+        let mut item = plan::item(config, target, fetcher)?;
+        item.flags = flags;
+        if let Some(same) = items.iter().find(|i| i.target == item.target) {
+            bail!("{} is given twice", same.name);
+        }
+        items.push(item);
+    }
+    let order = plan::order(&items);
+    let mut slots: Vec<Option<Item>> = items.into_iter().map(Some).collect();
+    Ok(order
+        .into_iter()
+        .map(|i| slots[i].take().expect("each index once"))
+        .collect())
+}
+
+/// The name of the entry that `arg` names: an MR, or the name of the
+/// workspace it names, else the argument itself.
+fn entry_name(config: &Config, cwd: &Path, arg: &Path) -> String {
+    let text = arg.to_string_lossy();
+    if start::parse_from(&text).is_ok() {
+        return text.into_owned();
+    }
+    match workspace_location::find(config, cwd, arg) {
+        Ok(Some(root)) => workspace_link::name_of(&root),
+        _ => text.into_owned(),
+    }
+}
+
+/// `swl land --drop X…`: each entry removed from the queue; an error for
+/// one that is not there.
+fn drop_entries(config: &Config, paths: &Paths, cwd: &Path, args: &[PathBuf]) -> Result<ExitCode> {
+    if args.is_empty() {
+        bail!("--drop: name the entries to drop (swl ls lists the queue)");
+    }
+    let names: Vec<String> = args.iter().map(|a| entry_name(config, cwd, a)).collect();
+    let now = now_secs();
+    let dropped = queue::update(paths, |q| {
+        names
+            .iter()
+            .map(|n| (n.clone(), q.drop_entry(n, now)))
+            .collect::<Vec<_>>()
+    })?;
+    let mut missing = Vec::new();
+    for (name, was) in dropped {
+        match was {
+            Some(was) => style::say(
+                &format!("{CMD}: {name}"),
+                Tone::Plain,
+                format!("dropped (it was {was})"),
+            ),
+            None => missing.push(name),
+        }
+    }
+    if paths.lander_runs() {
+        let _ = hello(paths, &super::version());
+    }
+    if !missing.is_empty() {
+        bail!(
+            "not in the lander's queue: {} (swl ls lists it)",
+            missing.join(", ")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `swl land --log [X]`: the newest log, or the lines about the entry X
+/// in every log.
+fn show_log(config: &Config, paths: &Paths, cwd: &Path, args: &[PathBuf]) -> Result<ExitCode> {
+    let name = match args {
+        [] => None,
+        [arg] => Some(entry_name(config, cwd, arg)),
+        _ => bail!("--log takes one entry at most"),
+    };
+    if log::latest(&paths.logs()).is_none() {
+        style::say(
+            CMD,
+            Tone::Plain,
+            format!("the lander has no log in {}", paths.logs().display()),
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut stdout = anstream::stdout();
+    for line in log::read(&paths.logs(), name.as_deref())? {
+        let _ = writeln!(stdout, "{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Says `version` to the lander of `paths`; its reply.
+pub(crate) fn hello(paths: &Paths, version: &str) -> Result<Reply> {
+    let socket = paths.socket()?;
+    let stream = UnixStream::connect(socket)
+        .with_context(|| format!("connecting to {}", socket.display()))?;
+    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+    stream.set_write_timeout(Some(HELLO_TIMEOUT))?;
+    let hello = Hello {
+        version: version.to_string(),
+    };
+    (&stream).write_all(format!("{}\n", serde_json::to_string(&hello)?).as_bytes())?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line)?;
+    serde_json::from_str(&line).with_context(|| format!("reading the lander's reply {line:?}"))
+}
+
+/// Wakes the lander, so that it takes up the queue now; or starts this
+/// swl as the lander, when none answers, or when the one that answers
+/// runs another swl (it restarts once its run in flight ends, and this
+/// one waits for it). What it did.
+pub(crate) fn wake_or_start(config: &Config, paths: &Paths) -> Result<String> {
+    match hello(paths, &super::version()) {
+        Ok(Reply::Woken) => Ok("the lander takes it up".to_string()),
+        Ok(Reply::Restart { version }) => {
+            start(config, paths)?;
+            Ok(format!(
+                "the lander ran {version}: it ends its run in flight, then this swl takes over"
+            ))
+        }
+        Err(e) if paths.lander_runs() => {
+            tracing::debug!(error = %format!("{e:#}"), "the lander does not answer yet");
+            Ok("the lander takes it up".to_string())
+        }
+        Err(_) => {
+            start(config, paths)?;
+            Ok("started the lander".to_string())
+        }
+    }
+}
+
+/// Makes the calling process's child the leader of a new session, with no
+/// controlling terminal, so that it outlives the terminal.
+fn new_session() -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: setsid takes no arguments and only changes the process's own
+    // session; it is async-signal-safe, as a pre_exec hook must be.
+    match unsafe { setsid() } {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Starts this swl as the lander of `paths`, detached: in a session of its
+/// own, in the umbrella, its stdout and stderr in a new log.
+pub(crate) fn start(config: &Config, paths: &Paths) -> Result<()> {
+    paths.make_dir()?;
+    let log_path = log::new_file(&paths.logs(), now_secs());
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening the log {}", log_path.display()))?;
+    let mut cmd = Command::new(crate::swl_exe()?);
+    if let Some(p) = config.explicit_path() {
+        cmd.arg("--config").arg(p);
+    }
+    cmd.args(["--color", "never", "lander-daemon", "--log-file"])
+        .arg(&log_path)
+        .current_dir(&paths.umbrella)
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone()?)
+        .stderr(log_file);
+    // SAFETY: the hook only calls setsid ([`new_session`]).
+    unsafe {
+        cmd.pre_exec(new_session);
+    }
+    cmd.spawn().context("starting the lander")?;
+    Ok(())
+}
+
+/// Starts the lander when its queue has work and none runs: what every swl
+/// command but the lander's own (and the shims) does first, so that a
+/// crash or a reboot loses nothing. Quiet, but for a lander that would not
+/// start.
+pub(crate) fn ensure_running(config: &Config) {
+    let Ok(paths) = Paths::of(config) else {
+        return;
+    };
+    if paths.socket.is_none() || !paths.queue().exists() || paths.lander_runs() {
+        return;
+    }
+    if !queue::read(&paths).is_ok_and(|q| q.has_work()) {
+        return;
+    }
+    if let Err(e) = start(config, &paths) {
+        style::tell(
+            "swl",
+            Tone::Warn,
+            format!("the lander's queue has work, but the lander did not start: {e:#}"),
+        );
+    }
+}

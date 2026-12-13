@@ -1120,7 +1120,7 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
     let keys = t.keys.clone();
     let land = t.f.swl_env(
         &t.f.root,
-        &["land", "--workspace", &w, "--timeout", "0"],
+        &["land", "--foreground", "--workspace", &w, "--timeout", "0"],
         &[("SWL_FJ_KEYS", &keys), ("SWL_ALLOW_FILE_URLS", "1")],
     );
     failed(

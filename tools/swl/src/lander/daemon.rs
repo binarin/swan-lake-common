@@ -1,0 +1,331 @@
+//! The lander process, `swl lander-daemon`, which `swl land` starts. It
+//! takes the daemon lock (waiting for a lander that restarts to end its
+//! run; a lander of the same swl that runs already leaves it be), listens
+//! on the socket, and runs the engine on its main thread: take up the
+//! queue, look, write back, then wait for the next `--interval` or a
+//! client's hello. It logs each entry's lines, notifies when an entry is
+//! parked and when the queue drains, lets go of the repos' locks then, and
+//! exits after [`IDLE`] without work, when a client runs another swl, or
+//! when its directory is gone.
+
+use std::{
+    collections::BTreeSet,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::Path,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::{Context, Result};
+
+use crate::{
+    ancestry,
+    config::Config,
+    follow::{self, Follow, LandDriver, Options, SystemClock, display::Display},
+    forge, land, run_lock,
+};
+
+use super::{
+    Hello, Reply,
+    engine::{Engine, Event, LanderDriver},
+    log::{self, Log},
+    notify::notify,
+    paths::Paths,
+    queue,
+};
+
+/// How long the lander stays without work.
+pub(crate) const IDLE: Duration = Duration::from_secs(600);
+
+/// How often the lander looks at a waiting entry.
+pub(crate) const INTERVAL: Duration = Duration::from_secs(10);
+
+/// Seconds that replace [`IDLE`], for tests.
+pub(crate) const IDLE_ENV: &str = "SWL_LANDER_IDLE";
+
+/// Seconds that replace [`INTERVAL`], for tests.
+pub(crate) const INTERVAL_ENV: &str = "SWL_LANDER_INTERVAL";
+
+/// How long a client's hello may take.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `env`'s seconds, else `default`.
+fn seconds(env: &str, default: Duration) -> Duration {
+    std::env::var(env)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(default, Duration::from_secs)
+}
+
+/// `swl lander-daemon`: the lander of `config`'s umbrella, logging to
+/// `log_file` (a new log without).
+pub(crate) fn run(config: &Config, log_file: Option<&Path>) -> Result<ExitCode> {
+    let paths = Paths::of(config)?;
+    paths.make_dir()?;
+    let log_path = match log_file {
+        Some(p) => p.to_path_buf(),
+        None => log::new_file(&paths.logs(), log::now_secs()),
+    };
+    let log = Log::open(&log_path)?;
+    let mine = super::version();
+    let mut lock = paths.open_daemon_lock()?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if super::client::hello(&paths, &mine).is_ok_and(|r| r == Reply::Woken) {
+                log.line(None, "another lander of this swl runs: this one exits");
+                return Ok(ExitCode::SUCCESS);
+            }
+            log.line(None, "waiting for the lander that runs to end");
+            lock.lock().context("locking the lander's daemon lock")?;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).context("locking the lander's daemon lock");
+        }
+    }
+    lock.set_len(0)
+        .and_then(|()| writeln!(lock, "pid {}", std::process::id()))
+        .context("writing the lander's daemon lock")?;
+    for gone in log::prune(&paths.logs(), SystemTime::now(), log::KEPT_FOR) {
+        log.line(None, &format!("removed the old log {}", gone.display()));
+    }
+    log.line(
+        None,
+        &format!(
+            "started: {mine}, pid {}, umbrella {}",
+            std::process::id(),
+            paths.umbrella.display()
+        ),
+    );
+    let ended = listen(&paths, &mine, &log).and_then(|(wake, restart)| {
+        let why = serve(config, &paths, &log, &wake, &restart);
+        if let Ok(socket) = paths.socket() {
+            let _ = std::fs::remove_file(socket);
+        }
+        why
+    });
+    let code = match &ended {
+        Ok(why) => {
+            log.line(None, &format!("exits: {why}"));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            log.line(None, &format!("error: {e:#}; exits"));
+            ExitCode::from(2)
+        }
+    };
+    let _ = queue::update(&paths, |q| q.running = None);
+    let _ = lock.unlock();
+    Ok(code)
+}
+
+/// Listens on the socket, on a thread of its own: each hello wakes the
+/// engine; one of another swl also makes it restart. The engine's end of
+/// the wakes, and the restart flag.
+fn listen(paths: &Paths, mine: &str, log: &Log) -> Result<(mpsc::Receiver<()>, Arc<AtomicBool>)> {
+    let socket = paths.socket()?;
+    let _ = std::fs::remove_file(socket);
+    let listener =
+        UnixListener::bind(socket).with_context(|| format!("listening on {}", socket.display()))?;
+    let (wake, woken) = mpsc::channel();
+    let restart = Arc::new(AtomicBool::new(false));
+    let (mine, log, flag) = (mine.to_string(), log.clone(), restart.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            match answer(stream, &mine) {
+                Ok(Some(theirs)) => {
+                    if !flag.swap(true, Ordering::SeqCst) {
+                        log.line(
+                            None,
+                            &format!(
+                                "a client runs {theirs}: the lander restarts as that one once \
+                                 the run in flight ends"
+                            ),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => log.line(None, &format!("warning: a client's hello: {e:#}")),
+            }
+            let _ = wake.send(());
+        }
+    });
+    Ok((woken, restart))
+}
+
+/// Answers the hello on `stream`; the client's version when it is not
+/// `mine`.
+fn answer(stream: UnixStream, mine: &str) -> Result<Option<String>> {
+    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+    stream.set_write_timeout(Some(HELLO_TIMEOUT))?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line)?;
+    let hello: Hello = serde_json::from_str(&line).context("reading a hello")?;
+    let (reply, other) = match hello.version == mine {
+        true => (Reply::Woken, None),
+        false => (
+            Reply::Restart {
+                version: mine.to_string(),
+            },
+            Some(hello.version),
+        ),
+    };
+    let mut stream = stream;
+    writeln!(stream, "{}", serde_json::to_string(&reply)?)?;
+    Ok(other)
+}
+
+/// The engine's loop until the lander exits; why it does.
+fn serve(
+    config: &Config,
+    paths: &Paths,
+    log: &Log,
+    woken: &mpsc::Receiver<()>,
+    restart: &AtomicBool,
+) -> Result<String> {
+    std::env::set_current_dir(&paths.umbrella)
+        .with_context(|| format!("entering {}", paths.umbrella.display()))?;
+    let interval = seconds(INTERVAL_ENV, INTERVAL);
+    let idle = seconds(IDLE_ENV, IDLE);
+    let reader = forge::ForgeReader::from_env();
+    let writer = forge::FjWriter::from_env()?;
+    let history = ancestry::RemoteHistory::from_env();
+    let swl = crate::swl_exe()?;
+    let opts = land::Options {
+        dry_run: false,
+        keep: false,
+        direct: false,
+        force: false,
+        follow: true,
+        timeout: Duration::ZERO,
+        interval,
+    };
+    let mut inner = LandDriver::new(
+        config,
+        &paths.umbrella,
+        &reader,
+        &writer,
+        &history,
+        &swl,
+        follow::inner_options(&opts),
+    );
+    let what = format!("the lander, pid {}", std::process::id());
+    inner.lock = Some(run_lock::acquire(config, &BTreeSet::new(), &what)?);
+    let mut driver = LanderDriver::new(inner, config, paths, restart);
+    let mut clock = SystemClock;
+    let mut display = Display::sink("swl land", log.sink());
+    let follow_opts = Options {
+        timeout: None,
+        interval,
+    };
+    let follow = Follow::new(
+        Vec::new(),
+        &mut driver,
+        &mut clock,
+        &mut display,
+        follow_opts,
+    );
+    let mut engine = Engine::new(follow);
+    let mut busy = false;
+    let mut idle_since = Instant::now();
+    let mut first = true;
+    loop {
+        if restart.load(Ordering::SeqCst) {
+            return Ok("a client runs another swl, which starts as the next lander".into());
+        }
+        if !paths.dir.is_dir() {
+            return Ok(format!("{} is gone", paths.dir.display()));
+        }
+        queue::update(paths, |q| {
+            if std::mem::take(&mut first) {
+                q.running = None;
+            }
+            engine.take_up(q, log::now_secs());
+        })?;
+        let mut moved = false;
+        if engine.live() {
+            busy = true;
+            moved = engine.look();
+            let events = queue::update(paths, |q| engine.write_back(q, log::now_secs()))?;
+            events.into_iter().for_each(|e| report(log, e));
+        }
+        let q = queue::read(paths)?;
+        if engine.live() || q.has_work() {
+            idle_since = Instant::now();
+            if moved || !engine.live() {
+                continue;
+            }
+        } else {
+            if std::mem::take(&mut busy) {
+                engine.idle();
+                drained(log, &q);
+            }
+            if idle_since.elapsed() >= idle {
+                return Ok(format!(
+                    "no work for {}",
+                    follow::display::duration_text(idle)
+                ));
+            }
+        }
+        let wait = match engine.live() {
+            true => interval,
+            false => idle.saturating_sub(idle_since.elapsed()),
+        };
+        let _ = woken.recv_timeout(wait);
+    }
+}
+
+/// Logs what a look did to an entry; notifies a parked one.
+fn report(log: &Log, event: Event) {
+    match event {
+        Event::Left {
+            name,
+            outcome,
+            message,
+        } => {
+            let text = match message.is_empty() {
+                true => format!("left the queue: {outcome}"),
+                false => format!("left the queue: {outcome}: {message}"),
+            };
+            log.line(Some(&name), &text);
+        }
+        Event::Parked { name, state } => {
+            log.line(Some(&name), &format!("parked: {}", state.text()));
+            let (stage, _, reason) = state.stage();
+            notify(log, &format!("swl land: {name} {stage}"), &reason);
+        }
+        Event::Requeued { name } => log.line(
+            Some(&name),
+            "queued again: swl land changed it while its run was in flight",
+        ),
+    }
+}
+
+/// The queue `q` drained: said, and notified.
+fn drained(log: &Log, q: &queue::Queue) {
+    let body = match q.entries.len() {
+        0 => "everything queued has landed".to_string(),
+        n => format!(
+            "{n} {} parked: swl ls shows {}",
+            match n {
+                1 => "entry is",
+                _ => "entries are",
+            },
+            match n {
+                1 => "it",
+                _ => "them",
+            }
+        ),
+    };
+    log.line(None, &format!("the queue is drained: {body}"));
+    notify(log, "swl land: the queue is drained", &body);
+}

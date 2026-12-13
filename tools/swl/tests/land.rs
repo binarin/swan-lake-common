@@ -170,7 +170,14 @@ impl Change {
     /// `swl land --from` in the work directory, where `swl start` made the
     /// workspace.
     fn land_from(&self, extra: &[&str]) -> Output {
-        let mut args = vec!["land", "--from", "swan-lake#2", "--timeout", "0"];
+        let mut args = vec![
+            "land",
+            "--foreground",
+            "--from",
+            "swan-lake#2",
+            "--timeout",
+            "0",
+        ];
         args.extend(extra);
         self.f.swl_env(
             &self.f.root.join("work"),
@@ -187,6 +194,7 @@ impl Change {
         let ws = self.ws.display().to_string();
         let mut args = vec![
             "land",
+            "--foreground",
             "--workspace",
             &ws,
             "--timeout",
@@ -546,7 +554,11 @@ fn land_takes_a_consumer_mr_argument_as_from() {
     let t = Change::new("land-mr-argument");
     let work = t.f.root.join("work");
     let land = |args: &[&str]| {
-        let args = [&["land", "--dry-run", "--timeout", "0"], args].concat();
+        let args = [
+            &["land", "--foreground", "--dry-run", "--timeout", "0"],
+            args,
+        ]
+        .concat();
         t.f.swl_env(&work, &args, &[("SWL_FJ_KEYS", &t.keys)])
     };
     // In the existing workspace, found by the consumer's branch.
@@ -630,7 +642,7 @@ fn land_refuses_a_fresh_workspace_that_holds_no_change() {
     let ws = work.join("SL-0021-fresh").display().to_string();
     let out = f.swl_env(
         &f.root,
-        &["land", "--workspace", &ws],
+        &["land", "--foreground", "--workspace", &ws],
         &[("SWL_FJ_KEYS", &keys)],
     );
     failed(
@@ -646,7 +658,7 @@ fn land_refuses_a_fresh_workspace_that_holds_no_change() {
     // A dry run says the same, and exits 0.
     let log = stdout(&f.swl_env(
         &f.root,
-        &["land", "--dry-run", "--workspace", &ws],
+        &["land", "--foreground", "--dry-run", "--workspace", &ws],
         &[("SWL_FJ_KEYS", &keys)],
     ));
     assert!(log.contains("no consumer checkout holds a change"), "{log}");
@@ -654,7 +666,7 @@ fn land_refuses_a_fresh_workspace_that_holds_no_change() {
     // Colour: never into a pipe by default; with --color always or
     // CLICOLOR_FORCE; never with NO_COLOR or --color never.
     let colored = |args: &[&str], env: &[(&str, &str)]| {
-        let mut all = vec!["land", "--workspace", &ws];
+        let mut all = vec!["land", "--foreground", "--workspace", &ws];
         all.extend(args);
         let mut env = env.to_vec();
         env.push(("SWL_FJ_KEYS", &keys));
@@ -703,7 +715,14 @@ fn land_refuses_a_workspace_whose_consumer_is_detached_at_the_base() {
     let land = || {
         f.swl_env(
             &f.root,
-            &["land", "--workspace", &ws_s, "--timeout", "0"],
+            &[
+                "land",
+                "--foreground",
+                "--workspace",
+                &ws_s,
+                "--timeout",
+                "0",
+            ],
             &[("SWL_FJ_KEYS", &keys)],
         )
     };
@@ -723,7 +742,14 @@ fn land_refuses_a_workspace_whose_consumer_is_detached_at_the_base() {
     // land stops, to rerun, and removes nothing.
     let out = f.swl_env(
         &f.root,
-        &["land", "--workspace", &ws_s, "--timeout", "0"],
+        &[
+            "land",
+            "--foreground",
+            "--workspace",
+            &ws_s,
+            "--timeout",
+            "0",
+        ],
         &[
             ("SWL_FJ_KEYS", &keys),
             ("SWL_FORGE_API", "http://127.0.0.1:9/api/v1"),
@@ -790,7 +816,7 @@ fn land_checks_the_consumer_mr_and_branch() {
     let ws = t.ws.display().to_string();
     let log = stdout(&t.f.swl_env(
         &t.f.root,
-        &["land", "--dry-run", "--workspace", &ws],
+        &["land", "--foreground", "--dry-run", "--workspace", &ws],
         &[("SWL_FJ_KEYS", "/nonexistent/keys.json")],
     ));
     assert!(
@@ -2998,7 +3024,14 @@ fn land_refuses_a_running_experiments_common_mr_and_leaves_it_to_promote() {
     failed(&t.land_from(&["--direct"]), 3, &entry);
     let from_common = t.f.swl_env(
         &t.f.root.join("work"),
-        &["land", "--from", "swan-lake-common#1", "--timeout", "0"],
+        &[
+            "land",
+            "--foreground",
+            "--from",
+            "swan-lake-common#1",
+            "--timeout",
+            "0",
+        ],
         &[("SWL_FJ_KEYS", &t.keys)],
     );
     failed(
@@ -3103,7 +3136,7 @@ fn land_refuses_commons_own_experiment_mr_in_its_workspace() {
     let refs = f.git(&f.forge_repo("swan-lake-common"), &["for-each-ref"]);
     let land = |extra: &[&str]| {
         let ws = ws.display().to_string();
-        let mut args = vec!["land", "--workspace", &ws, "--timeout", "0"];
+        let mut args = vec!["land", "--foreground", "--workspace", &ws, "--timeout", "0"];
         args.extend(extra);
         f.swl_env(&f.root, &args, &[("SWL_FJ_KEYS", &keys)])
     };
@@ -3165,6 +3198,7 @@ fn land_follow_waits_for_ci_in_process_until_it_has_landed() {
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "--workspace",
             &ws,
             "--follow",
@@ -3230,6 +3264,7 @@ fn land_follow_ends_at_its_deadline_while_waiting_for_nobody() {
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "--workspace",
             &ws,
             "--follow",
@@ -3289,7 +3324,11 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     t.mirror_at_once();
     let other = t.other_consumer_mr();
     let land = |extra: &[&str]| {
-        let args = [&["land", "nixos-config#3", "SL-0020-land"], extra].concat();
+        let args = [
+            &["land", "--foreground", "nixos-config#3", "SL-0020-land"],
+            extra,
+        ]
+        .concat();
         t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
     };
     // Several changes take no --workspace or --from.
@@ -3322,7 +3361,14 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     // anything: a workspace that is not there and whose branch has no
     // merged MR, or two MRs run together.
     let with = |arg: &str| {
-        let args = ["land", "nixos-config#3", "SL-0020-land", arg, "--direct"];
+        let args = [
+            "land",
+            "--foreground",
+            "nixos-config#3",
+            "SL-0020-land",
+            arg,
+            "--direct",
+        ];
         t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
     };
     failed(
@@ -3465,7 +3511,11 @@ fn land_several_changes_lands_a_common_mr_with_the_consumer_mr_that_names_it() {
     let t = Change::with_common_next("land-batch-fold");
     t.mirror_at_once();
     let land = |extra: &[&str]| {
-        let args = [&["land", "swan-lake-common#1", "swan-lake#2"], extra].concat();
+        let args = [
+            &["land", "--foreground", "swan-lake-common#1", "swan-lake#2"],
+            extra,
+        ]
+        .concat();
         let env = [
             ("SWL_FJ_KEYS", t.keys.as_str()),
             ("SWL_ALLOW_FILE_URLS", "1"),
@@ -3549,7 +3599,7 @@ fn land_refuses_a_common_mr_alone_that_lands_with_the_consumer_mr_of_its_workspa
         mention("swan-lake", 2)
     );
     let land = |args: &[&str]| {
-        let args = [&["land"], args, &["--timeout", "0"]].concat();
+        let args = [&["land", "--foreground"], args, &["--timeout", "0"]].concat();
         t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
     };
     for args in [
@@ -3611,7 +3661,12 @@ fn land_follow_fails_a_change_at_once_when_its_workspace_layout_is_refused() {
         &["swan-lake#2", "--follow"][..],
         &["swan-lake-common#1", "swan-lake#2"],
     ] {
-        let args = [&["land"], targets, &["--interval", "1", "--timeout", "120"]].concat();
+        let args = [
+            &["land", "--foreground"],
+            targets,
+            &["--interval", "1", "--timeout", "120"],
+        ]
+        .concat();
         let out = t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)]);
         let log = out_text(&out);
         assert_eq!(out.status.code(), Some(2), "{log}{}", text(&out));
@@ -3654,7 +3709,17 @@ fn land_lands_a_common_mr_alone_beside_a_workspace_of_another_consumer_on_its_br
         own.display()
     );
     let land = |args: &[&str]| {
-        let args = [&["land", "swan-lake-common#1", "--timeout", "0"], args].concat();
+        let args = [
+            &[
+                "land",
+                "--foreground",
+                "swan-lake-common#1",
+                "--timeout",
+                "0",
+            ],
+            args,
+        ]
+        .concat();
         t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
     };
     let out = land(&["--dry-run"]);
@@ -3695,6 +3760,7 @@ fn land_several_changes_from_inside_a_landed_workspace_goes_on_with_the_next() {
         &t.consumer,
         &[
             "land",
+            "--foreground",
             "SL-0020-land",
             "nixos-config#3",
             "--direct",
@@ -3764,6 +3830,7 @@ fn land_several_changes_lands_the_rest_when_one_waits_for_the_owner() {
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "nixos-config#3",
             "swan-lake-common#1",
             "swan-lake#2",
@@ -3811,6 +3878,7 @@ fn a_second_land_or_bump_on_the_repos_of_a_running_land_is_refused() {
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "--workspace",
             &ws,
             "--follow",
@@ -3824,7 +3892,10 @@ fn a_second_land_or_bump_on_the_repos_of_a_running_land_is_refused() {
     wait_for(&mut child, "common's scheduled merge", || {
         t.f.api.is_scheduled("swan-lake-common", 1)
     });
-    let holder = format!("pid {} (swl land --workspace {ws} --follow", child.id());
+    let holder = format!(
+        "pid {} (swl land --foreground --workspace {ws} --follow",
+        child.id()
+    );
     let out = t.land(&[]);
     failed(&out, 2, "is being landed or bumped by ");
     assert!(text(&out).contains(&holder), "{}", text(&out));
@@ -3851,6 +3922,7 @@ fn status_and_ls_follow_beside_a_running_land_which_holds_the_repos() {
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "--workspace",
             &ws,
             "--follow",
@@ -4118,6 +4190,7 @@ fn land_follow_keeps_what_a_run_tells_at_once_in_its_log() {
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "--workspace",
             &ws,
             "--follow",
@@ -4199,7 +4272,14 @@ fn land_closes_an_obsolete_consumer_mr_as_landed_and_lands_the_others() {
     let ws = work.join("SL-0030-obsolete");
     let ws_s = ws.display().to_string();
     let land = |extra: &[&str]| {
-        let mut args = vec!["land", "--workspace", &ws_s, "--timeout", "0"];
+        let mut args = vec![
+            "land",
+            "--foreground",
+            "--workspace",
+            &ws_s,
+            "--timeout",
+            "0",
+        ];
         args.extend(extra);
         f.swl_env(&f.root, &args, &login)
     };
@@ -4364,7 +4444,14 @@ fn land_counts_the_merged_mr_of_a_reused_branch_at_head_as_landed() {
 
     let out = f.swl_env(
         &f.root,
-        &["land", "--workspace", &ws_s, "--timeout", "0"],
+        &[
+            "land",
+            "--foreground",
+            "--workspace",
+            &ws_s,
+            "--timeout",
+            "0",
+        ],
         &login,
     );
     let log = out_text(&out);
@@ -4388,7 +4475,14 @@ fn land_counts_the_merged_mr_of_a_reused_branch_at_head_as_landed() {
     failed(
         &f.swl_env(
             &f.root,
-            &["land", "--workspace", &fresh, "--timeout", "0"],
+            &[
+                "land",
+                "--foreground",
+                "--workspace",
+                &fresh,
+                "--timeout",
+                "0",
+            ],
             &login,
         ),
         4,
@@ -4403,7 +4497,13 @@ fn land_from_a_merged_common_mr_while_the_running_experiments_cannot_be_read() {
     let login = [("SWL_FJ_KEYS", keys.as_str())];
     let work = f.root.join("work");
     fs::create_dir_all(&work).unwrap();
-    let land = |mr: &str| f.swl_env(&work, &["land", mr, "--timeout", "0"], &login);
+    let land = |mr: &str| {
+        f.swl_env(
+            &work,
+            &["land", "--foreground", mr, "--timeout", "0"],
+            &login,
+        )
+    };
     // A consumer's experiment start branch whose flake.lock does not parse:
     // the running experiments cannot be read.
     f.commit_file_on_forge(
@@ -4511,4 +4611,376 @@ fn land_waits_for_the_owner_when_no_run_reports_a_required_check() {
     );
     assert!(t.f.api.is_scheduled(COMMON, 1));
     assert_eq!(t.pr(COMMON, 1)["state"], "open");
+}
+
+// The lander: `swl land` without `--foreground` queues the changes and
+// returns; the lander that it starts lands them.
+
+/// A consumer of zwanenzang alone, not of common: no bump follows its
+/// landing.
+const STANDALONE_FLAKE: &str = r#"{
+  inputs.zwanenzang.url = "git+file://@FORGE@/binarin/zwanenzang";
+  outputs = { self, zwanenzang }: {
+    value = builtins.readFile ./value.txt + "+" + zwanenzang.value;
+  };
+}
+"#;
+
+impl Change {
+    /// Another consumer, nixos-config, without common, with an MR of its
+    /// own, #3: a change of its `value.txt` on the branch `sl-0030-other`.
+    /// Returns its head.
+    fn standalone_mr(&self) -> String {
+        self.f.add_consumer_with("nixos-config", STANDALONE_FLAKE);
+        let seed = self.f.clone_elsewhere("nixos-config", "other-seed");
+        self.f.git(&seed, &["checkout", "-qb", "sl-0030-other"]);
+        let head = self.commit(&seed, "other-2");
+        self.f
+            .git(&seed, &["push", "-q", "origin", "sl-0030-other"]);
+        let forge = self.f.forge_repo("nixos-config");
+        self.f
+            .git(&forge, &["update-ref", "refs/pull/3/head", &head]);
+        self.f
+            .api
+            .set_pr("nixos-config", 3, "open", "sl-0030-other", &head, None);
+        head
+    }
+
+    /// `swl land` for the lander, in the umbrella, with fj's login.
+    fn queue(&self, args: &[&str]) -> Output {
+        let args = [&["land"], args].concat();
+        self.f
+            .swl_env(&self.f.root, &args, &[("SWL_FJ_KEYS", &self.keys)])
+    }
+
+    /// The lander's logs, oldest first.
+    fn lander_log(&self) -> String {
+        let dir = self.f.root.join(".swl-lander/log");
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .map(|rd| rd.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        files
+            .iter()
+            .map(|f| fs::read_to_string(f).unwrap_or_default())
+            .collect()
+    }
+
+    /// The lander's queue file.
+    fn lander_queue(&self) -> serde_json::Value {
+        fs::read_to_string(self.f.root.join(".swl-lander/queue.json"))
+            .map(|t| serde_json::from_str(&t).unwrap())
+            .unwrap_or_default()
+    }
+
+    /// How the entry `name` stands in the lander's queue (`queued`,
+    /// `waiting`, `stopped`, …); `None` when it is not in the queue.
+    fn entry_state(&self, name: &str) -> Option<String> {
+        let queue = self.lander_queue();
+        let entries = queue["entries"].as_array()?;
+        entries
+            .iter()
+            .find(|e| e["name"] == name)
+            .map(|e| e["state"]["kind"].as_str().unwrap().to_string())
+    }
+
+    /// Waits up to two minutes for `cond`; else fails with the lander's
+    /// log and queue.
+    fn wait_until(&self, what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {what} in time; the lander's log:\n{}\nits queue:\n{}",
+                self.lander_log(),
+                self.lander_queue()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains() {
+    let t = Change::new("lander");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    let other = t.standalone_mr();
+    // Queued, it returns at once; the lander starts.
+    let said = stdout(&t.queue(&["SL-0020-land"]));
+    assert_eq!(
+        said,
+        "swl land: SL-0020-land: queued\nswl land: started the lander; swl land --watch shows \
+         the queue, swl ls lists it",
+    );
+    // Common merges at once; the consumer's merge waits for its CI.
+    t.wait_until("the consumer's scheduled merge", || {
+        t.f.api.is_scheduled("swan-lake", 2)
+    });
+    // Another change joins the queue meanwhile, in its own lane.
+    let said = stdout(&t.queue(&["nixos-config#3"]));
+    assert_eq!(
+        said,
+        "swl land: nixos-config#3: queued\nswl land: the lander takes it up; swl land --watch \
+         shows the queue, swl ls lists it",
+    );
+    t.wait_until("nixos-config#3 waiting", || {
+        t.entry_state("nixos-config#3").as_deref() == Some("waiting")
+    });
+    let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
+    let queue = ls.split_once("the lander's queue:\n").unwrap().1;
+    let rows: Vec<String> = queue
+        .lines()
+        .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .collect();
+    assert!(rows[0].starts_with("SL-0020-land swan-lake "), "{ls}");
+    assert!(rows[1].starts_with("nixos-config#3 nixos-config "), "{ls}");
+    // Queued again while live: nothing changes.
+    let said = stdout(&t.queue(&["nixos-config#3"]));
+    assert!(
+        said.starts_with("swl land: nixos-config#3: already queued ("),
+        "{said}"
+    );
+    // CI turns green: both land, and the queue drains; nothing is behind
+    // common, so the bump has nothing to do.
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    let landing = t.f.git(&forge_consumer, &["rev-parse", "sl-0020-land"]);
+    t.f.api.set_status("swan-lake", &landing, "success");
+    t.f.api.set_status("nixos-config", &other, "success");
+    let out = t.queue(&["--watch"]);
+    let watched = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{watched}{}", text(&out));
+    assert!(
+        watched.starts_with(
+            "swl land: watching the lander's queue (Ctrl-C ends the watch, not the landings)\n"
+        ),
+        "{watched}"
+    );
+    let summary: Vec<String> = watched
+        .rsplit_once("swl land: the lander's queue has no work:\n")
+        .unwrap()
+        .1
+        .lines()
+        .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    for row in ["SL-0020-land landed", "nixos-config#3 landed", "bump done"] {
+        assert!(
+            summary.contains(&row.to_string()),
+            "{row:?} in {watched}\n{}",
+            t.lander_log()
+        );
+    }
+    assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), landing);
+    let forge_other = t.f.forge_repo("nixos-config");
+    assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), other);
+    assert!(!t.ws.exists());
+    t.wait_until("the drained queue's notification", || {
+        t.f.notifications()
+            .contains("swl land: the queue is drained | everything queued has landed\n")
+    });
+    // The log: an entry's lines alone with it.
+    let log = stdout(&t.queue(&["--log", "nixos-config#3"]));
+    assert!(
+        log.lines().all(|l| l.contains(" [nixos-config#3] ")),
+        "{log}"
+    );
+    assert!(
+        log.ends_with("[nixos-config#3] left the queue: landed"),
+        "{log}"
+    );
+    let log = stdout(&t.queue(&["--log"]));
+    assert!(log.contains(" [lander] started: swl "), "{log}");
+    assert!(log.contains(" [SL-0020-land] "), "{log}");
+    // Nothing left: ls shows no queue.
+    let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
+    assert!(!ls.contains("the lander's queue"), "{ls}");
+}
+
+#[test]
+fn lander_parks_a_stop_until_it_is_queued_again_and_notifies_it() {
+    let t = Change::new("lander-stop");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    t.f.api.on_merge(
+        "swan-lake-common",
+        1,
+        &[MergeReply::Status(
+            405,
+            "User not allowed to merge PR".into(),
+        )],
+    );
+    stdout(&t.queue(&["swan-lake#2"]));
+    t.wait_until("swan-lake#2 stopped", || {
+        t.entry_state("swan-lake#2").as_deref() == Some("stopped")
+    });
+    t.wait_until("the stop's notification", || {
+        t.f.notifications()
+            .contains("swl land: swan-lake#2 stopped (owner) | ")
+    });
+    assert!(
+        t.f.notifications().contains("HTTP 405"),
+        "{}",
+        t.f.notifications()
+    );
+    let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
+    assert!(ls.contains("swan-lake#2  stopped (owner)  "), "{ls}");
+    // Parked: the lander does not run it again by itself, and a watch of
+    // the queue ends at once, with the stop's exit status.
+    let merges = || {
+        t.f.api
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with(&format!("POST {COMMON_MERGE}")))
+            .count()
+    };
+    let before = merges();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(merges(), before);
+    let out = t.queue(&["--watch"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    // Dropping what is not queued fails; queued again, it lands.
+    failed(
+        &t.queue(&["--drop", "swan-lake#9"]),
+        2,
+        "not in the lander's queue: swan-lake#9 (swl ls lists it)",
+    );
+    let said = stdout(&t.queue(&["swan-lake#2"]));
+    assert!(
+        said.starts_with("swl land: swan-lake#2: queued again (it was stopped (owner): "),
+        "{said}"
+    );
+    t.wait_until("the consumer's scheduled merge", || {
+        t.f.api.is_scheduled("swan-lake", 2)
+    });
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    let landing = t.f.git(&forge_consumer, &["rev-parse", "sl-0020-land"]);
+    t.f.api.set_status("swan-lake", &landing, "success");
+    let out = t.queue(&["--watch"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), landing);
+}
+
+#[test]
+fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
+    let t = Change::new("lander-restart");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    stdout(&t.queue(&["SL-0020-land", "--keep"]));
+    t.wait_until("the consumer's scheduled merge", || {
+        t.f.api.is_scheduled("swan-lake", 2)
+    });
+    let first = t.f.lander_pid().unwrap();
+    // A run in-process meets the lander's lock on the repos.
+    failed(
+        &t.land(&[]),
+        2,
+        &format!("is being landed or bumped by pid {first} (the lander, pid {first})"),
+    );
+    // Killed, the lander is started by the next swl command, and goes on.
+    t.f.kill_lander();
+    stdout(&t.f.swl_env(&t.f.root, &["ls", "--local"], &[("SWL_FJ_KEYS", &t.keys)]));
+    t.wait_until("a new lander", || {
+        t.f.lander_pid().is_some_and(|p| p != first)
+    });
+    let second = t.f.lander_pid().unwrap();
+    t.wait_until("the second lander's look", || {
+        t.lander_log().matches("[SL-0020-land] ").count() > 1
+            && t.entry_state("SL-0020-land").as_deref() == Some("waiting")
+    });
+    // Another swl that queues: the lander ends, and that swl takes over.
+    let copy = t.f.root.join("swl-copy");
+    fs::copy(env!("CARGO_BIN_EXE_swl"), &copy).unwrap();
+    let out = t.f.swl_exe_env(
+        &copy,
+        &t.f.root,
+        &["land", "SL-0020-land", "--direct"],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let said = stdout(&out);
+    assert!(
+        said.starts_with(
+            "swl land: SL-0020-land: already queued; --direct --keep from its next run"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("swl land: the lander ran swl (unknown) at "),
+        "{said}"
+    );
+    t.wait_until("the copy as the lander", || {
+        t.f.lander_pid().is_some_and(|p| p != second)
+            && t.lander_log()
+                .contains(&format!("started: swl (unknown) at {}", copy.display()))
+    });
+    // With --direct, it lands at once.
+    let out = t.f.swl_exe_env(
+        &copy,
+        &t.f.root,
+        &["land", "--watch"],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        text(&out),
+        t.lander_log()
+    );
+    assert!(t.ws.exists(), "--keep kept it");
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    assert_eq!(
+        t.f.git(&forge_consumer, &["rev-parse", "master"]),
+        t.f.git(&forge_consumer, &["rev-parse", "refs/pull/2/head"])
+    );
+}
+
+#[test]
+fn lander_refuses_what_is_for_foreground_and_queues_nothing_without_a_login() {
+    let t = Change::new("lander-refusals");
+    for (args, refusal) in [
+        (
+            &["SL-0020-land", "--timeout", "5"][..],
+            "--timeout 5 is for --foreground: the lander follows each change until it lands or \
+             stops",
+        ),
+        (
+            &["SL-0020-land", "--interval", "3"],
+            "--interval 3 is for --foreground",
+        ),
+        (
+            &["SL-0020-land", "--follow"],
+            "--follow is for --foreground: swl land queues the changes for the lander, which \
+             follows them; --watch shows its queue live",
+        ),
+        (
+            &["SL-0020-land", "--workspace", "SL-0020-land"],
+            "--workspace and --from name one change",
+        ),
+        (&["--drop"], "--drop: name the entries to drop"),
+        (&["SL-0099-typo"], "no workspace SL-0099-typo"),
+    ] {
+        failed(&t.queue(args), 2, refusal);
+    }
+    failed(
+        &t.f.swl_env(
+            &t.f.root,
+            &["land", "SL-0020-land"],
+            &[("SWL_FJ_KEYS", &t.keys), ("XDG_RUNTIME_DIR", "")],
+        ),
+        2,
+        "XDG_RUNTIME_DIR is not set: the lander's socket lives there (swl land --foreground \
+         lands without the lander)",
+    );
+    let out = t.f.swl(&t.f.root, &["land", "SL-0020-land"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let said = stdout(&t.queue(&["--log"]));
+    assert!(
+        said.starts_with("swl land: the lander has no log in "),
+        "{said}"
+    );
+    assert_eq!(t.lander_queue(), serde_json::Value::Null);
+    assert_eq!(t.f.lander_pid(), None);
 }

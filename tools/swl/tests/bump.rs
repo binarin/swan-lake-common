@@ -1197,7 +1197,7 @@ fn an_obsolete_bump_mr_is_reported_and_rebuilt_once_common_moves_first() {
     let writes = t.f.api.writes().len();
     let log = stdout(&t.f.swl_env(
         &t.f.root,
-        &["land", "--workspace", &ws_s, "--dry-run"],
+        &["land", "--foreground", "--workspace", &ws_s, "--dry-run"],
         &login,
     ));
     assert!(
@@ -1224,7 +1224,14 @@ fn an_obsolete_bump_mr_is_reported_and_rebuilt_once_common_moves_first() {
 
     let out = t.f.swl_env(
         &t.f.root,
-        &["land", "--workspace", &ws_s, "--timeout", "0"],
+        &[
+            "land",
+            "--foreground",
+            "--workspace",
+            &ws_s,
+            "--timeout",
+            "0",
+        ],
         &login,
     );
     let log = out_text(&out);
@@ -2587,6 +2594,7 @@ fn a_bump_relocked_on_master_but_not_promoted_is_shown_and_finished_by_a_followe
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "swan-lake#9",
             "--follow",
             "--timeout",
@@ -2648,6 +2656,7 @@ fn a_commit_on_masters_not_swl_bumps_is_shown_for_swl_promote_and_not_bumped_by_
         &t.f.root,
         &[
             "land",
+            "--foreground",
             "swan-lake#9",
             "--follow",
             "--timeout",

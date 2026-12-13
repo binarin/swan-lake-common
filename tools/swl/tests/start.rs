@@ -636,7 +636,7 @@ fn start_from_adds_the_parent_checkout_a_nested_entry_passes_through() {
         ls.contains("sl-0008-through  pushed  waits: owner  next: swl land\n"),
         "{ls}"
     );
-    let land = stdout(&f.swl(&consumer, &["land", "--dry-run"]));
+    let land = stdout(&f.swl(&consumer, &["land", "--foreground", "--dry-run"]));
     assert!(!land.contains("swan-lake-common"), "{land}");
     assert!(land.contains("swan-lake: pushed; next: swl land"), "{land}");
 
@@ -940,7 +940,14 @@ fn land_from_adds_the_parent_checkout_and_leaves_it_alone() {
     let locked = locked_rev(&f, &head, "lib");
     f.api.set_pr("swan-lake", 5, "open", branch, &head, None);
     let land = |extra: &[&str]| {
-        let mut args = vec!["land", "--from", "swan-lake#5", "--timeout", "0"];
+        let mut args = vec![
+            "land",
+            "--foreground",
+            "--from",
+            "swan-lake#5",
+            "--timeout",
+            "0",
+        ];
         args.extend(extra);
         f.swl_env(&work, &args, &[("SWL_FJ_KEYS", &keys)])
     };
@@ -1021,7 +1028,7 @@ fn a_consumer_mr_argument_of_start_and_status_is_taken_as_from() {
     for command in [
         vec!["start"],
         vec!["status"],
-        vec!["land", "--dry-run", "--timeout", "0"],
+        vec!["land", "--foreground", "--dry-run", "--timeout", "0"],
     ] {
         let positional = f.swl(&work, &[command.as_slice(), &["nope#5"]].concat());
         let flag = f.swl(&work, &[command.as_slice(), &["--from", "nope#5"]].concat());
