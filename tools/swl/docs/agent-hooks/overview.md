@@ -8,15 +8,14 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
 
 ## Rules
 
-- Every change to those repos starts with `swl start` (it creates the
-  workspace under the umbrella's `workspaces/`), or
-  `swl start <consumer>#<MR>` to join a published change (`--from` is the
-  explicit form). No worktrees by hand; not the `wts-*` directories.
+- Every change to those repos starts with `swl start` (a workspace under
+  the umbrella's `workspaces/`), or `swl start <consumer>#<MR>` to join a
+  published change. No worktrees by hand; not the `wts-*` directories.
 - The umbrella's checkouts on master (views) move only with `swl views`;
   never `git merge` or `git pull` in them.
-- Build and deploy from the consumer's dev shell in the workspace, so the
-  workspace's `nix`, `nh` and `deploy` wrappers apply the overrides. Never
-  edit `flake.lock`, or the shared inputs in `flake.nix`, by hand.
+- Build and deploy from the consumer's dev shell in the workspace, whose
+  `nix`, `nh` and `deploy` wrappers apply the overrides. Never edit
+  `flake.lock`, or the shared inputs in `flake.nix`, by hand.
 - Experiments (`common-next*` inputs) only through `swl experiment`; the
   forks' `swan-lake-current*`/`swan-lake-next*` branches only through
   `swl fork`. Never edit `common-sets.toml` by hand. Agents run these with
@@ -34,23 +33,22 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
 1. `swl start SL-0123-x swan-lake-common` for common alone; a consumer
    (`swan-lake swan-lake-common@common`) only if the change edits it, all
    three to test common. Or `swl start swan-lake#12`. Then work there.
-2. Edit and commit in the checkouts. Build and test from the consumer
-   checkout: `direnv exec . nix build ...`.
+2. Edit and commit in the checkouts. Build and test from the consumer:
+   `direnv exec . nix build ...`.
 3. `swl publish <consumer>`: pushes, finds or opens the MRs, writes
    `swl.toml`. Rerun after new commits.
 4. `swl status`: each checkout's stage, who it waits for, the next step;
    `swl status swan-lake#12` for a published change.
-   `swl ls`: all work in progress. With `--follow` either keeps
-   watching until nothing moves on its own (read-only: agents may run
-   it).
+   `swl ls`: all work in progress. `--follow` on either watches until
+   nothing moves on its own (read-only: agents may run it).
 
 ## Exit status
 
-0 is done, also when a warning was printed; anything else is not. 2 is an
-error or refusal (on stderr, `swl: ...`). Multi-step commands and
-`--follow` also use 3 (waits for the owner), 4 (anyone: you), 5 (nobody:
-CI, a mirror, the forge; rerun later). Progress is on stdout; errors and
-some warnings on stderr.
+0 is done, even with a warning; anything else is not. 2 is an error or
+refusal (on stderr, `swl: ...`). Multi-step commands and `--follow` also
+use 3 (waits for the owner), 4 (anyone: you), 5 (nobody: CI, a mirror,
+the forge; rerun later). Progress is on stdout; errors and some warnings
+on stderr.
 
 ## Topics
 
@@ -69,4 +67,4 @@ some warnings on stderr.
 ## Delegating
 
 When you hand swl work to another agent, paste this overview (and the
-topics it needs) into its task instead of having it read the docs again.
+topics it needs) into its task; it need not read the docs again.
