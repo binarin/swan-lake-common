@@ -87,7 +87,11 @@
     {
       key = "swan-lake-common.modules.home.pi-coding-agent";
       imports = [ self.homeModules.agent-skills ];
-      home.packages = [ pkgs.pi-with-extensions ];
+      # The runbook command, which the runbooks skill tells pi to use.
+      home.packages = [
+        pkgs.pi-with-extensions
+        self.packages.${pkgs.stdenv.hostPlatform.system}.runbook
+      ];
 
       home.activation.pi-agent-settings = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         run ${lib.getExe mergePiSettings} ${lib.escapeShellArg "${config.home.homeDirectory}/.pi/agent/settings.json"}
