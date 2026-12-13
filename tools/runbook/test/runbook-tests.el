@@ -672,7 +672,7 @@ echo <<nowhere>>
         (should (string-match-p "^      directory default: the runbook's directory on the Emacs host$" text))
         (should (string-match-p "^      runner    ghostel, one fresh interactive terminal; its one block$" text))
         (should (string-match-p "^      expect    contains \"hello\"$" text))
-        (should (string-match-p "^      latest    TODO (block [0-9a-f]\\{8\\})$" text))
+        (should (string-match-p "^      latest    TODO (block [0-9a-f]\\{16\\})$" text))
         (should (string-match-p "^      shell     sh, set -eu$" text))
         (should (string-match-p "^      expanded  from <<greeting>> (Library, line [0-9]+)$" text)))
       ;; The command stands out.
@@ -766,6 +766,55 @@ echo two
 echo three
 #+end_src
 ")
+
+(ert-deftest runbook-test-replaced-command-during-run-is-not-proven ()
+  (runbook-test-with-book (string-replace " :sensitive t" "" runbook-test-multi-book)
+    (let ((runbook-run-function #'runbook-test-deferred-runner))
+      (runbook--start (current-buffer) (runbook-resolve-step "multi")))
+    (let ((text (runbook-test-disk-text file)))
+      (with-temp-file file (insert (string-replace "echo three" "echo replacement" text))))
+    (runbook-test-touch-later file)
+    (let ((run (car runbook-test-runs)))
+      (runbook-test-feed-block run 1 "one\n" 0)
+      (runbook-test-feed-block run 2 "two\n" 0)
+      (runbook-test-feed-block run 3 "three\n" 0)
+      (should (equal (runbook-run-finish run 0) "DONE")))
+    (should (equal (runbook-test-status "multi") "NEXT"))
+    (should (equal (runbook-test-block-states "multi") "DONE DONE TODO"))
+    (should-not (runbook-test-block-results "multi" 3))
+    (should (string-match-p "^three$"
+                            (runbook-test-disk-text (runbook-log-file file "multi"))))))
+
+(ert-deftest runbook-test-changed-expect-during-run-is-not-proven ()
+  (runbook-test-with-book runbook-test-book
+    (let ((runbook-run-function #'runbook-test-deferred-runner))
+      (runbook--start (current-buffer) (runbook-resolve-step "first")))
+    (let ((text (runbook-test-disk-text file)))
+      (with-temp-file file
+        (insert (string-replace ":expect contains \"hello\"" ":expect contains \"other\"" text))))
+    (runbook-test-touch-later file)
+    (let ((run (car runbook-test-runs)))
+      (runbook-test-feed-block run 1 "hello\n" 0)
+      (should (equal (runbook-run-finish run 0) "DONE")))
+    (should (equal (runbook-test-status "first") "TODO"))
+    (should (equal (runbook-test-block-states "first") "TODO"))
+    (should-not (runbook-test-block-results "first" 1))
+    (should (string-match-p "^hello$"
+                            (runbook-test-disk-text (runbook-log-file file "first"))))))
+
+(ert-deftest runbook-test-deleted-command-during-run-is-not-done ()
+  (runbook-test-with-book runbook-test-book
+    (let ((runbook-run-function #'runbook-test-deferred-runner))
+      (runbook--start (current-buffer) (runbook-resolve-step "first")))
+    (runbook-test-replace-in-book "#+begin_src sh :expect contains \"hello\"\necho <<greeting>>\n#+end_src\n" "")
+    (let ((run (car runbook-test-runs)))
+      (runbook-test-feed-block run 1 "hello\n" 0)
+      (should (equal (runbook-run-finish run 0) "DONE")))
+    (should (equal (runbook-test-status "first") "TODO"))
+    (should (equal (runbook-test-block-states "first") ""))
+    (should (equal (runbook-test-property "first" "VERDICT") "pass"))
+    (should (string-match-p "^hello$"
+                            (runbook-test-disk-text (runbook-log-file file "first"))))))
 
 (ert-deftest runbook-test-resolve-whole-step-and-one-block ()
   (runbook-test-with-book runbook-test-multi-book
@@ -963,7 +1012,7 @@ echo three
     (let ((stored (runbook-test-property "multi" "BLOCKS"))
           (hashes (save-excursion (goto-char (runbook-find-step "multi"))
                                   (runbook--current-block-hashes))))
-      (should (string-match-p "\\`[0-9a-f]\\{8\\}=DONE [0-9a-f]\\{8\\}=DONE [0-9a-f]\\{8\\}=DONE\\'" stored))
+      (should (string-match-p "\\`[0-9a-f]\\{16\\}=DONE [0-9a-f]\\{16\\}=DONE [0-9a-f]\\{16\\}=DONE\\'" stored))
       (should (equal stored (mapconcat (lambda (hash) (concat hash "=DONE")) hashes " "))))
     ;; The hash covers the expanded command, the language and errexit.
     (should-not (equal (runbook-block-hash "sh" "set -eu" "echo one")
@@ -973,6 +1022,47 @@ echo three
     (should (equal (runbook-block-hash "sh" "set -eu" "echo one")
                    (runbook-block-hash "sh" "set -eu" "echo one")))))
 
+(ert-deftest runbook-test-edited-expect-keeps-history-not-proof ()
+  (runbook-test-with-book runbook-test-book
+    (runbook-test-run "first" "hello\n" 0)
+    (runbook-test-replace-in-book ":expect contains \"hello\"" ":expect contains   \"hello\"")
+    (should (equal (runbook-test-block-states "first") "DONE"))
+    (runbook-test-replace-in-book ":expect contains   \"hello\"" ":expect contains \"other\"")
+    (should (equal (runbook-test-status "first") "DONE"))
+    (should (equal (runbook-test-block-states "first") "TODO"))
+    (should (equal (runbook-test-property "first" "VERDICT") "pass"))
+    (should (equal (runbook-test-block-results "first" 1) ": hello\n"))
+    (goto-char (runbook-find-step "first"))
+    (should (equal (runbook-step-summary) "exit 0, expect pass, blocks 0/1 done"))
+    (runbook-test-run "first" "hello\n" 0)
+    (should (equal (runbook-test-status "first") "FAIL"))
+    (should (equal (runbook-test-block-states "first") "FAIL"))
+    (should (string-match-p "^hello$"
+                            (runbook-test-disk-text (runbook-log-file file "first" 1))))))
+
+(ert-deftest runbook-test-legacy-block-hash-with-removed-expect-is-unverified ()
+  (runbook-test-with-book
+      (string-replace ":ID: first\n" ":ID: first\n:BLOCKS: 4b3d026d=DONE\n:ATTEMPTS: 1\n:EXIT: 0\n:VERDICT: pass\n"
+                      (string-replace "** TODO First" "** DONE First" runbook-test-book))
+    ;; The old hash for `echo hello' would also match once :expect is removed.
+    (runbook-test-replace-in-book " :expect contains \"hello\"" "")
+    (let ((before (runbook-test-disk-text file)))
+      (should (equal (runbook-test-status "first") "DONE"))
+      (should (equal (runbook-test-block-states "first") "UNKNOWN"))
+      (should-not (plist-get (runbook-resolve-step "second") :blocked-by))
+      (goto-char (runbook-find-step "first"))
+      (should (equal (runbook-step-summary) "exit 0, expect pass, blocks 0/1 done, 1 unverified"))
+      (runbook-test-preview "first")
+      (with-current-buffer runbook-buffer-name
+        (should (string-match-p "^      latest    UNKNOWN (unverified)$" (buffer-string))))
+      (should (equal (runbook-test-disk-text file) before)))
+    (runbook-test-run "first" "hello\n" 0)
+    (should (equal (runbook-test-block-states "first") "DONE"))
+    (should (string-match-p "\\`[0-9a-f]\\{16\\}=DONE\\'" (runbook-test-property "first" "BLOCKS")))
+    (runbook-test-replace-in-book "#+begin_src sh\necho <<greeting>>" "#+begin_src sh :expect contains\necho <<greeting>>")
+    (should (equal (runbook-test-block-states "first") "TODO"))
+    (should (plist-get (runbook-resolve-step "first") :problems))))
+
 (ert-deftest runbook-test-edited-block-reads-as-todo ()
   (runbook-test-with-book runbook-test-multi-book
     (runbook-test-run-blocks "multi" nil '("one\n" . 0) '("two\n" . 0) '("s3cret\n" . 0))
@@ -980,7 +1070,7 @@ echo three
     (runbook-test-replace-in-book "echo two" "echo two again")
     (should (equal (runbook-test-block-states "multi") "DONE TODO DONE"))
     (should (equal (plist-get (cadr (plist-get (runbook-resolve-step "multi") :blocks)) :state) "TODO"))
-    (let ((old-hash (runbook-block-hash "bash" nil "echo two")))
+    (let ((old-hash (runbook-block-hash "bash" nil "echo two" nil '((contains . "two")))))
       (should (string-search old-hash (runbook-test-property "multi" "BLOCKS")))
       ;; The next write drops the state of the old text.
       (runbook-test-run-blocks "multi" 1 '("one\n" . 0))
@@ -1014,7 +1104,7 @@ echo three
     (should (equal (runbook-test-block-states "multi") "DONE TODO DONE DONE"))
     (runbook-test-preview-block "multi" 2)
     (with-current-buffer "*runbook*"
-      (should (string-match-p "^      latest    TODO (block [0-9a-f]\\{8\\})$" (buffer-string))))
+      (should (string-match-p "^      latest    TODO (block [0-9a-f]\\{16\\})$" (buffer-string))))
     (runbook-test-run-blocks "multi" 2 '("new\n" . 0))
     (should (equal (runbook-test-block-states "multi") "DONE DONE DONE DONE"))
     (should (equal (runbook-test-block-results "multi" 2) ": new\n"))
@@ -1022,20 +1112,21 @@ echo three
 
 (ert-deftest runbook-test-one-block-step-states ()
   (runbook-test-with-book runbook-test-book
-    ;; A step run before :BLOCKS: was kept for one block takes its state
-    ;; from the step.
+    ;; An old heading without :BLOCKS: still controls workflow, but
+    ;; cannot prove what the command or its expectation used to be.
     (goto-char (runbook-find-step "first"))
     (runbook--set-status "DONE")
     (org-entry-put nil "ATTEMPTS" "1")
-    (should (equal (runbook-test-block-states "first") "DONE"))
-    (should (equal (plist-get (car (plist-get (runbook-resolve-step "first") :blocks)) :state) "DONE"))
+    (should (equal (runbook-test-block-states "first") "UNKNOWN"))
+    (should (equal (plist-get (car (plist-get (runbook-resolve-step "first") :blocks)) :state) "UNKNOWN"))
+    (should-not (plist-get (runbook-resolve-step "second") :blocked-by))
     (runbook--set-status "FAIL")
-    (should (equal (runbook-test-block-states "first") "FAIL"))
+    (should (equal (runbook-test-block-states "first") "UNKNOWN"))
     (runbook--set-status "TODO")
     (should (equal (runbook-test-block-states "first") "TODO"))
     ;; A run stores it, so a block added later starts as TODO beside it.
     (runbook-test-run "first" "hello\n" 0)
-    (should (string-match-p "\\`[0-9a-f]\\{8\\}=DONE\\'" (runbook-test-property "first" "BLOCKS")))
+    (should (string-match-p "\\`[0-9a-f]\\{16\\}=DONE\\'" (runbook-test-property "first" "BLOCKS")))
     (runbook-test-replace-in-book "echo <<greeting>>\n#+end_src\n"
                                   "echo <<greeting>>\n#+end_src\n#+begin_src sh\necho more\n#+end_src\n")
     (should (equal (runbook-test-block-states "first") "DONE TODO"))

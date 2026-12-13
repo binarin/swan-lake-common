@@ -373,16 +373,20 @@ ls \"$sl_tmp\"
     (should (member "sl_tmp is on the Emacs host; not available on other-host"
                     (alist-get 'problems (runbook-cli-test-json "preview" file "elsewhere"))))))
 
-(ert-deftest runbook-cli-test-host-only-hash-keeps-the-state-at-its-place ()
+(ert-deftest runbook-cli-test-host-only-block-state-is-unverified ()
   (runbook-test-with-book runbook-cli-test-sensitive-book
     (runbook--write-step (current-buffer) "enter-pin"
                          (lambda ()
                            (runbook--fill-slot (point) "pin" "123456" "enter-pin")
                            (runbook--set-status "DONE")))
     (runbook-test-run "use" "" 0)
-    (let ((block (car (alist-get 'blocks (runbook-cli-test-json "preview" file "use")))))
+    (let* ((preview (runbook-cli-test-json "preview" file "use"))
+           (block (car (alist-get 'blocks preview))))
+      ;; The recorded keyword still controls pacing; no positional block
+      ;; status proves what would run with host-only values.
+      (should (equal (alist-get 'status preview) "DONE"))
       (should-not (alist-get 'hash block))
-      (should (equal (alist-get 'state block) "DONE")))))
+      (should (equal (alist-get 'state block) "UNKNOWN")))))
 
 
 ;;; review
