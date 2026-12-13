@@ -17,7 +17,9 @@
 # lib.ciMatrixHeavy of the flake (../lib/ci-matrix.nix): CI builds each entry
 # by its own job, as
 # `ci-gcroot build .#ciMatrix.x86_64-linux.<entry> --name <entry>`, and
-# runs check-no-flake-source-leak on its output.
+# runs check-no-flake-source-leak on its output. ciMatrixLabels.<system> and
+# ciMatrixHeavyLabels.<system> list the entries as { name, label }: CI's
+# defining job emits that list, and each job is titled by its short label.
 #
 # One system per nix process. Nix does not free an evaluated NixOS,
 # system-manager or home-manager configuration before the process ends, so
@@ -82,6 +84,12 @@ let
         flake.ciMatrixHeavy = lib.genAttrs config.systems (
           system: commonSelf.lib.ciMatrixHeavy { flake = self; inherit system; }
         );
+        flake.ciMatrixLabels = lib.genAttrs config.systems (
+          system: commonSelf.lib.ciMatrixLabels { flake = self; inherit system; }
+        );
+        flake.ciMatrixHeavyLabels = lib.genAttrs config.systems (
+          system: commonSelf.lib.ciMatrixHeavyLabels { flake = self; inherit system; }
+        );
 
         perSystem =
           {
@@ -123,51 +131,84 @@ in
 {
   imports = [ ciMatrixModule ];
 
-  flake.lib = { inherit (ciMatrix) ciMatrix ciMatrixHeavy ciMatrixEval; };
+  flake.lib = {
+    inherit (ciMatrix)
+      ciMatrix
+      ciMatrixHeavy
+      ciMatrixLabels
+      ciMatrixHeavyLabels
+      ciMatrixEval
+      ;
+  };
   flake.flakeModules.ci-matrix = ciMatrixModule;
 
   perSystem =
     { pkgs, ... }:
     {
-      # lib.ciMatrix's names, on a flake with one output of each kind, and
-      # what lib.ciMatrixEval leaves to checks.eval.
+      # lib.ciMatrix's names and labels, on a flake with one output of each
+      # kind, and what lib.ciMatrixEval leaves to checks.eval. The labels
+      # are also listed from the same flake with every output a throw, which
+      # fails if listing them evaluates an output.
       tests.ci-matrix =
         let
-          flake = {
+          flakeWith = output: {
             deploy.nodes.deployed.profiles = {
-              system.path = "deployed-system";
-              user.path = "deployed-user";
+              system.path = output "deployed-system";
+              user.path = output "deployed-user";
             };
             nixosConfigurations = {
-              deployed.config.system.build.toplevel = "deployed";
-              plain.config.system.build.toplevel = "plain";
+              deployed.config.system.build.toplevel = output "deployed";
+              plain.config.system.build.toplevel = output "plain";
               skipped.config = {
                 ci.doBuild = false;
-                system.build.toplevel = "skipped";
+                system.build.toplevel = output "skipped";
               };
             };
-            homeConfigurations.home.activationPackage = "home";
-            packages.x86_64-linux.package = "package";
-            devShells.x86_64-linux.default = "devshell";
+            homeConfigurations.home.activationPackage = output "home";
+            packages.x86_64-linux.package = output "package";
+            devShells.x86_64-linux.default = output "devshell";
             systemConfigs = {
-              deployed = "deployed-system-config";
-              manager = "manager";
+              deployed = output "deployed-system-config";
+              manager = output "manager";
             };
             legacyPackages.x86_64-linux = {
               tests = {
-                unit = "unit";
-                guest = "guest";
+                unit = output "unit";
+                guest = output "guest";
               };
               heavy = {
-                vm = "vm";
-                soak = "soak";
+                vm = output "vm";
+                soak = output "soak";
               };
             };
           };
+          flake = flakeWith (output: output);
+          unevaluatedFlake = flakeWith (output: throw "listing the labels evaluated the output ${output}");
           system = "x86_64-linux";
+          labelsOf =
+            entries:
+            let
+              labels = map (entry: entry.label) entries;
+            in
+            {
+              inherit entries;
+              unique = lib.length (lib.unique labels) == lib.length labels;
+            };
           actual = {
             matrix = ciMatrix.ciMatrix { inherit flake system; };
             heavy = ciMatrix.ciMatrixHeavy { inherit flake system; };
+            labels = labelsOf (
+              builtins.deepSeq (ciMatrix.ciMatrixLabels {
+                flake = unevaluatedFlake;
+                inherit system;
+              }) (ciMatrix.ciMatrixLabels { inherit flake system; })
+            );
+            heavyLabels = labelsOf (
+              builtins.deepSeq (ciMatrix.ciMatrixHeavyLabels {
+                flake = unevaluatedFlake;
+                inherit system;
+              }) (ciMatrix.ciMatrixHeavyLabels { inherit flake system; })
+            );
             eval = ciMatrix.ciMatrixEval {
               inherit flake system;
               systemEntries = [
@@ -198,6 +239,60 @@ in
             heavy = {
               heavy-vm = "vm";
               heavy-soak = "soak";
+            };
+            labels = {
+              entries = [
+                {
+                  name = "deploy-system-deployed";
+                  label = "d:system:deployed";
+                }
+                {
+                  name = "deploy-user-deployed";
+                  label = "d:user:deployed";
+                }
+                {
+                  name = "devshell-default";
+                  label = "s:default";
+                }
+                {
+                  name = "home-config-home";
+                  label = "h:home";
+                }
+                {
+                  name = "nixos-config-plain";
+                  label = "c:plain";
+                }
+                {
+                  name = "package-package";
+                  label = "p:package";
+                }
+                {
+                  name = "system-config-manager";
+                  label = "m:manager";
+                }
+                {
+                  name = "test-guest";
+                  label = "t:guest";
+                }
+                {
+                  name = "test-unit";
+                  label = "t:unit";
+                }
+              ];
+              unique = true;
+            };
+            heavyLabels = {
+              entries = [
+                {
+                  name = "heavy-soak";
+                  label = "x:soak";
+                }
+                {
+                  name = "heavy-vm";
+                  label = "x:vm";
+                }
+              ];
+              unique = true;
             };
             eval = {
               package-package = "package";

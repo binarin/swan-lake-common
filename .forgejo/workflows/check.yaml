@@ -22,10 +22,11 @@ jobs:
       - run: nix flake check
       - id: define
         run: |
-          echo "entries=$(nix eval --json .#ciMatrix.x86_64-linux --apply builtins.attrNames)" >> "$FORGEJO_OUTPUT"
+          echo "entries=$(nix eval --json .#ciMatrixLabels.x86_64-linux)" >> "$FORGEJO_OUTPUT"
           cat "$FORGEJO_OUTPUT"
   nix-build:
-    name: build ${{ matrix.entry }}
+    # Titled by the entry's short label; the steps use its name.
+    name: ${{ matrix.entry.label }}
     runs-on: native
     needs: flake-check
     strategy:
@@ -42,6 +43,6 @@ jobs:
       # A system's closure must not hold the flake's own source (common's
       # check-no-flake-source-leak); other entries are skipped.
       - run: |
-          out=$(ci-gcroot build ".#ciMatrix.x86_64-linux.${{ matrix.entry }}" --name "${{ matrix.entry }}" --print-out-paths -L)
+          out=$(ci-gcroot build ".#ciMatrix.x86_64-linux.${{ matrix.entry.name }}" --name "${{ matrix.entry.name }}" --print-out-paths -L)
           echo "$out"
-          nix run .#check-no-flake-source-leak -- --entry "${{ matrix.entry }}" $out
+          nix run .#check-no-flake-source-leak -- --entry "${{ matrix.entry.name }}" $out

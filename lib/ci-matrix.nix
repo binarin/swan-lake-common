@@ -1,19 +1,27 @@
 # A flake's CI matrix: one entry per output that CI builds, each by its
-# own job, under a name that is the job's and its GC root slot's. The rules
-# and names are those of nixos-config's former `ncf ci matrix`:
+# own job, under a name that is its GC root slot's and a short label that
+# is the job's title. The rules, names and labels are those of
+# nixos-config's former `ncf ci matrix`:
 #
-# - deploy-<profile>-<node>: every deploy-rs profile;
-# - nixos-config-<name>: a nixosConfiguration that is no deploy node, unless
-#   its `ci.doBuild` is false;
-# - home-config-<name>: every homeConfiguration;
-# - package-<name>, devshell-<name>: the system's packages and devShells;
-# - system-config-<name>: a systemConfig that is no deploy node;
-# - test-<name>: the system's legacyPackages.tests.
+# - deploy-<profile>-<node> (d:<profile>:<node>): every deploy-rs profile;
+# - nixos-config-<name> (c:<name>): a nixosConfiguration that is no deploy
+#   node, unless its `ci.doBuild` is false;
+# - home-config-<name> (h:<name>): every homeConfiguration;
+# - package-<name> (p:<name>), devshell-<name> (s:<name>): the system's
+#   packages and devShells;
+# - system-config-<name> (m:<name>): a systemConfig that is no deploy node;
+# - test-<name> (t:<name>): the system's legacyPackages.tests.
 #
-# ciMatrixHeavy is the separate set heavy-<name> of legacyPackages.heavy.
-# Configurations are not per system: they are in every system's matrix.
+# ciMatrixHeavy is the separate set heavy-<name> (x:<name>) of
+# legacyPackages.heavy. Configurations are not per system: they are in
+# every system's matrix.
 #
-# Listing the entries' names forces no configuration, except that the
+# ciMatrix and ciMatrixHeavy map each name to its output. ciMatrixLabels
+# and ciMatrixHeavyLabels list the same entries, by name, as
+# { name, label }: what CI's defining job emits. A label comes with its
+# name from the same kind below, so the two cannot drift apart.
+#
+# Listing the entries' names or labels forces no output, except that the
 # `ci.doBuild` filter evaluates each nixosConfiguration that is no deploy
 # node far enough to read that option.
 #
@@ -23,26 +31,39 @@
 # named in `systemEntries` (perSystem.ciMatrixSystems, ../modules/ci-matrix.nix).
 { lib }:
 let
-  prefixed = prefix: lib.mapAttrs' (name: lib.nameValuePair "${prefix}-${name}");
+  # The entries of one kind: <namePrefix>-<key>, labelled <labelPrefix>:<key>,
+  # each { label, output } with the output left unevaluated.
+  ofKind =
+    namePrefix: labelPrefix:
+    lib.mapAttrs' (
+      key: output:
+      lib.nameValuePair "${namePrefix}-${key}" {
+        label = "${labelPrefix}:${key}";
+        inherit output;
+      }
+    );
 
   packageEntries =
     { flake, system }:
-    prefixed "package" (flake.packages.${system} or { })
-    // prefixed "devshell" (flake.devShells.${system} or { });
-  testEntries = { flake, system }: prefixed "test" (flake.legacyPackages.${system}.tests or { });
-  heavyEntries = { flake, system }: prefixed "heavy" (flake.legacyPackages.${system}.heavy or { });
-in
-{
-  ciMatrix =
+    ofKind "package" "p" (flake.packages.${system} or { })
+    // ofKind "devshell" "s" (flake.devShells.${system} or { });
+  testEntries = { flake, system }: ofKind "test" "t" (flake.legacyPackages.${system}.tests or { });
+  heavyEntries = { flake, system }: ofKind "heavy" "x" (flake.legacyPackages.${system}.heavy or { });
+
+  matrixEntries =
     { flake, system }:
     let
       deployNodes = flake.deploy.nodes or { };
       notDeployed = lib.filterAttrs (name: _: !deployNodes ? ${name});
       deployProfiles = lib.concatMapAttrs (
         node: nodeConfig:
-        lib.mapAttrs' (profile: profileConfig: lib.nameValuePair "deploy-${profile}-${node}" profileConfig.path) (
-          nodeConfig.profiles or { }
-        )
+        lib.mapAttrs' (
+          profile: profileConfig:
+          lib.nameValuePair "deploy-${profile}-${node}" {
+            label = "d:${profile}:${node}";
+            output = profileConfig.path;
+          }
+        ) (nodeConfig.profiles or { })
       ) deployNodes;
       nixosToplevels = lib.mapAttrs (_: nixos: nixos.config.system.build.toplevel) (
         lib.filterAttrs (_: nixos: nixos.config.ci.doBuild or true) (
@@ -52,13 +73,26 @@ in
       homeActivations = lib.mapAttrs (_: home: home.activationPackage) (flake.homeConfigurations or { });
     in
     deployProfiles
-    // prefixed "nixos-config" nixosToplevels
-    // prefixed "home-config" homeActivations
+    // ofKind "nixos-config" "c" nixosToplevels
+    // ofKind "home-config" "h" homeActivations
     // packageEntries { inherit flake system; }
-    // prefixed "system-config" (notDeployed (flake.systemConfigs or { }))
+    // ofKind "system-config" "m" (notDeployed (flake.systemConfigs or { }))
     // testEntries { inherit flake system; };
 
-  ciMatrixHeavy = heavyEntries;
+  outputs = lib.mapAttrs (_: entry: entry.output);
+  labels = lib.mapAttrsToList (
+    name: entry: {
+      inherit name;
+      inherit (entry) label;
+    }
+  );
+in
+{
+  ciMatrix = args: outputs (matrixEntries args);
+  ciMatrixLabels = args: labels (matrixEntries args);
+
+  ciMatrixHeavy = args: outputs (heavyEntries args);
+  ciMatrixHeavyLabels = args: labels (heavyEntries args);
 
   ciMatrixEval =
     {
@@ -67,10 +101,11 @@ in
       systemEntries,
     }:
     let
-      candidates =
+      candidates = outputs (
         packageEntries { inherit flake system; }
         // testEntries { inherit flake system; }
-        // heavyEntries { inherit flake system; };
+        // heavyEntries { inherit flake system; }
+      );
       unknown = lib.filter (
         name: !(lib.hasPrefix "test-" name || lib.hasPrefix "heavy-" name) || !candidates ? ${name}
       ) systemEntries;
