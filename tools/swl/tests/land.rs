@@ -1071,13 +1071,17 @@ fn land_merges_a_scheduled_mr_directly_once_its_checks_are_green() {
     assert!(!log.contains("waits for CI"), "{log}");
     assert_eq!(t.f.api.writes().len(), 2, "a dry run writes nothing");
 
-    // Green as far as reported, but a required check has not reported: the
-    // direct merge is refused, and the schedule stays (Forgejo answers that
-    // it is scheduled already).
+    // Green as far as reported, but a required check has not reported, its
+    // run still going: the direct merge is refused, and the schedule stays
+    // (Forgejo answers that it is scheduled already).
     t.f.api.on_merge(
         "swan-lake-common",
         1,
         &[protected("Not all required status checks successful")],
+    );
+    t.f.api.add_run(
+        "swan-lake-common",
+        mr_run(31, "check.yaml", "running", 1, &c2),
     );
     let out = t.land(&[]);
     failed(
@@ -1218,10 +1222,15 @@ fn land_merges_directly_when_the_checks_turn_green_as_the_merge_is_scheduled() {
     failed(&out, 5, "swan-lake#2 waits for CI, then it merges");
 
     // The race again on the consumer, whose direct merge a required check
-    // refuses: the schedule from before stays, not asked for again.
+    // refuses, its run still going: the schedule from before stays, not
+    // asked for again.
     let landing = t.f.git(&t.consumer, &["rev-parse", "HEAD"]);
     t.f.api.scheduled.lock().unwrap().clear();
     t.f.api.set_status("swan-lake", &landing, "pending");
+    t.f.api.add_run(
+        "swan-lake",
+        mr_run(32, "check.yaml", "running", 2, &landing),
+    );
     let writes = t.f.api.writes().len();
     t.f.api.on_merge(
         "swan-lake",
@@ -4128,4 +4137,346 @@ fn land_follow_keeps_what_a_run_tells_at_once_in_its_log() {
         log.contains("swan-lake#2 waits for its CI against"),
         "{log}{err}"
     );
+}
+
+/// `repo`'s MR `n` of `branch`, made on the forge from master with one
+/// commit of `value`, open; its head.
+fn open_mr_on_forge(f: &Forge, repo: &str, n: u64, branch: &str, value: &str) -> String {
+    let head = f.commit_on_forge(repo, branch, value);
+    f.git(
+        &f.forge_repo(repo),
+        &["update-ref", &format!("refs/pull/{n}/head"), &head],
+    );
+    f.api.set_pr(repo, n, "open", branch, &head, None);
+    head
+}
+
+/// Merges `repo`'s open MR `n` of `branch` at `head` on the forge by
+/// fast-forward, as Forgejo does: master at its head, its branch deleted.
+fn merge_on_forge(f: &Forge, repo: &str, n: u64, branch: &str, head: &str) {
+    let forge = f.forge_repo(repo);
+    f.git(&forge, &["update-ref", "refs/heads/master", head]);
+    f.git(
+        &forge,
+        &["update-ref", "-d", &format!("refs/heads/{branch}")],
+    );
+    f.api.set_pr(
+        repo,
+        n,
+        "merged",
+        &format!("refs/pull/{n}/head"),
+        head,
+        Some(head),
+    );
+}
+
+/// The row of the checkout `name` in `swl status`'s output, its columns
+/// single-spaced.
+fn status_row(log: &str, name: &str) -> String {
+    log.lines()
+        .find(|l| l.starts_with(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("no {name} row in\n{log}"))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn land_closes_an_obsolete_consumer_mr_as_landed_and_lands_the_others() {
+    let f = Forge::new("land-obsolete");
+    f.add_consumer("nixos-config");
+    let keys = f.login().display().to_string();
+    let login = [("SWL_FJ_KEYS", keys.as_str())];
+    for repo in ["swan-lake", "nixos-config"] {
+        f.follow_pull_refs(repo);
+    }
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0030-obsolete", "swan-lake", "nixos-config"],
+    ));
+    let ws = work.join("SL-0030-obsolete");
+    let ws_s = ws.display().to_string();
+    let land = |extra: &[&str]| {
+        let mut args = vec!["land", "--workspace", &ws_s, "--timeout", "0"];
+        args.extend(extra);
+        f.swl_env(&f.root, &args, &login)
+    };
+    // One change in two consumers, each with its MR.
+    let mut heads = Vec::new();
+    for (repo, n) in [("swan-lake", 3), ("nixos-config", 4)] {
+        let dir = ws.join(repo);
+        fs::write(dir.join("value.txt"), format!("{repo}-2")).unwrap();
+        f.git(&dir, &["commit", "-qam", &format!("{repo}-2")]);
+        f.git(&dir, &["push", "-q", "origin", "sl-0030-obsolete"]);
+        let head = f.git(&dir, &["rev-parse", "HEAD"]);
+        f.git(
+            &f.forge_repo(repo),
+            &["update-ref", &format!("refs/pull/{n}/head"), &head],
+        );
+        f.api
+            .set_pr(repo, n, "open", "sl-0030-obsolete", &head, None);
+        heads.push(head);
+    }
+    // swan-lake's change reached master by another commit: swan-lake#3 is
+    // obsolete. nixos-config#4 waits for its CI.
+    let master = f.commit_on_forge("swan-lake", "master", "swan-lake-2");
+    f.api.set_status("nixos-config", &heads[1], "pending");
+    failed(
+        &land(&[]),
+        5,
+        "waits for nobody: nixos-config#4 waits for CI, then it merges",
+    );
+    f.api.set_status("nixos-config", &heads[1], "success");
+    assert_eq!(f.api.pr_state("nixos-config", 4), "merged");
+
+    // A dry run says that it would close swan-lake#3, and writes nothing.
+    let writes = f.api.writes().len();
+    let log = stdout(&land(&["--dry-run"]));
+    assert!(
+        log.contains(&format!(
+            "would close swan-lake#3: its change is in origin/master at {} already (merging it \
+             would change nothing), so it counts as landed",
+            &master[..12]
+        )),
+        "{log}"
+    );
+    assert_eq!(f.api.writes().len(), writes);
+
+    // Closed with a comment that names master's commit; the change has
+    // landed. The obsolete checkout's commit is in no base: it is kept.
+    let out = land(&[]);
+    let log = out_text(&out);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(log.contains("swan-lake#3 is closed, as landed"), "{log}");
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    let body = format!(
+        "Closed by `swl land`: the change of this merge request is in `master` already, at \
+         {master}; merging it would change nothing, so it counts as landed."
+    );
+    assert_eq!(
+        f.api.writes()[writes..],
+        [
+            format!(
+                "POST /api/v1/repos/binarin/swan-lake/issues/3/comments {}",
+                serde_json::json!({ "body": body })
+            ),
+            "PATCH /api/v1/repos/binarin/swan-lake/pulls/3 {\"state\":\"closed\"}".to_string(),
+        ]
+    );
+    assert!(!ws.join("nixos-config").exists(), "{log}");
+    assert!(
+        log.contains(&format!(
+            "keeping {}: HEAD {} is not in origin/master",
+            ws.join("swan-lake").display(),
+            &heads[0][..12]
+        )),
+        "{log}"
+    );
+
+    // Status and ls show it landed, not to publish.
+    let log = stdout(&f.swl_env(&f.root, &["status", "--workspace", &ws_s], &login));
+    assert!(
+        status_row(&log, "swan-lake").starts_with("swan-lake landed waits: nobody"),
+        "{log}"
+    );
+    let log = stdout(&f.swl_env(&f.root, &["ls"], &login));
+    let line = log
+        .lines()
+        .find(|l| l.starts_with("  SL-0030-obsolete  "))
+        .unwrap_or_else(|| panic!("no workspace line in\n{log}"));
+    assert!(line.contains("landed"), "{log}");
+    assert!(!log.contains("needs publish"), "{log}");
+}
+
+#[test]
+fn land_counts_the_merged_mr_of_a_reused_branch_at_head_as_landed() {
+    let f = Forge::new("land-reused-branch");
+    let keys = f.login().display().to_string();
+    let login = [("SWL_FJ_KEYS", keys.as_str())];
+    // As in the user's git config: a fetch drops the tracking branches of
+    // the branches that a merge deleted.
+    f.git(&f.source("swan-lake"), &["config", "fetch.prune", "true"]);
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    // swan-lake#5 on the branch swl-bump-x, joined; then merged, its branch
+    // deleted.
+    let branch = "swl-bump-x";
+    let first = open_mr_on_forge(&f, "swan-lake", 5, branch, "bump-1");
+    let ws = work.join("reused");
+    let ws_s = ws.display().to_string();
+    stdout(&f.swl_env(
+        &work,
+        &["start", "--from", "swan-lake#5", "--workspace", &ws_s],
+        &login,
+    ));
+    merge_on_forge(&f, "swan-lake", 5, branch, &first);
+    // A later MR of the same branch, merged too: the forge's lookup by
+    // branch finds it, not swan-lake#5.
+    let second = open_mr_on_forge(&f, "swan-lake", 6, branch, "bump-2");
+    merge_on_forge(&f, "swan-lake", 6, branch, &second);
+
+    let log = stdout(&f.swl_env(&f.root, &["status", "--workspace", &ws_s], &login));
+    assert!(
+        status_row(&log, "swan-lake").starts_with("swan-lake landed waits: nobody"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "swan-lake#5: merged as {}; {branch} is gone on the remote",
+            &first[..12]
+        )),
+        "{log}"
+    );
+
+    let out = f.swl_env(
+        &f.root,
+        &["land", "--workspace", &ws_s, "--timeout", "0"],
+        &login,
+    );
+    let log = out_text(&out);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    assert!(
+        !log.contains("no consumer checkout holds a change"),
+        "{log}"
+    );
+    assert!(!ws.exists(), "{log}");
+    assert!(f.api.writes().is_empty(), "{:?}", f.api.writes());
+
+    // A new branch at the base, which no push made the head of a merged MR,
+    // holds no change still.
+    stdout(&f.swl(&work, &["start", "SL-0032-fresh", "swan-lake"]));
+    let fresh = work.join("SL-0032-fresh").display().to_string();
+    f.git(
+        &work.join("SL-0032-fresh/swan-lake"),
+        &["reset", "-q", "--hard", &first],
+    );
+    failed(
+        &f.swl_env(
+            &f.root,
+            &["land", "--workspace", &fresh, "--timeout", "0"],
+            &login,
+        ),
+        4,
+        "no consumer checkout holds a change",
+    );
+}
+
+#[test]
+fn land_from_a_merged_common_mr_while_the_running_experiments_cannot_be_read() {
+    let f = Forge::new("land-from-experiments-unread");
+    let keys = f.login().display().to_string();
+    let login = [("SWL_FJ_KEYS", keys.as_str())];
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let land = |mr: &str| f.swl_env(&work, &["land", mr, "--timeout", "0"], &login);
+    // A consumer's experiment start branch whose flake.lock does not parse:
+    // the running experiments cannot be read.
+    f.commit_file_on_forge(
+        "swan-lake",
+        "swl-experiment-start-common-next",
+        "flake.lock",
+        "not a lock",
+    );
+
+    // common#7 merged, its branch deleted, promoted: no running experiment
+    // (which keeps its branch), so it has landed, not "nothing to join".
+    let merged = open_mr_on_forge(&f, COMMON, 7, "sl-0033-merged", "merged-2");
+    merge_on_forge(&f, COMMON, 7, "sl-0033-merged", &merged);
+    f.git(
+        &f.forge_repo(COMMON),
+        &["update-ref", "refs/heads/current", &merged],
+    );
+    let out = land("swan-lake-common#7");
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        out_text(&out).contains(&format!(
+            "{} has landed: nothing left to do",
+            mention(COMMON, 7)
+        )),
+        "{}",
+        text(&out)
+    );
+
+    // common#8 merged, its branch kept: whether it is a running experiment
+    // is not known. Nobody's to wait for, and nothing is joined.
+    let kept = open_mr_on_forge(&f, COMMON, 8, "sl-0034-kept", "kept-2");
+    f.git(
+        &f.forge_repo(COMMON),
+        &["update-ref", "refs/heads/master", &kept],
+    );
+    f.api
+        .set_pr(COMMON, 8, "merged", "sl-0034-kept", &kept, Some(&kept));
+    failed(
+        &land("swan-lake-common#8"),
+        5,
+        "waits for nobody: swan-lake-common#8: its head is in origin/master, but its status is \
+         unknown (cannot tell whether it is a running experiment: ",
+    );
+    assert!(!work.join("sl-0034-kept").exists());
+    assert!(f.api.writes().is_empty(), "{:?}", f.api.writes());
+}
+
+#[test]
+fn land_waits_for_the_owner_when_no_run_reports_a_required_check() {
+    let t = Change::new("land-required-check");
+    t.mirror_at_once();
+    let c2 = t.common_head();
+    t.f.api.set_status(COMMON, &c2, "success");
+    let refuse = || {
+        t.f.api.on_merge(
+            COMMON,
+            1,
+            &[protected("Not all required status checks successful")],
+        );
+    };
+    let why = "HTTP 405: not allowed to merge [reason: Not all required status checks successful]";
+
+    // A run at the head is not finished: its check may come yet.
+    t.f.api
+        .add_run(COMMON, mr_run(41, "check.yaml", "running", 1, &c2));
+    refuse();
+    failed(
+        &t.land(&[]),
+        5,
+        &format!(
+            "waits for nobody: swan-lake-common#1: a required status check has not passed yet ({why})"
+        ),
+    );
+
+    // Every run finished, every status green, and the forge does not say
+    // which check it requires: for the owner.
+    t.f.api.runs.lock().unwrap().get_mut(COMMON).unwrap()[0]["status"] = "success".into();
+    refuse();
+    failed(
+        &t.land(&[]),
+        3,
+        &format!(
+            "waits for the owner: swan-lake-common#1: the forge refuses its merge for required \
+             status checks ({why}), but no check of its head {} is pending, so a check that the \
+             branch protection of master requires is reported by no run; its merge is scheduled \
+             for when its checks succeed; fix the required checks of master's branch \
+             protection, then rerun swl land; or, as the owner, swl land --direct pushes it to \
+             its base instead",
+            &c2[..12]
+        ),
+    );
+
+    // The branch protection names them: those without a status on the head.
+    t.f.api
+        .protect_branch(COMMON, "master", &["ci", "check / *"]);
+    refuse();
+    failed(
+        &t.land(&[]),
+        3,
+        &format!(
+            "but no check of its head {} is pending, and no status on it reports \"check / *\", \
+             which the branch protection of master requires;",
+            &c2[..12]
+        ),
+    );
+    assert!(t.f.api.is_scheduled(COMMON, 1));
+    assert_eq!(t.pr(COMMON, 1)["state"], "open");
 }

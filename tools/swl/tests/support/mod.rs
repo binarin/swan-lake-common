@@ -134,6 +134,9 @@ pub struct FakeApi {
     pub follow_pull_refs: Arc<Mutex<bool>>,
     /// Repos whose reads answer this HTTP status, with [`FakeApi::fail_reads`].
     pub failing: Arc<Mutex<BTreeMap<String, u16>>>,
+    /// The paths whose next reads answer 500, and how many of them, with
+    /// [`FakeApi::fail_next_reads`].
+    pub failing_next: Arc<Mutex<BTreeMap<String, usize>>>,
     /// The MRs (API paths) that the list of open MRs leaves out, with
     /// [`FakeApi::unlist_until_open`].
     pub unlisted: Arc<Mutex<BTreeSet<String>>>,
@@ -389,6 +392,12 @@ impl FakeApi {
         }
         if let Some(code) = self.failing.lock().unwrap().get(&repo) {
             return (format!("{code} Failing"), r#"{"message":"failing"}"#.into());
+        }
+        if let Some(left) = self.failing_next.lock().unwrap().get_mut(path)
+            && *left > 0
+        {
+            *left -= 1;
+            return ("500 Failing".into(), r#"{"message":"failing"}"#.into());
         }
         let allowed = !self.private.lock().unwrap().contains(&repo) || good;
         // Like Forgejo, a commit without statuses has an empty
@@ -665,6 +674,17 @@ impl FakeApi {
             .filter(|_| method == "POST")
         {
             return self.cancel_run(repo, id);
+        }
+        if path
+            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/issues/"))
+            .and_then(|r| r.strip_suffix("/comments"))
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+            && method == "POST"
+        {
+            return (
+                "201 Created".into(),
+                serde_json::json!({ "id": 1, "body": req["body"] }).to_string(),
+            );
         }
         let Some(pr_path) = path.strip_suffix("/merge") else {
             return not_found();
@@ -955,6 +975,30 @@ impl FakeApi {
         self.failing.lock().unwrap().insert(repo.to_string(), code);
     }
 
+    /// The next `count` reads (GET) of `path` (below `/api/v1/`) answer 500,
+    /// as a forge that fails now and then does.
+    pub fn fail_next_reads(&self, path: &str, count: usize) {
+        self.failing_next
+            .lock()
+            .unwrap()
+            .insert(format!("/api/v1/{path}"), count);
+    }
+
+    /// The branch protection of `repo`'s `branch` requires the status
+    /// contexts `contexts` (globs), as `GET .../branches/{branch}` says.
+    pub fn protect_branch(&self, repo: &str, branch: &str, contexts: &[&str]) {
+        let body = serde_json::json!({
+            "name": branch,
+            "protected": true,
+            "enable_status_check": true,
+            "status_check_contexts": contexts,
+        });
+        self.responses.lock().unwrap().insert(
+            format!("/api/v1/repos/binarin/{repo}/branches/{branch}"),
+            body.to_string(),
+        );
+    }
+
     /// The list of open MRs leaves `repo#n` out until the next request to
     /// open an MR in `repo`: a list that lags behind an MR opened meanwhile.
     pub fn unlist_until_open(&self, repo: &str, n: u64) {
@@ -1100,6 +1144,17 @@ impl FakeApi {
             .lock()
             .unwrap()
             .insert(path, body.to_string());
+    }
+
+    /// The state of MR `n` as the API says it: `open`, `merged` or `closed`.
+    pub fn pr_state(&self, repo: &str, n: u64) -> String {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
+        let v: serde_json::Value =
+            serde_json::from_str(&self.responses.lock().unwrap()[&path]).unwrap();
+        match (v["merged"] == true, v["state"].as_str()) {
+            (true, _) => "merged".into(),
+            (false, state) => state.unwrap_or("").to_string(),
+        }
     }
 
     /// The title of MR `n`, set with [`FakeApi::set_pr`] before.

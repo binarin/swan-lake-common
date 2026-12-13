@@ -173,6 +173,37 @@ impl CiState {
     }
 }
 
+/// One status of a commit, as `GET /repos/{owner}/{repo}/commits/{sha}/status`
+/// lists it: its context (`ci`, `build / nix (pull_request)`) and state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusCheck {
+    pub context: String,
+    pub state: String,
+}
+
+impl StatusCheck {
+    /// Whether it has not finished: `pending`, or no state yet.
+    pub fn pending(&self) -> bool {
+        matches!(self.state.as_str(), "" | "pending")
+    }
+}
+
+/// Whether the status context `context` matches the pattern `pattern` of
+/// a branch protection's required checks, as Forgejo matches them: a glob
+/// whose `*` stands for any run of characters and `?` for one.
+pub fn context_matches(pattern: &str, context: &str) -> bool {
+    fn matches(p: &[char], c: &[char]) -> bool {
+        match p.split_first() {
+            None => c.is_empty(),
+            Some(('*', rest)) => (0..=c.len()).any(|i| matches(rest, &c[i..])),
+            Some(('?', rest)) => !c.is_empty() && matches(rest, &c[1..]),
+            Some((ch, rest)) => c.first() == Some(ch) && matches(rest, &c[1..]),
+        }
+    }
+    let (p, c): (Vec<char>, Vec<char>) = (pattern.chars().collect(), context.chars().collect());
+    matches(&p, &c)
+}
+
 /// A run of a Forgejo Actions workflow, as `GET
 /// /repos/{owner}/{repo}/actions/runs` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +311,19 @@ pub trait PrReader {
     fn head_runs(&self, repo: &str, head: &str) -> Result<Vec<ActionRun>> {
         let _ = (repo, head);
         bail!("this reader does not list CI runs")
+    }
+    /// Each status of the commit `sha` of `repo`; `Ok(None)` is a 404.
+    fn status_checks(&self, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
+        let _ = (repo, sha);
+        bail!("this reader does not read commit statuses")
+    }
+    /// The status contexts (glob patterns, [`context_matches`]) that the
+    /// branch protection of `repo`'s `branch` requires before a merge, from
+    /// the forge's branch; `Ok(None)` when it requires none, or does not
+    /// say (a 404).
+    fn required_checks(&self, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
+        let _ = (repo, branch);
+        bail!("this reader does not read branch protections")
     }
     /// What a 404 means for this reader.
     fn not_found(&self) -> &'static str {
@@ -475,6 +519,65 @@ fn read_commit_status(get: Get, repo: &str, sha: &str) -> Result<Option<CiState>
             let v: Value = serde_json::from_str(&answer.body)
                 .with_context(|| format!("GET {path}: not JSON"))?;
             Ok(Some(CiState::from_api(&v)))
+        }
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
+    }
+}
+
+fn read_status_checks(get: Get, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
+    let path = format!("repos/{}/commits/{sha}/status", slug(repo));
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
+            let checks = match v.get("statuses") {
+                Some(Value::Array(s)) => s.as_slice(),
+                _ => &[],
+            };
+            let s = |c: &Value, k: &str| c.get(k).and_then(Value::as_str).map(str::to_string);
+            Ok(Some(
+                checks
+                    .iter()
+                    .map(|c| StatusCheck {
+                        context: s(c, "context").unwrap_or_default(),
+                        state: s(c, "status").or_else(|| s(c, "state")).unwrap_or_default(),
+                    })
+                    .collect(),
+            ))
+        }
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
+    }
+}
+
+/// The required status contexts of `repo`'s `branch`, from `GET
+/// /repos/{owner}/{repo}/branches/{branch}` (its `enable_status_check` and
+/// `status_check_contexts`, which any reader of the repo sees).
+fn read_required_checks(get: Get, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
+    let path = format!(
+        "repos/{}/branches/{}",
+        slug(repo),
+        encode_path(branch, true)
+    );
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
+            if v.get("enable_status_check").and_then(Value::as_bool) != Some(true) {
+                return Ok(None);
+            }
+            let contexts: Vec<String> = match v.get("status_check_contexts") {
+                Some(Value::Array(c)) => c
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Ok((!contexts.is_empty()).then_some(contexts))
         }
         404 => Ok(None),
         _ => Err(http_error(&path, &answer)),
@@ -1038,6 +1141,14 @@ impl PrReader for ForgeReader {
         read_head_runs(&get, repo, head, None)
     }
 
+    fn status_checks(&self, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
+        self.found(read_status_checks(&|p| self.get(p), repo, sha))
+    }
+
+    fn required_checks(&self, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
+        read_required_checks(&|p| self.get(p), repo, branch)
+    }
+
     fn not_found(&self) -> &'static str {
         match self.token {
             Some(_) => "no such MR",
@@ -1207,9 +1318,9 @@ pub enum CloseOutcome {
 }
 
 /// The forge writes of `swl land`, `swl bump` and `swl publish`: marking an
-/// MR ready, opening one, requesting its merge, and closing one; for `swl
-/// land --direct`, cancelling a scheduled merge and marking an MR merged;
-/// cancelling a landed MR's CI runs.
+/// MR ready, opening one, requesting its merge, commenting on one and
+/// closing one; for `swl land --direct`, cancelling a scheduled merge and
+/// marking an MR merged; cancelling a landed MR's CI runs.
 pub trait ForgeWriter {
     /// Sets the MR's title (a draft is marked ready by dropping `WIP:`).
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()>;
@@ -1235,6 +1346,8 @@ pub trait ForgeWriter {
         title: &str,
         body: &str,
     ) -> Result<PrInfo>;
+    /// Adds a comment to the MR.
+    fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()>;
     /// Closes the MR without merging it.
     fn close_pr(&self, repo: &str, number: u64) -> Result<CloseOutcome>;
     /// Reopens the closed MR: its CI runs again (the workflows' `reopened`
@@ -1401,6 +1514,15 @@ impl ForgeWriter for FjWriter {
                 Err(PrExists(format!("POST {path}: HTTP {code}: {}", text.trim())).into())
             }
             (code, text) => bail!("POST {path}: HTTP {code}: {}", text.trim()),
+        }
+    }
+
+    fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        let path = format!("repos/{}/issues/{number}/comments", slug(repo));
+        match self.send("POST", &path, Some(&serde_json::json!({ "body": body })))? {
+            (200 | 201, _) => Ok(()),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
         }
     }
 
@@ -1626,6 +1748,71 @@ mod tests {
             ci(r#"{"state":"failure","total_count":4}"#),
             CiState::Failing("failure".into())
         );
+    }
+
+    /// A GET of one path answering `code` with `body`; 404 for any other.
+    fn one_answer(path: &str, code: u16, body: &str) -> impl Fn(&str) -> Result<Answer> {
+        let (path, body) = (path.to_string(), body.to_string());
+        move |p: &str| {
+            Ok(Answer {
+                code: if p == path { code } else { 404 },
+                body: body.clone(),
+                authed: true,
+            })
+        }
+    }
+
+    #[test]
+    fn a_commits_status_checks_and_a_branchs_required_ones() {
+        let get = one_answer(
+            "repos/binarin/c/commits/abc/status",
+            200,
+            r#"{"state":"pending","total_count":2,"statuses":[
+                {"context":"ci","status":"success"},
+                {"context":"build / nix (pull_request)","status":"pending"}]}"#,
+        );
+        let checks = read_status_checks(&get, "c", "abc").unwrap().unwrap();
+        assert_eq!(
+            checks
+                .iter()
+                .map(|c| (c.context.as_str(), c.pending()))
+                .collect::<Vec<_>>(),
+            [("ci", false), ("build / nix (pull_request)", true)]
+        );
+        assert_eq!(read_status_checks(&get, "c", "def").unwrap(), None);
+
+        let branch = |json: &str| {
+            let get = one_answer("repos/binarin/c/branches/master", 200, json);
+            read_required_checks(&get, "c", "master").unwrap()
+        };
+        assert_eq!(
+            branch(
+                r#"{"name":"master","enable_status_check":true,"status_check_contexts":["ci","check / *"]}"#
+            ),
+            Some(vec!["ci".to_string(), "check / *".to_string()])
+        );
+        assert_eq!(
+            branch(
+                r#"{"name":"master","enable_status_check":false,"status_check_contexts":["ci"]}"#
+            ),
+            None
+        );
+        assert_eq!(
+            branch(r#"{"name":"master","enable_status_check":true,"status_check_contexts":[]}"#),
+            None
+        );
+        let get = one_answer("repos/binarin/c/branches/master", 200, "{}");
+        assert_eq!(read_required_checks(&get, "c", "release").unwrap(), None);
+    }
+
+    #[test]
+    fn required_contexts_are_globs() {
+        assert!(context_matches("ci", "ci"));
+        assert!(!context_matches("ci", "ci2"));
+        assert!(context_matches("check / *", "check / nix (pull_request)"));
+        assert!(!context_matches("check / *", "pr / nix (pull_request)"));
+        assert!(context_matches("*/nix?", "a/nix1"));
+        assert!(!context_matches("*/nix?", "a/nix"));
     }
 
     #[test]

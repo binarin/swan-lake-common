@@ -41,7 +41,8 @@ The stages, from least to most advanced:
 - `merged`, `promoted`: the shared MR merged, then reached the declared
   branch (`swan-lake-current` for common).
 - `landing pushed`: the consumer's lock commit is pushed; the owner's.
-- `obsolete: its change is in <base>`: close the MR.
+- `obsolete: its change is in <base>`: close it (or `swl land`
+  does); then `landed`.
 - `experiment (<input> of <consumer>, ...)`: common's MR of a running
   experiment (`swl agent-hooks show-document experiment`).
 - `landed`: done; the workspace can go (`swl ws remove`).
@@ -75,11 +76,10 @@ All work in progress, from anywhere:
   group with the `swl start --from <consumer>#<MR>` that joins it (as `swl
   start <consumer>#<MR>`).
 
-It fetches every source and asks the forge, workspaces read side by side
-(output as if one by one); `--no-fetch` reads local workspaces and refs
-only. An unreachable forge makes its rows `unknown`, all lines still
-printed, and a last stderr line says to try `swl ls --no-fetch`. Exit 0,
-also with `unknown` lines.
+It fetches every source and asks the forge, workspaces read side by side;
+`--no-fetch` reads local workspaces and refs only. An unreachable forge
+makes its rows `unknown`, all lines still printed, and a last stderr line
+says to try `swl ls --no-fetch`. Exit 0, also with `unknown` lines.
 
 `swl ls --local` (`-l`) is quickest: local git only (no forge, fetch or
 stage). A line per workspace: each checkout's repo and branch (or
@@ -90,7 +90,7 @@ uncommitted changes:
   SL-0060-foo  swan-lake sl-0060-foo +1 dirty  swan-lake-common sl-0060-foo +2
 ```
 
-Use `swl ls` (or `swl status`) for where a change stands. Output without
+Use `swl ls` or `swl status` for where a change stands. Output without
 colour (a pipe) ends each MR line with its URL.
 
 ## `--follow`

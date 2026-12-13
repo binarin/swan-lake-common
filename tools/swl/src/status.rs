@@ -763,7 +763,8 @@ pub struct ConsumerFacts {
     /// The remote branch has no pending swl.toml entries, removed some, and
     /// changes flake.lock: the landing commit is pushed.
     pub landing_pushed: bool,
-    /// The open MR's change is in the base already ([`change_in_base`]).
+    /// The MR's change, open or closed, is in the base already
+    /// ([`change_in_base`]): an open one is obsolete, a closed one landed.
     pub obsolete: bool,
     /// Overridden inputs whose checkout is changed (its HEAD, or
     /// uncommitted changes to tracked files) and has no entry.
@@ -942,17 +943,23 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
         return publish;
     }
     let which = |n: &u64| MrRef::new(c, *n).link();
-    if f.obsolete
-        && let MrFacts::Read {
+    match &f.mr {
+        MrFacts::Read {
             number,
             read: MrRead::Open { .. },
-        } = &f.mr
-    {
-        return verdict(
-            Stage::Obsolete(f.base.clone()),
-            format!("close {}", which(number)),
-            Waits::Anyone,
-        );
+        } if f.obsolete => {
+            return verdict(
+                Stage::Obsolete(f.base.clone()),
+                format!("close {}", which(number)),
+                Waits::Anyone,
+            );
+        }
+        // Closed as obsolete (as `swl land` closes it): its change landed.
+        MrFacts::Read {
+            read: MrRead::Closed,
+            ..
+        } if f.obsolete => return landed(),
+        _ => {}
     }
     if f.landing_pushed {
         return match &f.mr {
@@ -1272,13 +1279,13 @@ impl Ctx<'_> {
     /// its head branch is a running experiment's ([`RunningExperiments`]).
     /// None for another repo's MR, or one neither open nor merged. A merged
     /// MR whose branch was deleted (by hand: the design keeps it) has
-    /// `refs/pull/N/head` as its head and is not one. An error when the
-    /// consumers' bases cannot be read: whether `swl land` may land it is
-    /// not known.
+    /// `refs/pull/N/head` as its head and is not one, which needs no read of
+    /// the consumers' bases. An error when those cannot be read: whether
+    /// `swl land` may land it is not known.
     fn experiment(&self, repo: &str, read: &MrRead) -> Result<Vec<ExperimentInput>> {
         match mr_head_ref(read) {
-            Some(branch) => self.experiment_branch(repo, branch),
-            None => Ok(Vec::new()),
+            Some(branch) if !branch.starts_with("refs/") => self.experiment_branch(repo, branch),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -2119,7 +2126,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
         let obsolete = match (&mr, &remote_head) {
             (
                 MrFacts::Read {
-                    read: MrRead::Open { .. },
+                    read: MrRead::Open { .. } | MrRead::Closed,
                     ..
                 },
                 Some(rh),
@@ -2174,6 +2181,34 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                     number: info.number,
                     read,
                 };
+            }
+            // The forge's lookup by branch finds one MR of the name, which a
+            // later MR of a reused branch (`swl bump`'s) hides: then the
+            // merged MR whose head HEAD is, by its pull ref, when the branch
+            // came from the remote at HEAD (not a new branch at the base).
+            if clean_at_base
+                && branch_mr_error.is_none()
+                && !matches!(
+                    mr,
+                    MrFacts::Read {
+                        read: MrRead::Merged { .. },
+                        ..
+                    }
+                )
+                && let (Some(t), Some(r)) = (&topic, &remote)
+                && branch_record(&c.dir, t).as_deref() == Some(head.as_str())
+                && let MrFacts::Read {
+                    number,
+                    read: read @ MrRead::Merged { .. },
+                } = ctx.consumer_mr(&c.dir, r, &c.name, &head)
+            {
+                let merged = MrRef::new(&c.name, number);
+                details.push(format!(
+                    "{}; {t} is gone on the remote{}",
+                    mr_state(&merged, &read),
+                    merged.line_end()
+                ));
+                mr = MrFacts::Read { number, read };
             }
             let landed = matches!(
                 mr,
@@ -2817,7 +2852,7 @@ pub fn collect_from(
     if let Ok(Some(lock)) = lock_at(&source, &head) {
         details.extend(ctx.next_behind(&lock));
     }
-    let obsolete = matches!(read, MrRead::Open { .. })
+    let obsolete = matches!(read, MrRead::Open { .. } | MrRead::Closed)
         && !head_in_base
         && change_in_base(&source, &head, &base);
     if obsolete {

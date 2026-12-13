@@ -1025,9 +1025,9 @@ The stages, in order:
 | `merged` | the MR is merged (its merge commit) | its branch is gone on the remote, and the MR of that branch merged without HEAD's commits outside the base (they predate a rebase): remove the workspace; common, landed as below but not promoted yet: `promote <branch>`, for the owner |
 | `promoted` | the merge commit is in the declared branch on the forge (`swan-lake-current` for common; an input without a ref is promoted when merged) | common, landed as below and promoted, but not in a declared source yet: wait for it, nobody |
 | `landing pushed`, `landing pushed, CI failing` | | the MR is open, and its branch has no pending `swl.toml` entries, had some (its commits since the merge base touch `swl.toml`), and changes `flake.lock` |
-| `obsolete: its change is in <base>` | | the MR is open, and its change is in its base already (below): close it, for anyone |
+| `obsolete: its change is in <base>` | | the MR is open, and its change is in its base already (below): close it, for anyone (`swl land` closes it) |
 | `experiment (<input> of <consumer>, …)` | common's MR, open or merged, of a running experiment, or its checkout on such a branch (below) | likewise, common's own MR as the consumer |
-| `landed` | merged, and every consumer that names it in `swl.toml` has landed | the MR is merged, or both the local and the remote branch heads are in the base, or the branch is gone on the remote (a merge deletes it) and HEAD, in the base, is the head of the branch's merged MR or has its merge commit; common as a consumer, its MR merged, also promoted and in the declared sources |
+| `landed` | merged, and every consumer that names it in `swl.toml` has landed | the MR is merged, or closed with its change in its base (as `swl land` closes an obsolete one), or both the local and the remote branch heads are in the base, or the branch is gone on the remote (a merge deletes it) and HEAD, in the base, is the head of the branch's merged MR or has its merge commit (or, for a branch that came from the remote at HEAD, of a merged MR by its pull ref: a reused branch name, as `swl bump`'s, whose later MR the forge's lookup by branch finds); common as a consumer, its MR merged, also promoted and in the declared sources |
 
 A checkout on a branch that diverged from, or is behind, its remote branch
 is `needs publish`, next `merge or rebase onto <remote>/<branch>, then swl
@@ -1104,10 +1104,11 @@ of #376; a rebased copy that landed) is `obsolete: its change is in
 <base>`, next `close <consumer>#<MR>`, waiting for anyone, with a
 detail line `<consumer>#<MR>: its change is in <base> already
 (merging it changes nothing)`; unpushed commits of the checkout come first
-(`swl publish`). Once it is closed the row reads as any closed MR's,
-`reopen <consumer>#<MR>, or swl publish <consumer> for a new MR`; neither
-applies here (a new MR would be obsolete too): remove the workspace
-instead (`swl ws remove`). The test is git's: merging the MR head into the
+(`swl publish`). `swl land` closes it (see [Landing](#landing)). Once it is
+closed, by `land` or by hand, its change has landed: the row is `landed`,
+with the same detail line, and its workspace can go (`swl ws remove`: its
+commits are in no base, so `land` and `ws prune` keep the checkout). The
+test is git's: merging the MR head into the
 base's tip with `git merge-tree --write-tree` (in the object store, no
 checkout) is clean and gives the tip's own tree. A head that its base contains is
 `landed` instead; a change that the base has only in part, or that
@@ -1143,7 +1144,8 @@ fetch, the branch the consumers declare for common), an MR's row is
 checkout's branch gets a detail line saying so, its row as it is. The
 experiment is told by the branch alone, whichever input the checkout
 overrides. A merged MR whose branch was deleted by hand shows
-`refs/pull/N/head` as its head and is not seen as one; the experiment's
+`refs/pull/N/head` as its head and is not seen as one, without reading the
+bases (so a failing read leaves its row as it is); the experiment's
 branch is kept after its merge, until no base references it.
 When no consumer holds a change (each is `no change` or `not a change`), a
 line after the rows says so. A consumer MR with entries is not merged on its
@@ -1172,7 +1174,7 @@ forge lacks its work), `swl refresh` (anyone), `swl land` (owner: only the
 owner lands, also a local landing commit to push), `open the MR`
 (anyone) and `request merge when checks succeed` (owner) once the landing
 is pushed (`fix CI`, anyone, while it fails), and `close <consumer>#N`
-(anyone) for an obsolete consumer MR.
+(anyone, or `swl land` closes it) for an obsolete consumer MR.
 
 By default `status` fetches each checkout's remote (as `ws add` does, once
 per source, with `--prune`) so that the stages are current, also "gone on
@@ -2214,7 +2216,15 @@ whom. Rerun it to continue. The steps:
    reason (`not allowed to merge [reason: …]`, as Forgejo's source words
    it):
    - a required status check that has not passed (one green so far covers
-     only the statuses reported): it waits for nobody, rerun;
+     only the statuses reported): it waits for nobody, rerun, while a check
+     of the head is pending (a pending status, or an unfinished Actions run
+     at the head). Once none is (the combined status green, every run
+     finished), the check is one that no run reports, such as a workflow
+     that the change renamed: it waits for the owner, naming the contexts
+     that the base branch's protection requires (its `status_check_contexts`,
+     globs, from `GET /repos/{owner}/{repo}/branches/{branch}`) with no
+     status on the head, when the forge says them; fix the branch
+     protection, or land it with `--direct`;
    - approvals missing, changes or official reviews requested: it waits for
      the owner, `approve <repo>#N on the forge`;
    - the head behind the base: `rebase <branch> onto <base>: rerun swl
@@ -2258,11 +2268,13 @@ whom. Rerun it to continue. The steps:
    to check it on the forge. A draft is marked ready. A consumer without
    entries just has its merge requested. An obsolete consumer MR (its change
    is in its base already, see [Status](#status)) is not rebased, finalized
-   or merged: `land` stops there, for anyone, `<consumer>#<MR>: obsolete:
-   its change is in <base>; close it` (then remove the workspace, `swl ws
-   remove`). It only reports it: whoever
-   opened the MR, or the owner, closes it (`swl bump` closes its own, see
-   [Bump](#bump)).
+   or merged: `land` closes it, after a comment on it that names the base
+   commit that has its change (merging it would change nothing, so it
+   counts as landed); a dry run says `would close <consumer>#<MR>: …`. Closed so, it counts
+   as landed, and the other consumers of the change land as usual; the
+   workspace is removed but for that checkout, whose commits are in no
+   base (`swl ws remove` it). A refused close waits for the owner. (`swl
+   bump` closes its own, see [Bump](#bump).)
 
    Common as a consumer (a common-only change), once its MR merged, is
    promoted as in step 2, in its own consumer step: like any consumer step,
@@ -2450,7 +2462,9 @@ repos' reads); with `--from` and no workspace yet, the plan for the shared
 MRs. Exit status: 0 when everything has landed or there is nothing to land
 (and for a dry run), 3 when the next step waits for the owner, 4 when it
 waits for anyone, 5 when it waits for nobody (CI, the mirror, the forge:
-rerun later), 2 on errors.
+rerun later), 2 on errors. `--from` an MR whose head is in its base while
+its `status --from` row is `unknown` waits for nobody, with the row's
+reason: it is not joined, as it may have landed.
 
 A green combined status covers the statuses reported so far, and "merge
 when checks succeed" waits for the checks that the branch protection of the

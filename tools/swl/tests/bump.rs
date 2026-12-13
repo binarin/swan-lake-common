@@ -1166,8 +1166,8 @@ fn an_obsolete_bump_mr_is_reported_and_rebuilt_once_common_moves_first() {
     let master = t.land_a_duplicate("swan-lake");
     let old_tip = t.rev("swan-lake", BRANCH);
 
-    // Its change is in master: status says to close it, for anyone, and land
-    // does not merge it.
+    // Its change is in master: status says to close it, for anyone; land
+    // would close it, not merge it.
     let ws = t.f.root.join("work/obsolete");
     let ws_s = ws.display().to_string();
     let login = [("SWL_FJ_KEYS", t.keys.as_str())];
@@ -1195,20 +1195,24 @@ fn an_obsolete_bump_mr_is_reported_and_rebuilt_once_common_moves_first() {
         assert!(log.contains(detail), "{args:?}:\n{log}");
     }
     let writes = t.f.api.writes().len();
-    let out = t.f.swl_env(
+    let log = stdout(&t.f.swl_env(
         &t.f.root,
-        &["land", "--workspace", &ws_s, "--timeout", "0"],
+        &["land", "--workspace", &ws_s, "--dry-run"],
         &login,
+    ));
+    assert!(
+        log.contains(&format!(
+            "would close swan-lake#1: its change is in origin/master at {} already (merging it \
+             would change nothing), so it counts as landed",
+            short(&master)
+        )),
+        "{log}"
     );
-    failed(
-        &out,
-        4,
-        "waits for anyone: swan-lake#1: obsolete: its change is in origin/master; close it",
-    );
+    assert!(log.contains("then: swan-lake#1 counts as landed"), "{log}");
     assert_eq!(
         t.f.api.writes()[writes..],
         [] as [String; 0],
-        "land writes nothing"
+        "a dry run writes nothing"
     );
     assert_eq!(t.rev("swan-lake", "master"), master);
 

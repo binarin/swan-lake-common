@@ -17,12 +17,17 @@
 //! 3. Each consumer: rebased as a shared MR is when behind its base, `swl
 //!    finalize` when every entry is satisfied, the landing commit pushed to
 //!    its MR branch, and its merge requested; an obsolete consumer MR (its
-//!    change in its base already) stops it, only reported. Common as a
+//!    change in its base already) is closed with a comment instead, and
+//!    counts as landed ([`Lander::close_obsolete`]). Common as a
 //!    consumer, its MR merged, is promoted then as in step 2, to the branch
 //!    and declared sources that `bump` promotes
 //!    ([`crate::bump::promotion_target`]).
-//! 4. When every consumer MR is merged, the workspace is removed (unless
-//!    `--keep`).
+//! 4. When every consumer MR is merged (or closed as obsolete), the
+//!    workspace is removed (unless `--keep`).
+//!
+//! A merge that the forge refuses for required status checks waits for
+//! nobody while a check of the head is pending, and for the owner once none
+//! is ([`Lander::checks_refusal`]).
 //!
 //! `--direct` replaces the merges of steps 1 and 3 ([`Lander::merge_direct`]):
 //! the owner's push of the head to the base, then the MR marked merged.
@@ -53,7 +58,7 @@ use crate::{
     finalize::{self, Landing},
     forge::{
         CancelOutcome, CiState, CloseOutcome, ForgeWriter, MarkOutcome, MergeOutcome, MergeWhen,
-        PrInfo, PrReader, PrState, ready_title, slug,
+        PrInfo, PrReader, PrState, context_matches, ready_title, slug,
     },
     git::{git, git_ok, record_push, refresh_record, short, valid_branch},
     manifest::{Entry, MANIFEST_FILE, Manifest},
@@ -1413,7 +1418,7 @@ impl Lander<'_> {
                 } else {
                     self.schedule_after_refusal(which, repo, info)?
                 };
-                self.refusal(which, repo, info.number, outcome, &note)
+                self.refusal(which, repo, info, outcome, &note)
             }
             _ => self.merge_answer(which, repo, info, outcome, rebase),
         }
@@ -1445,21 +1450,15 @@ impl Lander<'_> {
         &self,
         which: &str,
         repo: &str,
-        number: u64,
+        info: &PrInfo,
         outcome: MergeOutcome,
         note: &str,
     ) -> Result<Step> {
+        let number = info.number;
         match outcome {
-            MergeOutcome::ChecksPending(why) => self.merge_stop(
-                repo,
-                number,
-                MergeStage::CiPending,
-                Waits::Nobody,
-                format!(
-                    "{which}: a required status check has not passed yet ({why}); {note}{}",
-                    self.rerun_tail(";")
-                ),
-            ),
+            MergeOutcome::ChecksPending(why) => {
+                self.checks_refusal(which, repo, info, &why, &format!("; {note}"))
+            }
             MergeOutcome::NeedsApproval(why) => stop(
                 Waits::Owner,
                 format!(
@@ -1477,6 +1476,114 @@ impl Lander<'_> {
             ),
             other => unreachable!("not a refusal: {other:?}"),
         }
+    }
+
+    /// The stop at a merge of `info` that the forge refused for required
+    /// status checks (`why`; `note`, `; …` or empty, says what became of
+    /// its schedule). While a check of its head is pending, it waits for
+    /// nobody; once none is ([`Lander::unreported_checks`]), a check that
+    /// the base's branch protection requires is one that no run reports (a
+    /// workflow the change renamed, say): for the owner, who fixes the
+    /// branch protection or lands the MR with `--direct`.
+    fn checks_refusal(
+        &self,
+        which: &str,
+        repo: &str,
+        info: &PrInfo,
+        why: &str,
+        note: &str,
+    ) -> Result<Step> {
+        let Some(missing) = self.unreported_checks(repo, info) else {
+            return self.merge_stop(
+                repo,
+                info.number,
+                MergeStage::CiPending,
+                Waits::Nobody,
+                format!(
+                    "{which}: a required status check has not passed yet ({why}){note}{}",
+                    self.rerun_tail(";")
+                ),
+            );
+        };
+        let branch = self.base_branch_of(repo, info);
+        let unreported = match missing.as_slice() {
+            [] => format!(
+                "so a check that the branch protection of {branch} requires is reported by no run"
+            ),
+            contexts => format!(
+                "and no status on it reports {}, which the branch protection of {branch} requires",
+                contexts
+                    .iter()
+                    .map(|c| format!("{c:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        stop(
+            Waits::Owner,
+            format!(
+                "{which}: the forge refuses its merge for required status checks ({why}), but no \
+                 check of its head {} is pending, {unreported}{note}; fix the required checks \
+                 of {branch}'s branch protection{}{}",
+                short(&info.head_sha),
+                self.rerun_tail(", then"),
+                self.direct_hint(repo, info.number)
+            ),
+        )
+    }
+
+    /// When no check of `info`'s head is pending (its combined status
+    /// green, and no Actions run at the head unfinished): the status
+    /// contexts that the branch protection of its base requires and no
+    /// status of the head matches, as far as the forge says (none when it
+    /// does not). `None` while a check is pending, or when that cannot be
+    /// read.
+    fn unreported_checks(&self, repo: &str, info: &PrInfo) -> Option<Vec<String>> {
+        let head = &info.head_sha;
+        if self.ci_now(repo, head) != Some(CiState::Green) {
+            return None;
+        }
+        match self.reader.head_runs(repo, head) {
+            Ok(runs) if runs.iter().any(|r| !r.finished()) => return None,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), "the head's CI runs, for required checks")
+            }
+        }
+        let reported: Vec<String> = match self.reader.status_checks(repo, head) {
+            Ok(Some(checks)) if checks.iter().any(|c| c.pending()) => return None,
+            Ok(Some(checks)) => checks.into_iter().map(|c| c.context).collect(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), "the head's statuses, for required checks");
+                Vec::new()
+            }
+        };
+        let required = match self
+            .reader
+            .required_checks(repo, &self.base_branch_of(repo, info))
+        {
+            Ok(required) => required.unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), "the base's required checks");
+                Vec::new()
+            }
+        };
+        Some(
+            required
+                .into_iter()
+                .filter(|p| !reported.iter().any(|c| context_matches(p, c)))
+                .collect(),
+        )
+    }
+
+    /// The branch `info` merges into: as the forge says, else `repo`'s base
+    /// branch.
+    fn base_branch_of(&self, repo: &str, info: &PrInfo) -> String {
+        info.base_ref.clone().unwrap_or_else(|| {
+            let base = self.config.base_for(repo);
+            base.split_once('/').map_or(base, |(_, b)| b).to_string()
+        })
     }
 
     /// For the stops at a merge that the user may not do: the owner can
@@ -1544,16 +1651,7 @@ impl Lander<'_> {
                     self.direct_hint(repo, info.number)
                 ),
             ),
-            MergeOutcome::ChecksPending(why) => self.merge_stop(
-                repo,
-                info.number,
-                MergeStage::CiPending,
-                Waits::Nobody,
-                format!(
-                    "{which}: a required status check has not passed yet ({why}){}",
-                    self.rerun_tail(";")
-                ),
-            ),
+            MergeOutcome::ChecksPending(why) => self.checks_refusal(which, repo, info, &why, ""),
             MergeOutcome::NeedsApproval(why) => stop(
                 Waits::Owner,
                 format!(
@@ -2104,16 +2202,6 @@ impl Lander<'_> {
         let RowFacts::Consumer(f) = &row.facts else {
             return stop_at(row);
         };
-        // Only reported: closing it is for whoever opened it, or the owner.
-        if let (Stage::Obsolete(base), MrFacts::Read { number, .. }) = (&row.verdict.stage, &f.mr) {
-            return stop(
-                Waits::Anyone,
-                format!(
-                    "{}: obsolete: its change is in {base}; close it",
-                    MrRef::new(&c.name, *number).link()
-                ),
-            );
-        }
         if let Some(p) = &f.promotion {
             let which = match &f.mr {
                 MrFacts::Read { number, .. } => MrRef::new(&c.name, *number).link(),
@@ -2129,6 +2217,9 @@ impl Lander<'_> {
                 Waits::Anyone,
                 format!("{}: commit or stash the uncommitted changes first", c.name),
             );
+        }
+        if let (Stage::Obsolete(base), MrFacts::Read { number, .. }) = (&row.verdict.stage, &f.mr) {
+            return self.close_obsolete(&c.dir, &c.name, *number, base);
         }
         if !f.unpublished_inputs.is_empty() {
             return stop_at(row);
@@ -2274,6 +2365,44 @@ impl Lander<'_> {
             return self.await_pull_head(&c.dir, &remote, &which, number);
         }
         self.merge(&which, &c.name, info, &self.rebase_step(&c.name, info))
+    }
+
+    /// Step 3 for the consumer MR `repo#number` whose change is in its base
+    /// already ([`Stage::Obsolete`]), read in the checkout `dir`: closed,
+    /// with a comment that names the base's commit that has its change.
+    /// Closed so, it counts as landed ([`status::consumer_verdict`]).
+    fn close_obsolete(&self, dir: &Path, repo: &str, number: u64, base: &str) -> Result<Step> {
+        let which = MrRef::new(repo, number).link();
+        let tip = git(dir, &["rev-parse", &format!("{base}^{{commit}}")])?;
+        let what = format!(
+            "close {which}: its change is in {base} at {} already (merging it would change \
+             nothing), so it counts as landed",
+            short(&tip)
+        );
+        if !self.act(&format!("close {which}"), &what)? {
+            return self.dry_stop(&format!("{which} counts as landed"));
+        }
+        let branch = base.split_once('/').map_or(base, |(_, b)| b);
+        let body = format!(
+            "Closed by `swl land`: the change of this merge request is in `{branch}` already, at \
+             {tip}; merging it would change nothing, so it counts as landed."
+        );
+        self.writer.comment(repo, number, &body)?;
+        match self.writer.close_pr(repo, number)? {
+            CloseOutcome::Closed => {
+                self.report
+                    .outcome(Tone::Good, format!("{which} is closed, as landed"));
+                Ok(Step::Progress)
+            }
+            CloseOutcome::Refused(why) => stop(
+                Waits::Owner,
+                format!(
+                    "{which}: its change is in {base} already, but closing it was refused \
+                     ({why}); close it on the forge{}",
+                    self.rerun_tail(", then")
+                ),
+            ),
+        }
     }
 
     /// A consumer landed by git alone, its pushed branch in its base, whose
@@ -2440,7 +2569,8 @@ impl Lander<'_> {
 impl Lander<'_> {
     /// Whether a consumer of the workspace landed through a merged MR: the
     /// forge says its MR is merged, or its pushed branch, now in the base, is
-    /// the head of a merged MR.
+    /// the head of a merged MR; or through its MR closed as obsolete, its
+    /// change in the base ([`Lander::close_obsolete`]).
     fn landed_by_merge(&self, ws: &Workspace, rows: &[Row]) -> Result<bool> {
         for c in ws.checkouts.iter().filter(|c| c.is_consumer()) {
             let Some(RowFacts::Consumer(f)) = rows
@@ -2454,6 +2584,14 @@ impl Lander<'_> {
                 read: MrRead::Merged { .. },
                 ..
             } = f.mr
+            {
+                return Ok(true);
+            }
+            if let MrFacts::Read {
+                read: MrRead::Closed,
+                ..
+            } = f.mr
+                && f.obsolete
             {
                 return Ok(true);
             }
@@ -2684,6 +2822,10 @@ impl ForgeWriter for DryRunWriter {
         bail!("a dry run writes nothing")
     }
 
+    fn comment(&self, _: &str, _: u64, _: &str) -> Result<()> {
+        bail!("a dry run writes nothing")
+    }
+
     fn close_pr(&self, _: &str, _: u64) -> Result<CloseOutcome> {
         bail!("a dry run writes nothing")
     }
@@ -2894,6 +3036,21 @@ pub(crate) fn land_from(
             }
         };
     }
+    // A row that could not be read, its head in its base: joining it would
+    // find no branch to join, or land a change that may have landed.
+    if let Some(Stage::Unknown(why)) = row.map(|r| &r.verdict.stage)
+        && head_in_base(config, &from_mr)?
+    {
+        let lander = Lander::new(CMD, config, reader, writer, opts);
+        lander.report.section_mr(&from_mr, &[]);
+        let msg = format!(
+            "{}: its head is in {}, but its status is unknown ({why}){}",
+            from_mr.link(),
+            config.base_for(&consumer),
+            lander.rerun_tail(";")
+        );
+        return Ok(ended(&lander.report, Waits::Nobody, &msg));
+    }
     if opts.dry_run {
         let mr = start::read_consumer_mr(config, &consumer, n, &fetcher)?;
         let dir = land_from_workspace(config, cwd, &from_mr, &mr.branch, workspace, reader)?;
@@ -2940,6 +3097,23 @@ pub(crate) fn land_from(
     let dir = land_from_workspace(config, cwd, &from_mr, &mr.branch, workspace, reader)?;
     let root = start::run_from(config, cwd, from, Some(&dir), &fetcher, reader, swl)?.root;
     land(&root, config, reader, writer, opts)
+}
+
+/// Whether the head of `land --from`'s MR `mr` (`refs/pull/N/head` on the
+/// forge) is in its base, as its source has the base fetched.
+fn head_in_base(config: &Config, mr: &MrRef) -> Result<bool> {
+    let (source, remote) = start::source_remote(config, &mr.repo)?;
+    let pull = format!("refs/pull/{}/head", mr.number);
+    let refs = git(&source, &["ls-remote", &remote, &pull])
+        .with_context(|| format!("reading {} from {remote}", mr.mention()))?;
+    let Some((head, _)) = start::parse_ls_remote(&refs)
+        .into_iter()
+        .find(|(_, r)| *r == pull)
+    else {
+        return Ok(false);
+    };
+    let base = config.base_for(&mr.repo);
+    Ok(git_ok(&source, &["merge-base", "--is-ancestor", &head, base]).is_some())
 }
 
 /// The workspace in which `land --from` lands `mr`, whose branch is
@@ -3082,10 +3256,12 @@ fn promote_from(
 mod tests {
     use super::*;
 
-    /// The forge of a merge: an open MR whose head's CI is `ci`, and every
+    /// The forge of a merge: an open MR whose head's CI is `ci`, with an
+    /// unfinished Actions run at the head when `run_pending`, and every
     /// merge request answered `outcome`.
     struct MergeForge {
         ci: CiState,
+        run_pending: bool,
         outcome: crate::forge::MergeOutcome,
     }
 
@@ -3096,6 +3272,21 @@ mod tests {
 
         fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
             Ok(Some(self.ci.clone()))
+        }
+
+        fn head_runs(&self, _: &str, head: &str) -> Result<Vec<crate::forge::ActionRun>> {
+            Ok(self
+                .run_pending
+                .then(|| crate::forge::ActionRun {
+                    id: 1,
+                    workflow: "pr.yaml".into(),
+                    event: "pull_request".into(),
+                    status: "running".into(),
+                    prettyref: Some("#7".into()),
+                    commit_sha: head.into(),
+                })
+                .into_iter()
+                .collect())
         }
     }
 
@@ -3120,6 +3311,10 @@ mod tests {
         }
 
         fn create_pr(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<PrInfo> {
+            bail!("not in this test")
+        }
+
+        fn comment(&self, _: &str, _: u64, _: &str) -> Result<()> {
             bail!("not in this test")
         }
 
@@ -3172,8 +3367,12 @@ mod tests {
             timeout: Duration::ZERO,
             interval: Duration::ZERO,
         };
-        let merge = |ci: CiState, outcome: O| {
-            let forge = MergeForge { ci, outcome };
+        let merge_with = |ci: CiState, run_pending: bool, outcome: O| {
+            let forge = MergeForge {
+                ci,
+                run_pending,
+                outcome,
+            };
             let lander = Lander::new(CMD, &config, &forge, &forge, &opts);
             let step = lander.merge("c#7", "c", &open_mr(7), "").unwrap();
             let waits = match step {
@@ -3182,6 +3381,7 @@ mod tests {
             };
             (lander.merge_stage("c", 7), waits)
         };
+        let merge = |ci: CiState, outcome: O| merge_with(ci, true, outcome);
         let green = || CiState::Green;
         assert_eq!(
             merge(CiState::Failing("build".into()), O::Merged),
@@ -3199,6 +3399,11 @@ mod tests {
         assert_eq!(
             merge(green(), O::ChecksPending("ci".into())),
             (Some(MergeStage::CiPending), Waits::Nobody)
+        );
+        // A required check refused, none pending: no run will report it.
+        assert_eq!(
+            merge_with(green(), false, O::ChecksPending("ci".into())),
+            (None, Waits::Owner)
         );
         // Waiting for an approval or a rebase: open, no further.
         assert_eq!(
