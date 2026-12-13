@@ -92,7 +92,8 @@ shell runs it."
                           fed 0)
                     (unwind-protect (runbook-run-receive run output)
                       (when (< fed (length output))
-                        (funcall filter process (substring output fed))))))
+                        (funcall filter process (substring output fed))
+                        (setq fed (length output))))))
     ;; A block cut off by the end of the command ends where the terminal
     ;; was before `ghostel-compile' finalizes it.
     (add-function :before (process-sentinel process)
