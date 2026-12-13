@@ -153,8 +153,11 @@ The app reads and writes only the new database.
 - **Plan phase by phase:** write every phase heading and goal up front,
   full steps only for phases whose inputs are known. A phase waiting on
   earlier results holds one `AGNT` stub step (see `reading-state.md`).
-- **Not supported yet:** `:var`, `:dir`, `#+CALL`, `$sl_row`, matrices
-  and choice steps are refused or don't exist. Don't use them.
+- For steps repeated per key or host, use a `:MATRIX: t` phase with one
+  heading per row. Give each row a stable `:ID:`; `$sl_row` contains that
+  ID. Reuse named blocks under `* Library :library:` with `#+CALL`. Use
+  `:var` only for library parameters. `:dir` and choice steps are not
+  supported.
 
 ## In chat
 
