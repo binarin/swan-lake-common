@@ -62,8 +62,9 @@ On each step heading:
 - The full output is in `<topic>.d/<id>.log`, one section per block with
   its shell, exit, verdict and command; earlier attempts are kept as
   `<id>.N.log`. Read the log when the 20 lines don't explain a failure.
-- Blocks run with `NO_COLOR=1` and `CLICOLOR=0`, and escape codes are
-  stripped from results and logs.
+- Results and logs hold what the terminal showed, as plain text. That is
+  best effort: long output past the scrollback, cleared screens and
+  full-screen programs can lose lines.
 - A `:sensitive t` block stores no output, only its exit code and
   verdict; a run of only sensitive blocks writes no log.
 - A step run by hand (`:RUNNER: manual`) keeps what the human pasted as

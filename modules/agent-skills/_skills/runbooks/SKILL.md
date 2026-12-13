@@ -127,7 +127,9 @@ The app reads and writes only the new database.
   Use absolute paths; `cd` inside the block where needed. Files that must
   outlive a block go into `$sl_tmp`, a directory on the Emacs host kept
   until the runbook is finished (not on a remote `:where`), instead of
-  `mktemp`.
+  `mktemp`. Results and logs are best effort: output that must be kept,
+  to read later or as evidence, the block `tee`s to a file under
+  `$sl_tmp` or the runbook's `.d/`.
 - **Variables, not placeholders:** never `<...>`, `XXX` or "fill in". A
   value known up front is a `:VAR-x:` property on the phase (or
   `#+PROPERTY: VAR-x value` for the file); a value known only at run time
