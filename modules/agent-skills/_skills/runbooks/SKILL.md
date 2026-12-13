@@ -1,6 +1,6 @@
 ---
 name: runbooks
-description: Write a procedure the human runs by hand as an Org runbook that they run step by step in Emacs (runbook-mode), instead of commands in chat. Use when the human has to run more than about 3 commands, anything interactive (PIN, key touch, passphrase, browser or dashboard step), the same steps per key or host, or a deploy or cutover; and to read or fix a runbook in progress.
+description: Write an Org runbook for a human-run exploratory or verification demo, or for a procedure with significant privileged or manual involvement. The human runs it step by step in Emacs (runbook-mode). Also use to read or fix a runbook in progress.
 ---
 
 # Runbooks
@@ -18,16 +18,31 @@ Also read, when you need them:
   build-ahead.
 - `reading-state.md`: the `runbook` command, keywords, properties, slots
   and masked values, logs, blocking, fixing a `FAIL`, review points, late
-  steps and placeholder phases.
+  steps and phase checkpoints.
 
 Project instructions may add conventions; follow them.
 
 ## When to use one
 
-Write a runbook when the human has to run more than about 3 commands,
-anything interactive (PIN, key touch, passphrase, browser or dashboard),
-the same steps for several keys or hosts, or any deploy or cutover. A
-single command stays a fenced block in chat.
+Write one for a human-run demo (exploration or verification), or a
+procedure with significant privileged or manual involvement, such as an
+owner-only cutover, hardware interaction or dashboard work. Command
+count alone is not a reason to write one.
+
+## Make it standalone
+
+Declare the starting state, goal and success criteria (or what to
+observe in an exploratory demo). Name the execution hosts, access,
+tools, inputs and where to find the evidence. The human should be able
+to start from that state without the chat or your shell, checkout or
+cached credentials. Distinguish prerequisites, actions and evidence
+that the intended result actually happened.
+
+Do the routine and offline checks you can do yourself. Record what you
+actually checked, where, against which input or revision, and the result
+or log path; don't pass it off as evidence from the human's run. Leave
+genuinely owner-only actions to the human. Prefer executable,
+non-changing checks where possible; don't invent UI navigation.
 
 ## Where it lives
 
@@ -39,6 +54,8 @@ there.
 Write it atomically: write `<topic>.org.tmp` in the same directory, then
 `mv` it over the runbook; the human's Emacs reloads it. The runner writes
 into the file after every run, so read it again right before each edit.
+Coordinate with the human: don't edit a running step until its attempt
+has been recorded. This is coordination, not a runner safeguard.
 
 ## Reading its state
 
@@ -48,55 +65,65 @@ results, log paths, variables and problems. `runbook preview FILE
 [ID[@ROW]]` shows, as JSON, what running a step would do: its commands
 expanded, where, its variables and what blocks it. Use them instead of
 parsing the Org yourself; open the file or a log when they don't say
-enough. Values only the Emacs host has (sensitive ones, `$sl_tmp`) are
-masked and not resolvable on your host; that is not a problem. `runbook review` settles a review point
-(below); it is the command's only write and is atomic too.
+enough. After an edit, verify affected step IDs and effective execution
+locations with status and a targeted preview when available (see
+`reading-state.md`). Values kept or generated only on the Emacs host
+(sensitive ones, `$sl_tmp`) aren't resolved on your host; that's normal.
+`runbook review` settles a review point (below); it is the command's
+only write and is atomic too.
 
 ## Where it runs
 
-Every block runs on the human's Emacs host: not on your host, and not
-where the file lives, even when the human opens it over TRAMP. When that
-is not your host, your checkouts, builds and devices are not there, and
-paths such as `~/` mean the human's home. Steps for another host (yours
-included) get `:WHERE:` (see the Where rule below); `$sl_tmp` exists on
-the Emacs host only. A trial run of yours does not catch any of this: it
-runs on your host.
+The Emacs host is where the human's Emacs process runs. Blocks default
+to that host, even if the file is opened over TRAMP. `WHERE` can put a
+block elsewhere (see below); the effective execution location, not the
+file's host, determines which paths, tools and devices it can use.
+`$sl_tmp` exists on the Emacs host only. A check in your own shell only
+proves what happened there.
 
 ## File skeleton
 
 ```org
 # -*- mode: org; mode: runbook -*-
-#+TITLE: Move the app to the new database
+#+TITLE: Verify the app is active on web1
 #+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+#+PROPERTY: WHERE /rpc:web1:
 
-One or two sentences: the goal, and what "done" means.
+Start with app installed and TRAMP access to web1, which needs bash and
+systemctl. No inputs or changes are needed. Success is an active result
+from systemctl on web1; see the result under the final block.
 
 * Preconditions
-Tools, reachability, keys and builds are in place before anything changes.
+Confirm the status tool is available on web1.
 
-** TODO Check jq on web1
+** TODO Find systemctl on web1
 :PROPERTIES:
-:ID: jq-on-web1
-:WHERE: /rpc:web1:
+:ID: systemctl-on-web1
 :END:
-The later checks parse the app's JSON there.
-#+begin_src bash :expect contains "/jq"
-command -v jq
+The next step uses it to read the app's state.
+#+begin_src bash
+command -v systemctl
 #+end_src
 
-* Switch the app to db2
-The app reads and writes only the new database.
+* Verify the app
+Check the service manager's current state.
 
-** TODO ...
+** TODO Check the app is active
+:PROPERTIES:
+:ID: app-active
+:END:
+An installed but inactive service does not pass.
+#+begin_src bash :expect regex "^active$"
+systemctl is-active app
+#+end_src
 ```
 
 ## Core rules
 
 - **Phases** are top-level headings without a keyword: a one-line goal and
-  at most 7 steps. The first is always *Preconditions*: tools on the
-  targets *and on the Emacs host*, where every block without `:WHERE:`
-  runs, reachability, keys plugged in, the right checkout, and a
-  build-ahead step.
+  at most 7 steps. Start with *Preconditions*: check the applicable
+  access, tools on the Emacs host and targets, keys, checkout and builds
+  before any changes.
 - **Steps** are headings with `TODO`, a unique `:ID:` (a short kebab slug
   that survives title changes), an imperative title and one sentence of
   *why*.
@@ -125,19 +152,17 @@ The app reads and writes only the new database.
   never a time window.
 - **Sensitive:** `:sensitive t` on any block that may print a secret,
   token or key; its output is never stored.
-- **Where:** blocks run on the human's Emacs host ("Where it runs").
-  Steps that run on another host get `:WHERE: /rpc:host:dir` on their
-  phase (or the step), or `#+PROPERTY: WHERE /rpc:host:dir` when most of
-  the file runs there; the nearest wins, so a phase can override the
-  file's with a local path such as `~/`. The human's Emacs reaches other
-  hosts with tramp-rpc, so write the `/rpc:` TRAMP name: the short
-  `host:dir` means `/ssh:host:dir`, which does not work there. Other
-  TRAMP names (`/sudo::/etc`) work too; no variables in it. One `ssh host '...'` inside a command is still fine;
-  `$x` inside its single quotes expands remotely, so write
-  `ssh host "cat '$f'"` to pass a runbook variable.
-- **No state between blocks:** each block starts in a fresh shell, in the
-  runbook's directory, or in the human's home when the file is remote.
-  Use absolute paths; `cd` inside the block where needed. Files that must
+- **Where:** set `:WHERE:` on a step or ancestor, or `#+PROPERTY: WHERE`
+  for the file. The nearest wins; a block's `:where` overrides it, but
+  all blocks in a step must run in the same place. A local path such as
+  `~/` returns execution to the Emacs host. For a remote location use a
+  TRAMP name supported by the human's Emacs, e.g. `/rpc:host:dir`;
+  `host:dir` means `/ssh:host:dir`. No variables in `WHERE`.
+  A command can also call `ssh` explicitly (see `patterns.md`).
+- **No state between blocks:** each block starts in a fresh shell at its
+  effective `WHERE`. The default directory is the runbook's directory,
+  or the human's home when the file is remote. Use absolute paths; `cd`
+  inside the block where needed. Files that must
   outlive a block go into `$sl_tmp`, a directory on the Emacs host kept
   until the runbook is finished (not on a remote `:where`), instead of
   `mktemp`. Results and logs are best effort: output that must be kept,
@@ -169,9 +194,10 @@ The app reads and writes only the new database.
   `AGNT`, blocking later steps, until you read it and run `runbook review
   FILE ID --accept`, or `--reject "reason"` (then `FAIL`; fix it as for
   any `FAIL`). Never for what `:expect` can check.
-- **Plan phase by phase:** write every phase heading and goal up front,
-  full steps only for phases whose inputs are known. A phase waiting on
-  earlier results holds one `AGNT` stub step (see `reading-state.md`).
+- **Plan phase by phase:** write every phase heading and goal up front.
+  Make runnable phases complete. A later phase that needs unknown
+  results holds one `AGNT` checkpoint naming the required evidence;
+  stop there until the agent fills it in (see `reading-state.md`).
 - For steps repeated per key or host, use a `:MATRIX: t` phase with one
   heading per row. Give each row a stable `:ID:`; `$sl_row` contains that
   ID. Reuse named blocks under `* Library :library:` with `#+CALL`. Use

@@ -109,11 +109,12 @@ The code your authenticator shows now.
 
 ## Manual steps
 
-For a browser, dashboard or hardware step that nothing can run, or
-commands to run on another device. The why sentence says exactly what
-to do. Without a block the step is a checklist: the human ticks each
-item, and the last tick makes it `DONE`. Follow it with a check where
-one is possible.
+For an action only the human can perform, or commands to run on another
+device. State the target, action and expected evidence; only give UI
+navigation you have verified. Without a block the human ticks each
+checklist item, and the last tick makes it `DONE`. Follow it with a
+non-changing check where possible: the ticks record the action, not
+that it had the intended effect.
 
 ```org
 ** TODO Allow web1 to reach db1 in the firewall
@@ -124,6 +125,7 @@ one is possible.
 By hand in the firewall's UI: a rule allowing 10.0.1.10 (web1) to 10.0.2.20 (db1) TCP 5432, above the rule that blocks the web VLAN from the database VLAN.
 - [ ] Rule made
 - [ ] It sits above the blocking rule
+
 ** TODO Check web1 reaches db1
 :PROPERTIES:
 :ID: firewall-rule-works
@@ -159,29 +161,47 @@ All blocks of a step use the same runner; split a step that needs both.
 
 ## Another host
 
-Steps on another host get `:WHERE:` on their phase; the preview shows
-`on /ssh:HOST:DIR ← :WHERE: HOST:DIR on "Phase"`. The commands run there
-in a terminal over TRAMP, with the step's variables; `bash` must be
-installed there.
+Use a `:WHERE:` property to run a step (or phase) on another host. The
+preview shows the effective location and its source. Commands run in a
+terminal there over TRAMP, with the step's variables; `bash` must be
+installed there. Use a TRAMP method available in the human's Emacs;
+this example uses `/rpc:`.
 
 ```org
 * Check the app on web1
 :PROPERTIES:
-:WHERE: web1.example.com:
+:WHERE: /rpc:web1.example.com:
 :END:
-The app answers on the host it runs on.
+Check the app's state on the host it runs on.
 
 ** TODO Check the app is active
 :PROPERTIES:
 :ID: app-active
 :END:
-#+begin_src bash :expect contains "active"
+The status must be active on web1.
+#+begin_src bash :expect regex "^active$"
 systemctl is-active app
 #+end_src
 ```
 
-`/sudo::/etc` (root on the Emacs host) or a multi-hop TRAMP name such
-as `/ssh:web1|sudo::/root` work as well.
+`web1.example.com:` is shorthand for `/ssh:web1.example.com:`. A TRAMP
+name can also select a different user, e.g. `/sudo::/etc` is root on the
+Emacs host. Opening the runbook over TRAMP does not set `WHERE`.
+
+For a block that just calls a noninteractive remote command, prevent
+SSH from reading the terminal's stdin (`-n`) and prompting for
+credentials (`BatchMode=yes`). This assumes trusted host keys and
+working noninteractive authentication. Don't do this for a command that
+needs input.
+
+```org
+#+begin_src bash :expect regex "^active$"
+ssh -n -o BatchMode=yes web1 'systemctl is-active app'
+#+end_src
+```
+
+Shell variables inside the single quotes expand remotely. To pass a
+runbook variable, expand and shell-quote it locally for the remote shell.
 
 ## Files between blocks
 
@@ -198,6 +218,27 @@ curl -fsS https://app.example.com/api/status > "$sl_tmp/status.json"
 jq -r .state "$sl_tmp/status.json"
 #+end_src
 ```
+
+## A probe with a distinct not-found result
+
+Use the probe's documented not-found result, not any failure, to branch.
+Here an earlier block saved a readable inventory (one entry per line) on
+the Emacs host. `grep` exits 1 for no match; a missing or unreadable
+inventory is an error, not evidence that the entry is absent.
+
+```org
+#+begin_src bash
+if grep -Fx -- 'canary' "$sl_tmp/inventory.txt" >/dev/null; then
+  echo 'canary present'
+else
+  rc=$?; case $rc in 1) echo 'canary absent';; *) exit "$rc";; esac
+fi
+#+end_src
+```
+
+Both observations are valid here. If absence is a failed check, require
+`canary present` with `:expect` instead. For probes without a distinct
+not-found result, don't infer absence from an unsuccessful call.
 
 ## Retry loop with a timeout
 

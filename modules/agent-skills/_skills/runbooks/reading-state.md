@@ -17,10 +17,21 @@ runbook review FILE ID[@ROW] --accept | --reject "reason"
 - Sensitive values kept on the human's Emacs host show as `"••••"` with
   `"resolvable_here": false`, and `$sl_tmp` as `"generated":
   "emacs-host"`: that is expected, not a problem. Such a block has no
-  `hash`. A step without a remote `:WHERE:` runs on `"emacs-host"`.
+  `hash`. A local execution location is reported as `"emacs-host"`;
+  its directory resolves only in the human's Emacs.
 - `review` is its only write: atomic (a temporary file renamed over the
   runbook), refused for a step that is not `AGNT`. Exit 1 is a refusal,
   with nothing written; exit 2 a usage error.
+
+## Verify after editing
+
+Reopen the saved file. When the CLI is available, use `runbook status
+FILE` to confirm affected and neighboring step IDs are still present and
+in order. Use `runbook preview FILE ID` (or `ID@ROW`) on the affected
+steps to confirm the commands and effective hosts/directories,
+including inherited `WHERE`. Otherwise check the Org heading boundaries,
+IDs and location properties in the file, and use Emacs preview if
+available. Preview verifies the plan, not that it ran successfully.
 
 ## Keywords
 
@@ -29,12 +40,14 @@ runbook review FILE ID[@ROW] --accept | --reject "reason"
 | `TODO` | not run yet |
 | `NEXT` | running, or some of its blocks are done |
 | `FAIL` | the last run failed, or a block's latest state is `FAIL` |
-| `AGNT` | waiting on you: a review point that passed, or a placeholder stub (below) |
+| `AGNT` | waiting on the agent: a review point that passed, or a phase checkpoint (below) |
 | `DONE` | every block's latest state is `DONE` |
 | `CNCL` | skipped on purpose |
 
 The keyword is recomputed only when a run ends: editing a block of a
-`DONE` step leaves it `DONE` until it runs again.
+`DONE` step leaves it `DONE` until it runs again. Don't treat the old
+attempt as proof for the new block; re-run the changed check before
+relying on it.
 
 ## Properties
 
@@ -84,6 +97,10 @@ On each step heading:
 - The full output is in `<topic>.d/<id>.log`, one section per block with
   its shell, exit, verdict and command; earlier attempts are kept as
   `<id>.N.log`. Read the log when the 20 lines don't explain a failure.
+- In the log header, `on` names the Emacs host; `in` gives the runner's
+  directory, which can be a remote TRAMP path. For a command that calls
+  another host itself, read the command too. When host identity matters
+  to the evidence, have the block report it from where the check runs.
 - Results and logs hold what the terminal showed, as plain text. That is
   best effort: long output past the scrollback, cleared screens and
   full-screen programs can lose lines.
@@ -105,8 +122,9 @@ ones by hand: ask which before you rely on them.
 ## Fixing a FAIL
 
 1. Read the step's results, `:VERDICT:` and, if needed, its log.
-2. Edit the failing block, or add a fix step before it (tagged `:new:`,
-   below). Leave the keyword alone.
+2. Don't edit a running step until its attempt is recorded. Re-read
+   before editing the failing block or adding a fix step before it
+   (tagged `:new:`, below). Leave the keyword alone, then verify the edit.
 3. Tell the human in chat which step to re-run ("fixed `dns-commit`,
    re-run it"). A run from the heading runs every block again, which is
    why blocks are idempotent; the human can also run just the failed
@@ -148,24 +166,25 @@ them. The runner removes the tag on the step's first run.
 ** TODO Deploy web1                                                   :new:
 ```
 
-## Placeholder phases
+## Phase checkpoints
 
-A phase whose steps depend on results not known yet holds one `AGNT`
-stub step without blocks. It blocks every later step, so the human can't
-skip ahead by accident.
+A later phase that can't be written from known inputs holds one `AGNT`
+checkpoint without blocks. It names the evidence needed and where it
+comes from. Stop there; don't override the blocker or accept the
+checkpoint as if it were a review point.
 
 ```org
 * Point the app at db2
-Filled in once db2's address is known (step =db2-address=).
+The app connects to the new database.
 
-** AGNT Fill in this phase once db2's address is known
+** AGNT Wait for the db2 endpoint
 :PROPERTIES:
-:ID: point-app-stub
+:ID: wait-for-db2-endpoint
 :END:
-The agent replaces this step with the real ones.
+Stop here until the agent reads the endpoint recorded by =db2-address=
+from the provider and replaces this checkpoint with the remaining steps.
 ```
 
-When the inputs are known, replace the stub with the real steps, tag them
-`:new:`, and rename the phase for what remains to do (if the human did
-part of it by hand, the phase names only the rest). Then list the new
-steps in chat.
+When the evidence is available, replace the checkpoint with runnable
+steps tagged `:new:`. If some actions were done by hand, verify them and
+write the steps for what remains. Then list the new step IDs in chat.
