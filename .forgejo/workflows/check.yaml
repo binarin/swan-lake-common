@@ -42,7 +42,7 @@ jobs:
         with:
           entry: ${{ matrix.entry.name }}
   # The common-workflow tools against real git repositories; their unit
-  # tests are the CI matrix entry test-common-workflow.
+  # tests run in the common-workflow package build.
   workflow-tools:
     name: common-workflow
     runs-on: native
@@ -65,7 +65,8 @@ jobs:
       # --no-write-lock-file: a flake.lock that is out of date with flake.nix
       # is checked as committed, not as nix would relock it.
       - run: nix run --no-write-lock-file .#check-no-tailnet-inputs -- flake.lock
-  # Byte-compiles the Emacs configuration (scripts/test-emacs.sh).
+  # Byte-compiles the Emacs configuration, warnings as errors
+  # (scripts/test-emacs.sh); its ERT suites run in the user-init-dir build.
   byte-compile:
     runs-on: native
     steps:

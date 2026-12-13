@@ -73,25 +73,6 @@ for f in "$EMACS_DIR"/**/*.el; do
         || { failed=1; echo "FAILED: $f"; }
 done
 
-find "$TEMP_DIR" -name '*.elc' -delete
-
-run_emacs \
-    --batch \
-    -l $EMACS_DIR/early-init.el \
-    -l $EMACS_DIR/tests/config-tests.el	\
-    -f ert-run-tests-batch-and-exit \
-    || { failed=1; }
-
-# Tests that need the whole configuration loaded, as an interactive Emacs has it.
-run_emacs \
-    --batch \
-    -l $EMACS_DIR/early-init.el \
-    --eval '(prepare-user-lisp t)' \
-    -l $EMACS_DIR/init.el \
-    -l $EMACS_DIR/tests/init-tests.el \
-    -f ert-run-tests-batch-and-exit \
-    || { failed=1; }
-
 if [ "$failed" -ne 0 ]; then
     echo "Some files failed to compile"
     exit 1

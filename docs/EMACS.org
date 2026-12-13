@@ -1,12 +1,19 @@
 * Testing
 
-There is a harness that runs emacs tests in a clean/isolated
-environment. That's the first thing to try if there were dependency
-changes in ~.nix~-files, or if there are any test failures from
-running tests outside of harness.
+There is a harness that byte-compiles the configuration, warnings as
+errors, in a clean/isolated environment. That's the first thing to try
+if there were dependency changes in ~.nix~-files.
 
 #+begin_src sh
   ./scripts/test-emacs.sh
+#+end_src
+
+The ERT suites (~tests/config-tests.el~, ~tests/init-tests.el~) run in
+the check of the user-init-dir build, part of every ~my-emacs*~
+package:
+
+#+begin_src sh
+  nix build -L .#my-emacs-nox
 #+end_src
 
 * Reference source code

@@ -1,7 +1,7 @@
 ;; -*- lexical-binding: t; -*-
 
-;; Tests that need the whole configuration: scripts/test-emacs.sh loads
-;; init.el before this file.
+;; Tests that need the whole configuration: the user-init-dir build's check
+;; (modules/binarin/emacs/default.nix) loads init.el before this file.
 
 (require 'ert)
 (require 'org)
