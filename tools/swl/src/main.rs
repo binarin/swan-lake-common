@@ -1033,7 +1033,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 interval: Duration::from_secs(interval),
             };
             let follow_opts = follow::Options {
-                timeout: Duration::from_secs(timeout),
+                timeout: Some(Duration::from_secs(timeout)),
                 interval: Duration::from_secs(interval),
             };
             let fetcher = ws_add::Fetcher::new(true);
@@ -1230,7 +1230,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     driver.check = check;
                     driver.lock = lock;
                     let follow_opts = follow::Options {
-                        timeout: Duration::from_secs(timeout),
+                        timeout: Some(Duration::from_secs(timeout)),
                         interval: Duration::from_secs(interval),
                     };
                     let items = vec![follow::Item::bump(false)];

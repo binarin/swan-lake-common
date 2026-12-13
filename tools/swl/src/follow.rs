@@ -94,8 +94,9 @@ const MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// What a follow run waits for, and how often it looks.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
-    /// The deadline, from the start.
-    pub(crate) timeout: Duration,
+    /// The deadline, from the start; none for a run that follows each item
+    /// until it settles (the lander's, [`crate::lander`]).
+    pub(crate) timeout: Option<Duration>,
     pub(crate) interval: Duration,
 }
 
@@ -138,6 +139,35 @@ pub(crate) struct Item {
     /// The item it lands with, by name ([`plan::fold`]): an MR of common
     /// that another item's `swl.toml` entries name. Nothing runs for it.
     pub(crate) lands_with: Option<String>,
+    /// How it lands, besides the run's own options.
+    pub(crate) flags: Flags,
+}
+
+/// How one item lands, on top of the options of the run: the lander's
+/// entries each have their own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Flags {
+    /// `--direct`.
+    pub(crate) direct: bool,
+    /// `--force` (which implies `--direct`).
+    pub(crate) force: bool,
+    /// `--keep`.
+    pub(crate) keep: bool,
+}
+
+impl Flags {
+    /// `opts` with these flags added.
+    pub(crate) fn apply(self, opts: &land::Options) -> land::Options {
+        land::Options {
+            dry_run: opts.dry_run,
+            keep: opts.keep || self.keep,
+            direct: opts.direct || self.direct || self.force,
+            force: opts.force || self.force,
+            follow: opts.follow,
+            timeout: opts.timeout,
+            interval: opts.interval,
+        }
+    }
 }
 
 impl Item {
@@ -151,6 +181,7 @@ impl Item {
             entries: BTreeSet::new(),
             own: None,
             lands_with: None,
+            flags: Flags::default(),
         }
     }
 
@@ -167,6 +198,7 @@ impl Item {
             entries: BTreeSet::new(),
             own: None,
             lands_with: None,
+            flags: Flags::default(),
         }
     }
 
@@ -179,6 +211,7 @@ impl Item {
             entries: BTreeSet::new(),
             own: None,
             lands_with: None,
+            flags: Flags::default(),
         }
     }
 
@@ -195,12 +228,13 @@ impl Item {
             entries: BTreeSet::new(),
             own: None,
             lands_with: None,
+            flags: Flags::default(),
         }
     }
 
     /// Its name as the table shows it: an MR's a link to it with colour
     /// ([`MrRef::link`]).
-    fn shown_name(&self) -> String {
+    pub(crate) fn shown_name(&self) -> String {
         match self.target_mr() {
             Some(mr) => mr.link(),
             None => self.name.clone(),
@@ -218,7 +252,7 @@ impl Item {
         }
     }
 
-    fn is_bump(&self) -> bool {
+    pub(crate) fn is_bump(&self) -> bool {
         matches!(self.target, Target::Bump { .. })
     }
 
@@ -264,13 +298,13 @@ pub(crate) enum State {
 
 impl State {
     /// Whether the run is over for the item.
-    fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         !matches!(self, State::Queued | State::Waiting(_))
     }
 
     /// Whether the item is through: landed, before or now, or with nothing
     /// to land; or it lands with another item, which counts instead.
-    fn through(&self) -> bool {
+    pub(crate) fn through(&self) -> bool {
         matches!(
             self,
             State::Landed | State::LandedBefore(_) | State::NothingToLand(_) | State::LandsWith(_)
@@ -318,6 +352,9 @@ pub(crate) trait Driver {
     /// Before each look: an error when no run can go on, the current
     /// directory being gone; it ends the follow run.
     fn before_look(&mut self) -> Result<()>;
+    /// Every item has settled, and more may come (the lander's): let go
+    /// of what the runs hold.
+    fn idle(&mut self) {}
 }
 
 /// The time, and waiting: the system's, or a test's.
@@ -389,6 +426,29 @@ struct Followed {
 }
 
 impl Followed {
+    /// `item` as it stands at `now`, before its first run: queued; settled
+    /// at once when it lands with another or its workspace is gone.
+    fn new(item: Item, now: Instant) -> Self {
+        let (state, settled) = match (&item.target, &item.lands_with) {
+            (_, Some(with)) => (State::LandsWith(with.clone()), Some(now)),
+            (Target::Gone { arg, mr }, None) => (State::LandedBefore(gone(arg, mr)), Some(now)),
+            (_, None) => (State::Queued, None),
+        };
+        Followed {
+            common_done: !item.lands_common(),
+            item,
+            state,
+            began: None,
+            settled,
+            last_lines: Vec::new(),
+            fingerprint: None,
+            last_run: None,
+            failing: None,
+            bump: None,
+            part_times: BTreeMap::new(),
+        }
+    }
+
     /// Its lanes: the consumer repos whose MRs it merges; its name for a
     /// workspace without a consumer (which `land` refuses).
     fn lanes(&self) -> Vec<&str> {
@@ -479,28 +539,7 @@ impl<'a> Follow<'a> {
         Self {
             items: items
                 .into_iter()
-                .map(|item| {
-                    let (state, settled) = match (&item.target, &item.lands_with) {
-                        (_, Some(with)) => (State::LandsWith(with.clone()), Some(began)),
-                        (Target::Gone { arg, mr }, None) => {
-                            (State::LandedBefore(gone(arg, mr)), Some(began))
-                        }
-                        (_, None) => (State::Queued, None),
-                    };
-                    Followed {
-                        common_done: !item.lands_common(),
-                        item,
-                        state,
-                        began: None,
-                        settled,
-                        last_lines: Vec::new(),
-                        fingerprint: None,
-                        last_run: None,
-                        failing: None,
-                        bump: None,
-                        part_times: BTreeMap::new(),
-                    }
-                })
+                .map(|item| Followed::new(item, began))
                 .collect(),
             driver,
             clock,
@@ -515,40 +554,106 @@ impl<'a> Follow<'a> {
         self.items.iter().map(|f| &f.state).collect()
     }
 
+    /// The items, and how each stands, in their order.
+    pub(crate) fn items(&self) -> impl Iterator<Item = (&Item, &State)> {
+        self.items.iter().map(|f| (&f.item, &f.state))
+    }
+
+    /// Adds `item` after the others, queued (or landing with another).
+    pub(crate) fn add(&mut self, item: Item) {
+        let now = self.clock.now();
+        self.items.push(Followed::new(item, now));
+        self.announce(self.items.len() - 1);
+    }
+
+    /// Removes the item named `name`, wherever it stands; its item, `None`
+    /// when there is none.
+    pub(crate) fn remove(&mut self, name: &str) -> Option<Item> {
+        let i = self.items.iter().position(|f| f.item.name == name)?;
+        Some(self.items.remove(i).item)
+    }
+
+    /// Replaces the item of `item`'s name by `item` (its flags changed),
+    /// how it stands kept; nothing when there is none.
+    pub(crate) fn replace(&mut self, item: Item) {
+        if let Some(f) = self.items.iter_mut().find(|f| f.item.name == item.name) {
+            f.item = item;
+        }
+    }
+
+    /// Puts the items in the order of `names`; those it does not name
+    /// after them, in their order.
+    pub(crate) fn order_by(&mut self, names: &[&str]) {
+        let rank = |f: &Followed| {
+            names
+                .iter()
+                .position(|n| *n == f.item.name)
+                .unwrap_or(names.len())
+        };
+        self.items.sort_by_key(rank);
+    }
+
+    /// Says what item `i` does without a run: that it landed before, or
+    /// lands with another.
+    fn announce(&mut self, i: usize) {
+        match &self.items[i].state {
+            State::LandedBefore(why) => {
+                let why = why.clone();
+                self.note(i, Tone::Good, &format!("landed: {why}"));
+            }
+            State::LandsWith(with) => {
+                let line = lands_with(with);
+                self.note(i, Tone::Plain, &line);
+            }
+            _ => {}
+        }
+    }
+
+    /// When the deadline comes, with one.
+    fn deadline(&self) -> Option<Instant> {
+        self.opts.timeout.map(|t| self.began + t)
+    }
+
+    /// Every item has settled, and the run waits for more
+    /// ([`Driver::idle`]).
+    pub(crate) fn idle(&mut self) {
+        self.driver.idle();
+    }
+
+    /// One look at the items ([`Follow::tick`]), after
+    /// [`Driver::before_look`], which fails each item that has not settled
+    /// when it fails. Whether something moved, so that the next look comes
+    /// without a wait.
+    pub(crate) fn look(&mut self) -> bool {
+        if let Err(e) = self.driver.before_look() {
+            self.fail_all(&format!("{e:#}"));
+            return true;
+        }
+        self.tick()
+    }
+
     /// Follows the items until each has settled or the deadline comes;
     /// the exit status ([`exit_code`]).
     pub(crate) fn run(&mut self) -> u8 {
-        let deadline = self.began + self.opts.timeout;
         self.show(None, "starting");
         for i in 0..self.items.len() {
-            match &self.items[i].state {
-                State::LandedBefore(why) => {
-                    let why = why.clone();
-                    self.note(i, Tone::Good, &format!("landed: {why}"));
-                }
-                State::LandsWith(with) => {
-                    let line = lands_with(with);
-                    self.note(i, Tone::Plain, &line);
-                }
-                _ => {}
-            }
+            self.announce(i);
         }
         loop {
-            if let Err(e) = self.driver.before_look() {
-                self.fail_all(&format!("{e:#}"));
-                break;
-            }
-            let moved = self.tick();
+            let moved = self.look();
             if self.items.iter().all(|f| f.state.settled()) {
                 break;
             }
             let now = self.clock.now();
-            if now >= deadline {
+            let deadline = self.deadline();
+            if deadline.is_some_and(|d| now >= d) {
                 self.time_out();
                 break;
             }
             if !moved {
-                self.wait((deadline - now).min(self.opts.interval));
+                let wait =
+                    deadline.map_or(self.opts.interval, |d| (d - now).min(self.opts.interval));
+                self.wait(wait);
             }
         }
         let now = self.clock.now();
@@ -646,7 +751,7 @@ impl<'a> Follow<'a> {
                 f.settled = Some(now);
             }
             if !repeats(&lines, &f.last_lines) {
-                self.display.log(&lines);
+                self.display.log_of(&f.item.name, &lines);
             }
             f.last_lines = lines;
         }
@@ -773,8 +878,8 @@ impl<'a> Follow<'a> {
         if !self.display.live() {
             return work(&mut *self.driver);
         }
+        let (deadline, interval) = (self.deadline(), self.opts.interval);
         let (items, display, driver) = (&self.items, &mut *self.display, &mut *self.driver);
-        let (deadline, interval) = (self.began + self.opts.timeout, self.opts.interval);
         thread::scope(|scope| {
             let (done, wait_done) = mpsc::channel::<()>();
             scope.spawn(move || {
@@ -783,7 +888,9 @@ impl<'a> Follow<'a> {
                 {
                     let now = Instant::now();
                     let rows = table_rows(items, now, running);
-                    let left = whole_seconds(deadline.saturating_duration_since(now));
+                    let left = whole_seconds(
+                        deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(now)),
+                    );
                     let doing = match crate::logging::doing() {
                         Some(command) => format!("{doing}: {command}"),
                         None => doing.to_string(),
@@ -842,8 +949,9 @@ impl<'a> Follow<'a> {
 
     /// A line of the run about item `i`, logged.
     fn note(&mut self, i: usize, tone: Tone, text: &str) {
-        let line = self.display.note_line(&self.items[i].item.name, tone, text);
-        self.display.log(&[line]);
+        let name = &self.items[i].item.name;
+        let line = self.display.note_line(name, tone, text);
+        self.display.log_of(name, &[line]);
     }
 
     /// The bump item `i`'s sub-rows' times, from its last run's view: a
@@ -877,7 +985,9 @@ impl<'a> Follow<'a> {
     /// what the run is `doing`.
     fn show(&mut self, running: Option<usize>, doing: &str) {
         let now = self.clock.now();
-        let left = (self.began + self.opts.timeout).saturating_duration_since(now);
+        let left = self
+            .deadline()
+            .map_or(Duration::ZERO, |d| d.saturating_duration_since(now));
         // The first look says the timeout as given.
         let left = whole_seconds(left);
         let rows = table_rows(&self.items, now, running);
@@ -1086,8 +1196,10 @@ impl<'a> LandDriver<'a> {
         }
     }
 
-    /// One run of `swl land` for `item`, its lines where they go.
+    /// One run of `swl land` for `item`, with its flags, its lines where
+    /// they go.
     fn land_now(&self, item: &Item, opts: &land::Options) -> Result<Ended> {
+        let opts = &item.flags.apply(opts);
         match &item.target {
             Target::Bump { .. } => {
                 bail!("the bump is no change to land")
@@ -1111,6 +1223,12 @@ impl<'a> LandDriver<'a> {
 }
 
 impl LandDriver<'_> {
+    /// A new bump: its first run looks again whether a consumer is
+    /// behind.
+    pub(crate) fn new_bump(&mut self) {
+        self.bump_begun = false;
+    }
+
     /// One run of `swl bump`, with every repo locked, and what the follow
     /// table shows of it; when `only_if_behind`, none when no consumer is
     /// behind the promotion branch and common's master is not ahead of it
@@ -1509,7 +1627,7 @@ mod tests {
         let began = clock.now;
         let mut display = Display::captured();
         let opts = Options {
-            timeout: Duration::from_secs(timeout),
+            timeout: Some(Duration::from_secs(timeout)),
             interval: Duration::from_secs(interval),
         };
         let (code, states) = {
@@ -2171,7 +2289,7 @@ mod tests {
         };
         let mut display = Display::captured_live();
         let opts = Options {
-            timeout: Duration::from_secs(60),
+            timeout: Some(Duration::from_secs(60)),
             interval: Duration::from_secs(2),
         };
         let code = Follow::new(

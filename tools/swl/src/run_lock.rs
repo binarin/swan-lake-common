@@ -57,6 +57,11 @@ impl RunLock {
         self.held.extend(more.held);
         Ok(())
     }
+
+    /// Lets go of every repo; [`RunLock::extend`] locks them again.
+    pub(crate) fn release(&mut self) {
+        self.held.clear();
+    }
 }
 
 /// Where `repo`'s lock is: `None` for a repo not in the config, or whose
@@ -176,6 +181,12 @@ mod tests {
         drop(other);
         land.extend(&config, &set(&["a", "b", "c"])).unwrap();
         assert!(acquire(&config, &set(&["b"]), "swl bump").is_err());
+        // Released, the repos are free; extended, held again.
+        land.release();
+        drop(acquire(&config, &set(&["a", "b", "c"]), "swl bump").unwrap());
+        land.extend(&config, &set(&["b"])).unwrap();
+        assert!(acquire(&config, &set(&["b"]), "swl bump").is_err());
+        assert!(acquire(&config, &set(&["a"]), "swl bump").is_ok());
     }
 
     #[test]

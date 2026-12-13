@@ -60,14 +60,31 @@ pub(crate) const TICK: Duration = Duration::from_millis(125);
 /// The spinner's frames, one per [`TICK`].
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
+/// Where the lines of a display without a terminal go instead of stdout:
+/// the lander's log ([`crate::lander`]).
+pub(crate) trait LineSink: Send {
+    /// A line, about the item named `item` when it is about one.
+    fn line(&mut self, item: Option<&str>, line: &str);
+}
+
 #[derive(Debug)]
 enum Out {
     Stdout,
+    Sink(Sink),
     #[cfg(test)]
     Captured(Vec<String>),
     /// The bytes written, as a terminal gets them.
     #[cfg(test)]
     Terminal(String),
+}
+
+/// A [`LineSink`], as [`Out`] holds it.
+struct Sink(Box<dyn LineSink>);
+
+impl std::fmt::Debug for Sink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sink")
+    }
 }
 
 /// The display of one follow run of `cmd`.
@@ -104,6 +121,21 @@ impl Display {
             cleared: false,
             measure: terminal_size,
             begun: false,
+            made: Instant::now(),
+        }
+    }
+
+    /// A plain display that sends its lines to `sink`, and nothing else:
+    /// no table, no summary, and it keeps no lines.
+    pub(crate) fn sink(cmd: &'static str, sink: Box<dyn LineSink>) -> Self {
+        Self {
+            cmd,
+            live: false,
+            out: Out::Sink(Sink(sink)),
+            log: Vec::new(),
+            cleared: false,
+            measure: terminal_size,
+            begun: true,
             made: Instant::now(),
         }
     }
@@ -170,16 +202,22 @@ impl Display {
     pub(crate) fn lines(&self) -> Vec<String> {
         match &self.out {
             Out::Captured(lines) => lines.clone(),
-            Out::Stdout | Out::Terminal(_) => Vec::new(),
+            Out::Stdout | Out::Sink(_) | Out::Terminal(_) => Vec::new(),
         }
     }
 
     /// A line, styled, where the run's own lines go.
     fn emit(&mut self, line: &str) {
+        self.emit_of(None, line);
+    }
+
+    /// [`Display::emit`] of a line about the item named `item`, if any.
+    fn emit_of(&mut self, item: Option<&str>, line: &str) {
         match &mut self.out {
             Out::Stdout => {
                 let _ = writeln!(anstream::stdout(), "{line}");
             }
+            Out::Sink(sink) => sink.0.line(item, line),
             #[cfg(test)]
             Out::Captured(lines) => lines.push(anstream::adapter::strip_str(line).to_string()),
             #[cfg(test)]
@@ -209,9 +247,20 @@ impl Display {
 
     /// The lines of a run; plain, at once.
     pub(crate) fn log(&mut self, lines: &[String]) {
-        self.log.extend(lines.iter().cloned());
+        self.log_about(None, lines);
+    }
+
+    /// [`Display::log`] of lines about the item named `item`.
+    pub(crate) fn log_of(&mut self, item: &str, lines: &[String]) {
+        self.log_about(Some(item), lines);
+    }
+
+    fn log_about(&mut self, item: Option<&str>, lines: &[String]) {
+        if !matches!(self.out, Out::Sink(_)) {
+            self.log.extend(lines.iter().cloned());
+        }
         if !self.live {
-            lines.iter().for_each(|l| self.emit(l));
+            lines.iter().for_each(|l| self.emit_of(item, l));
         }
     }
 
@@ -377,6 +426,7 @@ impl Display {
                 let _ = stdout.write_all(text.as_bytes());
                 let _ = stdout.flush();
             }
+            Out::Sink(_) => {}
             #[cfg(test)]
             Out::Captured(lines) => lines.extend(
                 frame
