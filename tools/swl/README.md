@@ -1106,9 +1106,11 @@ detail line `<consumer>#<MR>: its change is in <base> already
 (merging it changes nothing)`; unpushed commits of the checkout come first
 (`swl publish`). `swl land` closes it (see [Landing](#landing)). Once it is
 closed, by `land` or by hand, its change has landed: the row is `landed`,
-with the same detail line, and its workspace can go (`swl ws remove`: its
-commits are in no base, so `land` and `ws prune` keep the checkout). The
-test is git's: merging the MR head into the
+with the same detail line, also once its branch is gone on the remote
+(found by its pull ref at HEAD, for a branch that came from the remote at
+HEAD, as `land` deletes `swl bump`'s). `land` removes its checkout (see
+[Landing](#landing)); `ws prune` keeps it, its commits being in no base.
+The test is git's: merging the MR head into the
 base's tip with `git merge-tree --write-tree` (in the object store, no
 checkout) is clean and gives the tip's own tree. A head that its base contains is
 `landed` instead; a change that the base has only in part, or that
@@ -2270,11 +2272,13 @@ whom. Rerun it to continue. The steps:
    is in its base already, see [Status](#status)) is not rebased, finalized
    or merged: `land` closes it, after a comment on it that names the base
    commit that has its change (merging it would change nothing, so it
-   counts as landed); a dry run says `would close <consumer>#<MR>: …`. Closed so, it counts
-   as landed, and the other consumers of the change land as usual; the
-   workspace is removed but for that checkout, whose commits are in no
-   base (`swl ws remove` it). A refused close waits for the owner. (`swl
-   bump` closes its own, see [Bump](#bump).)
+   counts as landed); a dry run says `would close <consumer>#<MR>: …`.
+   Closed so, it counts as landed, and the other consumers of the change
+   land as usual. A bump MR's branch (`swl-bump-common`) is deleted then,
+   as the delete after a `--direct` merge (a failure is a warning): `swl
+   bump` stops at a closed bump MR at its branch's head, and without the
+   branch its next run opens a new MR. A refused close waits for the owner.
+   (`swl bump` closes its own, see [Bump](#bump).)
 
    Common as a consumer (a common-only change), once its MR merged, is
    promoted as in step 2, in its own consumer step: like any consumer step,
@@ -2295,8 +2299,9 @@ whom. Rerun it to continue. The steps:
    swan-lake-common#N` of such a merged MR promotes it too, without a
    workspace (in the one `--workspace DIR` names, when that exists), and
    says it has landed only once promoted and mirrored.
-4. When every consumer MR is merged, the workspace is removed, unless
-   `--keep`, by the rule of `swl ws prune` (see [Commands](#commands)),
+4. When every consumer MR is merged (or closed as obsolete), the
+   workspace is removed, unless `--keep`, by the rule of `swl ws prune`
+   (see [Commands](#commands)),
    after a pruning fetch of each checkout's base remote, so that the merges
    are in the bases and the merged branches gone: each checkout that holds
    nothing not in its base, and is still as it was judged, is removed from
@@ -2309,7 +2314,11 @@ whom. Rerun it to continue. The steps:
    `.envrc.local`), an ignored git repository, or whose HEAD is not in its
    base (but merged rebased), or that is not a worktree to remove (as for
    `ws remove`), is kept, and said so; so is one whose branch git refuses
-   to delete. Then, when every checkout is removed, `.swl` and the
+   to delete. The checkout of an MR closed as obsolete, whose HEAD is in
+   no base, goes when it is clean (as above) and its commits are on
+   remote branches or came from the remote (as `ws remove` tells them
+   pushed), its branch after the worktree, from the HEAD judged only; else
+   it is kept, and said so. Then, when every checkout is removed, `.swl` and the
    directory go; a directory with other files is kept, and said so. A
    workspace where no consumer landed through a merged MR (its MR merged, also once the merge deleted its branch and a
    fetch pruned it, or its pushed branch, now in the base, the head of a

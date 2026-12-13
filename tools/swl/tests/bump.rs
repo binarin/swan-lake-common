@@ -1167,7 +1167,7 @@ fn an_obsolete_bump_mr_is_reported_and_rebuilt_once_common_moves_first() {
     let old_tip = t.rev("swan-lake", BRANCH);
 
     // Its change is in master: status says to close it, for anyone; land
-    // would close it, not merge it.
+    // closes it, not merges it, and deletes its branch.
     let ws = t.f.root.join("work/obsolete");
     let ws_s = ws.display().to_string();
     let login = [("SWL_FJ_KEYS", t.keys.as_str())];
@@ -1208,47 +1208,66 @@ fn an_obsolete_bump_mr_is_reported_and_rebuilt_once_common_moves_first() {
         )),
         "{log}"
     );
+    assert!(
+        log.contains(&format!(
+            "so it counts as landed, and delete its branch {BRANCH} for the next swl bump"
+        )),
+        "{log}"
+    );
     assert!(log.contains("then: swan-lake#1 counts as landed"), "{log}");
     assert_eq!(
         t.f.api.writes()[writes..],
         [] as [String; 0],
         "a dry run writes nothing"
     );
-    assert_eq!(t.rev("swan-lake", "master"), master);
+    assert!(t.has_branch("swan-lake"));
 
-    // Common moves on before bump reruns: the branch is rebuilt on master
-    // and its MR reused, retitled; nothing is closed.
-    t.f.commit_on_forge("zwanenzang", "master", "z3");
-    let out = t.bump(&[]);
-    failed(&out, 5, "swan-lake#1 waits for CI");
+    let out = t.f.swl_env(
+        &t.f.root,
+        &["land", "--workspace", &ws_s, "--timeout", "0"],
+        &login,
+    );
+    let log = out_text(&out);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(log.contains("swan-lake#1 is closed, as landed"), "{log}");
     assert!(
-        out_text(&out).contains(&format!(
-            "as origin's {BRANCH} (replacing its own commit {})",
+        log.contains(&format!("delete swan-lake#1's branch {BRANCH} on origin")),
+        "{log}"
+    );
+    assert_eq!(t.pr_state("swan-lake", 1), "closed");
+    assert!(!t.has_branch("swan-lake"), "{log}");
+    assert_eq!(t.rev("swan-lake", "master"), master);
+    assert!(
+        log.contains(&format!(
+            "deleted the branch {BRANCH} of swan-lake (was {}): swan-lake#1",
             short(&old_tip)
         )),
-        "{}",
-        text(&out)
+        "{log}"
     );
+    assert!(!ws.exists(), "{log}");
+
+    // Common moves on before bump reruns: the branch is rebuilt on master
+    // and a new MR opened for it.
+    t.f.commit_on_forge("zwanenzang", "master", "z3");
+    let writes = t.f.api.writes().len();
+    let out = t.bump(&[]);
+    failed(&out, 5, "swan-lake#2 waits for CI");
     let second = t.rev(COMMON, "master");
     let tip = t.rev("swan-lake", BRANCH);
+    assert_ne!(tip, old_tip);
     assert_eq!(t.rev("swan-lake", &format!("{BRANCH}^")), master);
     assert_eq!(t.locked("swan-lake", &tip, "lib"), second);
-    assert_eq!(t.rev("swan-lake", "refs/pull/1/head"), tip);
-    let writes = t.f.api.writes();
-    assert_eq!(opened(&writes), before, "no new MR: {writes:?}");
+    let writes = &t.f.api.writes()[writes..];
     assert!(
-        !writes.iter().any(|w| w.contains("\"state\"")),
-        "{writes:?}"
+        writes
+            .iter()
+            .any(|w| w.starts_with("POST /api/v1/repos/binarin/swan-lake/pulls {")),
+        "a new MR: {writes:?}"
     );
-    assert!(
-        writes.iter().any(|w| w
-            == &format!(
-                "PATCH /api/v1/repos/binarin/swan-lake/pulls/1 {{\"title\":\"swl: bump common to {}\"}}",
-                short(&second)
-            )),
-        "{writes:?}"
-    );
-    assert_eq!(t.pr_state("swan-lake", 1), "open");
+    assert_eq!(opened(&t.f.api.writes()), before + 1, "{writes:?}");
+    assert_eq!(t.rev("swan-lake", "refs/pull/2/head"), tip);
+    assert_eq!(t.pr_state("swan-lake", 2), "open");
+    assert_eq!(t.pr_state("swan-lake", 1), "closed");
 }
 
 #[test]

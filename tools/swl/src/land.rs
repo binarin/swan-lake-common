@@ -18,12 +18,13 @@
 //!    finalize` when every entry is satisfied, the landing commit pushed to
 //!    its MR branch, and its merge requested; an obsolete consumer MR (its
 //!    change in its base already) is closed with a comment instead, and
-//!    counts as landed ([`Lander::close_obsolete`]). Common as a
-//!    consumer, its MR merged, is promoted then as in step 2, to the branch
-//!    and declared sources that `bump` promotes
-//!    ([`crate::bump::promotion_target`]).
+//!    counts as landed ([`Lander::close_obsolete`]); a bump MR's branch is
+//!    deleted with it. Common as a consumer, its MR merged, is promoted
+//!    then as in step 2, to the branch and declared sources that `bump`
+//!    promotes ([`crate::bump::promotion_target`]).
 //! 4. When every consumer MR is merged (or closed as obsolete), the
-//!    workspace is removed (unless `--keep`).
+//!    workspace is removed (unless `--keep`); the checkout of an MR closed
+//!    as obsolete when it is clean and its commits came from the remote.
 //!
 //! A merge that the forge refuses for required status checks waits for
 //! nobody while a check of the head is pending, and for the owner once none
@@ -53,7 +54,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     ancestry,
-    bump::COMMON_REPO,
+    bump::{BUMP_BRANCH, COMMON_REPO},
     config::Config,
     finalize::{self, Landing},
     forge::{
@@ -1908,12 +1909,13 @@ impl Lander<'_> {
     }
 
     /// `--direct`: deletes the merged MR's branch, as the forge's merge
-    /// does: only a branch of the repo itself, not the base nor one that
-    /// [`Lander::keep_branch`] keeps, and only at the merged head (a
-    /// lease). Unlike the forge's merge, deleting a branch by
-    /// a push closes every open MR that has it as head or base: a branch
-    /// that another open MR has, or one when the open MRs cannot be listed,
-    /// is kept. A deletion that fails is a warning.
+    /// does (and the branch of a bump MR closed as obsolete): only a branch
+    /// of the repo itself, not the base nor one that [`Lander::keep_branch`]
+    /// keeps, and only at the merged head (a lease). Unlike the forge's
+    /// merge, deleting a branch by a push closes every open MR that has it
+    /// as head or base: a branch that another open MR has, or one when the
+    /// open MRs cannot be listed, is kept. A deletion that fails is a
+    /// warning.
     fn delete_branch(
         &self,
         which: &str,
@@ -2218,8 +2220,15 @@ impl Lander<'_> {
                 format!("{}: commit or stash the uncommitted changes first", c.name),
             );
         }
-        if let (Stage::Obsolete(base), MrFacts::Read { number, .. }) = (&row.verdict.stage, &f.mr) {
-            return self.close_obsolete(&c.dir, &c.name, *number, base);
+        if let (
+            Stage::Obsolete(base),
+            MrFacts::Read {
+                read: MrRead::Open { info, .. },
+                ..
+            },
+        ) = (&row.verdict.stage, &f.mr)
+        {
+            return self.close_obsolete(&c.dir, &c.name, info, base);
         }
         if !f.unpublished_inputs.is_empty() {
             return stop_at(row);
@@ -2367,16 +2376,22 @@ impl Lander<'_> {
         self.merge(&which, &c.name, info, &self.rebase_step(&c.name, info))
     }
 
-    /// Step 3 for the consumer MR `repo#number` whose change is in its base
-    /// already ([`Stage::Obsolete`]), read in the checkout `dir`: closed,
-    /// with a comment that names the base's commit that has its change.
-    /// Closed so, it counts as landed ([`status::consumer_verdict`]).
-    fn close_obsolete(&self, dir: &Path, repo: &str, number: u64, base: &str) -> Result<Step> {
+    /// Step 3 for the consumer MR `info` of `repo` whose change is in its
+    /// base already ([`Stage::Obsolete`]), read in the checkout `dir`:
+    /// closed, with a comment that names the base's commit that has its
+    /// change. Closed so, it counts as landed ([`status::consumer_verdict`]).
+    /// A bump MR's branch is deleted then ([`Lander::delete_branch`]).
+    fn close_obsolete(&self, dir: &Path, repo: &str, info: &PrInfo, base: &str) -> Result<Step> {
+        let number = info.number;
         let which = MrRef::new(repo, number).link();
         let tip = git(dir, &["rev-parse", &format!("{base}^{{commit}}")])?;
+        let bump = match info.head_ref == BUMP_BRANCH {
+            true => format!(", and delete its branch {BUMP_BRANCH} for the next swl bump"),
+            false => String::new(),
+        };
         let what = format!(
             "close {which}: its change is in {base} at {} already (merging it would change \
-             nothing), so it counts as landed",
+             nothing), so it counts as landed{bump}",
             short(&tip)
         );
         if !self.act(&format!("close {which}"), &what)? {
@@ -2392,6 +2407,16 @@ impl Lander<'_> {
             CloseOutcome::Closed => {
                 self.report
                     .outcome(Tone::Good, format!("{which} is closed, as landed"));
+                // swl bump stops at a closed bump MR at its branch's head:
+                // without the branch, the next bump opens a new MR.
+                if info.head_ref == BUMP_BRANCH {
+                    match self.fetch_base(repo, info) {
+                        Ok(base) => self.delete_branch(&which, repo, info, &base)?,
+                        Err(e) => self.report.warn(format!(
+                            "{which}: its branch {BUMP_BRANCH} is not deleted: {e:#}"
+                        )),
+                    }
+                }
                 Ok(Step::Progress)
             }
             CloseOutcome::Refused(why) => stop(
@@ -2654,10 +2679,13 @@ fn refresh_records(ws: &Workspace, config: &Config) {
 /// after a pruning fetch, so that the merges are in the bases and the
 /// merged branches gone): `git worktree remove` from their sources, their
 /// branches with them; then, when they are all removed, `.swl` and the
-/// directory. The other checkouts are kept, and said so.
+/// directory. A consumer whose MR was closed as obsolete, by its row in
+/// `rows`, goes by [`ws_prune::judge_obsolete`] instead. The other
+/// checkouts are kept, and said so.
 fn remove_workspace(
     report: &Report,
     ws: &Workspace,
+    rows: &[Row],
     config: &Config,
     reader: &dyn PrReader,
     dry_run: bool,
@@ -2675,7 +2703,11 @@ fn remove_workspace(
         if let Some(r) = base_remote(&c.dir, base)? {
             git(&c.dir, &["fetch", "--quiet", "--prune", &r])?;
         }
-        let judged = match ws_prune::judge_checkout(c, repo, base, reader)? {
+        let judgement = match closed_as_obsolete(rows, c) {
+            Some(n) => ws_prune::judge_obsolete(c, base, n)?,
+            None => ws_prune::judge_checkout(c, repo, base, reader)?,
+        };
+        let judged = match judgement {
             Judgement::Keep(why) => {
                 report.warn(format!("keeping {}: {why}", c.dir.display()));
                 kept.push(c.name.clone());
@@ -2722,6 +2754,26 @@ fn remove_workspace(
         }
     }
     Ok(())
+}
+
+/// The number of the MR of the consumer checkout `c` when its row in
+/// `rows` has it closed as obsolete ([`Lander::close_obsolete`]).
+fn closed_as_obsolete(rows: &[Row], c: &Checkout) -> Option<u64> {
+    let row = rows
+        .iter()
+        .find(|r| r.name == c.name && r.follows.is_none())?;
+    match &row.facts {
+        RowFacts::Consumer(ConsumerFacts {
+            mr:
+                MrFacts::Read {
+                    number,
+                    read: MrRead::Closed,
+                },
+            obsolete: true,
+            ..
+        }) if c.is_consumer() => Some(*number),
+        _ => None,
+    }
 }
 
 /// Out of the workspace at `root` before a checkout of it is removed: when
@@ -2930,7 +2982,7 @@ pub(crate) fn land(
                         ),
                     );
                 } else {
-                    remove_workspace(report, &ws, config, reader, opts.dry_run)?;
+                    remove_workspace(report, &ws, &rows, config, reader, opts.dry_run)?;
                 }
                 return Ok(Ended::Done);
             }

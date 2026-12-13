@@ -888,10 +888,20 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
         format!("swl publish {c}"),
         Waits::Anyone,
     );
+    let closed_obsolete = f.obsolete
+        && matches!(
+            f.mr,
+            MrFacts::Read {
+                read: MrRead::Closed,
+                ..
+            }
+        );
     match f.remote {
         RemoteBranch::Missing if at_base_only => {
             return at_base(Stage::NoChange(format!("HEAD is in {}", f.base)));
         }
+        // Closed as obsolete, its branch deleted then.
+        RemoteBranch::Missing if closed_obsolete => return landed(),
         RemoteBranch::Missing => {
             return match &f.merged_branch_mr {
                 Some(MergedBranchMr::WithoutHead(n)) => verdict(
@@ -955,10 +965,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             );
         }
         // Closed as obsolete (as `swl land` closes it): its change landed.
-        MrFacts::Read {
-            read: MrRead::Closed,
-            ..
-        } if f.obsolete => return landed(),
+        _ if closed_obsolete => return landed(),
         _ => {}
     }
     if f.landing_pushed {
@@ -2123,7 +2130,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             (Some(r), Some(rh)) if !remote_in_base => ctx.consumer_mr(&c.dir, r, &c.name, rh),
             _ => MrFacts::None,
         };
-        let obsolete = match (&mr, &remote_head) {
+        let mut obsolete = match (&mr, &remote_head) {
             (
                 MrFacts::Read {
                     read: MrRead::Open { .. } | MrRead::Closed,
@@ -2210,6 +2217,30 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 ));
                 mr = MrFacts::Read { number, read };
             }
+            // Closed as obsolete, its branch deleted then (as `swl land`
+            // deletes swl bump's): the MR whose head HEAD is, by its pull
+            // ref, when the branch came from the remote at HEAD.
+            if !head_in_base
+                && unpublished_inputs.is_empty()
+                && mr == MrFacts::None
+                && let (Some(t), Some(r)) = (&topic, &remote)
+                && branch_record(&c.dir, t).as_deref() == Some(head.as_str())
+                && let MrFacts::Read {
+                    number,
+                    read: read @ MrRead::Closed,
+                } = ctx.consumer_mr(&c.dir, r, &c.name, &head)
+                && change_in_base(&c.dir, &head, &base)
+            {
+                let closed = MrRef::new(&c.name, number);
+                details.push(format!(
+                    "{}; {t} is gone on the remote{}",
+                    mr_state(&closed, &read),
+                    closed.line_end()
+                ));
+                details.push(obsolete_detail(&closed.link(), &base));
+                mr = MrFacts::Read { number, read };
+                obsolete = true;
+            }
             let landed = matches!(
                 mr,
                 MrFacts::Read {
@@ -2237,7 +2268,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 }
                 // Commits on a branch gone on the remote: did its MR merge
                 // without them (as rebased)?
-                (Some(t), _) if !head_in_base => {
+                (Some(t), _) if !head_in_base && !obsolete => {
                     if let Some(info) =
                         ctx.branch_mr(&c.name, base_branch, t, &mut details, &mut branch_mr_error)
                         && let PrState::Merged { merge_commit } = &info.state

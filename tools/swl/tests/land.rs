@@ -4245,8 +4245,8 @@ fn land_closes_an_obsolete_consumer_mr_as_landed_and_lands_the_others() {
     assert_eq!(f.api.writes().len(), writes);
 
     // Closed with a comment that names master's commit; the change has
-    // landed. The obsolete checkout's commit is in no base: it is kept.
-    let out = land(&[]);
+    // landed.
+    let out = land(&["--keep"]);
     let log = out_text(&out);
     assert!(out.status.success(), "{}", text(&out));
     assert!(log.contains("swan-lake#3 is closed, as landed"), "{log}");
@@ -4265,14 +4265,13 @@ fn land_closes_an_obsolete_consumer_mr_as_landed_and_lands_the_others() {
             "PATCH /api/v1/repos/binarin/swan-lake/pulls/3 {\"state\":\"closed\"}".to_string(),
         ]
     );
-    assert!(!ws.join("nixos-config").exists(), "{log}");
-    assert!(
-        log.contains(&format!(
-            "keeping {}: HEAD {} is not in origin/master",
-            ws.join("swan-lake").display(),
-            &heads[0][..12]
-        )),
-        "{log}"
+    // Not swl bump's branch: kept on the forge.
+    assert_eq!(
+        f.git(
+            &f.forge_repo("swan-lake"),
+            &["rev-parse", "sl-0030-obsolete"]
+        ),
+        heads[0]
     );
 
     // Status and ls show it landed, not to publish.
@@ -4288,6 +4287,39 @@ fn land_closes_an_obsolete_consumer_mr_as_landed_and_lands_the_others() {
         .unwrap_or_else(|| panic!("no workspace line in\n{log}"));
     assert!(line.contains("landed"), "{log}");
     assert!(!log.contains("needs publish"), "{log}");
+
+    // With an untracked file, the obsolete checkout is kept, and the
+    // workspace with it; the landed one goes.
+    let sl = ws.join("swan-lake");
+    fs::write(sl.join("notes.txt"), "mine").unwrap();
+    let out = land(&[]);
+    let log = out_text(&out);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!ws.join("nixos-config").exists(), "{log}");
+    assert!(
+        log.contains(&format!(
+            "keeping {}: uncommitted or untracked files: ?? notes.txt",
+            sl.display()
+        )),
+        "{log}"
+    );
+    assert!(sl.exists(), "{log}");
+
+    // Clean, its commit on its remote branch: it goes like a landed one,
+    // its branch with it, and the workspace.
+    fs::remove_file(sl.join("notes.txt")).unwrap();
+    let out = land(&[]);
+    let log = out_text(&out);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        log.contains(&format!(
+            "deleted the branch sl-0030-obsolete of swan-lake (was {}): swan-lake#3",
+            &heads[0][..12]
+        )),
+        "{log}"
+    );
+    assert!(!ws.exists(), "{log}");
+    assert_eq!(f.api.writes().len(), writes + 2, "{:?}", f.api.writes());
 }
 
 #[test]
