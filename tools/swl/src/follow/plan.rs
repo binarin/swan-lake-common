@@ -6,8 +6,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use crate::{
-    bump::COMMON_REPO, config::Config, manifest::Manifest, start, workspace::Workspace,
-    workspace_location, ws_add::Fetcher,
+    bump::{self, COMMON_REPO},
+    config::Config,
+    forge::{PrReader, PrState},
+    manifest::Manifest,
+    start,
+    workspace::Workspace,
+    workspace_location,
+    ws_add::Fetcher,
 };
 
 use super::{Item, Target};
@@ -15,20 +21,78 @@ use super::{Item, Target};
 /// The target that `arg` names: an MR, `<repo>#<N>` (a consumer's, or
 /// common's alone), or a workspace (a name, a ticket, a path), resolved as
 /// `swl land` resolves it; [`Target::Gone`] for a workspace that is not
-/// there, which a landing removed: rerunning a batch goes on past it.
-pub(crate) fn target(config: &Config, cwd: &Path, arg: &str) -> Result<Target> {
+/// there but whose branch has a merged MR ([`landed_mr`]), which a landing
+/// removed: rerunning a batch goes on past it. An error for an argument
+/// that names none of these, such as a typo, so that the batch fails
+/// before it lands anything.
+pub(crate) fn target(
+    config: &Config,
+    cwd: &Path,
+    arg: &str,
+    reader: &dyn PrReader,
+) -> Result<Target> {
     if start::parse_from(arg).is_ok() {
         return Ok(Target::Mr {
             from: arg.to_string(),
             workspace: None,
         });
     }
-    Ok(
-        match workspace_location::find(config, cwd, Path::new(arg))? {
-            Some(root) => Target::Workspace(root),
-            None => Target::Gone(arg.to_string()),
-        },
-    )
+    if let Some(root) = workspace_location::find(config, cwd, Path::new(arg))? {
+        return Ok(Target::Workspace(root));
+    }
+    if arg.contains('#') {
+        bail!(
+            "{arg} is not an MR, <repo>#<N> (e.g. swan-lake#12; several are separate \
+             arguments), and names no workspace; nothing was landed"
+        );
+    }
+    let branch = branch_of(arg);
+    match landed_mr(config, &branch, reader) {
+        Ok(Some(mr)) => Ok(Target::Gone {
+            arg: arg.to_string(),
+            mr,
+        }),
+        Ok(None) => bail!(
+            "no workspace {arg}, and no merged MR of a branch {branch}: it names nothing to \
+             land; nothing was landed"
+        ),
+        Err(e) => bail!(
+            "no workspace {arg}, and whether a branch {branch} landed cannot be told: {e:#}; \
+             nothing was landed"
+        ),
+    }
+}
+
+/// The branch of the workspace that the argument `arg` named, as `swl
+/// start` names it: the workspace's name, lower-cased.
+fn branch_of(arg: &str) -> String {
+    Path::new(arg)
+        .file_name()
+        .map_or(arg.into(), |n| n.to_string_lossy())
+        .to_lowercase()
+}
+
+/// A merged MR, `repo#N`, from `branch` into its base in a configured
+/// repo, found also once the branch is deleted; `None` when there is none.
+/// An error only when no repo says merged and one could not be asked.
+fn landed_mr(config: &Config, branch: &str, reader: &dyn PrReader) -> Result<Option<String>> {
+    let mut failed = None;
+    for (repo, _) in config.repos() {
+        let base = bump::base_branch(config.base_for(repo));
+        match reader.pr_of_branch(repo, base, branch) {
+            Ok(Some(info)) if matches!(info.state, PrState::Merged { .. }) => {
+                return Ok(Some(format!("{repo}#{}", info.number)));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                failed.get_or_insert(e.context(format!("looking up the MR of {branch} in {repo}")));
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// The item of `target`, with what it lands: a workspace's consumer
@@ -40,7 +104,7 @@ pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result
         Target::Workspace(root) => Item::workspace(root),
         Target::Mr { from, workspace } => Item::mr(from, workspace.clone()),
         Target::Bump { only_if_behind } => Item::bump(*only_if_behind),
-        Target::Gone(arg) => Item::gone(arg),
+        Target::Gone { arg, mr } => Item::gone(arg, mr),
     };
     match &target {
         Target::Workspace(root) => {
@@ -65,7 +129,7 @@ pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result
                 ),
             }
         }
-        Target::Bump { .. } | Target::Gone(_) => {}
+        Target::Bump { .. } | Target::Gone { .. } => {}
     }
     Ok(item)
 }
@@ -82,11 +146,12 @@ pub(crate) fn items(
     cwd: &Path,
     args: &[PathBuf],
     fetcher: &Fetcher,
+    reader: &dyn PrReader,
 ) -> Result<Vec<Item>> {
     let mut items: Vec<Item> = Vec::new();
     for arg in args {
         let arg = arg.to_string_lossy();
-        let item = item(config, target(config, cwd, &arg)?, fetcher)?;
+        let item = item(config, target(config, cwd, &arg, reader)?, fetcher)?;
         if let Some(same) = items.iter().find(|i| i.target == item.target) {
             bail!("{arg} is given twice (as {})", same.name);
         }
@@ -187,6 +252,7 @@ pub(crate) fn needs(items: &[Item], j: usize, i: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::{CiState, PrInfo};
 
     fn mr(from: &str, entries: &[&str]) -> Item {
         let mut item = Item::mr(from, None);
@@ -266,5 +332,81 @@ mod tests {
         assert_eq!(needs(&items, 3, 0), None);
         // Both land common#5 with them: neither needs the other.
         assert_eq!(needs(&items, 2, 1), None);
+    }
+
+    /// MRs by repo and branch; a repo in `failing` cannot be asked.
+    struct Branches {
+        mrs: Vec<(&'static str, &'static str, u64, PrState)>,
+        failing: Vec<&'static str>,
+    }
+
+    impl PrReader for Branches {
+        fn pr(&self, _: &str, _: u64) -> Result<Option<PrInfo>> {
+            bail!("not asked")
+        }
+
+        fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
+            bail!("not asked")
+        }
+
+        fn pr_of_branch(&self, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
+            assert_eq!(base, "master");
+            if self.failing.contains(&repo) {
+                bail!("the forge is down");
+            }
+            Ok(self
+                .mrs
+                .iter()
+                .find(|(r, b, _, _)| *r == repo && *b == branch)
+                .map(|(_, b, number, state)| PrInfo {
+                    number: *number,
+                    state: state.clone(),
+                    head_sha: "c0ffee".into(),
+                    head_ref: b.to_string(),
+                    title: String::new(),
+                    draft: false,
+                    base_ref: Some("master".into()),
+                    head_repo: None,
+                    merge_base: None,
+                }))
+        }
+    }
+
+    #[test]
+    fn a_gone_workspace_landed_only_when_a_repo_has_its_branch_merged() {
+        let config = Config::parse(
+            "[repos.nixos-config]\nsource = \"/srv/nc\"\n[repos.swan-lake]\nsource = \"/srv/sl\"\n",
+        )
+        .unwrap();
+        let merged = PrState::Merged {
+            merge_commit: "c0ffee".into(),
+        };
+        assert_eq!(branch_of("/w/workspaces/SL-0020-Land"), "sl-0020-land");
+        assert_eq!(branch_of("SL-0020-land"), "sl-0020-land");
+        let reader = Branches {
+            mrs: vec![
+                ("nixos-config", "sl-1-open", 3, PrState::Open),
+                ("nixos-config", "sl-2-x", 4, PrState::ClosedUnmerged),
+                ("swan-lake", "sl-2-x", 7, merged.clone()),
+            ],
+            failing: vec![],
+        };
+        let landed = |branch: &str, reader: &Branches| {
+            landed_mr(&config, branch, reader).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(landed("sl-2-x", &reader), Ok(Some("swan-lake#7".into())));
+        assert_eq!(landed("sl-1-open", &reader), Ok(None));
+        assert_eq!(landed("sl-9-typo", &reader), Ok(None));
+        // A repo that cannot be asked: merged elsewhere is enough; else it
+        // cannot be told.
+        let reader = Branches {
+            failing: vec!["nixos-config"],
+            ..reader
+        };
+        assert_eq!(landed("sl-2-x", &reader), Ok(Some("swan-lake#7".into())));
+        assert_eq!(
+            landed("sl-9-typo", &reader),
+            Err("looking up the MR of sl-9-typo in nixos-config: the forge is down".into())
+        );
     }
 }

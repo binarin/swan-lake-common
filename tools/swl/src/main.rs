@@ -202,7 +202,7 @@ enum Commands {
     },
     /// Land the workspace's change, or several changes: once each consumer MR is on its base and its CI green against the shared MRs' heads, merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace
     #[command(
-        after_help = "Several changes land in a lane per consumer repo, side by side; a landing of common holds the later lanes until it is promoted. A run (but a dry run) locks the repos it writes to: another land or bump of them stops. Following, a run that fails (a fetch, the forge) is tried again at the next --interval; the change fails after 3 failures in a row, or when the deadline comes while it fails, or at once on a refusal that running again would not clear (a workspace layout that swl start refuses; common's MR alone that lands with a consumer MR). Common's MR alone, in the workspace of its branch that holds other consumers: refused when one of them names it in its swl.toml (land that consumer MR instead), else landed in a workspace of its own, <workspaces>/<branch>-swan-lake-common. With several changes, an argument naming a workspace that is gone counts as landed (landing removes it), so that rerunning the same command line resumes.\n\nExit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
+        after_help = "Several changes land in a lane per consumer repo, side by side; a landing of common holds the later lanes until it is promoted. A run (but a dry run) locks the repos it writes to: another land or bump of them stops. Following, a run that fails (a fetch, the forge) is tried again at the next --interval; the change fails after 3 failures in a row, or when the deadline comes while it fails, or at once on a refusal that running again would not clear (a workspace layout that swl start refuses; common's MR alone that lands with a consumer MR). Common's MR alone, in the workspace of its branch that holds other consumers: refused when one of them names it in its swl.toml (land that consumer MR instead), else landed in a workspace of its own, <workspaces>/<branch>-swan-lake-common. With several changes, an argument naming a workspace that is gone counts as landed when its branch has a merged MR (landing removes the workspace), so that rerunning the same command line resumes; one that names nothing (no workspace, no MR, no merged MR of its branch) fails the run before it lands anything.\n\nExit status: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
     )]
     Land {
         /// Print what would be done; write nothing
@@ -214,8 +214,8 @@ enum Commands {
         /// As the owner: merge each MR by pushing its head to its base, then mark it merged on the forge; does not wait for an MR's own CI (the consumers' gate before shared MRs merge still does)
         #[arg(long)]
         direct: bool,
-        /// With --direct: merge also an MR whose CI is failing, and skip the consumers' CI gate
-        #[arg(long, requires = "direct")]
+        /// Merge also an MR whose CI is failing, and skip the consumers' CI gate; implies --direct
+        #[arg(long)]
         force: bool,
         /// Workspace name, ticket ID or path (alternative to --workspace); or a published MR, e.g. swan-lake#12 (as with --from) or swan-lake-common#5 (common's alone). Several: each lands, common first, then its dependents, the given order breaking ties, as with --follow; an MR of common that another's swl.toml names lands with that one
         #[arg(value_name = "WORKSPACE|REPO#MR")]
@@ -1026,7 +1026,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let opts = land::Options {
                 dry_run,
                 keep,
-                direct,
+                direct: direct || force,
                 force,
                 follow: false,
                 timeout: Duration::from_secs(timeout),
@@ -1037,13 +1037,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 interval: Duration::from_secs(interval),
             };
             let fetcher = ws_add::Fetcher::new(true);
+            let reader = forge::ForgeReader::from_env();
             // What the changes land, in their order: for the lock, and to
             // follow them. Not for one change's dry run, which needs neither.
             let items = match batch {
-                true => follow::plan::items(&config, &cwd, &targets, &fetcher)?,
+                true => follow::plan::items(&config, &cwd, &targets, &fetcher, &reader)?,
                 false => Vec::new(),
             };
-            let reader = forge::ForgeReader::from_env();
             let writer: Box<dyn forge::ForgeWriter> = if dry_run {
                 Box::new(land::DryRunWriter)
             } else {

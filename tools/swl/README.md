@@ -88,7 +88,7 @@ swl check                                 # CI: the MR or master gate
 swl ci env                                # CI: nix wrapper with the MR overrides
 swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12] [--dry-run] [--keep]   # merge, promote, finalize, merge, clean up
-swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging
+swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging; --force implies --direct
 swl land swan-lake#12 --follow            # the same, waiting in-process for CI, the mirror and the forge, a table on a terminal
 swl land swan-lake-common#5 swan-lake#12 nixos-config#20   # several, common first, following them all, then swl bump if a consumer is behind
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
@@ -2414,7 +2414,7 @@ fetched into the repo's source with its base branch:
 
 It does not wait for an MR's own CI: pending, missing or unreadable checks
 are a warning. Failing checks stop it for anyone, as for `land`, unless
-`--force` (valid with `--direct` only), which goes on with a warning. The
+`--force` (which implies `--direct`), which goes on with a warning. The
 consumers' gate before the shared MRs merge (step 1) still waits for
 pending or stale consumer CI; only `--force` skips it. The
 push asks nothing of what the forge's merge asks for (approvals, required
@@ -2555,9 +2555,16 @@ swan-lake-common#5, which did not land`). `--direct`, `--force` and
 `--keep` apply to every change; each workspace is removed as its change
 lands, unless `--keep`. A workspace argument (a name, ticket or path)
 that names no workspace any more counts as landed, since landing removes
-the workspace: its row is `landed` with `no workspace <arg>: taken as
-landed, as landing removes it`, so that rerunning the same command line
-resumes (an MR argument is read from the forge instead). The table has a
+the workspace, when its branch (the workspace's name, lower-cased, as
+`swl start` names it) has a merged MR in a configured repo, also once the
+branch is deleted: its row is `landed` with `no workspace <arg>: the MR of
+its branch, <repo>#<N>, is merged`, so that rerunning the same command
+line resumes (an MR argument is read from the forge instead). An argument
+that names nothing (no workspace, and no merged MR of such a branch; or
+one with a `#` that is not `<repo>#<N>`, as two MRs without the space
+between them) fails the run before it lands anything, exit 2, naming it.
+A ticket alone names no branch: to resume, give the workspace's name or
+its MR. The table has a
 row per change, in their order, with its lanes (`queued` with what it waits for: `after <change>`, `after
 the promotion of common by <change>`), and the summary says how many
 landed. With `--dry-run`, a dry run of each in

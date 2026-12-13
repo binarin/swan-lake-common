@@ -32,9 +32,11 @@
 //! item ([`plan::fold`]): nothing runs for it, and its row stands as that
 //! item does.
 //!
-//! An argument whose workspace is gone ([`Target::Gone`]) is taken as
-//! landed: a landing removes the workspace, and rerunning the same command
-//! line resumes.
+//! An argument whose workspace is gone, but whose branch has a merged MR
+//! ([`Target::Gone`]), is taken as landed: a landing removes the
+//! workspace, and rerunning the same command line resumes. An argument
+//! that names nothing fails the run before it lands anything
+//! ([`plan::target`]).
 //!
 //! What it shows ([`display`]): on a terminal a table redrawn in place,
 //! with the lines of the runs under it; else the lines as they come. Then
@@ -112,10 +114,11 @@ pub(crate) enum Target {
     /// run of `land`, when `only_if_behind` only for a consumer whose base
     /// locks common behind its promotion branch; or `swl bump --follow`.
     Bump { only_if_behind: bool },
-    /// The argument, a workspace name, ticket or path, names no workspace
-    /// that exists: taken as landed, which removed it, so that rerunning a
-    /// batch goes on past it. Nothing runs for it.
-    Gone(String),
+    /// The argument `arg`, a workspace name, ticket or path, names no
+    /// workspace that exists, but its branch has the merged MR `mr`
+    /// (`repo#N`): taken as landed, which removed the workspace, so that
+    /// rerunning a batch goes on past it. Nothing runs for it.
+    Gone { arg: String, mr: String },
 }
 
 /// One thing to land, and what it lands ([`plan::item`]).
@@ -179,12 +182,15 @@ impl Item {
         }
     }
 
-    /// The item of the argument `arg`, whose workspace is gone
-    /// ([`Target::Gone`]).
-    pub(crate) fn gone(arg: &str) -> Self {
+    /// The item of the argument `arg`, whose workspace is gone and whose
+    /// branch has the merged MR `mr` ([`Target::Gone`]).
+    pub(crate) fn gone(arg: &str, mr: &str) -> Self {
         Self {
             name: arg.to_string(),
-            target: Target::Gone(arg.to_string()),
+            target: Target::Gone {
+                arg: arg.to_string(),
+                mr: mr.to_string(),
+            },
             consumers: BTreeSet::new(),
             entries: BTreeSet::new(),
             own: None,
@@ -476,7 +482,9 @@ impl<'a> Follow<'a> {
                 .map(|item| {
                     let (state, settled) = match (&item.target, &item.lands_with) {
                         (_, Some(with)) => (State::LandsWith(with.clone()), Some(began)),
-                        (Target::Gone(arg), None) => (State::LandedBefore(gone(arg)), Some(began)),
+                        (Target::Gone { arg, mr }, None) => {
+                            (State::LandedBefore(gone(arg, mr)), Some(began))
+                        }
                         (_, None) => (State::Queued, None),
                     };
                     Followed {
@@ -1084,7 +1092,7 @@ impl<'a> LandDriver<'a> {
             Target::Bump { .. } => {
                 bail!("the bump is no change to land")
             }
-            Target::Gone(arg) => bail!("no workspace {arg}: nothing to land"),
+            Target::Gone { arg, .. } => bail!("no workspace {arg}: nothing to land"),
             Target::Workspace(root) => {
                 land::land(root, self.config, self.reader, self.writer, opts)
             }
@@ -1214,7 +1222,7 @@ impl Driver for LandDriver<'_> {
     fn probe(&mut self, item: &Item) -> Option<String> {
         let fetcher = Fetcher::new(true);
         let (rows, _) = style::captured(|| match &item.target {
-            Target::Bump { .. } | Target::Gone(_) => Err(anyhow::anyhow!("not a change")),
+            Target::Bump { .. } | Target::Gone { .. } => Err(anyhow::anyhow!("not a change")),
             Target::Workspace(root) => Workspace::scan(root)
                 .and_then(|ws| status::collect(&ws, self.config, self.reader, &fetcher)),
             Target::Mr { from, .. } => {
@@ -1279,9 +1287,10 @@ pub(crate) fn repos(items: &[Item]) -> BTreeSet<String> {
     out
 }
 
-/// Why the argument `arg`, whose workspace is gone, counts as landed.
-fn gone(arg: &str) -> String {
-    format!("no workspace {arg}: taken as landed, as landing removes it")
+/// Why the argument `arg`, whose workspace is gone and whose branch has
+/// the merged MR `mr`, counts as landed.
+fn gone(arg: &str, mr: &str) -> String {
+    format!("no workspace {arg}: the MR of its branch, {mr}, is merged")
 }
 
 /// What an item that lands with the item `with` ([`Item::lands_with`])
@@ -1323,11 +1332,11 @@ pub(crate) fn dry_run(items: &[Item], driver: &LandDriver, opts: &land::Options)
             );
             continue;
         }
-        if let Target::Gone(arg) = &item.target {
+        if let Target::Gone { arg, mr } = &item.target {
             style::say(
                 &format!("swl land: {arg}"),
                 Tone::Good,
-                format!("landed: {}", gone(arg)),
+                format!("landed: {}", gone(arg, mr)),
             );
             continue;
         }
@@ -1772,14 +1781,18 @@ mod tests {
     }
 
     #[test]
-    fn an_argument_whose_workspace_is_gone_counts_as_landed() {
+    fn an_argument_whose_workspace_is_gone_after_its_mr_merged_counts_as_landed() {
         let mut script = Script::default()
             .with("a#1", vec![Ok(Ended::Done)])
             .with("bump", vec![Ok(Ended::Done)]);
-        let items = vec![Item::gone("SL-1-x"), item("a#1", &[]), Item::bump(true)];
+        let items = vec![
+            Item::gone("SL-1-x", "a#9"),
+            item("a#1", &[]),
+            Item::bump(true),
+        ];
         let (code, states, _, lines) = follow_lines(&mut script, items, 3600, 10);
         assert_eq!(code, 0);
-        let why = "no workspace SL-1-x: taken as landed, as landing removes it";
+        let why = "no workspace SL-1-x: the MR of its branch, a#9, is merged";
         assert_eq!(
             states,
             [

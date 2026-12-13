@@ -2585,13 +2585,8 @@ fn land_direct_refuses_a_failing_check_unless_forced() {
     assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
     assert_eq!(t.f.git(&forge_common, &["rev-parse", "master"]), master);
 
-    // --force is for --direct only.
-    let out = t.land(&["--force"]);
-    failed(&out, 2, "--direct");
-    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
-
-    // Forced: merged anyway, and said so.
-    let log = stdout(&t.land(&["--direct", "--force"]));
+    // Forced, which implies --direct: merged anyway, and said so.
+    let log = stdout(&t.land(&["--force"]));
     assert!(
         log.contains(&format!(
             "swl land: {}\n├─ CI failing (failure); merging it anyway (--force)\n",
@@ -3314,6 +3309,29 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     assert_eq!(t.forge_refs(), refs);
     assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
 
+    // An argument that names nothing fails the run before it lands
+    // anything: a workspace that is not there and whose branch has no
+    // merged MR, or two MRs run together.
+    let with = |arg: &str| {
+        let args = ["land", "nixos-config#3", "SL-0020-land", arg, "--direct"];
+        t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    failed(
+        &with("SL-0099-typo"),
+        2,
+        "swl: no workspace SL-0099-typo, and no merged MR of a branch sl-0099-typo: it names \
+         nothing to land; nothing was landed",
+    );
+    failed(
+        &with("swan-lake#2nixos-config#3"),
+        2,
+        "swl: swan-lake#2nixos-config#3 is not an MR, <repo>#<N> (e.g. swan-lake#12; several \
+         are separate arguments), and names no workspace; nothing was landed",
+    );
+    assert_eq!(t.forge_refs(), refs);
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert!(t.ws.exists());
+
     // The change with common's MR first, though given second.
     let out = land(&["--direct", "--interval", "1", "--timeout", "120"]);
     let log = out_text(&out);
@@ -3381,15 +3399,16 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &[("SWL_FJ_KEYS", &t.keys)]));
     assert!(!ls.contains("consumers behind"), "{ls}");
 
-    // The same command line again: the workspace that landed is gone,
-    // which counts as landed; the MR has landed. Nothing more to do.
+    // The same command line again: the workspace that landed is gone, and
+    // the MR of its branch merged, which counts as landed; the MR has
+    // landed. Nothing more to do.
     let out = land(&["--direct", "--interval", "1", "--timeout", "120"]);
     let log = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(
         log.contains(
-            "swl land: SL-0020-land: landed: no workspace SL-0020-land: taken as landed, as \
-             landing removes it\n"
+            "swl land: SL-0020-land: landed: no workspace SL-0020-land: the MR of its branch, \
+             swan-lake#2, is merged\n"
         ),
         "{log}"
     );
@@ -3408,8 +3427,8 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     );
     assert_eq!(
         summary[2],
-        "SL-0020-land SL-0020-land landed no workspace SL-0020-land: taken as landed, as \
-         landing removes it",
+        "SL-0020-land SL-0020-land landed no workspace SL-0020-land: the MR of its branch, \
+         swan-lake#2, is merged",
         "{log}"
     );
     assert!(summary[3].starts_with("bump every repo done "), "{log}");
@@ -3419,8 +3438,8 @@ fn land_several_changes_lands_common_first_then_the_others_in_their_order() {
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(
         log.ends_with(
-            "\nswl land: SL-0020-land: landed: no workspace SL-0020-land: taken as landed, as \
-             landing removes it\n"
+            "\nswl land: SL-0020-land: landed: no workspace SL-0020-land: the MR of its branch, \
+             swan-lake#2, is merged\n"
         ),
         "{log}"
     );
