@@ -925,11 +925,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797101550,
-        "narHash": "sha256-ofOm9yl551YhQD+EK0Mh9BNvSFWkE0q93N+F+x8EyJ0=",
+        "lastModified": 1797168220,
+        "narHash": "sha256-7tpPmcOfn7VmZb0ahR3fERrv4KlgSXzAqFH4uu1sTFE=",
         "owner": "binarin",
         "repo": "zwanenzang",
-        "rev": "0a01ac87c5d94d6753d38ff72343d167b9b423f1",
+        "rev": "7c5a1b2230f418b9c20a17798c2e4257ebc531c3",
         "type": "github"
       },
       "original": {
