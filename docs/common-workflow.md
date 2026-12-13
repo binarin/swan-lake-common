@@ -170,3 +170,5 @@ Common's `flakeModules.default` adds `apps.check-common-pin` and
 `apps.finalize-common` to the importing consumer. Their attributes are module
 defaults, so a consumer that defines an app of the same name keeps its own.
 `with-common` is a devshell command and is not exported as a consumer app.
+
+<!-- SL-425: throwaway line for testing swl refresh; never merge -->
