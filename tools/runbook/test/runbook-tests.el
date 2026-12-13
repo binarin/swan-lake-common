@@ -2112,6 +2112,7 @@ echo \"$sl_row\"
       (should-not (plist-get resolution :problems))
       (should (equal (plist-get resolution :where)
                      (list :host "claude-nixos-config" :directory "/rpc:claude-nixos-config:/tmp"
+                           :value "/rpc:claude-nixos-config:/tmp"
                            :source "#+PROPERTY: WHERE /rpc:claude-nixos-config:/tmp" :remote t :given t))))))
 
 (provide 'runbook-tests)

@@ -1,9 +1,9 @@
-# runbook-mode and its ghostel runner, for any Emacs package set that has
-# ghostel.
+# runbook-mode and the Lisp of the runbook command, for any Emacs package set.
+# The ghostel runner, the only part that needs ghostel, is
+# ghostel-package.nix.
 {
   lib,
   trivialBuild,
-  ghostel,
 }:
 trivialBuild {
   pname = "runbook";
@@ -14,9 +14,8 @@ trivialBuild {
       ./runbook.el
       ./runbook-library.el
       ./runbook-matrix.el
-      ./runbook-ghostel.el
+      ./runbook-cli.el
     ];
   };
-  packageRequires = [ ghostel ];
   turnCompilationWarningToError = true;
 }

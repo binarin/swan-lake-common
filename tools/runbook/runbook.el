@@ -29,7 +29,8 @@
 ;;
 ;; Resolution (`runbook-resolve-step') is a pure function of the buffer
 ;; and those stored values, so tools other than the preview can report
-;; the same answer.
+;; the same answer: the `runbook' command (runbook-cli.el) does, for
+;; agents on any host.
 
 ;;; Code:
 
@@ -399,7 +400,8 @@ expanded in VALUE, so it holds no variables."
 HEADER is the block's :where header argument, or nil.  It wins over a
 :WHERE: property of the step or an ancestor, or #+PROPERTY: WHERE.
 WHERE is a plist as `runbook-default-where' returns, with :remote set
-for a remote directory and :given when it was not the default."
+for a remote directory, and :given and :value, the place as written,
+when it was not the default."
   (let* ((default (runbook-default-where buffer-file-name))
          (header (and header (string-trim (format "%s" header))))
          (property (unless (and header (not (string-empty-p header)))
@@ -413,8 +415,9 @@ for a remote directory and :given when it was not the default."
           (let ((directory (runbook-where-directory value (plist-get default :directory))))
             (cons (if (file-remote-p directory)
                       (list :host (file-remote-p directory 'host) :directory directory
-                            :source source :remote t :given t)
-                    (list :host (system-name) :directory directory :source source :given t))
+                            :value value :source source :remote t :given t)
+                    (list :host (system-name) :directory directory
+                          :value value :source source :given t))
                   nil))
         (user-error (cons default (error-message-string err)))))))
 
@@ -426,6 +429,14 @@ for a remote directory and :given when it was not the default."
 
 (defconst runbook--generated-variables '("sl_tmp" "sl_row")
   "Variables the runner sets itself; a runbook cannot declare them.")
+
+(defvar runbook-on-emacs-host t
+  "Non-nil when this Emacs is the Emacs host, which runs the steps.
+Only the Emacs host has the sensitive values it keeps and the directory
+of sl_tmp, both under its $XDG_RUNTIME_DIR.  The batch command
+\(runbook-cli.el) binds this to nil: resolution then reads no kept values,
+marks such variables :host-only instead of resolving them, without a
+problem, and leaves out the hash of a block that gets one.")
 
 (defun runbook--lowercase-name-p (name)
   "Return non-nil if NAME is a lowercase shell variable name."
@@ -550,19 +561,23 @@ The file is readable by the user only."
   "Return (VALUE . PROBLEM) of the variable DECLARATION.
 STORE holds the sensitive values kept on the Emacs host.  An empty slot,
 or a sensitive one whose value is no longer kept, has no value and a
-PROBLEM saying so."
+PROBLEM saying so.  Away from the Emacs host (`runbook-on-emacs-host'
+nil) a kept value has no value and no problem: only that host knows."
   (let ((name (plist-get declaration :name))
         (value (plist-get declaration :value)))
     (cond ((string-empty-p value)
            (cons nil (format "%s is unresolved: %s is empty" name (runbook--describe-slot declaration))))
           ((and (plist-get declaration :sensitive) (equal value runbook-mask))
-           (if-let* ((kept (runbook--store-value store declaration)))
-               (cons kept nil)
-             (cons nil (format "%s is unresolved: its value is no longer kept on the Emacs host%s"
-                               name
-                               (if-let* ((by (runbook--slot-set-by declaration)))
-                                   (format "; run %s again" by)
-                                 "")))))
+           (let ((kept (runbook--store-value store declaration)))
+             (cond
+              (kept (cons kept nil))
+              ((not runbook-on-emacs-host) (cons nil nil))
+              (t
+               (cons nil (format "%s is unresolved: its value is no longer kept on the Emacs host%s"
+                                 name
+                                 (if-let* ((by (runbook--slot-set-by declaration)))
+                                     (format "; run %s again" by)
+                                   "")))))))
           (t (cons value nil)))))
 
 (defun runbook--command-variables (command)
@@ -589,21 +604,25 @@ single quotes."
 DECLARATIONS are those the block's step sees, STORE the kept sensitive
 values and WHERE where the block runs.  Names that are neither declared
 nor generated are the block's own shell variables and are left out.
-Return a list of plists :name :value :sensitive :source :stored, and
-:problem when the variable is unresolved."
+Return a list of plists :name :value :sensitive :source :stored :set-by,
+:problem when the variable is unresolved, and :host-only when only the
+Emacs host has its value (see `runbook-on-emacs-host')."
   (let (variables)
     (dolist (name names)
       (let ((declaration (cdr (assoc name declarations))))
         (cond
          ((equal name "sl_tmp")
-          (let ((directory (runbook--tmp-directory (and buffer-file-name (runbook--file-key)))))
+          (let ((directory (and runbook-on-emacs-host
+                                (runbook--tmp-directory (and buffer-file-name (runbook--file-key))))))
             (when (and directory (runbook--slug-p row))
               (setq directory (expand-file-name (concat row "/") directory)))
             (push (list :name name :value directory :tmp-directory directory
+                        :host-only (not runbook-on-emacs-host)
                         :source "generated: a directory on the Emacs host"
                         :problem (cond ((plist-get where :remote)
                                         (format "sl_tmp is on the Emacs host; not available on %s"
                                                 (plist-get where :host)))
+                                       ((not runbook-on-emacs-host) nil)
                                        ((null directory) "sl_tmp is unresolved: XDG_RUNTIME_DIR is not set")))
                   variables)))
          ((equal name "sl_row")
@@ -611,13 +630,16 @@ Return a list of plists :name :value :sensitive :source :stored, and
                       :problem (unless row "sl_row is unresolved: the step is not in a matrix row"))
                 variables))
          (declaration
-          (pcase-let ((`(,value . ,problem) (runbook--declaration-value declaration store))
-                      (by (runbook--slot-set-by declaration)))
+          (pcase-let* ((`(,value . ,problem) (runbook--declaration-value declaration store))
+                       (by (runbook--slot-set-by declaration))
+                       (stored (and (plist-get declaration :sensitive)
+                                    (equal (plist-get declaration :value) runbook-mask))))
             (push (list :name name
                         :value value
                         :sensitive (plist-get declaration :sensitive)
-                        :stored (and (plist-get declaration :sensitive)
-                                     (equal (plist-get declaration :value) runbook-mask))
+                        :stored stored
+                        :host-only (and stored (not runbook-on-emacs-host))
+                        :set-by by
                         :source (concat (runbook--describe-slot declaration)
                                         (if (and by value) (format ", set by %s" by) ""))
                         :problem problem)
@@ -717,6 +739,16 @@ the file."
 (defconst runbook--runners '("ghostel" "manual")
   "Runners a step can name.")
 
+(defun runbook--step-review (heading)
+  "Return who reviews a passing run of the step at HEADING, or nil.
+That is its :REVIEW: property, or one inherited from an ancestor (a
+phase, a matrix phase or row) or the file.  With \"agent\" a run that
+passes leaves the step AGNT, not DONE, until the agent settles it."
+  (car (runbook--inherited-property heading "REVIEW")))
+
+(defconst runbook--reviewers '("agent")
+  "Who a :REVIEW: property can name.")
+
 
 ;;; Blocks and steps
 
@@ -765,7 +797,7 @@ the file."
            (heading (save-excursion (org-back-to-heading t) (point)))
            (declarations (car (or declarations (runbook--declarations heading))))
            (sensitive (if call (plist-get call :sensitive) (runbook--flag-true-p (cdr (assq :sensitive params)))))
-           (store (and buffer-file-name (runbook--read-store (runbook--file-key))))
+           (store (and runbook-on-emacs-host buffer-file-name (runbook--read-store (runbook--file-key))))
            problems shell command expect targets)
       (if (assoc lang runbook--shells)
           (setq shell (cdr (assoc lang runbook--shells)))
@@ -820,8 +852,10 @@ the file."
                       :runner runner
                       :where where
                       :variables variables
-                      :hash (runbook-block-hash lang errexit-line command
-                                                (runbook--hash-variables variables store)))
+                      ;; What only the Emacs host knows would hash differently here.
+                      :hash (unless (cl-some (lambda (variable) (plist-get variable :host-only)) variables)
+                              (runbook-block-hash lang errexit-line command
+                                                  (runbook--hash-variables variables store))))
                 (nreverse problems)))))))
 
 (defun runbook-block-hash (lang errexit command &optional variables)
@@ -947,19 +981,25 @@ The result is a plist:
     :library            name of the called block, if any
     :setting-sources    origins of a library call's settings
     :variables          the runbook variables it gets; each a plist
-                        :name :value :sensitive :source :stored, and
-                        :problem when it is unresolved
-    :hash               `runbook-block-hash' of what the block runs
+                        :name :value :sensitive :source :stored
+                        :set-by, :problem when it is unresolved, and
+                        :host-only when only the Emacs host has it
+    :hash               `runbook-block-hash' of what the block runs;
+                        nil away from the Emacs host when it gets a
+                        :host-only variable
     :state              its latest state by that hash: DONE, FAIL
-                        or TODO (never run, or changed since)
+                        or TODO (never run, or changed since); without
+                        a hash, the state stored at its place
     :changed            non-nil when it changed since the last run
   :variables          those of the blocks that run, each name once
   :per-block-bindings non-nil for multiple commands including a call;
                       read :variables per block for the effective binding
   :where              plist (:host :directory :source), with :remote
-                      for a remote directory and :given when it is not
-                      the default
+                      for a remote directory, and :given and :value,
+                      the place as written, when it is not the default
   :runner             the runner's name, \"ghostel\" or \"manual\"
+  :review             who reviews a run that passes, \"agent\" (the
+                      step then becomes AGNT, not DONE), or nil
   :by-hand            the status set by hand, as text, or nil
   :blocked-by         earlier steps not yet done or skipped, each
                       ID (STATUS)
@@ -986,6 +1026,7 @@ Nothing in the buffer or elsewhere is changed."
           (stored (runbook--stored-block-states hashes))
           (count (length positions))
           (step-where (car (runbook--resolve-where heading-pos nil)))
+          (review (runbook--step-review heading-pos))
           problems blocks blocked-by input)
      (unless (and id (not (string-blank-p id)))
        (push "the step has no :ID: property" problems))
@@ -997,6 +1038,9 @@ Nothing in the buffer or elsewhere is changed."
          (dolist (issue (runbook--row-problems layout r)) (push issue problems))))
      (unless buffer-file-name
        (push "the runbook is not saved to a file" problems))
+     (when (and review (not (member review runbook--reviewers)))
+       (push (format ":REVIEW: %s: only %s reviews a step" review (string-join runbook--reviewers ", "))
+             problems))
      (dolist (problem (cdr declared))
        (push problem problems))
      (pcase kind
@@ -1028,10 +1072,10 @@ Nothing in the buffer or elsewhere is changed."
            for index from 1
            when (or (null block) (= index block))
            do (let* ((hash (plist-get plist :hash))
-                     (state (or (cdr (assoc hash stored)) "TODO")))
+                     (state (or (cdr (if hash (assoc hash stored) (nth (1- index) stored))) "TODO")))
                 (push (append (list :index index) plist
                               (list :state state
-                                    :changed (and (equal state "TODO")
+                                    :changed (and hash (equal state "TODO")
                                                   (runbook--block-changed-p index hash stored hashes))))
                       blocks)
                 (dolist (problem block-problems)
@@ -1053,9 +1097,11 @@ Nothing in the buffer or elsewhere is changed."
                (push (format "%s (%s)" name status) blocked-by)
                (unless out-of-order
                  (push (format "blocked by step %s (%s): %s" name status
-                               (if (member status runbook--failed-statuses)
-                                   "fix and re-run it, or mark it CNCL"
-                                 "run it first, mark it CNCL, or C-u C-c C-c to run out of order"))
+                               (cond ((equal status "AGNT")
+                                      "it waits on the agent; C-u C-c C-c runs out of order")
+                                     ((member status runbook--failed-statuses)
+                                      "fix and re-run it, or mark it CNCL")
+                                     (t "run it first, mark it CNCL, or C-u C-c C-c to run out of order")))
                        problems))))))
        (goto-char heading-pos)
        (list :id id :row (plist-get row :id)
@@ -1071,6 +1117,7 @@ Nothing in the buffer or elsewhere is changed."
              :per-block-bindings (and (cdr blocks) (cl-some (lambda (b) (plist-get b :library)) blocks) t)
              :where (if blocks (plist-get (car blocks) :where) step-where)
              :runner (if blocks (plist-get (car blocks) :runner) step-runner)
+             :review review
              :by-hand (runbook-step-hand-note)
              :blocked-by (nreverse blocked-by)
              :out-of-order (and out-of-order blocked-by t)
@@ -1540,7 +1587,7 @@ A remote one is checked over its connection."
          (lambda ()
            (runbook--set-status "NEXT")
            (org-entry-put nil "ATTEMPTS" (number-to-string (runbook-run-attempt run)))
-           (dolist (property '("EXIT" "VERDICT" "SET_BY" "SET_AT"))
+           (dolist (property '("EXIT" "VERDICT" "SET_BY" "SET_AT" "REVIEWED_BY" "REVIEWED_AT"))
              (org-entry-delete nil property))
            ;; A step the agent added late is new until it first runs.
            (when (member "new" (org-get-tags nil t))
@@ -1711,6 +1758,10 @@ PASSED says whether the run as a whole passed.  Return the status."
                   (t "FAIL"))))
     (let* ((states (mapcar (lambda (hash) (or (cdr (assoc hash stored)) "TODO")) hashes))
            (status (runbook--step-status passed states)))
+      ;; At a review point a passing step waits on the agent, which
+      ;; blocks the steps after it like FAIL does.
+      (when (and (equal status "DONE") (equal (runbook--step-review (point)) "agent"))
+        (setq status "AGNT"))
       (runbook--set-status status)
       ;; Only states of blocks still in the step are written back.  Also
       ;; for one block, so a block added later starts as TODO next to it.
@@ -2633,6 +2684,8 @@ details, except reasons the run is refused."
             "\n")
     (when-let* ((hand (plist-get resolution :by-hand)))
       (insert (propertize (concat "status " hand) 'face 'warning) "\n"))
+    (when (equal (plist-get resolution :review) "agent")
+      (insert "review point: once it passes it is AGNT until the agent reviews it\n"))
     (insert (runbook--describe-where where) "\n")
     (unless (plist-get resolution :per-block-bindings)
       (dolist (variable (plist-get resolution :variables))

@@ -1,0 +1,111 @@
+# -*- mode: org; mode: runbook -*-
+#+title: Inspect two approver keys, with a review point (local fixtures only)
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+#+PROPERTY: VAR-phrase+sensitive
+
+Copy this file to the agent's host, open the copy from the Emacs host over
+TRAMP, and run it there. These are labels, not real devices. Type a phrase
+first. Then, in each row, run Identify and Inspect. The backup key's Inspect
+fails; leave it failed. The primary key's Inspect passes, but it is a review
+point: it stops at AGNT, which holds back its Record. The agent then reads
+the state with =runbook status= and =runbook preview=, and settles the review
+with =runbook review FILE primary-inspect --accept=; this buffer reloads and
+the primary key's Record can run.
+
+* Preconditions
+** TODO Type a made-up phrase
+:PROPERTIES:
+:ID: phrase
+:INPUT: phrase+sensitive
+:END:
+Any made-up word: it stays on the Emacs host and shows as •••• elsewhere.
+
+* Inspect the keys
+:PROPERTIES:
+:MATRIX: t
+:END:
+#+begin: runbook-grid
+| Row         | Identify | Inspect | Record |
+|-------------+----------+---------+--------|
+| hsm-primary | [[runbook-step:primary-identify][TODO]]     | [[runbook-step:primary-inspect][TODO]]    | [[runbook-step:primary-record][TODO]]   |
+| hsm-backup  | [[runbook-step:backup-identify][TODO]]     | [[runbook-step:backup-inspect][TODO]]    | [[runbook-step:backup-record][TODO]]   |
+#+end:
+
+** hsm-primary
+:PROPERTIES:
+:ID: primary
+:VAR-key: hsm-primary
+:END:
+
+*** TODO Identify
+:PROPERTIES:
+:ID: primary-identify
+:END:
+#+CALL: identify-key()
+
+*** TODO Inspect
+:PROPERTIES:
+:ID: primary-inspect
+:REVIEW: agent
+:END:
+The agent checks the output names this key before its label is recorded.
+#+CALL: inspect-key()
+
+*** TODO Record
+:PROPERTIES:
+:ID: primary-record
+:END:
+#+CALL: record-key()
+
+** hsm-backup
+:PROPERTIES:
+:ID: backup
+:VAR-key: hsm-backup
+:END:
+
+*** TODO Identify
+:PROPERTIES:
+:ID: backup-identify
+:END:
+#+CALL: identify-key()
+
+*** TODO Inspect
+:PROPERTIES:
+:ID: backup-inspect
+:REVIEW: agent
+:END:
+The agent checks the output names this key before its label is recorded.
+#+CALL: inspect-key()
+
+*** TODO Record
+:PROPERTIES:
+:ID: backup-record
+:END:
+#+CALL: record-key()
+
+* Wrap up
+** TODO Finish
+:PROPERTIES:
+:ID: finish
+:END:
+#+begin_src sh :expect contains "all inspected"
+echo "all inspected"
+#+end_src
+
+* Library :library:
+#+name: identify-key
+#+begin_src sh :var key="demo" :expect contains "checking"
+echo "checking $key ($sl_row)"
+#+end_src
+
+The backup key fails here on purpose.
+#+name: inspect-key
+#+begin_src sh :var key="demo" :expect contains "inspected"
+test "$key" != hsm-backup
+printf 'inspected %s with a phrase of %d characters\n' "$key" "${#phrase}"
+#+end_src
+
+#+name: record-key
+#+begin_src sh :var key="demo"
+printf '%s\n' "$key" > "$sl_tmp/label"
+#+end_src

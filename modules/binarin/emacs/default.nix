@@ -92,32 +92,38 @@ in
         final.callPackage ./_package {
           emacsBasePackage = base;
           bleedingEmacsPackages = final.bleeding.emacsPackages;
-          emacsPackagesFn = epkgs: [
-            (epkgs.melpaBuild {
-              pname = "niri-rpc";
-              version = "0.0.0";
-              src = inputs.emacs-niri-awareness;
-            })
-            (epkgs.melpaBuild {
-              pname = "tramp-rpc";
-              version = "0.10.0";
-              src = inputs.emacs-tramp-rpc;
-              packageRequires = with epkgs; [
-                msgpack
-              ];
-            })
-            # Built in this package set from zwanenzang's own packaging, so
-            # it matches whichever Emacs the consumer builds, and does not
-            # depend on zwanenzang's overlay being applied to `pkgs`.
-            (epkgs.callPackage "${inputs.zwanenzang}/nix/_packages/zwanenzang-el.nix" {
-              zwanenzang =
-                inputs.zwanenzang.packages.${final.stdenv.hostPlatform.system}.zwanenzang;
-            })
-            # The same ghostel the configuration's package list takes.
-            (epkgs.callPackage ../../../tools/runbook/package.nix {
-              ghostel = final.bleeding.emacsPackages.ghostel or epkgs.ghostel;
-            })
-          ];
+          emacsPackagesFn =
+            epkgs:
+            let
+              runbook = epkgs.callPackage ../../../tools/runbook/package.nix { };
+            in
+            [
+              (epkgs.melpaBuild {
+                pname = "niri-rpc";
+                version = "0.0.0";
+                src = inputs.emacs-niri-awareness;
+              })
+              (epkgs.melpaBuild {
+                pname = "tramp-rpc";
+                version = "0.10.0";
+                src = inputs.emacs-tramp-rpc;
+                packageRequires = with epkgs; [
+                  msgpack
+                ];
+              })
+              # Built in this package set from zwanenzang's own packaging, so
+              # it matches whichever Emacs the consumer builds, and does not
+              # depend on zwanenzang's overlay being applied to `pkgs`.
+              (epkgs.callPackage "${inputs.zwanenzang}/nix/_packages/zwanenzang-el.nix" {
+                zwanenzang = inputs.zwanenzang.packages.${final.stdenv.hostPlatform.system}.zwanenzang;
+              })
+              runbook
+              # The same ghostel the configuration's package list takes.
+              (epkgs.callPackage ../../../tools/runbook/ghostel-package.nix {
+                inherit runbook;
+                ghostel = final.bleeding.emacsPackages.ghostel or epkgs.ghostel;
+              })
+            ];
           flakyConfigDir =
             { emacsWithPackages, ... }:
             final.stdenv.mkDerivation {

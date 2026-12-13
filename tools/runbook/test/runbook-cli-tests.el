@@ -1,0 +1,467 @@
+;;; runbook-cli-tests.el --- Review points and the runbook command -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Review points (:REVIEW: agent) in the runner, and the batch command
+;; of runbook-cli.el: status, preview and review.  The command runs on
+;; the file the test book saved, away from the Emacs host, as it would on
+;; the agent's host.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'runbook-tests)
+(require 'runbook-cli)
+
+(defconst runbook-cli-test-book "\
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+* Look around
+:PROPERTIES:
+:REVIEW: agent
+:END:
+** TODO Look
+:PROPERTIES:
+:ID: look
+:END:
+#+begin_src sh :expect contains \"seen\"
+echo seen
+#+end_src
+* Act
+** TODO Act on it
+:PROPERTIES:
+:ID: act
+:END:
+#+begin_src sh
+echo acted
+#+end_src
+")
+
+(defconst runbook-cli-test-matrix "\
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+* Keys
+:PROPERTIES:
+:MATRIX: t
+:END:
+#+begin: runbook-grid
+#+end:
+** Key a
+:PROPERTIES:
+:ID: a
+:VAR-key: key-a
+:END:
+*** TODO Inspect
+:PROPERTIES:
+:ID: a-inspect
+:REVIEW: agent
+:END:
+#+begin_src sh
+echo \"inspect $key\"
+#+end_src
+*** TODO Record
+:PROPERTIES:
+:ID: a-record
+:END:
+#+begin_src sh
+echo \"record $key\"
+#+end_src
+** Key b
+:PROPERTIES:
+:ID: b
+:VAR-key: key-b
+:END:
+*** TODO Inspect
+:PROPERTIES:
+:ID: b-inspect
+:REVIEW: agent
+:END:
+#+begin_src sh
+echo \"inspect $key\"
+#+end_src
+*** TODO Record
+:PROPERTIES:
+:ID: b-record
+:END:
+#+begin_src sh
+echo \"record $key\"
+#+end_src
+* Wrap up
+** TODO Finish
+:PROPERTIES:
+:ID: finish
+:END:
+#+begin_src sh
+echo done
+#+end_src
+")
+
+(defun runbook-cli-test-json (&rest args)
+  "Run the runbook command on ARGS and parse its JSON output."
+  (json-parse-string (runbook-cli-run args) :object-type 'alist :array-type 'list
+                     :null-object nil :false-object nil))
+
+(defun runbook-cli-test-step (status target)
+  "Return the step TARGET, ID or ID@ROW, of the parsed STATUS."
+  (cl-loop for entry in (alist-get 'steps status)
+           append (if (alist-get 'matrix entry)
+                      (cl-loop for row in (alist-get 'rows entry) append (alist-get 'steps row))
+                    (list entry))
+           into steps
+           finally return (cl-find target steps :key (lambda (step) (alist-get 'target step))
+                                   :test #'equal)))
+
+(defun runbook-cli-test-variable (variables name)
+  "Return the variable NAME among the parsed VARIABLES."
+  (cl-find name variables :key (lambda (variable) (alist-get 'name variable)) :test #'equal))
+
+(defun runbook-cli-test-revert ()
+  "Revert the runbook buffer as `auto-revert-mode' does after an outside write."
+  (should (runbook--file-changed-p))
+  (should-not (buffer-modified-p))
+  (auto-revert-handler)
+  (should-not (runbook--file-changed-p)))
+
+
+;;; Review points
+
+(ert-deftest runbook-cli-test-review-point-waits-on-the-agent ()
+  (runbook-test-with-book runbook-cli-test-book
+    ;; :REVIEW: on the phase is inherited by its step.
+    (should (equal (plist-get (runbook-resolve-step "look") :review) "agent"))
+    (should-not (plist-get (runbook-resolve-step "act" nil t) :review))
+    (runbook-test-run "look" "seen\n" 0)
+    (should (equal (runbook-test-status "look") "AGNT"))
+    (should (equal (runbook-run-step-status (car runbook-test-runs)) "AGNT"))
+    (should (equal (runbook-test-property "look" "VERDICT") "pass"))
+    (should (string-match-p "^\\*\\* AGNT Look$" (runbook-test-disk-text file)))
+    ;; AGNT blocks the next step, which can still run out of order.
+    (should (member "blocked by step look (AGNT): it waits on the agent; C-u C-c C-c runs out of order"
+                    (plist-get (runbook-resolve-step "act") :problems)))
+    (let ((ahead (runbook-resolve-step "act" nil t)))
+      (should-not (plist-get ahead :problems))
+      (should (plist-get ahead :out-of-order)))
+    (let ((runbook-run-function (runbook-test-runner (cons "acted\n" 0))))
+      (runbook--start (current-buffer) (runbook-resolve-step "act" nil t)))
+    (should (equal (runbook-test-status "act") "DONE"))))
+
+(ert-deftest runbook-cli-test-failing-review-point-fails ()
+  (runbook-test-with-book runbook-cli-test-book
+    (runbook-test-run "look" "nothing\n" 0)
+    (should (equal (runbook-test-status "look") "FAIL"))
+    (runbook-test-run "look" "seen\n" 0)
+    (should (equal (runbook-test-status "look") "AGNT"))))
+
+(ert-deftest runbook-cli-test-review-point-in-a-matrix-row ()
+  (runbook-test-with-book runbook-cli-test-matrix
+    (runbook-test-run "a-inspect" "inspect key-a\n" 0)
+    (runbook-test-run "b-inspect" "inspect key-b\n" 1)
+    (should (equal (runbook-test-status "a-inspect") "AGNT"))
+    (should (equal (runbook-test-status "b-inspect") "FAIL"))
+    ;; Only its own row waits; the grid shows it.
+    (should (plist-get (runbook-resolve-step "a-record") :blocked-by))
+    (should (string-match-p "\\[\\[runbook-step:a-inspect\\]\\[AGNT\\]\\]" (runbook-test-disk-text file)))))
+
+(ert-deftest runbook-cli-test-unknown-reviewer-is-refused ()
+  (runbook-test-with-book (string-replace ":REVIEW: agent" ":REVIEW: human" runbook-cli-test-book)
+    (should (member ":REVIEW: human: only agent reviews a step"
+                    (plist-get (runbook-resolve-step "look") :problems)))))
+
+(ert-deftest runbook-cli-test-a-new-run-clears-the-review ()
+  (runbook-test-with-book runbook-cli-test-book
+    (runbook-test-run "look" "seen\n" 0)
+    (runbook-cli-run (list "review" file "look" "--accept"))
+    (runbook-cli-test-revert)
+    (should (equal (runbook-test-property "look" "REVIEWED_BY") "agent"))
+    (runbook-test-run "look" "seen\n" 0)
+    (should (equal (runbook-test-status "look") "AGNT"))
+    (should-not (runbook-test-property "look" "REVIEWED_BY"))
+    (should-not (runbook-test-property "look" "REVIEWED_AT"))))
+
+
+;;; status
+
+(ert-deftest runbook-cli-test-status-json ()
+  (runbook-test-with-book runbook-cli-test-matrix
+    (runbook-test-run "a-inspect" "inspect key-a\n" 0)
+    (runbook-test-run "b-inspect" "first\n" 1)
+    (runbook-test-run "b-inspect" "inspect key-b\n" 2)
+    (let* ((status (runbook-cli-test-json "status" file "--json"))
+           (counts (alist-get 'counts status))
+           (matrix (car (alist-get 'steps status)))
+           (row-b (cadr (alist-get 'rows matrix)))
+           (b-inspect (runbook-cli-test-step status "b-inspect@b"))
+           (a-inspect (runbook-cli-test-step status "a-inspect@a"))
+           (finish (runbook-cli-test-step status "finish")))
+      (should (equal (alist-get 'file status) file))
+      (should (equal (alist-get 'total counts) 5))
+      (should (equal (alist-get 'AGNT counts) 1))
+      (should (equal (alist-get 'FAIL counts) 1))
+      (should (equal (alist-get 'TODO counts) 3))
+      ;; Each row's first unfinished cell is next, also a failed one.
+      (should (equal (alist-get 'next status) '("a-inspect@a" "b-inspect@b")))
+      (should (alist-get 'matrix matrix))
+      (should (equal (alist-get 'phase matrix) "Keys"))
+      (should (equal (alist-get 'row row-b) "b"))
+      (should (equal (alist-get 'vars row-b) '((key . "key-b"))))
+      (should (equal (mapcar (lambda (cell) (alist-get 'id cell)) (alist-get 'steps row-b))
+                     '("b-inspect" "b-record")))
+      (should (equal (alist-get 'status a-inspect) "AGNT"))
+      (should (equal (alist-get 'review a-inspect) "agent"))
+      (should (equal (alist-get 'exit a-inspect) 0))
+      (should (equal (alist-get 'status b-inspect) "FAIL"))
+      (should (equal (alist-get 'row b-inspect) "b"))
+      (should (equal (alist-get 'phase b-inspect) "Keys"))
+      (should (equal (alist-get 'attempts b-inspect) 2))
+      (should (equal (alist-get 'exit b-inspect) 2))
+      (should (equal (alist-get 'result_tail b-inspect) "inspect key-b"))
+      (should (equal (alist-get 'log b-inspect)
+                     (expand-file-name "book.d/b-inspect@b.log" dir)))
+      (should (equal (alist-get 'logs_previous b-inspect)
+                     (list (expand-file-name "book.d/b-inspect@b.1.log" dir))))
+      (should (equal (alist-get 'blocked_by (runbook-cli-test-step status "b-record@b"))
+                     '("b-inspect (FAIL)")))
+      (should (equal (alist-get 'phase finish) "Wrap up"))
+      (should (= (length (alist-get 'blocked_by finish)) 4))
+      ;; Where a step without :WHERE: runs is for the Emacs host to say.
+      (should (equal (alist-get 'host (alist-get 'where finish)) "emacs-host"))
+      (should-not (alist-get 'resolvable_here (alist-get 'where finish)))
+      (should (equal (alist-get 'variables status)
+                     '(((name . "key") (value . "key-a") (sensitive) (masked) (resolvable_here . t)
+                        (empty) (source . ":VAR-key: on \"Key a\"") (set_by))
+                       ((name . "key") (value . "key-b") (sensitive) (masked) (resolvable_here . t)
+                        (empty) (source . ":VAR-key: on \"Key b\"") (set_by)))))
+      (should-not (alist-get 'problems status)))))
+
+(ert-deftest runbook-cli-test-status-text ()
+  (runbook-test-with-book runbook-cli-test-matrix
+    (runbook-test-run "a-inspect" "inspect key-a\n" 0)
+    (runbook-test-run "b-inspect" "inspect key-b\n" 1)
+    (should (equal (runbook-cli-run (list "status" file))
+                   (concat file ": 0/5 done, next: a-inspect@a, b-inspect@b
+Keys (matrix)
+  row  Inspect  Record
+  a    AGNT     TODO
+  b    FAIL     TODO
+  AGNT a-inspect@a  attempts 1, exit 0, review agent
+  FAIL b-inspect@b  attempts 1, exit 1, review agent
+Wrap up
+  TODO finish  blocked by a-inspect (AGNT) (+3 more)
+")))))
+
+(ert-deftest runbook-cli-test-status-reports-problems ()
+  (runbook-test-with-book (concat runbook-cli-test-book "* Later\n:PROPERTIES:\n:VAR-Bad: x\n:END:\n")
+    (let ((status (runbook-cli-test-json "status" file "--json")))
+      (should (equal (alist-get 'problems status)
+                     '(":VAR-Bad: on \"Later\": runbook variables are lowercase shell names"))))))
+
+
+;;; preview
+
+(ert-deftest runbook-cli-test-preview-json ()
+  (runbook-test-with-book (concat runbook-cli-test-book "* Library :library:
+#+name: greet
+#+begin_src sh
+echo hi
+#+end_src
+")
+    (runbook-test-replace-in-book "echo acted" "<<greet>>\necho acted")
+    ;; Without a step: the first one next.
+    (let ((preview (runbook-cli-test-json "preview" file)))
+      (should (equal (alist-get 'id preview) "look"))
+      (should (equal (alist-get 'review preview) "agent"))
+      (should (equal (alist-get 'blocked_by preview) nil))
+      (should-not (alist-get 'problems preview)))
+    (let* ((preview (runbook-cli-test-json "preview" file "act"))
+           (block (car (alist-get 'blocks preview))))
+      (should (equal (alist-get 'command block) "echo hi\necho acted"))
+      (should (equal (alist-get 'noweb block) '("greet")))
+      (should (equal (alist-get 'errexit block) "set -eu"))
+      ;; Its hash is the one the Emacs host computes: no host-only value.
+      (should (equal (alist-get 'hash block)
+                     (plist-get (car (plist-get (runbook-resolve-step "act" nil t) :blocks)) :hash)))
+      (should (equal (alist-get 'blocked_by preview) '("look (TODO)")))
+      (should (equal (alist-get 'problems preview)
+                     '("blocked by step look (TODO): run it first, mark it CNCL, or C-u C-c C-c to run out of order"))))))
+
+(ert-deftest runbook-cli-test-preview-names-a-cell ()
+  (runbook-test-with-book runbook-cli-test-matrix
+    (let ((preview (runbook-cli-test-json "preview" file "b-record@b")))
+      (should (equal (alist-get 'row preview) "b"))
+      (should (equal (alist-get 'command (car (alist-get 'blocks preview))) "echo \"record $key\""))
+      (should (equal (alist-get 'blocked_by preview) '("b-inspect (TODO)"))))
+    (should (equal (cadr (should-error (runbook-cli-run (list "preview" file "b-record@a"))))
+                   "Step b-record is in row b, not in row a"))
+    (should-error (runbook-cli-run (list "preview" file "missing")) :type 'user-error)))
+
+
+;;; Values only the Emacs host has
+
+(defconst runbook-cli-test-sensitive-book "\
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+* Keys
+:PROPERTIES:
+:VAR-pin+sensitive:
+:VAR-name+sensitive: alice-the-admin
+:END:
+** TODO Enter the PIN
+:PROPERTIES:
+:ID: enter-pin
+:INPUT: pin+sensitive
+:END:
+** TODO Use it
+:PROPERTIES:
+:ID: use
+:END:
+#+begin_src sh
+echo \"$pin $name\" > \"$sl_tmp/x\"
+#+end_src
+** TODO Elsewhere
+:PROPERTIES:
+:ID: elsewhere
+:WHERE: /ssh:other-host:/srv/
+:END:
+#+begin_src sh
+ls \"$sl_tmp\"
+#+end_src
+")
+
+(ert-deftest runbook-cli-test-host-only-values-are-masked ()
+  (runbook-test-with-book runbook-cli-test-sensitive-book
+    (runbook--write-step (current-buffer) "enter-pin"
+                         (lambda ()
+                           (runbook--fill-slot (point) "pin" "123456" "enter-pin")
+                           (runbook--set-status "DONE")))
+    (should (string-match-p "^:VAR-pin\\+sensitive: ••••$" (runbook-test-disk-text file)))
+    ;; On the Emacs host it resolves, with a hash.
+    (should (plist-get (car (plist-get (runbook-resolve-step "use") :blocks)) :hash))
+    (should-not (plist-get (runbook-resolve-step "use") :problems))
+    (let* ((output (runbook-cli-run (list "preview" file "use")))
+           (preview (json-parse-string output :object-type 'alist :array-type 'list
+                                       :null-object nil :false-object nil))
+           (block (car (alist-get 'blocks preview)))
+           (pin (runbook-cli-test-variable (alist-get 'variables preview) "pin"))
+           (name (runbook-cli-test-variable (alist-get 'variables preview) "name"))
+           (tmp (runbook-cli-test-variable (alist-get 'variables preview) "sl_tmp")))
+      (should-not (string-search "123456" output))
+      (should-not (string-search "alice-the-admin" output))
+      ;; Kept on the Emacs host: masked there, not resolvable here, no problem.
+      (should (equal (alist-get 'value pin) "••••"))
+      (should (alist-get 'masked pin))
+      (should-not (alist-get 'resolvable_here pin))
+      (should (equal (alist-get 'set_by pin) "enter-pin"))
+      (should-not (alist-get 'problem pin))
+      ;; Written into the file: masked, though it could be read here.
+      (should (equal (alist-get 'value name) "••••"))
+      (should (alist-get 'resolvable_here name))
+      (should-not (alist-get 'value tmp))
+      (should (equal (alist-get 'generated tmp) "emacs-host"))
+      (should-not (alist-get 'resolvable_here tmp))
+      (should-not (alist-get 'problem tmp))
+      ;; The hash would differ from the Emacs host's: it is left out.
+      (should-not (alist-get 'hash block))
+      (should-not (alist-get 'problems preview)))
+    (let ((status (runbook-cli-run (list "status" file "--json"))))
+      (should-not (string-search "123456" status))
+      (should-not (string-search "alice-the-admin" status))
+      (let ((pin (runbook-cli-test-variable
+                  (alist-get 'variables (json-parse-string status :object-type 'alist :array-type 'list
+                                                           :null-object nil :false-object nil))
+                  "pin")))
+        (should (equal (alist-get 'value pin) "••••"))
+        (should-not (alist-get 'resolvable_here pin))))
+    ;; sl_tmp on another host is still a problem of the runbook.
+    (should (member "sl_tmp is on the Emacs host; not available on other-host"
+                    (alist-get 'problems (runbook-cli-test-json "preview" file "elsewhere"))))))
+
+(ert-deftest runbook-cli-test-host-only-hash-keeps-the-state-at-its-place ()
+  (runbook-test-with-book runbook-cli-test-sensitive-book
+    (runbook--write-step (current-buffer) "enter-pin"
+                         (lambda ()
+                           (runbook--fill-slot (point) "pin" "123456" "enter-pin")
+                           (runbook--set-status "DONE")))
+    (runbook-test-run "use" "" 0)
+    (let ((block (car (alist-get 'blocks (runbook-cli-test-json "preview" file "use")))))
+      (should-not (alist-get 'hash block))
+      (should (equal (alist-get 'state block) "DONE")))))
+
+
+;;; review
+
+(ert-deftest runbook-cli-test-review-accept ()
+  (runbook-test-with-book runbook-cli-test-book
+    (runbook-test-run "look" "seen\n" 0)
+    (set-file-modes file #o640)
+    (let ((inode (file-attribute-inode-number (file-attributes file))))
+      (should (equal (runbook-cli-run (list "review" file "look" "--accept")) "look: AGNT -> DONE\n"))
+      ;; Replaced by a rename: a new file, with the old one's mode, and no
+      ;; temporary file left behind.
+      (should-not (equal (file-attribute-inode-number (file-attributes file)) inode))
+      (should (= (file-modes file) #o640))
+      (should (equal (directory-files dir nil "\\`[^.]") '("book.d" "book.org"))))
+    (should-not (directory-files dir nil "\\.tmp\\'"))
+    ;; The runbook's buffer reverts to it, and the next step can run.
+    (runbook-cli-test-revert)
+    (should (equal (runbook-test-status "look") "DONE"))
+    (should (equal (runbook-test-property "look" "REVIEWED_BY") "agent"))
+    (should (string-match-p "\\`\\[[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\} .* [0-9]\\{2\\}:[0-9]\\{2\\}\\]\\'"
+                            (runbook-test-property "look" "REVIEWED_AT")))
+    (should-not (plist-get (runbook-resolve-step "act") :problems))))
+
+(ert-deftest runbook-cli-test-review-reject ()
+  (runbook-test-with-book runbook-cli-test-book
+    (runbook-test-run "look" "seen\n" 0)
+    (should (equal (runbook-cli-run (list "review" file "look" "--reject" "saw the wrong\nthing"))
+                   "look: AGNT -> FAIL\n"))
+    (runbook-cli-test-revert)
+    (should (equal (runbook-test-status "look") "FAIL"))
+    (should (equal (runbook-test-property "look" "REVIEWED_BY") "agent"))
+    (should (string-match-p ":END:\nRejected in review by the agent \\[[^]]+\\]: saw the wrong thing\n#\\+begin_src"
+                            (runbook-test-disk-text file)))
+    (should (should-error (runbook-cli-run (list "review" file "look" "--reject" "  "))
+                          :type 'runbook-cli-usage))))
+
+(ert-deftest runbook-cli-test-review-a-cell-updates-the-grid ()
+  (runbook-test-with-book runbook-cli-test-matrix
+    (runbook-test-run "a-inspect" "inspect key-a\n" 0)
+    (runbook-cli-run (list "review" file "a-inspect@a" "--accept"))
+    (should (string-match-p "\\[\\[runbook-step:a-inspect\\]\\[DONE\\]\\]" (runbook-test-disk-text file)))
+    (runbook-cli-test-revert)
+    (should-not (plist-get (runbook-resolve-step "a-record") :problems))))
+
+(ert-deftest runbook-cli-test-review-refuses-a-step-not-waiting ()
+  (runbook-test-with-book runbook-cli-test-book
+    (runbook-test-run "look" "nothing\n" 0)
+    (let ((before (runbook-test-disk-text file))
+          (inode (file-attribute-inode-number (file-attributes file))))
+      (should (equal (cadr (should-error (runbook-cli-run (list "review" file "look" "--accept"))))
+                     "Step look is FAIL, not AGNT: only a step waiting on the agent is reviewed"))
+      (should-error (runbook-cli-run (list "review" file "act" "--accept")))
+      (should (equal (runbook-test-disk-text file) before))
+      (should (equal (file-attribute-inode-number (file-attributes file)) inode)))))
+
+(ert-deftest runbook-cli-test-review-refuses-when-the-file-changes-meanwhile ()
+  (runbook-test-with-book runbook-cli-test-book
+    (runbook-test-run "look" "seen\n" 0)
+    (let ((meanwhile (concat (runbook-test-disk-text file) "* Added meanwhile\n")))
+      (advice-add 'runbook--refresh-grids :before
+                  (lambda () (with-temp-file file (insert meanwhile)))
+                  '((name . runbook-cli-test-meanwhile)))
+      (unwind-protect
+          (should (string-match-p "changed while it was being reviewed"
+                                  (cadr (should-error (runbook-cli-run (list "review" file "look" "--accept"))))))
+        (advice-remove 'runbook--refresh-grids 'runbook-cli-test-meanwhile))
+      (should (equal (runbook-test-disk-text file) meanwhile))
+      (should-not (directory-files dir nil "\\.tmp\\'")))))
+
+
+;;; The command line
+
+(ert-deftest runbook-cli-test-usage-errors ()
+  (dolist (args '(() ("frobnicate") ("status") ("status" "a" "b") ("preview" "f" "a" "b")
+                  ("review" "f" "id") ("review" "f" "id" "--reject") ("review" "f" "id" "--maybe")))
+    (should-error (runbook-cli-run args) :type 'runbook-cli-usage))
+  (should (string-prefix-p "usage: runbook status" (runbook-cli-run '("--help"))))
+  (should-error (runbook-cli-run '("status" "/nonexistent/book.org"))))
+
+(provide 'runbook-cli-tests)
+;;; runbook-cli-tests.el ends here

@@ -11,6 +11,12 @@ same thing.
   Emacs host or over TRAMP on another.
 - `runbook-library.el`: data-only calls and same-file noweb expansion.
 - `runbook-matrix.el`: row and step discovery, the status grid and its links.
+- `runbook-cli.el`: the `runbook` command (`status`, `preview`, `review`),
+  for agents on any host, in `emacs --batch`.
+- `package.nix`: the Emacs package of all but the runner;
+  `ghostel-package.nix`: the ghostel runner, which alone needs ghostel.
+  The `runbook` command is `packages.runbook` (`modules/runbook.nix`).
+- `examples/sl-337-demo.org`: a review point and the `runbook` command.
 - `examples/sl-336-demo.org`: a four-key matrix; no hardware needed.
 - `examples/demo.org`: a four-step demo.
 - `examples/sl-335-demo.org`: variables, `:extract`, an input step, a
@@ -142,8 +148,8 @@ some-command --flag
 - A **step** is a heading with a status keyword and a unique `:ID:`. The
   keywords are those of the Emacs configuration: `TODO` not started,
   `NEXT` the current step (running, or some of its blocks done), `FAIL`
-  failed, `AGNT` waiting on the agent at a review point (reserved for
-  review points), `DONE` done, `CNCL` skipped. A step holds one or more
+  failed, `AGNT` waiting on the agent (a review point, or a placeholder
+  the agent replaces), `DONE` done, `CNCL` skipped. A step holds one or more
   src blocks or same-file library calls, its commands in order, in `sh`, `bash`, `zsh` or `shell`
   (the latter runs `shell-file-name`). Steps run in document order: every
   earlier step not `DONE` or `CNCL` (so `TODO`, `NEXT`, `FAIL`, `AGNT`)
@@ -160,6 +166,15 @@ some-command --flag
 - **`:new:`**: the agent tags steps it adds late `:new:`; the runner drops
   the tag when the step first runs. The configuration gives the tag a
   face (`b-org.el`); runbook-mode falls back to `warning`.
+- **Review points**: `:REVIEW: agent` on a step, or on an ancestor (a
+  phase, a matrix phase or row) or `#+PROPERTY: REVIEW agent` for the
+  file, makes a run that passes leave the step `AGNT` instead of `DONE`,
+  so the steps after it wait until the agent has read the output and
+  settled it with `runbook review` (below); `C-u C-c C-c` still runs
+  ahead. A run that fails is `FAIL` as usual. Only runs are gated, not
+  input or checklist steps. The preview says `review point`. The review
+  records `:REVIEWED_BY: agent` and `:REVIEWED_AT:`; the next run clears
+  both.
 - **Errexit**: each block runs in its own shell with `set -euo pipefail`
   (bash, zsh, ksh) or `set -eu` (other shells, such as `sh`) before it, so
   it stops at its first failing command or unset variable. `:errexit no`
@@ -371,8 +386,8 @@ it ends:
   one block) takes its block's state from its keyword. The preview shows
   each block's hash and latest state;
 - the keyword becomes `FAIL` if the run failed or any block's latest state
-  is `FAIL`, `DONE` once every block's latest state is `DONE`, `NEXT` when
-  some are, and `TODO` otherwise. So a step can be finished block by
+  is `FAIL`, `DONE` once every block's latest state is `DONE` (`AGNT` at a
+  review point), `NEXT` when some are, and `TODO` otherwise. So a step can be finished block by
   block: running only its second block leaves it `NEXT` until the others
   are done too. The
   keyword is recomputed only when a run ends, so editing a block of a
@@ -399,6 +414,48 @@ and type a go or stop token, which the terminal does not echo.
 The buffer follows its file (`auto-revert-mode`, remote files too), reverts
 before every write a run makes and saves right after. Plain Babel
 evaluation is off in a runbook, so nothing runs where the file lives.
+
+## The runbook command
+
+`runbook` reads a runbook's state without Emacs, for an agent on any host;
+it is `emacs-nox --batch -Q` with only runbook's Lisp and Org on its load
+path, and the same resolution as the preview.
+
+```sh
+runbook status FILE [--json]
+runbook preview FILE [ID[@ROW]]
+runbook review FILE ID[@ROW] --accept | --reject REASON
+```
+
+- `status`: `n/m done` and the steps that are next, then a line per step
+  (keyword, id, attempts, exit, verdict, review, blocker), a matrix phase
+  as a grid of keywords with a line for each `NEXT`, `FAIL` or `AGNT`
+  cell. `--json` gives `{file, counts, next, steps, variables,
+  problems}`; a step has `id, target, title, phase, row, status, kind,
+  attempts, exit, verdict, by_hand, review, reviewed_by, sensitive,
+  where, blocked_by, problems, result_tail` (the last lines of its latest
+  results), `log` and `logs_previous`; a matrix phase is `{matrix, id,
+  phase, rows: [{row, title, vars, steps}]}`; `variables` are the
+  declarations, with value, source and `set_by`.
+- `preview`: what `runbook-resolve-step-at` says about the step, as JSON:
+  commands with `<<noweb>>` and `#+CALL` resolved, where, variables with
+  their sources, flags, blockers and problems. Without an id, the first
+  step that is next. A cell is `ID@ROW` or its `ID`.
+- `review`: the only write. It refuses a step that is not `AGNT`;
+  `--accept` makes it `DONE`, `--reject REASON` makes it `FAIL` and adds
+  `Rejected in review by the agent [time]: REASON` under its properties.
+  It writes a temporary file next to the runbook and renames it over it,
+  after checking nothing else wrote the file meanwhile, so Emacs reverts
+  the buffer to the whole new text.
+
+Values only the Emacs host has are never read: a sensitive value it
+keeps is `"value": "••••", "masked": true, "resolvable_here": false`,
+`sl_tmp` is `"generated": "emacs-host"`, and neither is a problem. A
+block that gets one has no `hash` (it would differ from the Emacs host's);
+its `state` is the one stored at its place. A step without a remote
+`:WHERE:` runs on `"emacs-host"`, whose directories are not resolved
+here. Logs are read from `FILE.d/` as they are. Exit status: 0 done, 1
+refused (nothing written), 2 usage error.
 
 ## Demo
 
@@ -438,6 +495,19 @@ step prints `hostname` over tramp-rpc on the host of `#+PROPERTY: WHERE`
 at the top of the file, `/rpc:claude-nixos-config:/tmp` (change it to
 any host you can reach). The first phase overrides it with
 `:WHERE: ~/`, so its steps run here.
+
+`examples/sl-337-demo.org` shows a review point and the `runbook`
+command, best with the file on the agent's host, opened over TRAMP. Copy
+it there (`~/runbooks/sl-337-demo/sl-337-demo.org`) and open
+`/ssh:HOST:~/runbooks/sl-337-demo/sl-337-demo.org`. Type a phrase, then
+run Identify and Inspect in both rows: the backup key's Inspect fails
+(`FAIL`), the primary key's passes and stops at `AGNT`, so its Record
+waits. On the agent's host, `runbook status FILE` and `--json` show both,
+and `phrase` as `••••`, not resolvable there; `runbook preview FILE
+primary-record` shows it blocked by `primary-inspect (AGNT)`, its `sl_tmp`
+generated on the Emacs host; `runbook review FILE primary-inspect
+--accept` settles the review. The buffer
+reloads by itself, the grid shows `DONE`, and Record can run.
 
 `examples/sl-336-demo.org` uses only fixture labels, local shell commands and
 `sl_tmp`. Copy it to `/tmp/sl-336-demo.org` and open that copy with
