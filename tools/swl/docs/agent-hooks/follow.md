@@ -6,7 +6,7 @@ They read again every `--interval` seconds (default 10, at least 1) what
 `swl status` (or `swl ls`) reads, and show what changed as CI, a mirror
 and the forge move. Read-only: they act on nothing, take no land or bump
 lock and write nothing, so agents may run them, also while the owner's
-`swl land` runs. `--no-fetch` reads as without `--follow`, but under
+lander (`swl land`) runs. `--no-fetch` reads as without `--follow`, but under
 `ls --no-fetch` a row `unknown` only as the forge is not read waits for
 anyone (rerun without it), not nobody. `ls --local` does not follow.
 
@@ -30,7 +30,7 @@ A look that fails is tried again at the next interval; three in a row,
 or one still failing at the deadline, fail the run (exit 2). A first look
 that fails is not tried again (exit 2). A followed workspace that is gone
 (landed or removed) ends `status --follow` at once, exit 0, as
-`land --follow` takes it.
+`swl land` takes it.
 
 ## Exit status
 

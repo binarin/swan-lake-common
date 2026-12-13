@@ -74,7 +74,9 @@ All work in progress, from anywhere:
   (`swan-lake-current`): promoted, not bumped (`swl bump`, the owner's);
 - the forge's open MRs that no workspace holds, grouped by ticket, each
   group with the `swl start --from <consumer>#<MR>` that joins it (as `swl
-  start <consumer>#<MR>`).
+  start <consumer>#<MR>`);
+- the owner's lander queue (`swl land`): each change's stage, such as
+  `stopped (owner)`. Any swl command may start the lander for it; fine.
 
 It fetches every source and asks the forge, workspaces read side by side;
 `--no-fetch` reads local workspaces and refs only. An unreachable forge
@@ -95,8 +97,5 @@ colour (a pipe) ends each MR line with its URL.
 
 ## `--follow`
 
-`swl status … --follow` and `swl ls --follow` keep watching, read-only
-(no lock or writes; agents may run them): on a terminal until Ctrl-C,
-else until no row waits for `nobody` (`--until-settled`) or `--timeout`.
-`--interval`, and the exit status 0, 3, 4, 5 or 2: `swl agent-hooks
-show-document follow`.
+`swl status … --follow` and `swl ls --follow` keep watching, read-only;
+agents may run them: `swl agent-hooks show-document follow`.

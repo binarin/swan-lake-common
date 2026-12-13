@@ -87,10 +87,14 @@ swl publish swan-lake                     # push, open MRs, write swl.toml
 swl check                                 # CI: the MR or master gate
 swl ci env                                # CI: nix wrapper with the MR overrides
 swl finalize [--wait]                     # landed entries -> one lock commit
-swl land [sl-60|swan-lake#12] [--dry-run] [--keep]   # merge, promote, finalize, merge, clean up
-swl land --direct [--force]               # the same, the owner pushing each MR to its base instead of merging; --force implies --direct
-swl land swan-lake#12 --follow            # the same, waiting in-process for CI, the mirror and the forge, a table on a terminal
-swl land swan-lake-common#5 swan-lake#12 nixos-config#20   # several, common first, following them all, then swl bump if a consumer is behind
+swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander, which merges, promotes, finalizes, merges, cleans up; returns at once
+swl land --direct [--force] swan-lake#12  # the same, the owner pushing each MR to its base instead of merging, first in its lane; --force implies --direct
+swl land [swan-lake#12] --watch           # the lander's queue live, until it has no work; Ctrl-C ends the watch only
+swl land --drop swan-lake#12              # out of the lander's queue
+swl land --log [swan-lake#12]             # the lander's newest log, or an entry's lines in every log
+swl land --foreground [sl-60] [--dry-run] # in-process, one step at a time, as before the lander
+swl land --foreground swan-lake#12 --follow   # the same, waiting in-process for CI, the mirror and the forge, a table on a terminal
+swl land --foreground swan-lake-common#5 swan-lake#12 nixos-config#20   # several, common first, following them all, then swl bump if a consumer is behind
 swl refresh [--dry-run]                   # the change's MR branches rebased onto their bases, pushed with a lease
 swl bump [--dry-run] [--check] [--follow] # common's inputs forward, promoted, a bump MR per consumer; --follow waits in-process
 swl promote [<rev>] [--dry-run]           # common's swan-lake-current fast-forwarded to master (or <rev> of it)
@@ -2089,7 +2093,10 @@ rest has landed. `swl publish` refuses to push a lock change.
 
 ### Landing
 
-`swl land [WORKSPACE|REPO#MR...] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow [--bump]] [--timeout S] [--interval S]`
+`swl land [WORKSPACE|REPO#MR...] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--bump] [--watch]`
+queues changes for the lander, which lands them (see [The lander](#the-lander));
+`swl land --foreground [WORKSPACE|REPO#MR...] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow [--bump]] [--timeout S] [--interval S]`
+lands in-process, as described here (`--dry-run` is in-process too). It
 takes the workspace's change to master, and `swl land CONSUMER#MR` (or
 `--from CONSUMER#MR`) does so for a published change: it runs `swl start --from` first (or reuses
 its workspace, `--workspace NAME|TICKET|PATH` or
@@ -2488,9 +2495,76 @@ check` has run (Forgejo refuses a direct merge only while a required check
 is not green). Each repo's master protection must therefore require the
 `swl check` status (and CI) for `land` to be safe.
 
+#### The lander
+
+`swl land X…` without `--foreground` queues the changes and returns; the
+lander lands them. The lander is a daemon, one per user and umbrella (the
+directory of the configured `workspaces`), started detached (a session of
+its own) by `swl land` when none answers on its socket, and by any other
+swl command (but the shims, `hook`, `agent-hooks` and CI's) that finds
+work in its queue and none running, so that a crash or a reboot loses
+nothing; no service manager is involved. It exits after 10 minutes
+without work. It needs fj's login, which `swl land` checks before it
+queues anything, and `$XDG_RUNTIME_DIR`, which holds its socket,
+`swl-lander-<hash of the umbrella's path>.sock`.
+
+Its files are in `<umbrella>/.swl-lander/`: `queue.json`, the queue, which
+`swl land` and the lander change under the lock of `queue.lock`;
+`daemon.lock`, locked by the running lander, naming its pid; `log/`, a log
+per lander lifetime (`<start time, UTC>-<pid>.log`, the lander's stdout
+and stderr too), each line `<time> [<entry>] <text>` (`[lander]` for the
+lander's own), kept 30 days. A client says its version on the socket (a
+line of JSON each way): the same one wakes the lander, which takes up the
+queue at once; another one (another `swl --version`, or another
+executable) makes the lander restart: it lets the run in flight end,
+writes the queue and exits, and the client starts its own swl as the next
+lander, which waits for the old one's lock.
+
+The lander runs the follow engine (below) over its live entries, one
+plan, with no deadline: an entry queued while others land joins the end
+of its lanes at once (the order rules stay: within what is queued
+together, common first, then the changes that land an MR of common, then
+the rest; a landing of common holds the later lanes until it is promoted;
+an MR of common that a queued change's `swl.toml` names lands with it).
+`--direct` and `--force` move an entry to the front of its lanes; given
+again for an entry that is queued already (`already queued; --direct from
+its next run`), they take effect at its next run. Its flags (and
+`--keep`) are the entry's own.
+
+An entry that stops on the owner or on anyone, fails 3 runs in a row, or
+is skipped (it needs an MR of an entry that did not land) is parked:
+it stays in the queue as `stopped (owner): <reason>`, `stopped (anyone):
+…`, `failed: …` or `skipped: …`, and the others go on. The lander never
+runs it again by itself: `swl land X` queues it again (`queued again (it
+was …)`, with the flags given then), `swl land --drop X` removes it. An
+entry that landed leaves the queue; its lines stay in the log. Once no
+other entry is live, `swl bump` runs as a last entry when a consumer is
+behind common's promotion branch after a landing (or always after
+`--bump`), as at the end of a followed run. `notify-send` tells each
+parked entry (`swl land: swan-lake#12 stopped (owner)`, the reason as the
+body) and the drained queue (`swl land: the queue is drained`); a missing
+or failing `notify-send` is a warning in the log. While it has live
+entries the lander holds the run locks (below) of their repos, so that
+`swl land --foreground` and `swl bump` of them stop; it lets go of them
+once the queue drains.
+
+`swl ls` (also `--local`) lists the queue after the workspaces: a row per
+entry, its lanes, stage (`queued`, `running`, `waits: nobody`, `lands
+with`, or parked) and what it waits on, then the bump when one is due.
+`swl land --watch` shows it live (with the lines of the log under it on a
+terminal, the lines as they come elsewhere) until the queue has no work,
+then the table as the summary, the entries that left it since the watch
+began included; `swl land X --watch` queues first. Ctrl-C ends the watch,
+not the landings. Its exit status is as `--foreground`'s (below) for the
+entries it queued, else for every entry. `swl land --log` prints the
+newest log, `swl land --log X` the lines about X in every log.
+
+`--timeout`, `--interval` and `--follow` are refused without
+`--foreground`; queueing, `--drop` and `--log` exit 0, or 2 on errors.
+
 #### Following: `--follow`
 
-`swl land --follow` lands as `land` does, but instead of stopping where the
+`swl land --foreground --follow` lands as `land` does, but instead of stopping where the
 next step waits for nobody (CI, the mirror, the forge; exit 5) it keeps
 going in the same process until the change has landed, a step waits for
 the owner or for anyone, or the deadline comes: `--timeout` is the whole
@@ -2550,7 +2624,7 @@ every line (on a terminal, on the screen cleared again), then `after <time>:` an
 summary. A change whose run finds nothing to land (no consumer has a
 merged MR) is `nothing to land`, not counted as landed.
 
-Several arguments, `swl land A B C`, each anything `land` takes (a
+Several arguments, `swl land --foreground A B C`, each anything `land` takes (a
 workspace's name, ticket or path, a consumer MR `swan-lake#12`, or common's
 MR alone, `swan-lake-common#5`), land them all, following as above (no
 `--follow` needed; `--workspace` and `--from` are refused, give each as an

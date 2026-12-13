@@ -57,10 +57,11 @@ mr = 7
   base and its CI is green against the shared MRs' current heads (a
   failing consumer stops it before anything merges), the shared MRs merge,
   common is promoted, and the entries become a lock commit on the consumer branch
-  (`swl finalize`); `swl land --follow` keeps going while CI, the mirror or
-  the forge is working, up to `--timeout`, and `swl land A B C` lands
-  several changes so, common first, then `swl bump` when a consumer is
-  behind the promoted common. Not for agents: report the MRs and stop.
+  (`swl finalize`). `swl land A B` queues changes for the owner's lander,
+  a daemon that lands them in a lane per consumer, common first, going on
+  while CI, the mirror or the forge works, then runs `swl bump` when a
+  consumer is behind the promoted common; a change that stops stays in
+  its queue (`swl ls`). Not for agents: report the MRs and stop.
 
 ## After publishing
 

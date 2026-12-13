@@ -10,9 +10,10 @@ build or deploy swan-lake, swan-lake-common or nixos-config.
   `swan-lake` and `nixos-config`) are, in
   `$HOME/personal-workspace/swan-lake-umbrella/`.
 - Landing is the owner's. A step that needs a merged MR holds
-  `swl land <consumer>#<MR>`, which the owner runs from the runbook (never
-  you), and checks that master has the commit by its subject: landing
-  rebases, so the hash changes.
+  `swl land --watch <consumer>#<MR>`, which the owner runs from the
+  runbook (never you): it queues the MR for the lander and watches until
+  the queue has no work, exit 0 once it landed. Then check that master has
+  the commit by its subject: landing rebases, so the hash changes.
 - Views come to master with `swl views`, never a hand `git merge` or
   `git pull`; then check the commit is in the view, against `HEAD`.
 - After landing, build and deploy from the view, not the workspace:
@@ -34,7 +35,7 @@ build or deploy swan-lake, swan-lake-common or nixos-config.
 :END:
 The demo plans master's commit, so swan-lake#203 must be on master first.
 #+begin_src bash
-swl land swan-lake#203
+swl land --watch swan-lake#203
 #+end_src
 #+begin_src bash :expect lines ">=1"
 cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && git fetch -q && git log -1 --format='%h %s' -F --grep='tofu/cloudflare: its comment no longer names the word the tofu daemon refuses' origin/master
