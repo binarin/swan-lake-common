@@ -60,8 +60,8 @@ mr = 7
   commit relocking common to common's head in the train and deleting
   `swl.toml`), each with a draft MR `swl: train <repo>` running its one
   CI round; once every leg is green, common's master and
-  `swan-lake-current`, then each consumer's master, land at their heads;
-  no bump MRs. A shared change boards whole or not at all. Changes
+  `swan-lake-current`, then each consumer's master, land at their heads,
+  and the train MRs are marked merged; no bump MRs. A shared change boards whole or not at all. Changes
   queued with `--direct`, or naming `common/zwanenzang`, land on their
   own: shared MRs merge, common is promoted, `swl finalize`. A change
   that stops stays in the queue (`swl ls`). Not for agents: report the

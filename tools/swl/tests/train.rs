@@ -385,11 +385,25 @@ fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
             None
         );
     }
-    assert_eq!(t.pr(SL, mr)["state"], "open", "the train MR stays open");
+    // The train MR is marked merged at the leg's head; its branch stays.
+    let pr = t.pr(SL, mr);
+    assert_eq!(
+        (&pr["merged"], &pr["merge_commit_sha"]),
+        (&true.into(), &head.clone().into())
+    );
+    assert_eq!(t.branch_head(SL).as_deref(), Some(head.as_str()));
     assert!(!ws.exists(), "the landed MR's clean workspace is removed");
     // One CI round: built once; no bump after it.
     let log = t.log();
     assert_eq!(log.matches(" built: common at ").count(), 1, "{log}");
+    assert!(
+        log.contains(&format!(
+            "[train] swl land: swan-lake#{mr}, the train MR, is merged at {} (swan-lake's \
+             master has it)",
+            short(&head)
+        )),
+        "{log}"
+    );
     assert!(
         log.contains("[swan-lake#2] swl land: swan-lake#2: landed with train 1"),
         "{log}"
@@ -1053,6 +1067,11 @@ fn a_leg_parked_as_the_train_lands_leaves_the_mrs_of_landed_legs_marked_merged()
     assert_eq!(t.rev(COMMON, "master"), common_head);
     assert_eq!(t.f.api.pr_state(COMMON, 1), "merged");
     assert_eq!(t.f.api.pr_state(NC, 2), "open");
+    // So is common's train MR; nixos-config's stays open, for the next
+    // train.
+    let train_mr = |repo: &str| Trains::leg(&train, repo)["mr"].as_u64().unwrap();
+    assert_eq!(t.f.api.pr_state(COMMON, train_mr(COMMON)), "merged");
+    assert_eq!(t.f.api.pr_state(NC, train_mr(NC)), "open");
     assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
     assert_eq!(t.state("nixos-config#2").as_deref(), Some("stopped"));
     assert_eq!(
@@ -1218,4 +1237,107 @@ fn a_consumer_mr_queued_with_direct_lands_on_its_own_without_a_train() {
     assert_eq!(t.f.api.pr_state(SL, 1), "merged");
     assert_eq!(t.branch_head(SL), None);
     assert!(!t.log().contains("swl-train/"), "{}", t.log());
+}
+
+#[test]
+fn a_train_mr_the_forge_refuses_to_mark_merged_is_closed_and_the_next_train_opens_a_new_one() {
+    let t = Trains::new("train-mr-refused");
+    t.mr(SL, 1, "one.txt", "one");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    let head = Trains::head(&train, SL);
+    let mr = Trains::leg(&train, SL)["mr"].as_u64().unwrap();
+    // Manual merges are off in swan-lake: its MR is parked for the owner,
+    // as on its own; the train MR is closed, the leg landed all the same.
+    t.f.api.refuse_manual_merge(SL, true);
+    t.set_ci(&train, "success");
+    t.wait_until("the landed train", || t.train().is_null());
+    assert_eq!(t.rev(SL, "master"), head);
+    assert_eq!(t.state("swan-lake#1").as_deref(), Some("stopped"));
+    assert_eq!(t.f.api.pr_state(SL, mr), "closed");
+    assert_eq!(t.branch_head(SL).as_deref(), Some(head.as_str()));
+    let comment = format!("POST /api/v1/repos/binarin/{SL}/issues/{mr}/comments ");
+    let comments: Vec<String> =
+        t.f.api
+            .writes()
+            .into_iter()
+            .filter(|w| w.starts_with(&comment))
+            .collect();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(
+        comments[0].contains(&format!(
+            "Closed by `swl land`: train 1 landed this branch's head {head} in `master`, but \
+             marking this merge request merged was refused ("
+        )),
+        "{comments:?}"
+    );
+    let log = t.log();
+    assert!(
+        log.contains(&format!(
+            "swl land: swan-lake#{mr}, the train MR: marking it merged was refused ("
+        )) && log.contains("); closed, as train 1 landed its head"),
+        "{log}"
+    );
+
+    // The next train opens a new draft MR, which is marked merged.
+    t.f.api.refuse_manual_merge(SL, false);
+    t.mr(SL, 10, "ten.txt", "ten");
+    stdout(&t.queue(&["swan-lake#10"]));
+    let train = t.wait_for_train(&["swan-lake#10"]);
+    let next = Trains::leg(&train, SL)["mr"].as_u64().unwrap();
+    assert_ne!(next, mr);
+    let pr = t.pr(SL, next);
+    assert_eq!(
+        (&pr["title"], &pr["draft"]),
+        (&"WIP: swl: train swan-lake".into(), &true.into())
+    );
+    assert_eq!(t.f.api.pr_state(SL, mr), "closed");
+    t.set_ci(&train, "success");
+    t.wait_until("the second landed train", || t.train().is_null());
+    assert_eq!(t.f.api.pr_state(SL, 10), "merged");
+    assert_eq!(t.f.api.pr_state(SL, next), "merged");
+}
+
+#[test]
+fn a_train_mr_the_forge_marked_merged_already_is_left_as_it_is() {
+    let t = Trains::new("train-mr-merged");
+    t.mr(SL, 1, "one.txt", "one");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    let head = Trains::head(&train, SL);
+    let mr = Trains::leg(&train, SL)["mr"].as_u64().unwrap();
+    // The forge marks it merged on its own (autodetect manual merge).
+    t.f.api
+        .set_pr(SL, mr, "merged", "swl-train/swan-lake", &head, Some(&head));
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(SL, "master"), head);
+    assert_eq!(t.f.api.pr_state(SL, 1), "merged");
+    assert_eq!(t.f.api.pr_state(SL, mr), "merged");
+    // Neither marked again nor closed, nor commented on.
+    let train_mr = format!("/api/v1/repos/binarin/{SL}/pulls/{mr}");
+    let issue = format!("/api/v1/repos/binarin/{SL}/issues/{mr}/");
+    let writes: Vec<String> =
+        t.f.api
+            .writes()
+            .into_iter()
+            .filter(|w| w.contains(&format!("{train_mr}/merge ")) || w.contains(&issue))
+            .filter(|w| !w.contains("\"body\":\"swl's train"))
+            .collect();
+    assert!(writes.is_empty(), "{writes:?}");
+    assert!(
+        !t.f.api
+            .writes()
+            .iter()
+            .any(|w| w.starts_with(&format!("PATCH {train_mr} ")) && w.contains("\"state\"")),
+        "{:?}",
+        t.f.api.writes()
+    );
+    assert!(
+        t.log().contains(&format!(
+            "swl land: swan-lake#{mr}, the train MR, is merged\n"
+        )),
+        "{}",
+        t.log()
+    );
 }

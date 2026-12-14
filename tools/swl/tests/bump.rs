@@ -1616,6 +1616,17 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
         );
         t.f.api.set_pr(repo, n, "open", away, &head, None);
     }
+    // nixos-config#9, the lander's train MR of nixos-config: listed with no
+    // step.
+    let train = "swl-train/nixos-config";
+    let head =
+        t.f.commit_on_forge("nixos-config", train, "nixos-config-train");
+    t.f.git(
+        &t.f.forge_repo("nixos-config"),
+        &["update-ref", "refs/pull/9/head", &head],
+    );
+    t.f.api
+        .set_pr("nixos-config", 9, "draft", train, &head, None);
     let section =
         "swl bump: open MRs whose base flake.lock moved since their merge base (refresh them)\n";
 
@@ -1683,7 +1694,7 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     failed(&out, 5, &common_stale);
 
     // The bump MRs merge: the consumers' change MRs are listed too, after
-    // the consumers' sections.
+    // the consumers' sections; the train MR as one, with no step.
     for c in CONSUMERS {
         t.f.api.set_status(c, &t.rev(c, BRANCH), "success");
     }
@@ -1691,10 +1702,12 @@ fn bump_lists_the_open_mrs_whose_base_lock_moved_with_how_to_refresh_them() {
     assert!(
         log.contains(&format!(
             "{section}├─ {} ({away}): swl start --from nixos-config#7, then swl refresh\n├─ {} \
+             ({train}): a train MR: no step, the lander builds it again on its base\n├─ {} \
              ({held}): swl refresh --workspace SL-0040-held\n├─ {} ({held}): swl refresh \
              --workspace SL-0040-held\n└─ {} ({away}): swl start --from {}, then swl refresh\n\
              swl bump: nothing to bump",
             mention("nixos-config", 7),
+            mention("nixos-config", 9),
             mention("swan-lake", 5),
             mention(COMMON, 6),
             mention(COMMON, 8),

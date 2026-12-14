@@ -13,12 +13,12 @@
 //! deletes the `swl.toml` the merges brought in (in any leg). An add/add
 //! conflict on `swl.toml` is no conflict: the merge drops it. swl
 //! force-pushes each leg and keeps one draft MR of it per repo, `WIP: swl:
-//! train <repo>`, opened when missing and left open between trains, its
-//! body listing the leg; that MR's CI is the leg's. A leg whose head has
-//! its base's tree (no MR aboard, nothing to relock) has nothing to test:
-//! no branch, no MR, no CI, and counts as green. When a consumer's closing
-//! commit relocks common to a head that the declared source (common's
-//! GitHub mirror) does not have yet, the consumers' legs wait for it.
+//! train <repo>`, opened when missing, its body listing the leg; that MR's
+//! CI is the leg's. A leg whose head has its base's tree (no MR aboard,
+//! nothing to relock) has nothing to test: no branch, no MR, no CI, and
+//! counts as green. When a consumer's closing commit relocks common to a
+//! head that the declared source (common's GitHub mirror) does not have
+//! yet, the consumers' legs wait for it.
 //!
 //! A change boards whole or not at all ([`changes`]): an entry with the
 //! common MRs its `swl.toml` names (as its MR's head has it now,
@@ -48,7 +48,10 @@
 //! landed. Each MR of a landed leg is then marked merged at its head
 //! ([`Lander::mark_merged`]: its unfinished CI runs cancelled, its branch
 //! deleted), and an entry whose MRs are all merged leaves the queue, its
-//! workspace removed when clean, unless `--keep`. No bump follows.
+//! workspace removed when clean, unless `--keep`. The leg's train MR is
+//! marked merged at the leg's head too, its branch kept, or closed when
+//! the forge refuses that ([`mark_train_mr`]); the next train opens a new
+//! one. No bump follows.
 //!
 //! A look that fails (a fetch, the forge, nix) is tried again at the next
 //! one; after [`ERRORS_TO_FAIL`] in a row the train's entries fail, but for
@@ -78,7 +81,7 @@ use crate::{
         ERRORS_TO_FAIL,
         display::{LineSink, TableRow},
     },
-    forge::{CiState, ForgeWriter, PrInfo, PrReader, PrState},
+    forge::{CiState, CloseOutcome, ForgeWriter, MarkOutcome, PrInfo, PrReader, PrState},
     git::{git, git_ok, short},
     land::{self, FetchedBase, Lander, Rejection, Step, push_rejection},
     manifest::{MANIFEST_FILE, Manifest},
@@ -204,6 +207,9 @@ pub(crate) struct Leg {
     /// Its base branch was pushed to its head.
     #[serde(default)]
     pub(crate) landed: bool,
+    /// Landed, its MR is marked merged, or closed ([`mark_train_mr`]).
+    #[serde(default)]
+    pub(crate) mr_done: bool,
 }
 
 /// How a leg's CI stands.
@@ -1131,6 +1137,7 @@ fn legs(
             mr: 0,
             ci: LegCi::Unbuilt,
             landed: false,
+            mr_done: false,
         };
         match before.and_then(|t| t.leg(&repo)).filter(|b| leg.same_as(b)) {
             Some(b) => {
@@ -1778,10 +1785,10 @@ enum RiderEnd {
 /// Lands the green train: every leg's master fetched again, then common's
 /// master and its promotion branch at common's head, in one atomic push;
 /// then each other leg's master, fast-forward ([`land_leg`]); then each MR
-/// of a landed leg marked merged, and each entry whose MRs all are leaves
-/// the queue. A master that moved before common's push makes the train
-/// stale, nothing pushed;
-/// a refused push parks its changes for the owner. Goes on at the next
+/// of a landed leg marked merged, its train MR too, and each entry whose
+/// MRs all are leaves the queue. A master that moved before common's push
+/// makes the train stale, nothing pushed; a refused push parks its changes
+/// for the owner. Goes on at the next
 /// look while a leg is rolled forward or the forge lags.
 fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Result<bool> {
     let mut train = line.train.clone().context("no train to land")?;
@@ -2118,9 +2125,10 @@ fn roll_forward(
     Ok(LegEnd::Waits(leg.clone()))
 }
 
-/// Marks each MR of `train`'s landed legs merged ([`land_rider`]); an
-/// entry whose MRs all are leaves the queue, its workspace removed. Whether
-/// the forge has not caught up with one.
+/// Marks each MR of `train`'s landed legs merged ([`land_rider`]), and
+/// each landed leg's train MR ([`mark_train_mr`]); an entry whose MRs all
+/// are leaves the queue, its workspace removed. Whether the forge has not
+/// caught up with one.
 fn mark_riders(
     work: &Work,
     repos: &Repos,
@@ -2166,8 +2174,108 @@ fn mark_riders(
                 landed_entry(work, line, train, &r.entry, said)?;
             }
         }
+        let leg = &train.legs[li];
+        if leg.mr != 0 && !leg.mr_done {
+            match mark_train_mr(work, train, leg, base, said)? {
+                true => train.legs[li].mr_done = true,
+                false => later = true,
+            }
+        }
     }
     Ok(later)
+}
+
+/// Marks the train MR of the landed `leg` merged at the leg's head, which
+/// its base branch has, as merged by hand; not as [`Lander::mark_merged`]
+/// does, which deletes the branch: [`branch`] stays, for the next train.
+/// One merged already (the forge may detect it on its own) is done; one
+/// whose marking the forge refuses is closed, with a comment that says
+/// why: the leg landed either way. Whether it is done: not while the forge
+/// does not find the head in the base yet.
+fn mark_train_mr(
+    work: &Work,
+    train: &Train,
+    leg: &Leg,
+    base: &FetchedBase,
+    said: &mut Said,
+) -> Result<bool> {
+    let (repo, number) = (leg.repo.as_str(), leg.mr);
+    let which = mr_name(repo, number);
+    let state = || -> Result<PrState> {
+        Ok(work
+            .reader
+            .pr(repo, number)?
+            .with_context(|| format!("{which}: {}", work.reader.not_found()))?
+            .state)
+    };
+    let merged = format!("{which}, the train MR, is merged");
+    match state()? {
+        PrState::Merged { .. } => {
+            said.train(Tone::Good, merged);
+            return Ok(true);
+        }
+        PrState::ClosedUnmerged => return Ok(true),
+        PrState::Open => {}
+    }
+    let (why, conflict) = match work.writer.mark_merged(repo, number, &leg.head)? {
+        MarkOutcome::Marked => {
+            said.train(
+                Tone::Good,
+                format!(
+                    "{merged} at {} ({repo}'s {} has it)",
+                    short(&leg.head),
+                    base.branch
+                ),
+            );
+            return Ok(true);
+        }
+        MarkOutcome::Refused(why) => (why, false),
+        MarkOutcome::Conflict(why) => (why, true),
+    };
+    // The forge may have marked it merged meanwhile, or it was closed.
+    match state()? {
+        PrState::Merged { .. } => {
+            said.train(Tone::Good, merged);
+            return Ok(true);
+        }
+        PrState::ClosedUnmerged => return Ok(true),
+        PrState::Open if conflict => {
+            tracing::debug!(
+                target: "swl::lander",
+                %which,
+                %why,
+                "the forge does not find the leg's head in its base yet"
+            );
+            return Ok(false);
+        }
+        PrState::Open => {}
+    }
+    let body = format!(
+        "Closed by `swl land`: {} landed this branch's head {} in `{}`, but marking this merge \
+         request merged was refused ({why}).",
+        train.label(),
+        leg.head,
+        base.branch
+    );
+    work.writer.comment(repo, number, &body)?;
+    match work.writer.close_pr(repo, number)? {
+        CloseOutcome::Closed => said.train(
+            Tone::Warn,
+            format!(
+                "{which}, the train MR: marking it merged was refused ({why}); closed, as {} \
+                 landed its head",
+                train.label()
+            ),
+        ),
+        CloseOutcome::Refused(closing) => said.train(
+            Tone::Warn,
+            format!(
+                "{which}, the train MR: marking it merged was refused ({why}), and closing it \
+                 too ({closing}); left open, for the next train"
+            ),
+        ),
+    }
+    Ok(true)
 }
 
 /// Whether every MR of the entry `name` in `train` is marked merged.
@@ -2453,6 +2561,7 @@ mod tests {
             mr,
             ci,
             landed: false,
+            mr_done: false,
         }
     }
 

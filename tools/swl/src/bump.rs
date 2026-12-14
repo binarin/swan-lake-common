@@ -81,6 +81,10 @@ const CMD: &str = "swl bump";
 const REFRESH_SECTION: &str =
     "open MRs whose base flake.lock moved since their merge base (refresh them)";
 
+/// What [`Bumper::refresh_hints`] says of a train MR in place of a command:
+/// the lander builds its leg again on the moved base.
+const TRAIN_MR_STALE: &str = "a train MR: no step, the lander builds it again on its base";
+
 /// The shared repo whose inputs are bumped, and which the consumers pin.
 pub const COMMON_REPO: &str = "swan-lake-common";
 
@@ -2375,8 +2379,9 @@ impl Bumper<'_> {
     /// experiment's common MR) of common and of `consumers` whose base moved
     /// `flake.lock` since their merge base, by whatever moved it (this run,
     /// an earlier one, a landing), from the forge's list of open MRs that
-    /// `swl ls` reads; each with the command that refreshes it. What cannot
-    /// be read is a warning: it does not change the run.
+    /// `swl ls` reads; each with the command that refreshes it, but the
+    /// lander's train MRs, which have none. What cannot be read is a
+    /// warning: it does not change the run.
     fn refresh_hints(&self, consumers: &[Consumer], promoted: &str) {
         let report = self.report();
         report.section(REFRESH_SECTION);
@@ -2390,7 +2395,8 @@ impl Bumper<'_> {
     }
 
     /// The lines of [`Bumper::refresh_hints`]: `<repo>#<n> (<branch>):
-    /// <command>` per stale MR, and what was not checked, with why;
+    /// <command>` per stale MR ([`TRAIN_MR_STALE`] for a train MR), and
+    /// what was not checked, with why;
     /// `promoted` is the branch the consumers declare for common.
     fn stale_mrs(&self, consumers: &[Consumer], promoted: &str) -> (Vec<String>, Vec<String>) {
         let repos: Vec<&str> = std::iter::once(COMMON_REPO)
@@ -2469,6 +2475,7 @@ impl Bumper<'_> {
                 }
             }
             let how = match holders.iter().find(|(_, held)| held.holds(mr)) {
+                _ if mr.is_train() => TRAIN_MR_STALE.to_string(),
                 Some((name, _)) => format!("swl refresh --workspace {name}"),
                 None => {
                     let from = groups

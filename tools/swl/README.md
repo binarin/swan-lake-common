@@ -1428,7 +1428,12 @@ ticket ID in their branch (`SL-NNNN`, anywhere in it after a character
 that is not a letter or digit, compared case-insensitively and without
 leading zeros, as workspace names are; shown as the first MR's branch spells
 it), else by branch: tickets by number first, then branches by name; in a
-group, by repo and number. An MR of the branch `swl-bump-common` (`swl
+group, by repo and number. The lander's train MRs (each repo's MR of its
+own leg, `swl-train/<repo>`, see [Merge trains](#merge-trains)) are a group
+of their own, `swl-train`, last, each labelled `train`, which ends with
+`the lander's merge train: no step, it marks them merged as it lands`
+instead of a `swl start --from`; a `swl-train/…` branch of another repo's
+leg is an MR like any other. An MR of the branch `swl-bump-common` (`swl
 bump`'s) is labelled `bump`; common's MR of a running experiment (see
 [Landing](#landing)) `experiment <input> of <consumer>`, e.g.
 `swan-lake-common#53 (experiment common-next of swan-lake)`, which `swl
@@ -2691,8 +2696,9 @@ stopped `swl bump`), master is common's head, promoted when the train
 lands.
 
 swl force-pushes each leg at each build and keeps one draft MR of it per
-repo, `WIP: swl: train <repo>`, opened when there is none and left open
-between trains; its body lists the leg's MRs and closing commit. That
+repo, `WIP: swl: train <repo>`, opened when there is none (a leg parked
+as the train lands leaves its MR open, for the next train); its body
+lists the leg's MRs and closing commit. That
 MR's CI (the `pull_request` workflows, `swl check` among them, which
 accepts the relock on a train's leg: see [`swl check`](#swl-check-dir---event-mrmaster---base-rev---head-ref-branch))
 is the leg's gate. A leg whose head has master's tree (no MR aboard,
@@ -2754,7 +2760,13 @@ already, common's among them, are still marked merged). Each MR of a landed leg 
 merged at its head (Forgejo's "manually merged", as `--direct` marks it),
 its unfinished CI runs cancelled (`cancel_after_merge`), its branch
 deleted; an entry whose MRs all are leaves the queue and its workspace is
-removed when clean, unless `--keep`. An MR whose head moved after the
+removed when clean, unless `--keep`. The landed leg's train MR is marked
+merged at the leg's head too, its branch `swl-train/<repo>` kept (the
+next train force-pushes it); one the forge marked merged already is
+left so; when the forge refuses (manual merges off), it is closed with a
+comment that says why, since the leg landed either way; while the forge
+does not find the head in master yet (HTTP 409), it is marked at the next
+look. The next train opens a new train MR. An MR whose head moved after the
 push is queued again: its new commits ride the next train. Each master's
 `--first-parent` log is then the log of the trains' merges and closing
 commits, and no consumer is behind `swan-lake-current`. A look that fails
@@ -2771,8 +2783,9 @@ push master (as for `--direct`), and in swan-lake-common
 branch protection rule may match `swl-train/*`, since swl force-pushes it
 and Forgejo refuses a force-push to a protected branch for everyone,
 admins included, with no allowlist; the `pull_request` workflows run for
-draft MRs. With "autodetect manual merge" on, Forgejo marks a train MR
-merged once master reaches its head; the next train opens a new one.
+draft MRs. With "autodetect manual merge" on, Forgejo may mark a train
+MR merged on its own once master reaches its head; swl marks it all the
+same, and takes one merged already as done.
 
 #### Following: `--follow`
 
@@ -3334,7 +3347,9 @@ mirror, and goes on from there.
   the MR (as `swl ls` tells it: a checkout on its branch, or a `swl.toml`
   entry naming it), else `swl start --from <consumer>#<MR>, then swl
   refresh`, with the consumer MR of the same change (as `swl ls` groups
-  them; common's own MR for a change of common alone). A repo whose MRs
+  them; common's own MR for a change of common alone). A train MR (as
+  `swl ls` labels it) has no command: `a train MR: no step, the lander
+  builds it again on its base`. A repo whose MRs
   cannot be listed or whose base cannot be fetched (once per repo), or an
   MR that cannot be checked (its head cannot be fetched), is a warning line
   there; none changes the exit status. Nothing is listed when no MR is
