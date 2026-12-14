@@ -427,6 +427,45 @@ echo <<nowhere>>
       (should-not (string-match-p "\e" log)))
     (should-not (runbook--live-run (runbook--file-key) "first"))))
 
+(ert-deftest runbook-test-multiline-expect-verdict-keeps-property-drawer ()
+  (runbook-test-with-book "\
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+
+* TODO Check two lines
+:PROPERTIES:
+:ID: multiline
+:END:
+#+begin_src sh :expect regex \"^first\\nsecond$\"
+printf 'first\\nthird\\n'
+#+end_src
+"
+    (let ((print-escape-newlines nil))
+      (runbook-test-run "multiline" "first\nthird\n" 0))
+    (let ((verdict "fail: no match for regex \"^first\\nsecond$\""))
+      (should (equal (runbook-test-status "multiline") "FAIL"))
+      (should (equal (runbook-test-property "multiline" "VERDICT") verdict))
+      (should (equal (runbook-test-block-results "multiline" 1) ": first\n: third\n"))
+      (let ((log (runbook-test-disk-text (runbook-log-file file "multiline"))))
+        (should (string-search "no match for regex \"^first\nsecond$\"" log))
+        (should (string-search "# output:\nfirst\nthird\n" log)))
+      (goto-char (runbook-find-step "multiline"))
+      (org-todo "DONE")
+      (save-buffer)
+      (revert-buffer t t)
+      (should (= (count-matches "^[ \t]*:PROPERTIES:[ \t]*$" (point-min) (point-max)) 1))
+      (should (equal (runbook-test-status "multiline") "DONE"))
+      (should (equal (runbook-test-property "multiline" "ID") "multiline"))
+      (should (equal (runbook-test-property "multiline" "ATTEMPTS") "1"))
+      (should (equal (runbook-test-property "multiline" "EXIT") "0"))
+      (should (equal (runbook-test-property "multiline" "VERDICT") verdict))
+      (should (equal (runbook-test-block-states "multiline") "FAIL"))
+      (should (equal (runbook-test-property "multiline" "SET_BY") "hand"))
+      (should (runbook-test-property "multiline" "SET_AT")))
+    ;; Only persistence escapes the newline: matching still spans lines.
+    (runbook-test-run "multiline" "first\nsecond\n" 0)
+    (should (equal (runbook-test-status "multiline") "DONE"))
+    (should (equal (runbook-test-property "multiline" "VERDICT") "pass"))))
+
 (ert-deftest runbook-test-results-keep-last-lines ()
   (runbook-test-with-book runbook-test-book
     (let ((runbook-results-lines 3))
@@ -469,10 +508,11 @@ echo <<nowhere>>
 
 (ert-deftest runbook-test-runner-error-fails-step ()
   (runbook-test-with-book runbook-test-book
-    (let ((runbook-run-function (lambda (_run) (error "No terminal"))))
+    (let ((runbook-run-function (lambda (_run) (error "No terminal\r\nCheck the runner"))))
       (should-error (runbook--start (current-buffer) (runbook-resolve-step "first"))))
     (should (equal (runbook-test-status "first") "FAIL"))
-    (should (equal (runbook-test-property "first" "VERDICT") "runner error: No terminal"))
+    (should (equal (runbook-test-property "first" "VERDICT")
+                   "runner error: No terminal\\r\\nCheck the runner"))
     (should-not runbook--live-runs)))
 
 (ert-deftest runbook-test-running-step-refuses-second-run ()

@@ -1801,8 +1801,10 @@ PASSED says whether the run as a whole passed.  Return the status."
       (if entries
           (org-entry-put nil "BLOCKS" (string-join (delete-dups (nreverse entries)) " "))
         (org-entry-delete nil "BLOCKS"))
+      ;; Diagnostics can span lines, but an Org drawer property cannot.
       (if verdict
-          (org-entry-put nil "VERDICT" verdict)
+          (org-entry-put nil "VERDICT"
+                         (string-replace "\r" "\\r" (string-replace "\n" "\\n" verdict)))
         (org-entry-delete nil "VERDICT"))
       status)))
 
