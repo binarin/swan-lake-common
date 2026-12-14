@@ -227,7 +227,7 @@ fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
         body.contains("- [swan-lake#1](") && body.contains("): change 2\n"),
         "{body}"
     );
-    // swl ls shows the train and its MRs in it.
+    // swl ls shows the train, named by its MR, and its MRs in it.
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
     let rows: Vec<String> = ls
         .split_once("the lander's queue:\n")
@@ -241,7 +241,7 @@ fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
         [
             "swan-lake#1 swan-lake in train",
             "swan-lake#2 swan-lake in train",
-            "swl-train/swan-lake swan-lake waits: nobody"
+            format!("swan-lake#{mr} swan-lake waits: nobody").as_str()
         ],
         "{ls}"
     );

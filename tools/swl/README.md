@@ -2609,7 +2609,8 @@ once the queue drains.
 `swl ls` (also `--local`) lists the queue after the workspaces: a row per
 entry, its lanes, stage (`queued`, `running`, `waits: nobody`, `lands
 with`, `in train`, or parked) and what it waits on, a row per running
-train (`swl-train/<repo>`, its number, what it waits for and its MRs), then
+train (named by its MR, `<repo>#<n>`, a link, or by `swl-train/<repo>`
+until the MR is opened; its number, what it waits for and its MRs), then
 the bump when one is due. An entry queued while its repo's train runs says
 `queued: for the train after swl-train/<repo>'s`.
 `swl land --watch` shows it live (with the lines of the log under it on a

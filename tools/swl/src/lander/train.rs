@@ -123,7 +123,7 @@ pub(crate) struct Train {
     pub(crate) head: String,
     /// Its MRs, in the order it merges them.
     pub(crate) riders: Vec<Rider>,
-    /// Its MR, whose CI is the train's.
+    /// Its MR, whose CI is the train's; 0 until it is opened.
     pub(crate) mr: u64,
     /// How often it was built: once, and again each time it was rebuilt.
     pub(crate) builds: u32,
@@ -166,14 +166,19 @@ impl Train {
             .join(", ")
     }
 
-    /// Its row in `swl ls` and `--watch`, at `now`.
+    /// Its row in `swl ls` and `--watch`, at `now`: named by its MR, a
+    /// link ([`MrRef::link`]), or by its [`branch`] until the MR is opened.
     pub(crate) fn row(&self, now: u64) -> TableRow {
         let stage = match self.landing {
             true => "landing",
             false => "waits: nobody",
         };
+        let name = match self.mr {
+            0 => branch(&self.repo),
+            n => MrRef::new(&self.repo, n).link(),
+        };
         TableRow {
-            name: branch(&self.repo),
+            name,
             lane: self.repo.clone(),
             stage: stage.to_string(),
             tone: match self.landing {
@@ -1299,6 +1304,34 @@ mod tests {
             title: "t".into(),
             done: false,
         }
+    }
+
+    #[test]
+    fn a_trains_row_names_its_mr_or_its_branch_until_the_mr_is_opened() {
+        let mut train = Train {
+            repo: "nixos-config".into(),
+            number: 3,
+            base: "b".into(),
+            head: "h".into(),
+            riders: vec![rider("nixos-config#1", "a")],
+            mr: 0,
+            builds: 1,
+            landing: false,
+            message: "CI pending".into(),
+            began_at: 100,
+        };
+        let row = train.row(162);
+        assert_eq!(row.name, "swl-train/nixos-config");
+        assert_eq!(row.lane, "nixos-config");
+        assert_eq!(row.message, "train 3: CI pending; nixos-config#1");
+        assert_eq!(row.elapsed, Some(Duration::from_secs(62)));
+        train.mr = 7;
+        let row = train.row(162);
+        assert_eq!(row.name, MrRef::new("nixos-config", 7).link());
+        assert_eq!(
+            anstream::adapter::strip_str(&row.name).to_string(),
+            "nixos-config#7"
+        );
     }
 
     #[test]
