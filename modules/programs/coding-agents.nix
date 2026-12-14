@@ -93,6 +93,9 @@
         self.packages.${pkgs.stdenv.hostPlatform.system}.runbook
       ];
 
+      # Context file pi loads in every session, whatever its directory.
+      home.file.".pi/agent/AGENTS.md".source = ./_pi-agents.md;
+
       home.activation.pi-agent-settings = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         run ${lib.getExe mergePiSettings} ${lib.escapeShellArg "${config.home.homeDirectory}/.pi/agent/settings.json"}
       '';
