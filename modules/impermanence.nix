@@ -11,6 +11,18 @@
       config,
       ...
     }:
+    let
+      # The entries sorted by path, duplicates dropped. List options merge in
+      # import order, and impermanence writes its activation scripts in list
+      # order, so without this moving a module that adds an entry changes the
+      # drvPath. A parent sorts before its children.
+      sortedUniqueEntries =
+        pathAttr: entries:
+        let
+          path = entry: if lib.isString entry then entry else entry.${pathAttr};
+        in
+        lib.sort (a: b: path a < path b) (lib.unique entries);
+    in
     {
       key = "swan-lake-common.modules.nixos.impermanence";
       # The configuration must also import home-manager's NixOS module: every
@@ -96,12 +108,14 @@
             environment.persistence."/persist" = {
               enable = true;
               hideMounts = true;
-              directories = [
-                "/var/lib/nixos"
-                "/root/.ssh"
-                "/etc/NetworkManager/system-connections"
-              ]
-              ++ config.impermanence.persist.directories;
+              directories = sortedUniqueEntries "directory" (
+                [
+                  "/var/lib/nixos"
+                  "/root/.ssh"
+                  "/etc/NetworkManager/system-connections"
+                ]
+                ++ config.impermanence.persist.directories
+              );
               files = [
                 "/etc/machine-id"
               ];
@@ -109,8 +123,8 @@
                 with lib;
                 flip mapAttrs config.home-manager.users (
                   _u: h: {
-                    files = h.impermanence.persist-files;
-                    directories = h.impermanence.persist-directories;
+                    files = sortedUniqueEntries "file" h.impermanence.persist-files;
+                    directories = sortedUniqueEntries "directory" h.impermanence.persist-directories;
                   }
                 );
             };
@@ -129,8 +143,8 @@
                 with lib;
                 flip mapAttrs config.home-manager.users (
                   _u: h: {
-                    files = h.impermanence.local-files;
-                    directories = h.impermanence.local-directories;
+                    files = sortedUniqueEntries "file" h.impermanence.local-files;
+                    directories = sortedUniqueEntries "directory" h.impermanence.local-directories;
                   }
                 );
             };
@@ -359,5 +373,104 @@
           })
         ]
       );
+    };
+
+  perSystem =
+    { pkgs, lib, ... }:
+    let
+      evalWith =
+        entryModules:
+        (inputs.nixpkgs.lib.nixosSystem {
+          modules = [
+            inputs.nixpkgs.nixosModules.readOnlyPkgs
+            inputs.home-manager.nixosModules.home-manager
+            self.nixosModules.impermanence
+            {
+              nixpkgs.pkgs = pkgs;
+              system.stateVersion = "26.05";
+              boot.loader.grub.enable = false;
+              fileSystems =
+                lib.genAttrs
+                  [
+                    "/persist"
+                    "/local"
+                  ]
+                  (mountPoint: {
+                    device = "/dev/disk/by-label/${lib.removePrefix "/" mountPoint}";
+                    fsType = "ext4";
+                    neededForBoot = true;
+                  })
+                // {
+                  "/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                };
+              impermanence.enable = true;
+              users.allowNoPasswordLogin = true;
+              users.users.tester = {
+                isNormalUser = true;
+                uid = 1000;
+                hashedPassword = "!";
+              };
+              home-manager.users.tester.home.stateVersion = "26.05";
+            }
+          ]
+          ++ entryModules;
+        }).config;
+
+      # Two modules adding entries, as e.g. gnupg and a workstation module do.
+      gnupgEntries = {
+        impermanence.persist.directories = [ "/var/lib/gnupg-test" ];
+        home-manager.users.tester.impermanence = {
+          persist-directories = [
+            {
+              directory = ".gnupg";
+              mode = "0700";
+            }
+          ];
+          persist-files = [ ".gnupg-test-file" ];
+        };
+      };
+      workstationEntries = {
+        impermanence.persist.directories = [ "/var/lib/workstation-test" ];
+        home-manager.users.tester.impermanence = {
+          persist-directories = [
+            "Projects/notes"
+            "Projects"
+          ];
+          persist-files = [ ".workstation-test-file" ];
+          local-directories = [ ".cache/workstation-test" ];
+        };
+      };
+
+      inOrder = evalWith [
+        gnupgEntries
+        workstationEntries
+      ];
+      # The other import order, each module's entries twice.
+      reorderedTwice = evalWith [
+        workstationEntries
+        gnupgEntries
+        workstationEntries
+        gnupgEntries
+      ];
+    in
+    {
+      ciMatrixSystems = [ "test-impermanence-sorted-entries" ];
+      # Duplicates would fail impermanence's assertions, which the toplevel's
+      # evaluation checks.
+      tests.impermanence-sorted-entries =
+        assert lib.assertMsg (
+          inOrder.system.build.toplevel.drvPath == reorderedTwice.system.build.toplevel.drvPath
+        ) "impermanence: the toplevel's drvPath depends on the order of the persisted entries";
+        pkgs.runCommand "impermanence-sorted-entries-check" { } ''
+          script=${reorderedTwice.system.activationScripts.createPersistentStorageDirs.text}
+          count() { grep -c -- "$1" "$script" || true; }
+          [ "$(count ' /persist /home/tester/.gnupg tester users 0700 ')" = 1 ]
+          [ "$(count ' /persist /var/lib/workstation-test ')" = 1 ]
+          [ "$(count ' /local /home/tester/.cache/workstation-test ')" = 1 ]
+          touch $out
+        '';
     };
 }
