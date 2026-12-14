@@ -4875,7 +4875,9 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
 #[test]
 fn lander_parks_a_stop_until_it_is_queued_again_and_notifies_it() {
     let t = Change::new("lander-stop");
-    // common#1 is a draft: the change is left out of the train.
+    // common#1 is a draft without a WIP: title: the change is left out of
+    // the train.
+    t.f.api.set_pr_title("swan-lake-common", 1, "t");
     stdout(&t.queue(&["swan-lake#2"]));
     t.wait_until("swan-lake#2 stopped", || {
         t.entry_state("swan-lake#2").as_deref() == Some("stopped")

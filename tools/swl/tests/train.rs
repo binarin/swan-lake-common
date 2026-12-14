@@ -2,11 +2,12 @@
 //! what `swl land` queues lands together in every repo through a leg
 //! `swl-train/<repo>` and its draft MR per repo, as merge commits on
 //! master, each consumer relocked to common's head by the train's closing
-//! commit, common promoted with its master, and no bump; what is left out
-//! of a train (red, draft, unpublished, conflicting, a shared change
-//! whole) and red trains are parked and notified; a train is built again
-//! when a master moves under it, and a leg whose push meets a moved master
-//! rolls forward.
+//! commit, common promoted with its master, and no bump; a `WIP:` draft
+//! is marked ready as it boards; what is left out of a train (red, a draft
+//! without `WIP:`, unpublished, conflicting, a shared change whole) and
+//! red trains are parked and notified; a train is built again when a
+//! master moves under it, and a leg whose push meets a moved master rolls
+//! forward; `--watch` ends with how long the train and each MR took.
 
 mod support;
 
@@ -592,7 +593,9 @@ fn a_lagging_consumer_without_mrs_is_relocked_parks_the_train_red_alone_and_land
 fn a_shared_change_is_left_out_whole_and_the_train_goes_on_without_it() {
     let t = Trains::new("train-shared-out");
     let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    // A draft without a WIP: title: for anyone to mark ready.
     t.f.api.set_pr(COMMON, 1, "draft", "sl-1", &c1, None);
+    t.f.api.set_pr_title(COMMON, 1, "change 1");
     t.shared_mr(SL, 2, 1, "two.txt");
     t.mr(SL, 3, "three.txt", "three");
     stdout(&t.queue(&["swan-lake#2", "swan-lake-common#1", "swan-lake#3"]));
@@ -625,6 +628,90 @@ fn a_shared_change_is_left_out_whole_and_the_train_goes_on_without_it() {
     t.watch(4);
     assert_eq!(t.f.api.pr_state(SL, 3), "merged");
     assert_eq!(t.f.api.pr_state(SL, 2), "open");
+    // Its draft stays as it was.
+    let pr = t.pr(COMMON, 1);
+    assert_eq!(
+        (&pr["title"], &pr["draft"]),
+        (&"change 1".into(), &true.into())
+    );
+}
+
+#[test]
+fn a_shared_change_whose_common_mr_is_a_wip_draft_boards_whole_loses_the_prefix_and_lands() {
+    let t = Trains::new("train-wip");
+    let common_master = t.rev(COMMON, "master");
+    let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    // As swl publish opens it.
+    t.f.api.set_pr(COMMON, 1, "draft", "sl-1", &c1, None);
+    t.f.api.set_pr_title(COMMON, 1, "WIP: change 1");
+    t.shared_mr(SL, 2, 1, "two.txt");
+    stdout(&t.queue(&["swan-lake#2"]));
+    let train = t.wait_for_train(&["swan-lake#2"]);
+    // Marked ready as it boarded; merged under that title.
+    let pr = t.pr(COMMON, 1);
+    assert_eq!(
+        (&pr["title"], &pr["draft"]),
+        (&"change 1".into(), &false.into())
+    );
+    let common_head = train["common_head"].as_str().unwrap();
+    assert_eq!(
+        t.first_parents(COMMON, &format!("{common_master}..{common_head}")),
+        ["Merge swan-lake-common#1: change 1"]
+    );
+    let log = t.log();
+    assert!(
+        log.contains(
+            "[swan-lake#2] swl land: swan-lake#2: swan-lake-common#1 is marked ready: \
+             \"change 1\""
+        ),
+        "{log}"
+    );
+    // Watched from before its CI is green: it lands whole, and the watch
+    // ends saying how long the train and the MR took.
+    let watched = std::thread::scope(|s| {
+        let watching = s.spawn(|| t.watch(0));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        t.set_ci(&train, "success");
+        watching.join().unwrap()
+    });
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    for (repo, n) in [(COMMON, 1), (SL, 2)] {
+        assert_eq!(t.f.api.pr_state(repo, n), "merged", "{repo}#{n}");
+    }
+    let summary: Vec<Vec<&str>> = watched
+        .split_once("swl land: the lander's queue has no work:\n")
+        .unwrap_or_else(|| panic!("{watched}"))
+        .1
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let row = |name: &[&str]| -> Vec<&str> {
+        summary
+            .iter()
+            .find(|r| r.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name:?} in {watched}"))
+            .clone()
+    };
+    let is_duration = |d: &str| d.ends_with('s') && d[..d.len() - 1].contains(char::is_numeric);
+    let mr = row(&["swan-lake#2", "landed"]);
+    assert!(is_duration(mr[2]), "{watched}");
+    assert_eq!(mr[3..].join(" "), "from queued to landed", "{watched}");
+    let train_row = row(&["train", "1", "landed"]);
+    assert!(is_duration(train_row[3]), "{watched}");
+    assert_eq!(
+        train_row[4..].join(" "),
+        "from its first build to the push of master, landing swan-lake-common#1, swan-lake#2",
+        "{watched}"
+    );
+    assert!(
+        watched.contains(" from its first build to the push of master\n"),
+        "{watched}"
+    );
+    assert!(
+        watched.contains("[swan-lake#2] swl land: swan-lake#2: landed with train 1, "),
+        "{watched}"
+    );
+    t.no_bump();
 }
 
 #[test]
@@ -669,6 +756,7 @@ fn a_train_leaves_out_red_drafts_and_unpublished_mrs_but_takes_one_whose_ci_is_p
     t.f.api.set_status(SL, &red, "failure");
     let draft = t.mr(SL, 2, "two.txt", "two");
     t.f.api.set_pr(SL, 2, "draft", "sl-2", &draft, None);
+    t.f.api.set_pr_title(SL, 2, "change 2");
     t.mr(SL, 3, "three.txt", "three");
     let ws = t.start(3);
     fs::write(ws.join(SL).join("three.txt"), "three, unpublished").unwrap();

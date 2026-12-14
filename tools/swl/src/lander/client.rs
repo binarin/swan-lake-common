@@ -86,7 +86,7 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
                     Target::Gone { arg, mr } => {
                         if let Some(i) = q.find(arg).filter(|&i| !q.entries[i].state.live()) {
                             let e = q.entries.remove(i);
-                            q.finish(&e.name, "landed", "", now);
+                            q.finish(&e.name, "landed", "", None, now);
                         }
                         let text = format!(
                             "landed: no workspace {arg}: the MR of its branch, {mr}, is merged"

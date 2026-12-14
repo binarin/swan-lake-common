@@ -23,11 +23,14 @@
 //! A change boards whole or not at all ([`changes`]): an entry with the
 //! common MRs its `swl.toml` names (as its MR's head has it now,
 //! [`named_now`]), and the entries that share an MR with it or land with
-//! it. One MR of it left out (a draft, its own CI failing,
-//! closed, into another branch, waiting for a publish, conflicting with
-//! master or an MR ahead of it in its repo) leaves the whole change out,
-//! parked for anyone, in one notification; the train goes on without it.
-//! An MR whose own CI is still pending boards.
+//! it. One MR of it left out (a draft without a `WIP:` title, its own CI
+//! failing, closed, into another branch, waiting for a publish, conflicting
+//! with master or an MR ahead of it in its repo) leaves the whole change
+//! out, parked for anyone, in one notification; the train goes on without
+//! it. An MR whose own CI is still pending boards. A draft with a `WIP:`
+//! title (as `swl publish` opens common's MRs) boards, and is marked ready
+//! as it boards: its title without the prefix, also in its merge commit;
+//! it stays ready whatever becomes of the train.
 //!
 //! While the legs' CI runs, each look reads every repo's master and the
 //! MRs: when common's master moved, an MR's head moved or it closed, or an
@@ -79,9 +82,11 @@ use crate::{
     config::Config,
     follow::{
         ERRORS_TO_FAIL,
-        display::{LineSink, TableRow},
+        display::{LineSink, TableRow, duration_text},
     },
-    forge::{CiState, CloseOutcome, ForgeWriter, MarkOutcome, PrInfo, PrReader, PrState},
+    forge::{
+        CiState, CloseOutcome, ForgeWriter, MarkOutcome, PrInfo, PrReader, PrState, ready_title,
+    },
     git::{git, git_ok, short},
     land::{self, FetchedBase, Lander, Rejection, Step, push_rejection},
     manifest::{MANIFEST_FILE, Manifest},
@@ -100,7 +105,7 @@ use crate::{
 
 use super::{
     engine::Event,
-    queue::{Entry, EntryState, EntryTarget, Queue, Stopper},
+    queue::{Entry, EntryState, EntryTarget, LandedTrain, Queue, Stopper},
 };
 
 /// The branch of the train's leg in `repo`.
@@ -175,8 +180,13 @@ pub(crate) struct Train {
     pub(crate) landing: bool,
     /// What it waits for.
     pub(crate) message: String,
-    /// Seconds since the epoch.
+    /// When it was first built, in seconds since the epoch; a rebuild keeps
+    /// it.
     pub(crate) began_at: u64,
+    /// When the last of its masters was pushed so far, in seconds since the
+    /// epoch: common's as it begins landing, then each other leg's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pushed_at: Option<u64>,
 }
 
 /// One repo's part of a train.
@@ -418,6 +428,8 @@ struct Line {
     outcomes: Vec<(String, Outcome)>,
     /// How many trains the lander has formed.
     formed: u64,
+    /// The trains that landed.
+    landed: Vec<LandedTrain>,
 }
 
 impl Line {
@@ -598,6 +610,9 @@ impl<'a> Trains<'a> {
         let line = &mut self.line;
         q.trains_formed = q.trains_formed.max(line.formed);
         q.train = line.train.clone();
+        for landed in std::mem::take(&mut line.landed) {
+            q.train_landed(landed);
+        }
         let mut events = Vec::new();
         let mut together: BTreeMap<(String, String), (Vec<String>, EntryState)> = BTreeMap::new();
         for (name, outcome) in std::mem::take(&mut line.outcomes) {
@@ -608,8 +623,10 @@ impl<'a> Trains<'a> {
             let changed = taken.map(|c| c.generation) != Some(q.entries[i].generation);
             let (state, with) = match outcome {
                 Outcome::Landed(message) => {
-                    q.entries.remove(i);
-                    q.finish(&name, "landed", &message, now);
+                    let e = q.entries.remove(i);
+                    // Landed by the train; with a message, merged before.
+                    let queued_at = message.is_empty().then_some(e.queued_at);
+                    q.finish(&name, "landed", &message, queued_at, now);
                     events.push(Event::Left {
                         name,
                         outcome: "landed".to_string(),
@@ -902,10 +919,13 @@ fn stop_red(line: &mut Line, train: &Train, red: &[(String, String)], said: &mut
 
 /// What becomes of a change as the train is built.
 enum Boarding {
-    /// It boards: the heads of the repos it merges into, and its riders.
+    /// It boards: the heads of the repos it merges into, its riders, and
+    /// those of them (repo and number) that are `WIP:` drafts, to be
+    /// marked ready.
     Boards {
         heads: BTreeMap<String, String>,
         riders: Vec<(String, Rider)>,
+        wip: BTreeSet<(String, u64)>,
     },
     /// Left out, parked so.
     LeftOut(EntryState),
@@ -995,6 +1015,7 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
     let mut heads: BTreeMap<String, String> = BTreeMap::new();
     let mut riders: BTreeMap<String, Vec<Rider>> = BTreeMap::new();
     let mut aboard: Vec<Vec<String>> = Vec::new();
+    let mut wip: BTreeSet<(String, u64)> = BTreeSet::new();
     for change in changes(&named_now(work, repos, &line.candidates)) {
         let names: Vec<String> = change.iter().map(|e| e.name.clone()).collect();
         match board(work, repos, &change, &heads, &riders)? {
@@ -1013,8 +1034,10 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
             Boarding::Boards {
                 heads: moved,
                 riders: boarded,
+                wip: drafts,
             } => {
                 heads.extend(moved);
+                wip.extend(drafts);
                 for (repo, r) in boarded {
                     riders.entry(repo).or_default().push(r);
                 }
@@ -1047,6 +1070,7 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
         began_at: before
             .as_ref()
             .map_or_else(super::log::now_secs, |t| t.began_at),
+        pushed_at: None,
     };
     train.legs = legs(work, repos, &train, &heads, &mut riders, before.as_ref())?;
     train.common_head = train
@@ -1069,6 +1093,16 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
                         mr_name(&leg.repo, r.mr),
                         short(&r.head)
                     ),
+                );
+            }
+            // As the old lander did: the title without its `WIP:`.
+            if wip.contains(&(leg.repo.clone(), r.mr)) {
+                let which = mr_name(&leg.repo, r.mr);
+                work.writer.set_title(&leg.repo, r.mr, &r.title)?;
+                said.say(
+                    &r.entry,
+                    Tone::Plain,
+                    format!("{which} is marked ready: {:?}", r.title),
                 );
             }
         }
@@ -1467,7 +1501,14 @@ fn board(
     ordered.sort_by_key(|(repo, _, _)| *repo != COMMON_REPO);
     let mut moved: BTreeMap<String, String> = BTreeMap::new();
     let mut boarded: Vec<(String, Rider)> = Vec::new();
+    let mut wip: BTreeSet<(String, u64)> = BTreeSet::new();
     for (repo, info, entry) in ordered {
+        // A `WIP:` draft merges, and rides, under the title it gets as it
+        // boards.
+        let title = ready_title(&info.title).trim().to_string();
+        if info.draft {
+            wip.insert((repo.clone(), info.number));
+        }
         let base = repos.base(repo)?;
         let head = moved
             .get(repo)
@@ -1480,7 +1521,7 @@ fn board(
             false => match merge_tree(&base.src, &head, &info.head_sha)? {
                 Some(tree) => {
                     let mr = MrRef::new(repo, info.number);
-                    let subject = format!("Merge {which}: {}", info.title.trim());
+                    let subject = format!("Merge {which}: {title}");
                     commit_tree(
                         &base.src,
                         &tree,
@@ -1513,7 +1554,7 @@ fn board(
                 mr: info.number,
                 head: info.head_sha.clone(),
                 branch: info.head_ref.clone(),
-                title: info.title.trim().to_string(),
+                title,
                 done: false,
             },
         ));
@@ -1521,12 +1562,14 @@ fn board(
     Ok(Boarding::Boards {
         heads: moved,
         riders: boarded,
+        wip,
     })
 }
 
 /// The MR `number` of `repo` read, when it may board the train on `base`:
-/// open, ready, into the base, its own CI not failing; or merged, which
-/// boards nothing. Why not, for the change's stop.
+/// open, ready or a draft with a `WIP:` title ([`has_wip_title`]), into
+/// the base, its own CI not failing; or merged, which boards nothing. Why
+/// not, for the change's stop.
 fn usable(
     work: &Work,
     repo: &str,
@@ -1556,7 +1599,7 @@ fn usable(
             base.branch
         )));
     }
-    if info.draft {
+    if info.draft && !has_wip_title(&info) {
         return Ok(Err(format!(
             "{which} is a draft: mark it ready, then swl land it again"
         )));
@@ -1567,6 +1610,13 @@ fn usable(
         )));
     }
     Ok(Ok(info))
+}
+
+/// Whether the draft `info` has a `WIP:` (or `[WIP]`) title, which it
+/// loses as it boards the train ([`ready_title`]); a draft without one is
+/// for anyone to mark ready.
+fn has_wip_title(info: &PrInfo) -> bool {
+    ready_title(&info.title) != info.title.trim_start()
 }
 
 /// The entries of the `swl.toml` at `rev`; none without one.
@@ -1828,6 +1878,7 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
             }
         }
         train.landing = true;
+        train.pushed_at = Some(super::log::now_secs());
         if let Some(leg) = train.legs.iter_mut().find(|l| l.repo == COMMON_REPO) {
             leg.landed = true;
         }
@@ -1844,7 +1895,10 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
         let mut leg = train.legs[i].clone();
         match land_leg(work, repos, &train, &mut leg, base, said)? {
             LegEnd::Landed(leg) | LegEnd::Waits(leg) => {
-                moved |= leg.landed;
+                if leg.landed {
+                    moved = true;
+                    train.pushed_at = Some(super::log::now_secs());
+                }
                 train.legs[i] = leg;
                 i += 1;
             }
@@ -1900,14 +1954,27 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
         }
         return Ok(moved);
     }
+    let now = super::log::now_secs();
+    let landed = LandedTrain {
+        number: train.number,
+        repos: train.legs.iter().map(|l| l.repo.clone()).collect(),
+        mrs: train.legs.iter().flat_map(Leg::names).collect(),
+        began_at: train.began_at,
+        pushed_at: train.pushed_at.unwrap_or(now),
+        at: now,
+    };
     said.train(
         Tone::Good,
         format!(
-            "{} landed: common at {}",
+            "{} landed: common at {}, {} from its first build to the push of master",
             train.label(),
-            short(&train.common_head)
+            short(&train.common_head),
+            duration_text(Duration::from_secs(
+                landed.pushed_at.saturating_sub(landed.began_at)
+            ))
         ),
     );
+    line.landed.push(landed);
     line.train = None;
     Ok(true)
 }
@@ -2315,7 +2382,23 @@ fn landed_entry(
         said.lines(name, told);
         removed?;
     }
-    said.say(name, Tone::Good, format!("landed with {}", train.label()));
+    let queued = line
+        .candidates
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| {
+            let took = super::log::now_secs().saturating_sub(c.queued_at);
+            format!(
+                ", {} after it was queued",
+                duration_text(Duration::from_secs(took))
+            )
+        })
+        .unwrap_or_default();
+    said.say(
+        name,
+        Tone::Good,
+        format!("landed with {}{queued}", train.label()),
+    );
     line.outcome(name, Outcome::Landed(String::new()));
     Ok(())
 }
@@ -2580,6 +2663,7 @@ mod tests {
             landing: false,
             message: "CI pending in nixos-config".into(),
             began_at: 100,
+            pushed_at: None,
         };
         let rows = train.rows(162);
         assert_eq!(rows[0].name, "train 3");

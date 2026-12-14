@@ -226,6 +226,7 @@ impl<'a> Engine<'a> {
                     None
                 }
                 State::Landed | State::LandedBefore(_) | State::NothingToLand(_) => {
+                    let landed_now = matches!(state, State::Landed) && !item.is_bump();
                     let (outcome, message) = match state {
                         State::Landed if item.is_bump() => ("done", String::new()),
                         State::Landed => ("landed", String::new()),
@@ -233,8 +234,9 @@ impl<'a> Engine<'a> {
                         State::NothingToLand(why) => ("nothing to land", why),
                         _ => unreachable!("matched above"),
                     };
-                    q.entries.remove(i);
-                    q.finish(&name, outcome, &message, now);
+                    let e = q.entries.remove(i);
+                    let queued_at = landed_now.then_some(e.queued_at);
+                    q.finish(&name, outcome, &message, queued_at, now);
                     events.push(Event::Left {
                         name: name.clone(),
                         outcome: outcome.to_string(),
@@ -593,7 +595,7 @@ mod tests {
         });
         assert_eq!(q, {
             let mut done = Queue::default();
-            done.finish("bump", "done", "", 1);
+            done.finish("bump", "done", "", None, 1);
             done
         });
     }
