@@ -1,6 +1,6 @@
 //! The forge's open MRs across the configured repos, grouped by change:
-//! by the ticket ID in their branch (`SL-NNNN`), else by branch, and their
-//! listing's lines. `swl ls` lists those that no workspace holds.
+//! by the ticket ID in their branch (`SL-NNNN`), else by branch, the
+//! lander's train MRs apart; and their listing's lines. `swl ls` lists those that no workspace holds.
 
 use std::{cmp::Ordering, collections::BTreeMap};
 
@@ -34,6 +34,12 @@ impl OpenMr {
     /// The branch of `swl bump`'s MRs.
     pub fn is_bump(&self) -> bool {
         self.info.head_ref == BUMP_BRANCH
+    }
+
+    /// The lander's train MR of its repo: from the repo's own train leg
+    /// ([`crate::lander::train::branch`]), not another repo's.
+    pub fn is_train(&self) -> bool {
+        self.info.head_ref == crate::lander::train::branch(&self.repo)
     }
 }
 
@@ -72,10 +78,15 @@ pub enum GroupKey {
     Ticket(String),
     /// Their branch, without a ticket ID in it.
     Branch(String),
+    /// The lander's train MRs ([`OpenMr::is_train`]), of every repo.
+    Train,
 }
 
 impl GroupKey {
     pub fn of(mr: &OpenMr) -> Self {
+        if mr.is_train() {
+            return GroupKey::Train;
+        }
         match ticket_in(&mr.info.head_ref) {
             Some(t) => GroupKey::Ticket(t),
             None => GroupKey::Branch(mr.info.head_ref.clone()),
@@ -83,7 +94,7 @@ impl GroupKey {
     }
 }
 
-/// Tickets first, by number; then branches, by name.
+/// Tickets first, by number; then branches, by name; the train's last.
 impl Ord for GroupKey {
     fn cmp(&self, other: &Self) -> Ordering {
         let number = |t: &str| {
@@ -95,6 +106,9 @@ impl Ord for GroupKey {
             (GroupKey::Ticket(_), GroupKey::Branch(_)) => Ordering::Less,
             (GroupKey::Branch(_), GroupKey::Ticket(_)) => Ordering::Greater,
             (GroupKey::Branch(a), GroupKey::Branch(b)) => a.cmp(b),
+            (GroupKey::Train, GroupKey::Train) => Ordering::Equal,
+            (GroupKey::Train, _) => Ordering::Greater,
+            (_, GroupKey::Train) => Ordering::Less,
         }
     }
 }
@@ -115,10 +129,11 @@ pub struct Group {
 
 impl Group {
     /// The ticket ID as the first MR's branch spells it, upper-cased
-    /// (`SL-0094`), or the branch.
+    /// (`SL-0094`), the branch, or `swl-train` for the train MRs.
     pub fn label(&self) -> String {
         match &self.key {
             GroupKey::Branch(b) => b.clone(),
+            GroupKey::Train => TRAIN_LABEL.to_string(),
             GroupKey::Ticket(t) => self
                 .mrs
                 .first()
@@ -186,8 +201,19 @@ impl Held {
     }
 }
 
-/// The `swl start --from` line of a group.
+/// The label of the train MRs' group.
+const TRAIN_LABEL: &str = "swl-train";
+
+/// The last line of the train MRs' group, in place of a next step: the
+/// lander builds them and marks them merged as the train lands.
+const TRAIN_LINE: &str = "the lander's merge train: no step, it marks them merged as it lands";
+
+/// The `swl start --from` line of a group; for the train MRs, no step
+/// ([`TRAIN_LINE`]).
 pub fn start_line(group: &Group, consumers: &Result<Vec<String>, String>) -> String {
+    if group.key == GroupKey::Train {
+        return TRAIN_LINE.to_string();
+    }
     let consumers = match consumers {
         Ok(c) => c,
         Err(e) => return format!("unknown which repos are consumers ({e})"),
@@ -218,7 +244,7 @@ pub fn start_line(group: &Group, consumers: &Result<Vec<String>, String>) -> Str
 /// An open MR's line in a listing.
 pub(crate) struct MrLine<'a> {
     pub mr: &'a OpenMr,
-    /// After the reference: `(bump)`, `(experiment …)`.
+    /// After the reference: `(bump)`, `(train)`, `(experiment …)`.
     pub note: Option<String>,
     /// Its next step waits for the owner.
     pub owner: bool,
@@ -346,9 +372,9 @@ fn wrapped(text: &str, room: Option<usize>) -> Vec<String> {
 }
 
 /// The groups' lines: the group, then per MR its lines ([`mr_block`], the
-/// title wrapped at `wrap_width` when there is one), marked `(bump)` or
-/// `(experiment <input> of <consumer>)`, then the `swl start --from`
-/// line.
+/// title wrapped at `wrap_width` when there is one), marked `(bump)`,
+/// `(train)` or `(experiment <input> of <consumer>)`, then the `swl start
+/// --from` line ([`start_line`]).
 pub(crate) fn lines(
     groups: &[Group],
     consumers: &Result<Vec<String>, String>,
@@ -362,6 +388,8 @@ pub(crate) fn lines(
             let inputs = experiments.of_mr(&m.repo, &m.info.head_ref);
             let note = if m.is_bump() {
                 Some("(bump)".to_string())
+            } else if m.is_train() {
+                Some("(train)".to_string())
             } else if !inputs.is_empty() {
                 let inputs: Vec<String> = inputs.iter().map(ToString::to_string).collect();
                 Some(format!("(experiment {})", inputs.join(", ")))
@@ -432,6 +460,33 @@ mod tests {
         assert_eq!(whiches(&gs[2]), ["swan-lake#3", "zwanenzang#2"]);
         assert!(gs[3].mrs.iter().all(OpenMr::is_bump));
         assert!(!gs[2].mrs.iter().any(OpenMr::is_bump));
+    }
+
+    #[test]
+    fn train_mrs_are_of_their_repos_own_leg_grouped_last_without_a_step() {
+        let gs = groups([
+            mr("swan-lake", 3, "swl-train/swan-lake"),
+            mr("nixos-config", 4, "swl-train/nixos-config"),
+            // Another repo's leg, or no repo's: not a train MR.
+            mr("nixos-config", 5, "swl-train/swan-lake"),
+            mr("swan-lake", 6, "swl-train/"),
+            mr("swan-lake", 7, "sl-1-x"),
+        ]);
+        let labels: Vec<String> = gs.iter().map(Group::label).collect();
+        assert_eq!(
+            labels,
+            ["SL-1", "swl-train/", "swl-train/swan-lake", "swl-train"],
+            "{gs:?}"
+        );
+        assert_eq!(whiches(&gs[3]), ["nixos-config#4", "swan-lake#3"]);
+        assert!(gs[3].mrs.iter().all(OpenMr::is_train));
+        assert!(!gs[..3].iter().flat_map(|g| &g.mrs).any(OpenMr::is_train));
+        let consumers = Ok(vec!["nixos-config".to_string(), "swan-lake".to_string()]);
+        assert_eq!(start_line(&gs[3], &consumers), TRAIN_LINE);
+        assert_eq!(
+            start_line(&gs[2], &consumers),
+            format!("swl start --from {}", MrRef::new("nixos-config", 5).link())
+        );
     }
 
     #[test]

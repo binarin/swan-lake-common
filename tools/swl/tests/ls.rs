@@ -285,6 +285,11 @@ fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
     pr("swan-lake-common", 9, "open", "common-only");
     pr("swan-lake", 12, "merged", "sl-0050-done");
     pr("swan-lake", 13, "closed", "sl-0051-dropped");
+    // The lander's train MRs, each of its repo's own leg; one of another
+    // repo's leg is not.
+    pr("swan-lake", 14, "draft", "swl-train/swan-lake");
+    pr("swan-lake-common", 15, "open", "swl-train/swan-lake-common");
+    pr("swan-lake-common", 16, "open", "swl-train/swan-lake");
 
     let ls = f.swl_env(&f.root, &["ls"], &[("SWL_FJ_KEYS", &keys)]);
     assert!(!support::text(&ls).contains(support::TOKEN));
@@ -317,9 +322,25 @@ fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
                 mr_url("swan-lake", 8)
             ),
             "swl start --from swan-lake#8".to_string(),
+            "swl-train/swan-lake".to_string(),
+            mr_line("swan-lake-common", 16, "open  swl-train/swan-lake  t"),
+            "swl start --from swan-lake-common#16 (only shared-repo MRs: common alone, as the \
+             consumer)"
+                .to_string(),
             "zw-only".to_string(),
             mr_line("zwanenzang", 3, "open  zw-only  t"),
             "only shared-repo MRs: no consumer MR to swl start --from".to_string(),
+            // Train MRs: their own lines, and no step.
+            "swl-train".to_string(),
+            format!(
+                "swan-lake#14 (train)  open (draft)  swl-train/swan-lake  WIP: t  {}",
+                mr_url("swan-lake", 14)
+            ),
+            format!(
+                "swan-lake-common#15 (train)  open  swl-train/swan-lake-common  t  {}",
+                mr_url("swan-lake-common", 15)
+            ),
+            "the lander's merge train: no step, it marks them merged as it lands".to_string(),
         ],
         "{out}"
     );

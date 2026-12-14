@@ -73,7 +73,8 @@ All work in progress, from anywhere:
 - consumers whose base locks common behind its promotion branch
   (`swan-lake-current`): the owner's next merge train relocks them;
 - the forge's open MRs that no workspace holds, grouped by ticket, each
-  group with the `swl start --from <consumer>#<MR>` that joins it;
+  group with the `swl start --from <consumer>#<MR>` that joins it
+  (none for train MRs);
 - the owner's lander queue (`swl land`): each change's stage, such as
   `in train` or `stopped (owner)`. Any swl command may start the lander
   for it; fine.
