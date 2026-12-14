@@ -148,21 +148,16 @@ pub fn current_dir() -> Result<PathBuf> {
 /// Resolve an existing-operation selector. Configured names take precedence
 /// over legacy bare relative directories; `./name` always requests a path.
 pub fn resolve(config: &Config, cwd: &Path, selector: Option<&Path>) -> Result<PathBuf> {
-    if let Some(selector) = selector.filter(|p| explicit_path(p)) {
-        return Ok(cwd.join(expand_home(selector)?));
+    match selector {
+        None => Ok(enclosing(config, cwd)?.unwrap_or_else(|| cwd.to_path_buf())),
+        Some(selector) => resolve_selector(config, cwd, selector),
     }
+}
+
+/// The workspace that encloses `cwd`, as [`resolve`] finds it without a
+/// selector; `None` when none does (where [`resolve`] takes `cwd` itself).
+pub fn enclosing(config: &Config, cwd: &Path) -> Result<Option<PathBuf>> {
     let root = config.workspaces()?;
-    if let Some(selector) = selector {
-        if let Some(path) = find(config, cwd, selector)? {
-            return Ok(path);
-        }
-        bail!(
-            "no workspace {:?} in {} (use an explicit path such as ./{} for a local directory)",
-            selector,
-            root.display(),
-            selector.display()
-        );
-    }
     let cwd = cwd
         .canonicalize()
         .with_context(|| format!("current directory {}", cwd.display()))?;
@@ -171,10 +166,10 @@ pub fn resolve(config: &Config, cwd: &Path, selector: Option<&Path>) -> Result<P
         .ancestors()
         .find(|dir| dir.parent() == Some(root.as_path()))
     {
-        return Ok(dir.to_path_buf());
+        return Ok(Some(dir.to_path_buf()));
     }
     if let Some(dir) = cwd.ancestors().find(|dir| dir.join(".swl").is_dir()) {
-        return Ok(dir.to_path_buf());
+        return Ok(Some(dir.to_path_buf()));
     }
     // Older workspaces may not have wrappers yet. A containing flake must
     // be a worktree (.git file), not an ordinary main checkout (.git directory).
@@ -183,9 +178,34 @@ pub fn resolve(config: &Config, cwd: &Path, selector: Option<&Path>) -> Result<P
         && let Some(parent) = flake.parent()
         && !parent.join("flake.nix").exists()
     {
-        return Ok(parent.to_path_buf());
+        return Ok(Some(parent.to_path_buf()));
     }
-    Ok(cwd)
+    Ok(None)
+}
+
+/// Whether `dir` is a workspace as swl makes them: a directory of the
+/// configured workspaces root, or one with the wrappers' `.swl`.
+pub fn is_workspace(config: &Config, dir: &Path) -> Result<bool> {
+    let root = config.workspaces()?;
+    let root = root.canonicalize().unwrap_or(root);
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    Ok(dir.is_dir() && (dir.parent() == Some(root.as_path()) || dir.join(".swl").is_dir()))
+}
+
+/// [`resolve`] with a selector.
+fn resolve_selector(config: &Config, cwd: &Path, selector: &Path) -> Result<PathBuf> {
+    if explicit_path(selector) {
+        return Ok(cwd.join(expand_home(selector)?));
+    }
+    if let Some(path) = find(config, cwd, selector)? {
+        return Ok(path);
+    }
+    bail!(
+        "no workspace {:?} in {} (use an explicit path such as ./{} for a local directory)",
+        selector,
+        config.workspaces()?.display(),
+        selector.display()
+    );
 }
 
 /// The workspace that `selector` names, as [`resolve`] finds it; `None`

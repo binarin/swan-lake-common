@@ -2620,6 +2620,14 @@ not the landings. Its exit status is as `--foreground`'s (below) for the
 entries it queued, else for every entry. `swl land --log` prints the
 newest log, `swl land --log X` the lines about X in every log.
 
+`swl land` checks each change before it queues anything, as the land run
+would: without an argument (and without `--workspace`, `--from`,
+`--watch` or `--bump`) it refuses outside a workspace, `not in a
+workspace: give the workspace or MR to land`; a workspace given must be one
+(in the configured workspaces root, or with `.swl`), and each of its
+consumer checkouts on a branch other than its base. A refusal queues
+nothing.
+
 `--timeout`, `--interval` and `--follow` are refused without
 `--foreground`; queueing, `--drop` and `--log` exit 0, or 2 on errors.
 

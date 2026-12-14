@@ -4954,6 +4954,42 @@ fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
 }
 
 #[test]
+fn lander_refuses_a_bare_land_outside_a_workspace_and_a_target_that_holds_no_change() {
+    let t = Change::new("lander-no-workspace");
+    // The umbrella, its views (checkouts of master), and a view itself,
+    // which looks like a legacy workspace's checkout.
+    let view = t.f.add_view("swan-lake");
+    let umbrella = view.parent().unwrap().to_path_buf();
+    for dir in [&t.f.root, &umbrella, &view] {
+        failed(
+            &t.f.swl_env(dir, &["land"], &[("SWL_FJ_KEYS", &t.keys)]),
+            2,
+            "not in a workspace: give the workspace or MR to land",
+        );
+    }
+    // A target that is no workspace.
+    let out = t.queue(&["./umbrella"]);
+    failed(&out, 2, "is not a workspace (none in ");
+    // A workspace whose consumer checkout holds no change.
+    t.f.git(&t.consumer, &["checkout", "-q", "--detach"]);
+    failed(
+        &t.queue(&["SL-0020-land"]),
+        2,
+        "its checkout swan-lake is detached, not on a change branch: nothing to land; nothing \
+         was queued",
+    );
+    assert_eq!(t.lander_queue(), serde_json::Value::Null);
+    assert_eq!(t.f.lander_pid(), None);
+    // On its branch again, it queues.
+    t.f.git(&t.consumer, &["checkout", "-q", "sl-0020-land"]);
+    let said = stdout(&t.f.swl_env(&t.consumer, &["land"], &[("SWL_FJ_KEYS", &t.keys)]));
+    assert!(
+        said.starts_with("swl land: SL-0020-land: queued\n"),
+        "{said}"
+    );
+}
+
+#[test]
 fn lander_refuses_what_is_for_foreground_and_queues_nothing_without_a_login() {
     let t = Change::new("lander-refusals");
     for (args, refusal) in [

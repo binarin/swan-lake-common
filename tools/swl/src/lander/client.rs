@@ -18,8 +18,10 @@ use crate::{
     config::Config,
     follow::{Flags, Item, Target, plan},
     forge::{self, PrReader},
+    git::git_ok,
     start,
     style::{self, Tone},
+    workspace::Workspace,
     workspace_link, workspace_location,
     ws_add::Fetcher,
 };
@@ -63,6 +65,11 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
     }
     let reader = forge::ForgeReader::from_env();
     let targets = targets(config, &cwd, &request, &reader)?;
+    for target in &targets {
+        if let Target::Workspace(root) = target {
+            check_workspace(config, root)?;
+        }
+    }
     let items = items(config, targets, request.flags, &Fetcher::new(true))?;
     let mut watched: Vec<String> = Vec::new();
     if !items.is_empty() || request.bump {
@@ -116,8 +123,9 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
 
 /// What `request` names to queue: each argument, resolved as `swl land`
 /// resolves it ([`plan::target`]); else the consumer MR of `--from`, or
-/// the workspace of `--workspace` or the current directory; none for
-/// `--watch` or `--bump` alone.
+/// the workspace of `--workspace` or the one that encloses the current
+/// directory (none encloses it: refused); none for `--watch` or `--bump`
+/// alone.
 fn targets(
     config: &Config,
     cwd: &Path,
@@ -148,9 +156,48 @@ fn targets(
     if request.watch || request.bump {
         return Ok(Vec::new());
     }
-    Ok(vec![Target::Workspace(workspace_location::resolve(
-        config, cwd, None,
-    )?)])
+    match workspace_location::enclosing(config, cwd)? {
+        Some(root) if workspace_location::is_workspace(config, &root)? => {
+            Ok(vec![Target::Workspace(root)])
+        }
+        _ => bail!("not in a workspace: give the workspace or MR to land"),
+    }
+}
+
+/// Refuses, before anything is queued, a workspace target that the land
+/// run would not land: a directory that is no workspace (neither in the
+/// configured workspaces root nor with `.swl`), one without a consumer
+/// checkout, or one with a consumer checkout that is detached or on its
+/// base branch, which holds no change.
+fn check_workspace(config: &Config, root: &Path) -> Result<()> {
+    let shown = workspace_link::path(root);
+    if !workspace_location::is_workspace(config, root)? {
+        bail!(
+            "{shown} is not a workspace (none in {}, and no .swl): give the workspace or MR to \
+             land; nothing was queued",
+            config.workspaces()?.display()
+        );
+    }
+    let ws = Workspace::scan(root)?;
+    let consumers: Vec<_> = ws.checkouts.iter().filter(|c| c.is_consumer()).collect();
+    if consumers.is_empty() {
+        bail!("{shown} has no consumer checkout: nothing to land; nothing was queued");
+    }
+    for c in consumers {
+        let base = crate::bump::base_branch(config.base_for(&c.name));
+        let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        let why = match branch.as_deref() {
+            None => "detached".to_string(),
+            Some(b) if b == base => format!("on its base branch {base}"),
+            Some(_) => continue,
+        };
+        bail!(
+            "{shown}: its checkout {} is {why}, not on a change branch: nothing to land; nothing \
+             was queued",
+            c.name
+        );
+    }
+    Ok(())
 }
 
 /// The items of `targets` with `flags`, each once, in the order they
