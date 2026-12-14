@@ -167,8 +167,8 @@ fn targets(
 /// Refuses, before anything is queued, a workspace target that the land
 /// run would not land: a directory that is no workspace (neither in the
 /// configured workspaces root nor with `.swl`), one without a consumer
-/// checkout, or one with a consumer checkout that is detached or on its
-/// base branch, which holds no change.
+/// checkout, or one whose consumer checkouts are each detached or on their
+/// base branch: none holds a change.
 fn check_workspace(config: &Config, root: &Path) -> Result<()> {
     let shown = workspace_link::path(root);
     if !workspace_location::is_workspace(config, root)? {
@@ -183,21 +183,20 @@ fn check_workspace(config: &Config, root: &Path) -> Result<()> {
     if consumers.is_empty() {
         bail!("{shown} has no consumer checkout: nothing to land; nothing was queued");
     }
+    let mut at = Vec::new();
     for c in consumers {
         let base = crate::bump::base_branch(config.base_for(&c.name));
         let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-        let why = match branch.as_deref() {
-            None => "detached".to_string(),
-            Some(b) if b == base => format!("on its base branch {base}"),
-            Some(_) => continue,
-        };
-        bail!(
-            "{shown}: its checkout {} is {why}, not on a change branch: nothing to land; nothing \
-             was queued",
-            c.name
-        );
+        match branch.as_deref() {
+            None => at.push(format!("{}: detached", c.name)),
+            Some(b) if b == base => at.push(format!("{}: on its base branch {base}", c.name)),
+            Some(_) => return Ok(()),
+        }
     }
-    Ok(())
+    bail!(
+        "{shown}: no consumer checkout holds a change ({}): nothing to land; nothing was queued",
+        at.join("; ")
+    )
 }
 
 /// The items of `targets` with `flags`, each once, in the order they

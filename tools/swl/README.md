@@ -2624,9 +2624,10 @@ newest log, `swl land --log X` the lines about X in every log.
 would: without an argument (and without `--workspace`, `--from`,
 `--watch` or `--bump`) it refuses outside a workspace, `not in a
 workspace: give the workspace or MR to land`; a workspace given must be one
-(in the configured workspaces root, or with `.swl`), and each of its
-consumer checkouts on a branch other than its base. A refusal queues
-nothing.
+(in the configured workspaces root, or with `.swl`), with a consumer
+checkout, and at least one of its consumer checkouts on a branch other
+than its base (one that is detached or on its base holds no change). A
+refusal queues nothing.
 
 `--timeout`, `--interval` and `--follow` are refused without
 `--foreground`; queueing, `--drop` and `--log` exit 0, or 2 on errors.

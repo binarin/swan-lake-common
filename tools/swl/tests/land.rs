@@ -4970,17 +4970,25 @@ fn lander_refuses_a_bare_land_outside_a_workspace_and_a_target_that_holds_no_cha
     // A target that is no workspace.
     let out = t.queue(&["./umbrella"]);
     failed(&out, 2, "is not a workspace (none in ");
-    // A workspace whose consumer checkout holds no change.
+    // A workspace whose consumer checkouts hold no change: one detached,
+    // another on its base.
+    t.f.add_consumer("nixos-config");
+    stdout(&t.f.swl(
+        &t.f.root.join("work"),
+        &["start", "SL-0020-land", "nixos-config"],
+    ));
+    let other = t.ws.join("nixos-config");
+    t.f.git(&other, &["checkout", "-q", "-B", "master", "origin/master"]);
     t.f.git(&t.consumer, &["checkout", "-q", "--detach"]);
     failed(
         &t.queue(&["SL-0020-land"]),
         2,
-        "its checkout swan-lake is detached, not on a change branch: nothing to land; nothing \
-         was queued",
+        "no consumer checkout holds a change (nixos-config: on its base branch master; \
+         swan-lake: detached): nothing to land; nothing was queued",
     );
     assert_eq!(t.lander_queue(), serde_json::Value::Null);
     assert_eq!(t.f.lander_pid(), None);
-    // On its branch again, it queues.
+    // One on its change branch again: it queues, the other on its base.
     t.f.git(&t.consumer, &["checkout", "-q", "sl-0020-land"]);
     let said = stdout(&t.f.swl_env(&t.consumer, &["land"], &[("SWL_FJ_KEYS", &t.keys)]));
     assert!(
