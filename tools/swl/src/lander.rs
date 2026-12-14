@@ -58,7 +58,8 @@ pub(crate) enum Reply {
 }
 
 /// What `swl ls` shows of the lander's queue: a heading, a row per entry,
-/// and the bump when one is due; nothing for an empty queue.
+/// the train's rows, and the bump when one is due; nothing for an empty
+/// queue.
 pub(crate) fn ls_lines(config: &Config, colour: bool) -> Vec<String> {
     let Ok(paths) = paths::Paths::of(config) else {
         return Vec::new();
@@ -72,12 +73,8 @@ pub(crate) fn ls_lines(config: &Config, colour: bool) -> Vec<String> {
     }
     let mut out = vec!["the lander's queue:".to_string()];
     out.extend(table_lines(&q.rows(log::now_secs(), None), None, colour));
-    match q.bump {
-        Some(queue::BumpDue::Forced) => out.push("  then swl bump (--bump)".to_string()),
-        Some(queue::BumpDue::IfBehind) => out.push(
-            "  then swl bump, when a consumer is behind common's promotion branch".to_string(),
-        ),
-        None => {}
+    if q.bump.is_some() {
+        out.push("  then swl bump (--bump)".to_string());
     }
     out
 }

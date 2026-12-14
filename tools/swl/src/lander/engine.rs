@@ -6,12 +6,14 @@
 //! it writes how each stands back into the queue ([`Engine::write_back`]):
 //! an entry that landed leaves the queue; one that stopped, failed or was
 //! skipped is parked there and leaves the engine. Once no other entry is
-//! live, a bump that is due joins as the last entry.
+//! live, a bump asked for (`swl land --bump`) joins as the last entry; a
+//! landing makes none due.
 //!
-//! With trains ([`Engine::with_trains`]), the entries that board one
-//! ([`train::boards`]) land through their repo's train instead
-//! ([`Trains`]), which takes up the queue, looks and writes back beside
-//! the follow engine.
+//! With trains ([`Engine::with_trains`]), the entries that board the
+//! train ([`train::boards`]) land through it instead ([`Trains`]), which
+//! takes up the queue, looks and writes back beside the follow engine.
+//! The two never run at once: while a train runs, the follow engine's
+//! entries wait; while one of those has not settled, no train forms.
 //!
 //! [`LanderDriver`] is the follow engine's driver: `swl land`'s
 //! ([`LandDriver`]), which before a run locks the repos of the entry
@@ -34,7 +36,7 @@ use crate::{
 
 use super::{
     paths::Paths,
-    queue::{self, BumpDue, Entry, EntryState, EntryTarget, Queue, Stopper},
+    queue::{self, Entry, EntryState, EntryTarget, Queue, Stopper},
     train::{self, Trains},
 };
 
@@ -50,8 +52,8 @@ pub(crate) enum Event {
     },
     /// It stopped, failed or was skipped: parked.
     Parked { name: String, state: EntryState },
-    /// The entries `names` of the train `train` stopped together: parked,
-    /// told once.
+    /// The entries `names` stopped together: parked, told once; those of
+    /// the train `train`, or of a change left out of it (`train` empty).
     ParkedTogether {
         train: String,
         names: Vec<String>,
@@ -89,10 +91,10 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Whether the follow engine follows `e`: a live entry that boards no
-    /// train.
-    fn follows(&self, e: &Entry) -> bool {
-        e.state.live() && (self.trains.is_none() || train::boards(e).is_none())
+    /// Whether the follow engine follows `e` of the queue `q`: a live
+    /// entry that does not board the train.
+    fn follows(&self, q: &Queue, e: &Entry) -> bool {
+        e.state.live() && (self.trains.is_none() || !train::boards(q, e))
     }
 
     /// Whether an entry in the engine has not settled, or a train runs or
@@ -104,19 +106,19 @@ impl<'a> Engine<'a> {
 
     /// Takes up the queue `q` at `now`: first the bump, when one is due and
     /// no other entry is live; then each live entry the engine does not
-    /// have, or has at another generation, but those that board a train,
+    /// have, or has at another generation, but those that board the train,
     /// which the trains take up; the engine's entries no longer live in the
     /// queue (or boarding) leave it; and the engine's order is the queue's.
     pub(crate) fn take_up(&mut self, q: &mut Queue, now: u64) {
-        if let Some(due) = q.bump
-            && !q.entries.iter().any(|e| e.state.live() && !e.is_bump())
-        {
-            let only_if_behind = due == BumpDue::IfBehind;
+        if q.bump.is_some() && !q.entries.iter().any(|e| e.state.live() && !e.is_bump()) {
+            let forced = EntryTarget::Bump {
+                only_if_behind: false,
+            };
             match q.entries.iter().position(Entry::is_bump) {
                 Some(i) if q.entries[i].state.live() => {
                     let e = &mut q.entries[i];
-                    if !only_if_behind && e.target != (EntryTarget::Bump { only_if_behind }) {
-                        e.target = EntryTarget::Bump { only_if_behind };
+                    if e.target != forced {
+                        e.target = forced;
                         e.generation += 1;
                     }
                 }
@@ -124,12 +126,12 @@ impl<'a> Engine<'a> {
                     if let Some(i) = parked {
                         q.entries.remove(i);
                     }
-                    q.entries.push(Entry::new(&Item::bump(only_if_behind), now));
+                    q.entries.push(Entry::new(&Item::bump(false), now));
                 }
             }
             q.bump = None;
         }
-        let live: Vec<&Entry> = q.entries.iter().filter(|e| self.follows(e)).collect();
+        let live: Vec<&Entry> = q.entries.iter().filter(|e| self.follows(q, e)).collect();
         for e in &live {
             match self.synced.get(&e.name) {
                 Some(g) if *g == e.generation => continue,
@@ -173,17 +175,19 @@ impl<'a> Engine<'a> {
         self.follow.idle();
     }
 
-    /// One look ([`Follow::look`]), and one at the trains; whether
-    /// something moved.
+    /// One look: at the train while one runs or no entry of the follow
+    /// engine is unsettled ([`Trains::look`], which forms one), else at the
+    /// follow engine's entries ([`Follow::look`]); whether something moved.
     pub(crate) fn look(&mut self) -> bool {
-        let moved = self.follow.look();
-        let trains = self.trains.as_mut().is_some_and(Trains::look);
-        moved || trains
+        let unsettled = self.follow.items().any(|(_, s)| !s.settled());
+        match &mut self.trains {
+            Some(trains) if trains.runs() || !unsettled => trains.look(),
+            _ => self.follow.look(),
+        }
     }
 
     /// Writes how the engine's entries stand into the queue `q`, at `now`:
-    /// one that landed leaves it (and makes a bump due, but the bump's
-    /// own); one that stopped, failed or was skipped is parked, or queued
+    /// one that landed leaves it; one that stopped, failed or was skipped is parked, or queued
     /// again when `swl land` changed it meanwhile; either leaves the
     /// engine. An entry that lands with another stands as that one does.
     /// Then what the trains did ([`Trains::write_back`]).
@@ -231,9 +235,6 @@ impl<'a> Engine<'a> {
                     };
                     q.entries.remove(i);
                     q.finish(&name, outcome, &message, now);
-                    if outcome == "landed" && !item.is_bump() {
-                        q.bump.get_or_insert(BumpDue::IfBehind);
-                    }
                     events.push(Event::Left {
                         name: name.clone(),
                         outcome: outcome.to_string(),
@@ -512,7 +513,7 @@ mod tests {
                     message: String::new()
                 }]
             );
-            assert_eq!(q.bump, Some(BumpDue::IfBehind));
+            assert_eq!(q.bump, None, "a landing makes no bump due");
             assert_eq!(q.finished[0].name, "swan-lake#1");
             let events = cycle(engine, &mut q, 5);
             assert_eq!(events.len(), 1, "{events:?}");
@@ -562,25 +563,21 @@ mod tests {
                 [("swan-lake#1".into(), "stopped (owner): merge it".into())]
             );
             assert_eq!(q.entries[0].settled_at, Some(2));
-            // The bump that the landing made due joins; it is done.
+            // The landing made no bump due: nothing joins.
             engine.take_up(&mut q, 4);
-            assert_eq!(q.entries[1].name, "bump");
+            assert_eq!(q.entries.len(), 1);
             q.enqueue(&[mr("swan-lake#1", &[])], 5);
             cycle(engine, &mut q, 6);
         });
-        assert_eq!(
-            script.ran,
-            ["swan-lake#1", "swan-lake#2", "swan-lake#1"],
-            "the bump waits for swan-lake#1, queued again"
-        );
-        assert!(q.entries.iter().all(|e| e.name == "bump"));
+        assert_eq!(script.ran, ["swan-lake#1", "swan-lake#2", "swan-lake#1"]);
+        assert!(q.entries.is_empty());
     }
 
     #[test]
     fn the_bump_joins_once_no_other_entry_is_live_and_leaves_done() {
         let mut script = Script::default().with("bump", vec![Ok(Ended::Done)]);
         let mut q = Queue {
-            bump: Some(BumpDue::Forced),
+            bump: Some(queue::BumpDue::Forced),
             ..Queue::default()
         };
         with_engine(&mut script, |engine| {

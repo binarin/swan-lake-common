@@ -1,9 +1,12 @@
-//! The lander's merge trains on a disposable forge, with a real lander:
-//! swan-lake's MRs without `swl.toml` entries, queued with `swl land`,
-//! land together through `swl-train/swan-lake` and its draft MR, as merge
-//! commits on master; those left out of a train (red, draft, unpublished,
-//! conflicting) and red trains are parked and notified; a train is built
-//! again when master moves under it.
+//! The lander's merge train on a disposable forge, with a real lander:
+//! what `swl land` queues lands together in every repo through a leg
+//! `swl-train/<repo>` and its draft MR per repo, as merge commits on
+//! master, each consumer relocked to common's head by the train's closing
+//! commit, common promoted with its master, and no bump; what is left out
+//! of a train (red, draft, unpublished, conflicting, a shared change
+//! whole) and red trains are parked and notified; a train is built again
+//! when a master moves under it, and a leg whose push meets a moved master
+//! rolls forward.
 
 mod support;
 
@@ -11,8 +14,13 @@ use std::{fs, path::PathBuf, process::Output};
 
 use support::{Forge, git_in, stdout, text};
 
-const REPO: &str = "swan-lake";
-const TRAIN: &str = "swl-train/swan-lake";
+const SL: &str = "swan-lake";
+const NC: &str = "nixos-config";
+const COMMON: &str = "swan-lake-common";
+
+fn short(rev: &str) -> &str {
+    &rev[..12]
+}
 
 struct Trains {
     f: Forge,
@@ -20,33 +28,62 @@ struct Trains {
 }
 
 impl Trains {
+    /// Common, and swan-lake, its consumer, which locks it as `lib` at its
+    /// branch `current`, as master is.
     fn new(name: &str) -> Self {
         let f = Forge::new(name);
-        f.follow_pull_refs(REPO);
+        f.follow_pull_refs(SL);
         let keys = f.login().display().to_string();
         fs::create_dir_all(f.root.join("work")).unwrap();
         Self { f, keys }
     }
 
-    fn forge(&self) -> PathBuf {
-        self.f.forge_repo(REPO)
+    /// [`Trains::new`] with another consumer like swan-lake, nixos-config.
+    fn with_nixos_config(name: &str) -> Self {
+        let t = Self::new(name);
+        t.f.add_consumer(NC);
+        t
     }
 
-    /// swan-lake's MR `n`, `change <n>`: the branch `sl-<n>` off master,
-    /// whose one commit writes `text` to `file`. Returns its head.
-    fn mr(&self, n: u64, file: &str, text: &str) -> String {
+    fn forge(&self, repo: &str) -> PathBuf {
+        self.f.forge_repo(repo)
+    }
+
+    /// `repo`'s MR `n`, `change <n>`: the branch `sl-<n>` off master, whose
+    /// one commit writes `text` to `file`. Returns its head.
+    fn mr(&self, repo: &str, n: u64, file: &str, text: &str) -> String {
         let branch = format!("sl-{n}");
-        let head = self.f.commit_file_on_forge(REPO, &branch, file, text);
-        let pull = format!("refs/pull/{n}/head");
-        self.f.git(&self.forge(), &["update-ref", &pull, &head]);
-        self.f.api.set_pr(REPO, n, "open", &branch, &head, None);
-        self.f.api.set_pr_title(REPO, n, &format!("change {n}"));
+        let head = self.f.commit_file_on_forge(repo, &branch, file, text);
+        self.open(repo, n, &branch, &head);
         head
+    }
+
+    /// The consumer MR `n` of `repo` of a shared change: [`Trains::mr`],
+    /// then the commit of its `swl.toml`, which names common's MR `common`
+    /// as `lib`. Returns its head.
+    fn shared_mr(&self, repo: &str, n: u64, common: u64, file: &str) -> String {
+        let branch = format!("sl-{n}");
+        self.f
+            .commit_file_on_forge(repo, &branch, file, &format!("{repo} {n}"));
+        let manifest = format!("[inputs.lib]\nrepo = \"{COMMON}\"\nmr = {common}\n");
+        let head = self
+            .f
+            .commit_file_on_forge(repo, &branch, "swl.toml", &manifest);
+        self.open(repo, n, &branch, &head);
+        head
+    }
+
+    /// The forge has `repo`'s MR `n` open, from `branch` at `head`.
+    fn open(&self, repo: &str, n: u64, branch: &str, head: &str) {
+        let pull = format!("refs/pull/{n}/head");
+        self.f.git(&self.forge(repo), &["update-ref", &pull, head]);
+        self.f.api.set_pr(repo, n, "open", branch, head, None);
+        self.f.api.set_pr_title(repo, n, &format!("change {n}"));
     }
 
     /// `swl start swan-lake#<n>`: the MR's workspace, `work/sl-<n>`.
     fn start(&self, n: u64) -> PathBuf {
-        let from = format!("{REPO}#{n}");
+        let from = format!("{SL}#{n}");
         let work = self.f.root.join("work");
         stdout(
             &self
@@ -54,7 +91,7 @@ impl Trains {
                 .swl_env(&work, &["start", &from], &[("SWL_FJ_KEYS", &self.keys)]),
         );
         let ws = work.join(format!("sl-{n}"));
-        assert!(ws.join(REPO).is_dir(), "{}", ws.display());
+        assert!(ws.join(SL).is_dir(), "{}", ws.display());
         ws
     }
 
@@ -106,33 +143,46 @@ impl Trains {
         e["state"]["reason"].as_str().unwrap_or("").to_string()
     }
 
-    /// The train of swan-lake in the lander's queue.
+    /// The train in the lander's queue.
     fn train(&self) -> serde_json::Value {
-        self.lander_queue()["trains"][REPO].clone()
+        self.lander_queue()["train"].clone()
     }
 
-    /// The head of `swl-train/swan-lake` on the forge, once pushed.
-    fn train_head(&self) -> Option<String> {
+    /// The leg of `repo` of `train`.
+    fn leg(train: &serde_json::Value, repo: &str) -> serde_json::Value {
+        train["legs"]
+            .as_array()
+            .and_then(|legs| legs.iter().find(|l| l["repo"] == repo))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The head of the leg of `repo` of `train`.
+    fn head(train: &serde_json::Value, repo: &str) -> String {
+        Self::leg(train, repo)["head"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The head of `swl-train/<repo>` on the forge, once pushed.
+    fn branch_head(&self, repo: &str) -> Option<String> {
+        let refname = format!("refs/heads/swl-train/{repo}");
         git_in(
-            &self.forge(),
-            &[
-                "rev-parse",
-                "--verify",
-                "-q",
-                &format!("refs/heads/{TRAIN}"),
-            ],
+            &self.forge(repo),
+            &["rev-parse", "--verify", "-q", &refname],
         )
     }
 
-    fn rev(&self, rev: &str) -> String {
-        self.f.git(&self.forge(), &["rev-parse", rev])
+    fn rev(&self, repo: &str, rev: &str) -> String {
+        self.f.git(&self.forge(repo), &["rev-parse", rev])
     }
 
-    /// The subjects of `range`'s first-parent log on the forge.
-    fn first_parents(&self, range: &str) -> Vec<String> {
+    /// The subjects of `range`'s first-parent log of `repo` on the forge.
+    fn first_parents(&self, repo: &str, range: &str) -> Vec<String> {
         self.f
             .git(
-                &self.forge(),
+                &self.forge(repo),
                 &["log", "--first-parent", "--format=%s", range],
             )
             .lines()
@@ -140,11 +190,23 @@ impl Trains {
             .collect()
     }
 
-    /// MR `n` of swan-lake as the fake forge has it.
-    fn pr(&self, n: u64) -> serde_json::Value {
-        let path = format!("/api/v1/repos/binarin/{REPO}/pulls/{n}");
+    /// MR `n` of `repo` as the fake forge has it.
+    fn pr(&self, repo: &str, n: u64) -> serde_json::Value {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
         let body = self.f.api.responses.lock().unwrap()[&path].clone();
         serde_json::from_str(&body).unwrap()
+    }
+
+    /// The rev that `repo`'s `flake.lock` at `rev` locks `lib` at.
+    fn locked_lib(&self, repo: &str, rev: &str) -> String {
+        let lock = self
+            .f
+            .git(&self.forge(repo), &["show", &format!("{rev}:flake.lock")]);
+        let lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
+        lock["nodes"]["lib"]["locked"]["rev"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     /// Waits up to two minutes for `cond`; else fails with the lander's
@@ -162,21 +224,47 @@ impl Trains {
         }
     }
 
-    /// Waits until the train's head is pushed with `riders`; its head.
-    fn wait_for_train(&self, riders: &[&str]) -> String {
+    /// Waits until the train has the entries `aboard`, each in it, and
+    /// each leg built, those that need CI pushed; the train.
+    fn wait_for_train(&self, aboard: &[&str]) -> serde_json::Value {
         self.wait_until("the train", || {
             let train = self.train();
-            let names: Vec<&str> = train["riders"]
+            let names: Vec<&str> = train["changes"]
                 .as_array()
-                .map(|rs| rs.iter().filter_map(|r| r["name"].as_str()).collect())
+                .map(|cs| {
+                    cs.iter()
+                        .flat_map(|c| c.as_array().unwrap())
+                        .filter_map(|n| n.as_str())
+                        .collect()
+                })
                 .unwrap_or_default();
-            names == riders
-                && self.train_head().as_deref() == train["head"].as_str()
-                && riders
+            let legs = train["legs"].as_array().cloned().unwrap_or_default();
+            names == aboard
+                && legs.iter().all(|l| match l["ci"].as_str() {
+                    Some("pending") => {
+                        self.branch_head(l["repo"].as_str().unwrap()).as_deref()
+                            == l["head"].as_str()
+                    }
+                    Some("unbuilt") | None => false,
+                    _ => true,
+                })
+                && aboard
                     .iter()
                     .all(|r| self.state(r).as_deref() == Some("in-train"))
         });
-        self.train()["head"].as_str().unwrap().to_string()
+        self.train()
+    }
+
+    /// Sets the CI of each leg of `train` that needs one to `state`.
+    fn set_ci(&self, train: &serde_json::Value, state: &str) {
+        for leg in train["legs"].as_array().unwrap() {
+            if leg["ci"] == "pending" {
+                let repo = leg["repo"].as_str().unwrap();
+                self.f
+                    .api
+                    .set_status(repo, leg["head"].as_str().unwrap(), state);
+            }
+        }
     }
 
     /// `swl land --watch` until the queue has no work: its output.
@@ -191,15 +279,39 @@ impl Trains {
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
+
+    /// No bump ran or was due, and no bump MR was opened.
+    fn no_bump(&self) {
+        let q = self.lander_queue();
+        assert!(q["bump"].is_null(), "{q}");
+        let finished = q["finished"].as_array().cloned().unwrap_or_default();
+        assert!(finished.iter().all(|f| f["name"] != "bump"), "{q}");
+        for repo in [SL, NC, COMMON] {
+            if self.forge(repo).exists() {
+                let refname = "refs/heads/swl-bump-common";
+                let bump = git_in(&self.forge(repo), &["rev-parse", "--verify", "-q", refname]);
+                assert_eq!(bump, None, "{repo}");
+            }
+        }
+        let opened: Vec<String> = self
+            .f
+            .api
+            .writes()
+            .into_iter()
+            .filter(|w| w.starts_with("POST ") && w.contains("/pulls {"))
+            .filter(|w| !w.contains("\"WIP: swl: train "))
+            .collect();
+        assert!(opened.is_empty(), "{opened:?}");
+    }
 }
 
 #[test]
 fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
-    let t = Trains::new("train-two");
-    let master = t.rev("master");
-    let one = t.mr(1, "one.txt", "one");
-    let two = t.mr(2, "two.txt", "two");
-    t.f.api.set_status(REPO, &one, "success");
+    let t = Trains::with_nixos_config("train-two");
+    let master = t.rev(SL, "master");
+    let one = t.mr(SL, 1, "one.txt", "one");
+    let two = t.mr(SL, 2, "two.txt", "two");
+    t.f.api.set_status(SL, &one, "success");
     // #1 has a workspace, which goes once it has landed.
     let ws = t.start(1);
     let said = stdout(&t.queue(&["swan-lake#1", "swan-lake#2"]));
@@ -207,70 +319,82 @@ fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
         said.starts_with("swl land: swan-lake#1: queued\n"),
         "{said}"
     );
-    let head = t.wait_for_train(&["swan-lake#1", "swan-lake#2"]);
+    let train = t.wait_for_train(&["swan-lake#1", "swan-lake#2"]);
+    let head = Trains::head(&train, SL);
     // Master, then a merge of each MR in queue order; the MRs as they are.
     assert_eq!(
-        t.first_parents(&format!("{master}..{head}")),
+        t.first_parents(SL, &format!("{master}..{head}")),
         ["Merge swan-lake#2: change 2", "Merge swan-lake#1: change 1"]
     );
-    assert_eq!(t.rev(&format!("{head}^2")), two);
-    assert_eq!(t.rev(&format!("{head}^1^2")), one);
-    assert_eq!(t.rev(&format!("{head}^1^1")), master);
-    assert_eq!(t.rev("refs/heads/sl-1"), one);
+    assert_eq!(t.rev(SL, &format!("{head}^2")), two);
+    assert_eq!(t.rev(SL, &format!("{head}^1^2")), one);
+    assert_eq!(t.rev(SL, &format!("{head}^1^1")), master);
+    assert_eq!(t.rev(SL, "refs/heads/sl-1"), one);
+    // Common and nixos-config have nothing to test: no branch, no MR.
+    for repo in [COMMON, NC] {
+        let leg = Trains::leg(&train, repo);
+        assert_eq!(leg["ci"], "nothing-to-test", "{train}");
+        assert_eq!(t.branch_head(repo), None, "{repo}");
+    }
     // Its draft MR lists them.
-    let mr = t.train()["mr"].as_u64().unwrap();
-    let pr = t.pr(mr);
+    let mr = Trains::leg(&train, SL)["mr"].as_u64().unwrap();
+    let pr = t.pr(SL, mr);
     assert_eq!(pr["title"], "WIP: swl: train swan-lake");
-    assert_eq!(pr["head"]["ref"], TRAIN);
+    assert_eq!(pr["head"]["ref"], "swl-train/swan-lake");
     let body = pr["body"].as_str().unwrap();
     assert!(
-        body.contains("- [swan-lake#1](") && body.contains("): change 2\n"),
+        body.starts_with("swl's train 1, in swan-lake: master at ")
+            && body.contains("- [swan-lake#1](")
+            && body.contains("): change 2\n"),
         "{body}"
     );
-    // swl ls shows the train, named by its MR, and its MRs in it.
+    // swl ls shows the train, a row per leg, and its MRs in it.
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
     let rows: Vec<String> = ls
         .split_once("the lander's queue:\n")
         .unwrap()
         .1
         .lines()
-        .map(|l| l.split_whitespace().take(4).collect::<Vec<_>>().join(" "))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
-    assert_eq!(
-        rows,
-        [
-            "swan-lake#1 swan-lake in train",
-            "swan-lake#2 swan-lake in train",
-            format!("swan-lake#{mr} swan-lake waits: nobody").as_str()
-        ],
-        "{ls}"
-    );
+    for row in [
+        "swan-lake#1 swan-lake in train",
+        "swan-lake#2 swan-lake in train",
+        "train 1 swan-lake-common, nixos-config, swan-lake waits: nobody",
+        "swan-lake-common nothing to test",
+        "nixos-config nothing to test",
+        &format!("swan-lake#{mr} CI pending swan-lake#1, swan-lake#2"),
+    ] {
+        assert!(rows.iter().any(|r| r.starts_with(row)), "{row:?} in {ls}");
+    }
+    assert!(ls.contains("  train 1: CI pending in swan-lake\n"), "{ls}");
     // Green: master fast-forwards to the train, each MR is merged.
-    t.f.api.set_status(REPO, &head, "success");
+    t.set_ci(&train, "success");
     let watched = t.watch(0);
     assert!(watched.contains("swan-lake#1"), "{watched}");
-    assert_eq!(t.rev("master"), head);
+    assert_eq!(t.rev(SL, "master"), head);
     assert_eq!(
-        t.first_parents(&format!("{master}..master")),
+        t.first_parents(SL, &format!("{master}..master")),
         ["Merge swan-lake#2: change 2", "Merge swan-lake#1: change 1"]
     );
     for n in [1, 2] {
-        assert_eq!(t.f.api.pr_state(REPO, n), "merged");
+        assert_eq!(t.f.api.pr_state(SL, n), "merged");
         let branch = format!("refs/heads/sl-{n}");
         assert_eq!(
-            git_in(&t.forge(), &["rev-parse", "--verify", "-q", &branch]),
+            git_in(&t.forge(SL), &["rev-parse", "--verify", "-q", &branch]),
             None
         );
     }
-    assert_eq!(t.pr(mr)["state"], "open", "the train MR stays open");
+    assert_eq!(t.pr(SL, mr)["state"], "open", "the train MR stays open");
     assert!(!ws.exists(), "the landed MR's clean workspace is removed");
-    // One CI round: built once.
+    // One CI round: built once; no bump after it.
     let log = t.log();
-    assert_eq!(log.matches(" built on master at ").count(), 1, "{log}");
+    assert_eq!(log.matches(" built: common at ").count(), 1, "{log}");
     assert!(
-        log.contains("[swan-lake#2] swl land: swan-lake#2: landed with train 1 of swan-lake"),
+        log.contains("[swan-lake#2] swl land: swan-lake#2: landed with train 1"),
         "{log}"
     );
+    t.no_bump();
     t.wait_until("the drained queue's notification", || {
         t.f.notifications()
             .contains("swl land: the queue is drained | everything queued has landed\n")
@@ -283,26 +407,266 @@ fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
 }
 
 #[test]
-fn a_train_leaves_out_red_drafts_and_unpublished_mrs_but_takes_one_whose_ci_is_pending() {
-    let t = Trains::new("train-left-out");
-    let red = t.mr(1, "one.txt", "one");
-    t.f.api.set_status(REPO, &red, "failure");
-    let draft = t.mr(2, "two.txt", "two");
-    t.f.api.set_pr(REPO, 2, "draft", "sl-2", &draft, None);
-    t.mr(3, "three.txt", "three");
-    let ws = t.start(3);
-    fs::write(ws.join(REPO).join("three.txt"), "three, unpublished").unwrap();
-    t.f.git(&ws.join(REPO), &["commit", "-qam", "unpublished"]);
-    let pending = t.mr(4, "four.txt", "four");
-    t.f.api.set_status(REPO, &pending, "pending");
-    stdout(&t.queue(&["swan-lake#1", "swan-lake#2", "swan-lake#3", "swan-lake#4"]));
-    let head = t.wait_for_train(&["swan-lake#4"]);
-    for n in 1..=3 {
-        assert_eq!(t.state(&format!("{REPO}#{n}")).as_deref(), Some("stopped"));
+fn a_shared_change_and_an_unrelated_mr_land_in_one_train_with_common_promoted_and_no_bump() {
+    let t = Trains::with_nixos_config("train-shared");
+    // swan-lake declares lib from common's mirror, as from GitHub.
+    let mirror = t.f.mirror_common();
+    let common_master = t.rev(COMMON, "master");
+    let sl_master = t.rev(SL, "master");
+    let nc_master = t.rev(NC, "master");
+    let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    t.shared_mr(SL, 2, 1, "two.txt");
+    t.mr(NC, 1, "nc.txt", "nixos-config 1");
+    stdout(&t.queue(&["swan-lake#2", "nixos-config#1"]));
+    // Common's leg is pushed; the consumers' wait for the mirror to have
+    // its head, which their closing commits relock to.
+    t.wait_until("the wait for the mirror", || {
+        t.train()["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("waits for ") && m.contains("/mirror/"))
+    });
+    let common_head = t.train()["common_head"].as_str().unwrap().to_string();
+    assert_eq!(t.branch_head(COMMON).as_deref(), Some(common_head.as_str()));
+    assert_eq!(t.branch_head(SL), None);
+    assert_eq!(t.rev(COMMON, &format!("{common_head}^2")), c1);
+    t.f.sync_mirror(&mirror);
+    let train = t.wait_for_train(&["swan-lake#2", "nixos-config#1"]);
+    // Each consumer's leg: its merge, then the closing commit, which
+    // relocks lib to common's head and drops the swl.toml it merged.
+    let sl_head = Trains::head(&train, SL);
+    let nc_head = Trains::head(&train, NC);
+    let relock = format!("swl: train 1: relock lib to {}", short(&common_head));
+    assert_eq!(
+        t.first_parents(SL, &format!("{sl_master}..{sl_head}")),
+        [
+            format!("{relock}; remove swl.toml"),
+            "Merge swan-lake#2: change 2".to_string()
+        ]
+    );
+    assert_eq!(
+        t.first_parents(NC, &format!("{nc_master}..{nc_head}")),
+        [relock.clone(), "Merge nixos-config#1: change 1".to_string()]
+    );
+    assert_eq!(t.locked_lib(SL, &sl_head), common_head);
+    assert_eq!(t.locked_lib(NC, &nc_head), common_head);
+    // swl check takes the relock on the train's leg, and on it only.
+    let leg = t.f.clone_elsewhere(SL, "check-leg");
+    t.f.git(&leg, &["checkout", "-q", "swl-train/swan-lake"]);
+    let check = |head_ref: &str| {
+        t.f.swl_env(
+            &leg,
+            &[
+                "check",
+                "--event",
+                "mr",
+                "--base",
+                "origin/master",
+                "--head-ref",
+                head_ref,
+            ],
+            &[("SWL_ALLOW_FILE_URLS", "1")],
+        )
+    };
+    let out = check("swl-train/swan-lake");
+    let log = stdout(&out);
+    assert!(
+        log.contains(&format!(
+            "lib: {} is the head of swl-train/swan-lake-common of ",
+            short(&common_head)
+        )),
+        "{log}"
+    );
+    assert!(log.contains("MR checks passed"), "{log}");
+    let out = check("sl-2");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!(
+            "lib: {} is not in current of ",
+            short(&common_head)
+        )),
+        "{}",
+        text(&out)
+    );
+    // Green in every repo: common's master and current at its head, each
+    // consumer's master at its leg, the MRs merged.
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    assert_eq!(t.rev(COMMON, "current"), common_head);
+    assert_eq!(
+        t.first_parents(COMMON, &format!("{common_master}..master")),
+        ["Merge swan-lake-common#1: change 1"]
+    );
+    assert_eq!(t.rev(SL, "master"), sl_head);
+    assert_eq!(t.rev(NC, "master"), nc_head);
+    assert_eq!(
+        git_in(&t.forge(SL), &["cat-file", "-e", "master:swl.toml"]),
+        None
+    );
+    for (repo, n) in [(COMMON, 1), (SL, 2), (NC, 1)] {
+        assert_eq!(t.f.api.pr_state(repo, n), "merged", "{repo}#{n}");
     }
     assert!(
+        !t.f.notifications().contains("stopped"),
+        "{}",
+        t.f.notifications()
+    );
+    t.no_bump();
+}
+
+#[test]
+fn a_lagging_consumer_without_mrs_is_relocked_parks_the_train_red_alone_and_lands() {
+    let t = Trains::with_nixos_config("train-lagging");
+    // Common's master is ahead of current, as --direct leaves it.
+    let ahead = t.f.commit_on_forge(COMMON, "master", "c2");
+    let nc_master = t.rev(NC, "master");
+    t.mr(SL, 1, "one.txt", "one");
+    t.mr(SL, 2, "two.txt", "two");
+    stdout(&t.queue(&["swan-lake#1", "swan-lake#2"]));
+    let train = t.wait_for_train(&["swan-lake#1", "swan-lake#2"]);
+    assert_eq!(train["common_head"], ahead.as_str());
+    let common = Trains::leg(&train, COMMON);
+    assert_eq!(common["ci"], "nothing-to-test");
+    assert_eq!(t.branch_head(COMMON).as_deref(), Some(ahead.as_str()));
+    let nc = Trains::leg(&train, NC);
+    assert_eq!(nc["riders"], serde_json::json!([]));
+    assert_eq!(nc["ci"], "pending");
+    // Red only in the leg without MRs: both changes parked for the owner,
+    // one notification naming the red repo.
+    t.f.api.set_status(SL, &Trains::head(&train, SL), "success");
+    t.f.api.set_status(NC, &Trains::head(&train, NC), "failure");
+    t.wait_until("both parked", || {
+        ["swan-lake#1", "swan-lake#2"]
+            .iter()
+            .all(|n| t.state(n).as_deref() == Some("stopped"))
+    });
+    assert!(
         t.reason("swan-lake#1")
-            .starts_with("its CI is failing (failure): fix it, then swl land it again"),
+            .starts_with("train CI red in nixos-config (failure) with swan-lake#1, swan-lake#2: "),
+        "{}",
+        t.reason("swan-lake#1")
+    );
+    t.wait_until("the train's notification", || {
+        t.f.notifications().contains(
+            "swl land: train 1: swan-lake#1, swan-lake#2 stopped (owner) | train CI red in \
+             nixos-config (failure)",
+        )
+    });
+    assert_eq!(t.rev(COMMON, "current"), t.rev(COMMON, "master^"));
+    // Queued again: the next train lands both, nixos-config relocked, and
+    // current promoted to common's master.
+    stdout(&t.queue(&["swan-lake#1", "swan-lake#2"]));
+    let train = t.wait_for_train(&["swan-lake#1", "swan-lake#2"]);
+    assert_eq!(train["number"], 2);
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(COMMON, "current"), ahead);
+    assert_eq!(t.rev(COMMON, "master"), ahead);
+    assert_eq!(
+        t.first_parents(NC, &format!("{nc_master}..master")),
+        [format!("swl: train 2: relock lib to {}", short(&ahead))]
+    );
+    assert_eq!(t.locked_lib(NC, "master"), ahead);
+    assert_eq!(t.locked_lib(SL, "master"), ahead);
+    t.no_bump();
+}
+
+#[test]
+fn a_shared_change_is_left_out_whole_and_the_train_goes_on_without_it() {
+    let t = Trains::new("train-shared-out");
+    let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    t.f.api.set_pr(COMMON, 1, "draft", "sl-1", &c1, None);
+    t.shared_mr(SL, 2, 1, "two.txt");
+    t.mr(SL, 3, "three.txt", "three");
+    stdout(&t.queue(&["swan-lake#2", "swan-lake-common#1", "swan-lake#3"]));
+    let train = t.wait_for_train(&["swan-lake#3"]);
+    for n in ["swan-lake#2", "swan-lake-common#1"] {
+        assert_eq!(t.state(n).as_deref(), Some("stopped"), "{n}");
+        assert_eq!(
+            t.reason(n),
+            "swan-lake-common#1 is a draft: mark it ready, then swl land it again"
+        );
+    }
+    t.wait_until("one notification for both", || {
+        t.f.notifications().contains(
+            "stopped (anyone) | swan-lake-common#1 is a draft: mark it ready, then swl land it \
+             again",
+        )
+    });
+    let notes = t.f.notifications();
+    assert_eq!(notes.matches("stopped (anyone)").count(), 1, "{notes}");
+    assert!(
+        notes.contains("swan-lake#2") && notes.contains("swan-lake-common#1"),
+        "{notes}"
+    );
+    // Nothing of it in the train: common has nothing to test.
+    assert_eq!(Trains::leg(&train, COMMON)["ci"], "nothing-to-test");
+    assert_eq!(t.branch_head(COMMON), None);
+    let sl = Trains::leg(&train, SL);
+    assert_eq!(sl["riders"].as_array().unwrap().len(), 1, "{sl}");
+    t.set_ci(&train, "success");
+    t.watch(4);
+    assert_eq!(t.f.api.pr_state(SL, 3), "merged");
+    assert_eq!(t.f.api.pr_state(SL, 2), "open");
+}
+
+#[test]
+fn two_mrs_that_each_add_a_swl_toml_board_together_and_land_without_it() {
+    let t = Trains::new("train-manifests");
+    let master = t.rev(SL, "master");
+    t.mr(COMMON, 1, "common-1.txt", "common 1");
+    t.mr(COMMON, 4, "common-4.txt", "common 4");
+    t.shared_mr(SL, 2, 1, "two.txt");
+    t.shared_mr(SL, 3, 4, "three.txt");
+    stdout(&t.queue(&["swan-lake#2", "swan-lake#3"]));
+    let train = t.wait_for_train(&["swan-lake#2", "swan-lake#3"]);
+    let head = Trains::head(&train, SL);
+    let common_head = train["common_head"].as_str().unwrap();
+    assert_eq!(
+        t.first_parents(SL, &format!("{master}..{head}")),
+        [
+            format!("swl: train 1: relock lib to {}", short(common_head)),
+            "Merge swan-lake#3: change 3".to_string(),
+            "Merge swan-lake#2: change 2".to_string()
+        ]
+    );
+    assert_eq!(
+        git_in(
+            &t.forge(SL),
+            &["cat-file", "-e", &format!("{head}:swl.toml")]
+        ),
+        None
+    );
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(SL, "master"), head);
+    for (repo, n) in [(COMMON, 1), (COMMON, 4), (SL, 2), (SL, 3)] {
+        assert_eq!(t.f.api.pr_state(repo, n), "merged", "{repo}#{n}");
+    }
+}
+
+#[test]
+fn a_train_leaves_out_red_drafts_and_unpublished_mrs_but_takes_one_whose_ci_is_pending() {
+    let t = Trains::new("train-left-out");
+    let red = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &red, "failure");
+    let draft = t.mr(SL, 2, "two.txt", "two");
+    t.f.api.set_pr(SL, 2, "draft", "sl-2", &draft, None);
+    t.mr(SL, 3, "three.txt", "three");
+    let ws = t.start(3);
+    fs::write(ws.join(SL).join("three.txt"), "three, unpublished").unwrap();
+    t.f.git(&ws.join(SL), &["commit", "-qam", "unpublished"]);
+    let pending = t.mr(SL, 4, "four.txt", "four");
+    t.f.api.set_status(SL, &pending, "pending");
+    stdout(&t.queue(&["swan-lake#1", "swan-lake#2", "swan-lake#3", "swan-lake#4"]));
+    let train = t.wait_for_train(&["swan-lake#4"]);
+    for n in 1..=3 {
+        assert_eq!(t.state(&format!("{SL}#{n}")).as_deref(), Some("stopped"));
+    }
+    assert!(
+        t.reason("swan-lake#1").starts_with(
+            "swan-lake#1: its CI is failing (failure): fix it, then swl land it again"
+        ),
         "{}",
         t.reason("swan-lake#1")
     );
@@ -325,47 +689,48 @@ fn a_train_leaves_out_red_drafts_and_unpublished_mrs_but_takes_one_whose_ci_is_p
         notes.contains("swl land: swan-lake#2 stopped (anyone) | swan-lake#2 is a draft"),
         "{notes}"
     );
-    assert_eq!(t.rev(&format!("{head}^2")), pending);
+    let head = Trains::head(&train, SL);
+    assert_eq!(t.rev(SL, &format!("{head}^2")), pending);
     // The train lands #4 alone; the others stay parked (exit 4: anyone).
-    t.f.api.set_status(REPO, &head, "success");
+    t.set_ci(&train, "success");
     t.watch(4);
-    assert_eq!(t.rev("master"), head);
-    assert_eq!(t.f.api.pr_state(REPO, 4), "merged");
-    assert_eq!(t.f.api.pr_state(REPO, 1), "open");
+    assert_eq!(t.rev(SL, "master"), head);
+    assert_eq!(t.f.api.pr_state(SL, 4), "merged");
+    assert_eq!(t.f.api.pr_state(SL, 1), "open");
     assert!(ws.exists(), "the parked MR's workspace stays");
 }
 
 #[test]
-fn a_red_train_parks_one_mr_for_anyone_and_several_for_the_owner_in_one_notification() {
+fn a_red_train_parks_one_change_for_anyone_and_several_for_the_owner_in_one_notification() {
     let t = Trains::new("train-red");
     // The MRs first: the forge numbers the train MR after them.
-    t.mr(1, "one.txt", "one");
-    t.mr(2, "two.txt", "two");
-    t.mr(3, "three.txt", "three");
+    t.mr(SL, 1, "one.txt", "one");
+    t.mr(SL, 2, "two.txt", "two");
+    t.mr(SL, 3, "three.txt", "three");
     stdout(&t.queue(&["swan-lake#1"]));
-    let head = t.wait_for_train(&["swan-lake#1"]);
-    let mr = t.train()["mr"].clone();
-    t.f.api.set_status(REPO, &head, "failure");
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    let mr = Trains::leg(&train, SL)["mr"].clone();
+    t.set_ci(&train, "failure");
     t.wait_until("swan-lake#1 parked", || {
         t.state("swan-lake#1").as_deref() == Some("stopped")
     });
     assert_eq!(t.entry("swan-lake#1").unwrap()["state"]["waits"], "anyone");
-    assert!(
-        t.reason("swan-lake#1")
-            .starts_with("train CI red (failure)"),
-        "{}",
-        t.reason("swan-lake#1")
+    assert_eq!(
+        t.reason("swan-lake#1"),
+        "train CI red in swan-lake (failure); fix it, then swl land it again"
     );
     t.wait_until("its notification", || {
-        t.f.notifications()
-            .contains("swl land: swan-lake#1 stopped (anyone) | train CI red (failure)")
+        t.f.notifications().contains(
+            "swl land: swan-lake#1 stopped (anyone) | train CI red in swan-lake (failure)",
+        )
     });
 
-    // Two MRs: both parked for the owner, one notification.
+    // Two changes: both parked for the owner, one notification.
     stdout(&t.queue(&["swan-lake#2", "swan-lake#3"]));
-    let head = t.wait_for_train(&["swan-lake#2", "swan-lake#3"]);
-    assert_eq!(t.train()["number"], 2);
-    t.f.api.set_status(REPO, &head, "failure");
+    let train = t.wait_for_train(&["swan-lake#2", "swan-lake#3"]);
+    assert_eq!(train["number"], 2);
+    let head = Trains::head(&train, SL);
+    t.set_ci(&train, "failure");
     t.wait_until("both parked", || {
         ["swan-lake#2", "swan-lake#3"]
             .iter()
@@ -375,15 +740,15 @@ fn a_red_train_parks_one_mr_for_anyone_and_several_for_the_owner_in_one_notifica
         assert_eq!(t.entry(n).unwrap()["state"]["waits"], "owner");
         assert!(
             t.reason(n)
-                .starts_with("train CI red (failure) with swan-lake#2, swan-lake#3: "),
+                .starts_with("train CI red in swan-lake (failure) with swan-lake#2, swan-lake#3: "),
             "{}",
             t.reason(n)
         );
     }
     t.wait_until("the train's notification", || {
         t.f.notifications().contains(
-            "swl land: train 2 of swan-lake: swan-lake#2, swan-lake#3 stopped (owner) | train \
-             CI red (failure)",
+            "swl land: train 2: swan-lake#2, swan-lake#3 stopped (owner) | train CI red in \
+             swan-lake (failure)",
         )
     });
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -394,20 +759,20 @@ fn a_red_train_parks_one_mr_for_anyone_and_several_for_the_owner_in_one_notifica
         t.f.notifications()
     );
     assert!(t.train().is_null());
-    assert_ne!(t.rev("master"), head);
+    assert_ne!(t.rev(SL, "master"), head);
     // Queued again, they form the next train.
     stdout(&t.queue(&["swan-lake#2", "swan-lake#3"]));
     let again = t.wait_for_train(&["swan-lake#2", "swan-lake#3"]);
-    assert_eq!(t.train()["number"], 3);
-    assert_ne!(again, head);
+    assert_eq!(again["number"], 3);
+    assert_ne!(Trains::head(&again, SL), head);
     // Each train ran in the same MR, left open between them.
-    assert_eq!(t.train()["mr"], mr);
-    let body = t.pr(mr.as_u64().unwrap())["body"]
+    assert_eq!(Trains::leg(&again, SL)["mr"], mr);
+    let body = t.pr(SL, mr.as_u64().unwrap())["body"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(
-        body.starts_with("swl's train 3 of swan-lake: master at "),
+        body.starts_with("swl's train 3, in swan-lake: master at "),
         "{body}"
     );
 }
@@ -415,52 +780,50 @@ fn a_red_train_parks_one_mr_for_anyone_and_several_for_the_owner_in_one_notifica
 #[test]
 fn an_mr_that_conflicts_as_the_train_is_assembled_is_left_out_naming_what_it_meets() {
     let t = Trains::new("train-conflict");
-    let first = t.mr(1, "one.txt", "first");
-    t.mr(2, "one.txt", "second");
-    t.mr(3, "value.txt", "third");
-    t.f.commit_on_forge(REPO, "master", "master moved");
+    let first = t.mr(SL, 1, "one.txt", "first");
+    t.mr(SL, 2, "one.txt", "second");
+    t.mr(SL, 3, "value.txt", "third");
+    t.f.commit_on_forge(SL, "master", "master moved");
     stdout(&t.queue(&["swan-lake#1", "swan-lake#2", "swan-lake#3"]));
-    let head = t.wait_for_train(&["swan-lake#1"]);
-    assert_eq!(t.rev(&format!("{head}^2")), first);
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    let head = Trains::head(&train, SL);
+    assert_eq!(t.rev(SL, &format!("{head}^2")), first);
     assert!(
         t.reason("swan-lake#2")
-            .starts_with("conflicts with swan-lake#1, ahead of it in the train: "),
+            .starts_with("swan-lake#2 conflicts with swan-lake#1, ahead of it in the train: "),
         "{}",
         t.reason("swan-lake#2")
     );
     assert!(
         t.reason("swan-lake#3")
-            .starts_with("conflicts with master: "),
+            .starts_with("swan-lake#3 conflicts with master: "),
         "{}",
         t.reason("swan-lake#3")
     );
     t.wait_until("the notifications", || {
         let notes = t.f.notifications();
-        notes.contains("swl land: swan-lake#2 stopped (anyone) | conflicts with swan-lake#1")
-            && notes.contains("swl land: swan-lake#3 stopped (anyone) | conflicts with master")
+        notes.contains("swl land: swan-lake#2 stopped (anyone) | swan-lake#2 conflicts with")
+            && notes.contains("swl land: swan-lake#3 stopped (anyone) | swan-lake#3 conflicts with")
     });
-    t.f.api.set_status(REPO, &head, "success");
+    t.set_ci(&train, "success");
     t.watch(4);
-    assert_eq!(t.rev("master"), head);
-    assert_eq!(t.f.api.pr_state(REPO, 1), "merged");
+    assert_eq!(t.rev(SL, "master"), head);
+    assert_eq!(t.f.api.pr_state(SL, 1), "merged");
 }
 
 #[test]
 fn a_train_is_built_again_on_master_moved_under_it_with_what_was_queued_meanwhile() {
     let t = Trains::new("train-moved");
-    t.mr(1, "one.txt", "one");
-    let two = t.mr(2, "two.txt", "two");
+    t.mr(SL, 1, "one.txt", "one");
+    let two = t.mr(SL, 2, "two.txt", "two");
     stdout(&t.queue(&["swan-lake#1"]));
-    let first = t.wait_for_train(&["swan-lake#1"]);
+    let first = Trains::head(&t.wait_for_train(&["swan-lake#1"]), SL);
     // Queued meanwhile, it waits for the next train.
     stdout(&t.queue(&["swan-lake#2"]));
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert_eq!(t.state("swan-lake#2").as_deref(), Some("queued"));
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
-    assert!(
-        ls.contains("for the train after swl-train/swan-lake's"),
-        "{ls}"
-    );
+    assert!(ls.contains("for the train after train 1"), "{ls}");
     // A lander killed meanwhile: the next one goes on with the train as it
     // is, from the queue.
     let killed = t.f.lander_pid().unwrap();
@@ -472,27 +835,28 @@ fn a_train_is_built_again_on_master_moved_under_it_with_what_was_queued_meanwhil
     });
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert_eq!(t.train()["builds"], 1, "{}", t.log());
-    assert_eq!(t.train_head().as_deref(), Some(first.as_str()));
+    assert_eq!(t.branch_head(SL).as_deref(), Some(first.as_str()));
     // Master moves (a push): the train is built again on it, with #2.
-    let moved = t.f.commit_on_forge(REPO, "master", "pushed");
-    let again = t.wait_for_train(&["swan-lake#1", "swan-lake#2"]);
+    let moved = t.f.commit_on_forge(SL, "master", "pushed");
+    let train = t.wait_for_train(&["swan-lake#1", "swan-lake#2"]);
+    let again = Trains::head(&train, SL);
     assert_ne!(again, first);
-    assert_eq!(t.rev(&format!("{again}^1^1")), moved);
-    assert_eq!(t.rev(&format!("{again}^2")), two);
-    assert_eq!(t.train()["number"], 1);
-    assert_eq!(t.train()["builds"], 2);
+    assert_eq!(t.rev(SL, &format!("{again}^1^1")), moved);
+    assert_eq!(t.rev(SL, &format!("{again}^2")), two);
+    assert_eq!(train["number"], 1);
+    assert_eq!(train["builds"], 2);
     let log = t.log();
     assert!(
-        log.contains("master moved to ") && log.contains(": train 1 of swan-lake is built again"),
+        log.contains("master of swan-lake moved to ") && log.contains(": train 1 is built again"),
         "{log}"
     );
     // The first build's CI does not land it.
-    t.f.api.set_status(REPO, &first, "success");
+    t.f.api.set_status(SL, &first, "success");
     std::thread::sleep(std::time::Duration::from_secs(2));
-    assert_eq!(t.rev("master"), moved);
-    t.f.api.set_status(REPO, &again, "success");
+    assert_eq!(t.rev(SL, "master"), moved);
+    t.set_ci(&train, "success");
     t.watch(0);
-    assert_eq!(t.rev("master"), again);
+    assert_eq!(t.rev(SL, "master"), again);
     assert!(
         !t.f.notifications().contains("stopped"),
         "{}",
@@ -501,14 +865,212 @@ fn a_train_is_built_again_on_master_moved_under_it_with_what_was_queued_meanwhil
 }
 
 #[test]
+fn a_consumers_master_moved_rebuilds_its_leg_alone_and_commons_every_leg_nothing_pushed() {
+    let t = Trains::with_nixos_config("train-moved-legs");
+    t.mr(SL, 1, "one.txt", "one");
+    t.mr(NC, 1, "one.txt", "nc one");
+    stdout(&t.queue(&["swan-lake#1", "nixos-config#1"]));
+    let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
+    let (sl, nc) = (Trains::head(&train, SL), Trains::head(&train, NC));
+    t.f.api.set_status(SL, &sl, "success");
+    t.wait_until("swan-lake green", || {
+        Trains::leg(&t.train(), SL)["ci"] == "green"
+    });
+    // nixos-config's master moves: its leg alone is built again, swan-lake's
+    // keeps its head and its green CI.
+    let nc_moved = t.f.commit_on_forge(NC, "master", "nc pushed");
+    t.wait_until("nixos-config's leg rebuilt", || {
+        Trains::leg(&t.train(), NC)["base"] == nc_moved.as_str()
+    });
+    let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
+    assert_eq!(train["builds"], 2);
+    assert_ne!(Trains::head(&train, NC), nc);
+    assert_eq!(Trains::head(&train, SL), sl);
+    assert_eq!(Trains::leg(&train, SL)["ci"], "green");
+    // Common's master moves: every consumer's leg is built again, relocked
+    // to it.
+    let common_moved = t.f.commit_on_forge(COMMON, "master", "c2");
+    t.wait_until("every leg rebuilt", || {
+        t.train()["common_head"] == common_moved.as_str()
+    });
+    let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
+    assert_ne!(Trains::head(&train, SL), sl);
+    assert_eq!(Trains::leg(&train, SL)["ci"], "pending");
+    for repo in [SL, NC] {
+        assert_eq!(Trains::leg(&train, repo)["relock"], common_moved.as_str());
+    }
+    // Green everywhere, but nixos-config's master moves as the lander reads
+    // swan-lake's CI, after it fetched the masters: it fetches them again
+    // before it pushes, pushes nothing, and builds that leg again.
+    t.f.api.set_status(NC, &Trains::head(&train, NC), "success");
+    t.wait_until("nixos-config green", || {
+        Trains::leg(&t.train(), NC)["ci"] == "green"
+    });
+    let status = format!(
+        "repos/binarin/{SL}/commits/{}/status",
+        Trains::head(&train, SL)
+    );
+    t.f.api.delay(&status, std::time::Duration::from_secs(3));
+    let asked = || {
+        t.f.api
+            .delayed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| p.ends_with(&status))
+            .map(|(_, came, _)| *came)
+            .max()
+    };
+    t.wait_until("a read of swan-lake's CI", || asked().is_some());
+    let first = asked().unwrap();
+    t.wait_until("the next read of swan-lake's CI", || {
+        asked().is_some_and(|c| c > first)
+    });
+    let nc_again = t.f.commit_on_forge(NC, "master", "nc pushed again");
+    t.f.api.set_status(SL, &Trains::head(&train, SL), "success");
+    t.wait_until("nixos-config's leg rebuilt again", || {
+        Trains::leg(&t.train(), NC)["base"] == nc_again.as_str()
+    });
+    t.f.api.delay(&status, std::time::Duration::ZERO);
+    assert!(
+        t.log().contains(&format!(
+            "master of nixos-config moved to {} before the train landed: train 1 is built again",
+            short(&nc_again)
+        )),
+        "{}",
+        t.log()
+    );
+    let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
+    assert_eq!(t.rev(COMMON, "current"), t.rev(COMMON, "master^"));
+    assert_ne!(t.rev(SL, "master"), Trains::head(&train, SL));
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(COMMON, "current"), common_moved);
+    assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
+    assert_eq!(t.rev(NC, "master"), Trains::head(&train, NC));
+}
+
+#[test]
+fn a_consumer_push_that_meets_a_moved_master_rolls_forward_after_common_landed() {
+    let t = Trains::with_nixos_config("train-roll-forward");
+    t.mr(COMMON, 1, "common.txt", "common 1");
+    t.shared_mr(SL, 2, 1, "two.txt");
+    t.mr(NC, 1, "nc.txt", "nc 1");
+    // Once common's master is pushed, nixos-config's master moves, before
+    // the train pushes it.
+    let nc_forge = t.forge(NC).display().to_string();
+    let done = t.f.root.join("moved-nixos-config");
+    t.f.hook(
+        COMMON,
+        "post-update",
+        &format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *\" refs/heads/master \"*) ;; *) exit 0;; esac\n\
+             [ -e {done} ] && exit 0\n\
+             touch {done}\n\
+             unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH\n\
+             export GIT_DIR={nc_forge}\n\
+             tree=$(git rev-parse master^{{tree}})\n\
+             c=$(git commit-tree \"$tree\" -p master -m 'pushed meanwhile')\n\
+             git update-ref refs/heads/master \"$c\"\n",
+            done = done.display()
+        ),
+    );
+    stdout(&t.queue(&["swan-lake#2", "nixos-config#1"]));
+    let train = t.wait_for_train(&["swan-lake#2", "nixos-config#1"]);
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    t.set_ci(&train, "success");
+    // Common and swan-lake land; nixos-config's leg is rolled forward onto
+    // its moved master, its CI to run again.
+    t.wait_until("the roll forward", || {
+        let leg = Trains::leg(&t.train(), NC);
+        leg["ci"] == "pending" && leg["base"] != Trains::leg(&train, NC)["base"]
+    });
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    assert_eq!(t.rev(COMMON, "current"), common_head);
+    assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
+    let moved = t.rev(NC, "master");
+    assert_eq!(t.first_parents(NC, "-1"), ["pushed meanwhile"]);
+    t.wait_until("the merged MRs", || {
+        t.f.api.pr_state(COMMON, 1) == "merged" && t.f.api.pr_state(SL, 2) == "merged"
+    });
+    assert_eq!(t.f.api.pr_state(NC, 1), "open");
+    assert_eq!(t.state("nixos-config#1").as_deref(), Some("in-train"));
+    let rolled = t.train();
+    let head = Trains::head(&rolled, NC);
+    assert_eq!(t.branch_head(NC).as_deref(), Some(head.as_str()));
+    assert_eq!(
+        t.first_parents(NC, &format!("{moved}..{head}")),
+        [
+            format!("swl: train 1: relock lib to {}", short(&common_head)),
+            "Merge nixos-config#1: change 1".to_string()
+        ]
+    );
+    // Its CI green: it lands too, with no stop told.
+    t.f.api.set_status(NC, &head, "success");
+    t.watch(0);
+    assert_eq!(t.rev(NC, "master"), head);
+    assert_eq!(t.f.api.pr_state(NC, 1), "merged");
+    assert!(
+        !t.f.notifications().contains("stopped"),
+        "{}",
+        t.f.notifications()
+    );
+}
+
+#[test]
+fn common_lands_with_its_promotion_in_one_atomic_push_or_not_at_all() {
+    let t = Trains::new("train-atomic");
+    let master = t.rev(COMMON, "master");
+    t.mr(COMMON, 1, "common.txt", "common 1");
+    // The forge refuses common's current: master does not move either.
+    t.f.hook(
+        COMMON,
+        "update",
+        "#!/bin/sh\n[ \"$1\" = refs/heads/current ] && { echo 'current is protected'; exit 1; }\nexit 0\n",
+    );
+    stdout(&t.queue(&["swan-lake-common#1"]));
+    let train = t.wait_for_train(&["swan-lake-common#1"]);
+    // Common's change relocks swan-lake, which has no MR aboard.
+    assert_eq!(Trains::leg(&train, SL)["ci"], "pending");
+    t.set_ci(&train, "success");
+    t.wait_until("parked", || {
+        t.state("swan-lake-common#1").as_deref() == Some("stopped")
+    });
+    assert_eq!(
+        t.entry("swan-lake-common#1").unwrap()["state"]["waits"],
+        "owner"
+    );
+    assert!(
+        t.reason("swan-lake-common#1")
+            .starts_with("pushing common's master at train 1 was refused ("),
+        "{}",
+        t.reason("swan-lake-common#1")
+    );
+    assert_eq!(t.rev(COMMON, "master"), master);
+    assert_eq!(t.rev(COMMON, "current"), master);
+    // Allowed, queued again: both land at its head.
+    t.f.hook_opt(COMMON, "update", None);
+    stdout(&t.queue(&["swan-lake-common#1"]));
+    let train = t.wait_for_train(&["swan-lake-common#1"]);
+    t.set_ci(&train, "success");
+    t.watch(0);
+    let head = train["common_head"].as_str().unwrap();
+    assert_eq!(t.rev(COMMON, "master"), head);
+    assert_eq!(t.rev(COMMON, "current"), head);
+    assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
+    assert_eq!(t.f.api.pr_state(COMMON, 1), "merged");
+}
+
+#[test]
 fn a_consumer_mr_queued_with_direct_lands_on_its_own_without_a_train() {
     let t = Trains::new("train-direct");
-    let one = t.mr(1, "one.txt", "one");
-    t.f.api.set_status(REPO, &one, "success");
+    let one = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &one, "success");
     stdout(&t.queue(&["swan-lake#1", "--direct"]));
     t.watch(0);
-    assert_eq!(t.rev("master"), one, "pushed as it is, no merge commit");
-    assert_eq!(t.f.api.pr_state(REPO, 1), "merged");
-    assert_eq!(t.train_head(), None);
-    assert!(!t.log().contains(TRAIN), "{}", t.log());
+    assert_eq!(t.rev(SL, "master"), one, "pushed as it is, no merge commit");
+    assert_eq!(t.f.api.pr_state(SL, 1), "merged");
+    assert_eq!(t.branch_head(SL), None);
+    assert!(!t.log().contains("swl-train/"), "{}", t.log());
 }

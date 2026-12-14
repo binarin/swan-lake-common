@@ -16,11 +16,13 @@
 //! in the queue, parked, until `swl land` of it queues it again
 //! ([`Queue::enqueue`]) or `--drop` removes it. One that landed leaves it.
 //!
-//! Beside the entries, the trains that run, one per repo at most
-//! ([`super::train`]).
+//! Beside the entries, the merge train that runs, one at a time, across
+//! every repo ([`super::train`]). A queue written by an older swl reads:
+//! its per-repo trains (`trains`) are dropped, their entries board the
+//! next train, and a bump it made due after a landing is dropped.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     path::PathBuf,
     time::Duration,
@@ -49,9 +51,12 @@ pub(crate) struct Queue {
     /// In the order they land in their lanes.
     #[serde(default)]
     pub(crate) entries: Vec<Entry>,
-    /// The bump due once no other entry is live: after a landing, or asked
-    /// for (`--bump`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The bump due once no other entry is live: asked for (`--bump`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "asked_bump"
+    )]
     pub(crate) bump: Option<BumpDue>,
     /// The entry whose run is in flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,9 +64,9 @@ pub(crate) struct Queue {
     /// The entries that left the queue lately, the newest last.
     #[serde(default)]
     pub(crate) finished: Vec<Finished>,
-    /// The trains that run, by repo.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) trains: BTreeMap<String, Train>,
+    /// The train that runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) train: Option<Train>,
     /// How many trains the lander has formed: the last one's number.
     #[serde(default)]
     pub(crate) trains_formed: u64,
@@ -71,10 +76,16 @@ pub(crate) struct Queue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum BumpDue {
-    /// After a landing: when a consumer is behind common's promotion.
-    IfBehind,
-    /// `swl land --bump`: also when none is.
+    /// `swl land --bump`: also when no consumer is behind.
     Forced,
+}
+
+/// The bump due as a queue has it: one asked for; the one an older swl
+/// made due after a landing (`if-behind`) is none, the train relocking the
+/// consumers instead.
+fn asked_bump<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BumpDue>, D::Error> {
+    let due: Option<String> = Option::deserialize(d)?;
+    Ok(due.filter(|d| d == "forced").map(|_| BumpDue::Forced))
 }
 
 /// One entry of the queue.
@@ -150,8 +161,8 @@ pub(crate) enum EntryState {
     /// Not run: it needs an MR of an entry that did not land, or lands
     /// with one that did not; parked.
     Skipped { reason: String },
-    /// It rides the train of `repo`, which says `message`.
-    InTrain { repo: String, message: String },
+    /// It rides the train, which says `message`.
+    InTrain { message: String },
 }
 
 /// Whom a stopped entry waits for.
@@ -211,11 +222,7 @@ impl EntryState {
             } => ("stopped (anyone)", Tone::Warn, reason.clone()),
             EntryState::Failed { error } => ("failed", Tone::Error, error.clone()),
             EntryState::Skipped { reason } => ("skipped", Tone::Warn, reason.clone()),
-            EntryState::InTrain { repo, message } => (
-                "in train",
-                Tone::Plain,
-                format!("{}: {message}", train::branch(repo)),
-            ),
+            EntryState::InTrain { message } => ("in train", Tone::Plain, message.clone()),
         }
     }
 
@@ -235,9 +242,7 @@ impl EntryState {
             }
             EntryState::Failed { error } => State::Failed(error.clone()),
             EntryState::Skipped { reason } => State::Skipped(reason.clone()),
-            EntryState::InTrain { repo, message } => {
-                State::Waiting(format!("{}: {message}", train::branch(repo)))
-            }
+            EntryState::InTrain { message } => State::Waiting(message.clone()),
         }
     }
 }
@@ -583,11 +588,11 @@ impl Queue {
                     let (_, _, message) = state.stage();
                     ("running", Tone::Plain, message)
                 }
-                (_, EntryState::Queued) => match train::boards(e) {
-                    Some(repo) if self.trains.contains_key(repo) => (
+                (_, EntryState::Queued) => match &self.train {
+                    Some(t) if train::boards(self, e) => (
                         "queued",
                         Tone::Plain,
-                        format!("for the train after {}'s", train::branch(repo)),
+                        format!("for the train after train {}", t.number),
                     ),
                     _ => ("queued", Tone::Plain, e.flags_text()),
                 },
@@ -610,7 +615,9 @@ impl Queue {
                 sub: false,
             });
         }
-        out.extend(self.trains.values().map(|t| t.row(now)));
+        if let Some(t) = &self.train {
+            out.extend(t.rows(now));
+        }
         out
     }
 }
@@ -845,6 +852,29 @@ mod tests {
         assert_eq!(q.bump, None);
         q.drop_entry(BUMP, 102);
         assert!(!q.has_work());
+    }
+
+    #[test]
+    fn an_older_swls_queue_reads_without_its_per_repo_trains_and_its_due_bump() {
+        let text = r#"{
+          "entries": [{"name": "swan-lake#1", "target": {"kind": "mr", "from": "swan-lake#1"},
+                       "consumers": ["swan-lake"], "own": "swan-lake#1", "queued_at": 1,
+                       "state": {"kind": "in-train", "repo": "swan-lake",
+                                 "message": "train 1 of swan-lake: CI pending"}}],
+          "bump": "if-behind",
+          "trains": {"swan-lake": {"repo": "swan-lake", "number": 1}},
+          "trains_formed": 1
+        }"#;
+        let q: Queue = serde_json::from_str(text).unwrap();
+        assert_eq!(q.bump, None, "no bump follows a landing any more");
+        assert_eq!(q.train, None);
+        assert_eq!(q.trains_formed, 1);
+        // Its rider boards the next train.
+        assert!(q.entries[0].state.live());
+        let asked: Queue = serde_json::from_str(r#"{"bump": "forced"}"#).unwrap();
+        assert_eq!(asked.bump, Some(BumpDue::Forced));
+        let again = serde_json::to_string(&asked).unwrap();
+        assert_eq!(serde_json::from_str::<Queue>(&again).unwrap(), asked);
     }
 
     #[test]

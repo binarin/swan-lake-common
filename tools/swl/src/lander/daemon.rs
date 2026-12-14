@@ -324,7 +324,10 @@ fn report(log: &Log, event: Event) {
                 log.line(Some(name), &format!("parked: {}", state.text()));
             }
             let (stage, _, reason) = state.stage();
-            let summary = format!("swl land: {train}: {} {stage}", names.join(", "));
+            let summary = match train.is_empty() {
+                true => format!("swl land: {} {stage}", names.join(", ")),
+                false => format!("swl land: {train}: {} {stage}", names.join(", ")),
+            };
             notify(log, &summary, &reason);
         }
         Event::Requeued { name } => log.line(

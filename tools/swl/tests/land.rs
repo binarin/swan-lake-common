@@ -4614,12 +4614,13 @@ fn land_waits_for_the_owner_when_no_run_reports_a_required_check() {
 }
 
 // The lander: `swl land` without `--foreground` queues the changes and
-// returns; the lander that it starts lands them. A consumer MR without
-// `swl.toml` entries rides a merge train (tests/train.rs); a change with
-// entries lands on its own, as `swl land --foreground` lands it.
+// returns; the lander that it starts lands them. A change queued without
+// `--direct` or `--force` rides the merge train (tests/train.rs), this
+// change of common and swan-lake too; one queued with `--direct` lands on
+// its own, as `swl land --foreground` lands it.
 
-/// A consumer of zwanenzang alone, not of common: no bump follows its
-/// landing.
+/// A consumer of zwanenzang alone, not of common: no leg of the train but
+/// with an MR aboard.
 const STANDALONE_FLAKE: &str = r#"{
   inputs.zwanenzang.url = "git+file://@FORGE@/binarin/zwanenzang";
   outputs = { self, zwanenzang }: {
@@ -4646,6 +4647,72 @@ impl Change {
             .api
             .set_pr("nixos-config", 3, "open", "sl-0030-other", &head, None);
         head
+    }
+
+    /// The change as the train takes it: common#1 ready, and every branch
+    /// of common mirrored as it is pushed, the train's leg too.
+    fn ready_for_the_train(&self) {
+        let c2 = self.common_head();
+        self.f
+            .api
+            .set_pr("swan-lake-common", 1, "open", "sl-0020-land", &c2, None);
+        self.f.hook(
+            "swan-lake-common",
+            "post-update",
+            &format!(
+                "#!/bin/sh\ngit push -q --force {} 'refs/heads/*:refs/heads/*'\n",
+                self.mirror.display()
+            ),
+        );
+    }
+
+    /// The train in the lander's queue.
+    fn train(&self) -> serde_json::Value {
+        self.lander_queue()["train"].clone()
+    }
+
+    /// Waits until each leg of the train that needs CI is pushed, with the
+    /// entry `name` aboard; then sets their CI green. The train.
+    fn green_train(&self, name: &str) -> serde_json::Value {
+        self.wait_until("the train", || {
+            let train = self.train();
+            let legs = train["legs"].as_array().cloned().unwrap_or_default();
+            train["changes"].as_array().is_some_and(|cs| {
+                cs.iter()
+                    .any(|c| c.as_array().is_some_and(|c| c.iter().any(|n| n == name)))
+            }) && !legs.is_empty()
+                && legs.iter().all(|l| match l["ci"].as_str() {
+                    Some("pending") => {
+                        let repo = l["repo"].as_str().unwrap();
+                        let branch = format!("swl-train/{repo}");
+                        self.f
+                            .git(&self.f.forge_repo(repo), &["rev-parse", &branch])
+                            == l["head"].as_str().unwrap()
+                    }
+                    Some("unbuilt") | None => false,
+                    _ => true,
+                })
+        });
+        let train = self.train();
+        for leg in train["legs"].as_array().unwrap() {
+            if leg["ci"] == "pending" {
+                let (repo, head) = (leg["repo"].as_str().unwrap(), leg["head"].as_str().unwrap());
+                self.f.api.set_status(repo, head, "success");
+            }
+        }
+        train
+    }
+
+    /// The head of the leg of `repo` of `train`.
+    fn leg_head(train: &serde_json::Value, repo: &str) -> String {
+        train["legs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["repo"] == repo)
+            .and_then(|l| l["head"].as_str())
+            .unwrap()
+            .to_string()
     }
 
     /// `swl land` for the lander, in the umbrella, with fj's login.
@@ -4705,9 +4772,7 @@ impl Change {
 #[test]
 fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains() {
     let t = Change::new("lander");
-    t.mirror_at_once();
-    let c2 = t.common_head();
-    t.f.api.set_status("swan-lake-common", &c2, "success");
+    t.ready_for_the_train();
     let other = t.standalone_mr();
     // Queued, it returns at once; the lander starts.
     let said = stdout(&t.queue(&["SL-0020-land"]));
@@ -4716,21 +4781,16 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
         "swl land: SL-0020-land: queued\nswl land: started the lander; swl land --watch shows \
          the queue, swl ls lists it",
     );
-    // Common merges at once; the consumer's merge waits for its CI.
-    t.wait_until("the consumer's scheduled merge", || {
-        t.f.api.is_scheduled("swan-lake", 2)
+    t.wait_until("SL-0020-land in its train", || {
+        t.entry_state("SL-0020-land").as_deref() == Some("in-train")
     });
-    // Another change joins the queue meanwhile: a consumer MR without
-    // entries, it rides nixos-config's train beside the change's landing.
+    // Another change joins the queue meanwhile: it waits for the next train.
     let said = stdout(&t.queue(&["nixos-config#3"]));
     assert_eq!(
         said,
         "swl land: nixos-config#3: queued\nswl land: the lander takes it up; swl land --watch \
          shows the queue, swl ls lists it",
     );
-    t.wait_until("nixos-config#3 in its train", || {
-        t.entry_state("nixos-config#3").as_deref() == Some("in-train")
-    });
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
     let queue = ls.split_once("the lander's queue:\n").unwrap().1;
     let rows: Vec<String> = queue
@@ -4739,22 +4799,20 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
         .collect();
     assert!(rows[0].starts_with("SL-0020-land swan-lake "), "{ls}");
     assert!(rows[1].starts_with("nixos-config#3 nixos-config "), "{ls}");
+    assert!(ls.contains("for the train after train 1"), "{ls}");
     // Queued again while live: nothing changes.
     let said = stdout(&t.queue(&["nixos-config#3"]));
     assert!(
         said.starts_with("swl land: nixos-config#3: already queued ("),
         "{said}"
     );
-    // CI turns green: both land, and the queue drains; nothing is behind
-    // common, so the bump has nothing to do.
-    let forge_consumer = t.f.forge_repo("swan-lake");
-    let landing = t.f.git(&forge_consumer, &["rev-parse", "sl-0020-land"]);
-    t.f.api.set_status("swan-lake", &landing, "success");
-    let forge_other = t.f.forge_repo("nixos-config");
-    let train =
-        t.f.git(&forge_other, &["rev-parse", "swl-train/nixos-config"]);
-    t.f.api.set_status("nixos-config", &train, "success");
-    let out = t.queue(&["--watch"]);
+    // CI turns green: the change lands, then nixos-config#3 in the next
+    // train, and the queue drains; no bump follows.
+    let watch =
+        t.f.swl_spawn(&t.f.root, &["land", "--watch"], &[("SWL_FJ_KEYS", &t.keys)]);
+    let first = t.green_train("SL-0020-land");
+    let second = t.green_train("nixos-config#3");
+    let out = watch.wait_with_output().unwrap();
     let watched = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{watched}{}", text(&out));
     assert!(
@@ -4770,24 +4828,25 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
         .lines()
         .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
         .collect();
-    for row in ["SL-0020-land landed", "nixos-config#3 landed", "bump done"] {
+    for row in ["SL-0020-land landed", "nixos-config#3 landed"] {
         assert!(
             summary.contains(&row.to_string()),
             "{row:?} in {watched}\n{}",
             t.lander_log()
         );
     }
-    // The change merged by the forge, by fast-forward; the MR as a merge
-    // commit of its train.
-    assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), landing);
-    assert!(
-        t.f.api
-            .writes()
-            .iter()
-            .any(|w| w.starts_with("POST /api/v1/repos/binarin/swan-lake/pulls/2/merge ")),
-        "{:?}",
-        t.f.api.writes()
+    assert!(!summary.iter().any(|r| r.starts_with("bump")), "{watched}");
+    // Each MR as a merge commit of its train.
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    let landing = t.f.git(&forge_consumer, &["rev-parse", "refs/pull/2/head"]);
+    let head = Change::leg_head(&first, "swan-lake");
+    assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), head);
+    assert_eq!(
+        t.f.git(&forge_consumer, &["rev-parse", "master^^2"]),
+        landing
     );
+    let forge_other = t.f.forge_repo("nixos-config");
+    let train = Change::leg_head(&second, "nixos-config");
     assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), train);
     assert_eq!(t.f.git(&forge_other, &["rev-parse", "master^2"]), other);
     assert!(!t.ws.exists());
@@ -4816,77 +4875,59 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
 #[test]
 fn lander_parks_a_stop_until_it_is_queued_again_and_notifies_it() {
     let t = Change::new("lander-stop");
-    t.mirror_at_once();
-    let c2 = t.common_head();
-    t.f.api.set_status("swan-lake-common", &c2, "success");
-    t.f.api.on_merge(
-        "swan-lake-common",
-        1,
-        &[MergeReply::Status(
-            405,
-            "User not allowed to merge PR".into(),
-        )],
-    );
+    // common#1 is a draft: the change is left out of the train.
     stdout(&t.queue(&["swan-lake#2"]));
     t.wait_until("swan-lake#2 stopped", || {
         t.entry_state("swan-lake#2").as_deref() == Some("stopped")
     });
     t.wait_until("the stop's notification", || {
-        t.f.notifications()
-            .contains("swl land: swan-lake#2 stopped (owner) | ")
+        t.f.notifications().contains(
+            "swl land: swan-lake#2 stopped (anyone) | swan-lake-common#1 is a draft: mark it \
+             ready, then swl land it again",
+        )
     });
-    assert!(
-        t.f.notifications().contains("HTTP 405"),
-        "{}",
-        t.f.notifications()
-    );
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
-    assert!(ls.contains("swan-lake#2  stopped (owner)  "), "{ls}");
+    assert!(ls.contains("swan-lake#2  stopped (anyone)  "), "{ls}");
     // Parked: the lander does not run it again by itself, and a watch of
     // the queue ends at once, with the stop's exit status.
-    let merges = || {
-        t.f.api
-            .writes()
-            .iter()
-            .filter(|w| w.starts_with(&format!("POST {COMMON_MERGE}")))
-            .count()
-    };
-    let before = merges();
+    let left_out = || t.lander_log().matches("left out of the train").count();
+    let before = left_out();
     std::thread::sleep(std::time::Duration::from_secs(3));
-    assert_eq!(merges(), before);
+    assert_eq!(left_out(), before);
     let out = t.queue(&["--watch"]);
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
     // Dropping what is not queued fails; queued again, it lands.
     failed(
         &t.queue(&["--drop", "swan-lake#9"]),
         2,
         "not in the lander's queue: swan-lake#9 (swl ls lists it)",
     );
+    t.ready_for_the_train();
     let said = stdout(&t.queue(&["swan-lake#2"]));
     assert!(
-        said.starts_with("swl land: swan-lake#2: queued again (it was stopped (owner): "),
+        said.starts_with("swl land: swan-lake#2: queued again (it was stopped (anyone): "),
         "{said}"
     );
-    t.wait_until("the consumer's scheduled merge", || {
-        t.f.api.is_scheduled("swan-lake", 2)
-    });
-    let forge_consumer = t.f.forge_repo("swan-lake");
-    let landing = t.f.git(&forge_consumer, &["rev-parse", "sl-0020-land"]);
-    t.f.api.set_status("swan-lake", &landing, "success");
+    let train = t.green_train("swan-lake#2");
     let out = t.queue(&["--watch"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), landing);
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    assert_eq!(
+        t.f.git(&forge_consumer, &["rev-parse", "master"]),
+        Change::leg_head(&train, "swan-lake")
+    );
 }
 
 #[test]
 fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
     let t = Change::new("lander-restart");
     t.mirror_at_once();
+    t.ready_for_the_train();
     let c2 = t.common_head();
     t.f.api.set_status("swan-lake-common", &c2, "success");
     stdout(&t.queue(&["SL-0020-land", "--keep"]));
-    t.wait_until("the consumer's scheduled merge", || {
-        t.f.api.is_scheduled("swan-lake", 2)
+    t.wait_until("SL-0020-land in its train", || {
+        t.entry_state("SL-0020-land").as_deref() == Some("in-train")
     });
     let first = t.f.lander_pid().unwrap();
     // A run in-process meets the lander's lock on the repos.
@@ -4902,9 +4943,10 @@ fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
         t.f.lander_pid().is_some_and(|p| p != first)
     });
     let second = t.f.lander_pid().unwrap();
-    t.wait_until("the second lander's look", || {
-        t.lander_log().matches("[SL-0020-land] ").count() > 1
-            && t.entry_state("SL-0020-land").as_deref() == Some("waiting")
+    t.wait_until("the second lander's train", || {
+        t.lander_log().matches("[lander] started: ").count() == 2
+            && t.entry_state("SL-0020-land").as_deref() == Some("in-train")
+            && t.train()["builds"] == 1
     });
     // Another swl that queues: the lander ends, and that swl takes over.
     let copy = t.f.root.join("swl-copy");
@@ -4931,7 +4973,7 @@ fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
             && t.lander_log()
                 .contains(&format!("started: swl (unknown) at {}", copy.display()))
     });
-    // With --direct, it lands at once.
+    // With --direct, it leaves the train and lands at once on its own.
     let out = t.f.swl_exe_env(
         &copy,
         &t.f.root,
@@ -4943,6 +4985,13 @@ fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
         Some(0),
         "{}{}",
         text(&out),
+        t.lander_log()
+    );
+    assert!(
+        t.lander_log().contains(
+            "SL-0020-land left the queue or lands on its own now: train 1 is built again"
+        ),
+        "{}",
         t.lander_log()
     );
     assert!(t.ws.exists(), "--keep kept it");

@@ -16,6 +16,11 @@
 //!   at a rev in the declared branch (the default branch without one; not
 //!   asked for a declared rev). An experiment input with a label may also be
 //!   removed, with its declaration; `common-next` stays, as the idle slot.
+//! - (iv) a merge train's relock: on an MR whose head branch is a train's
+//!   leg (`swl-train/<repo>`), an input of swan-lake-common (`common`, an
+//!   idle `common-next…`) moved as in (ii), but to the head of common's leg
+//!   (`swl-train/swan-lake-common`) instead of a rev in its declared branch:
+//!   the closing commit of the train, which lands common with it.
 //!
 //! Besides: no other root input was removed, only a landing or a retarget
 //! adds one, nothing else in the lock changed (`lock_change::verify`), and
@@ -30,8 +35,10 @@ use serde_json::Value;
 
 use crate::{
     ancestry::{History, Source, valid_github_name},
+    bump::COMMON_REPO,
     forge::{PrReader, PrState},
     git::{git, git_ok, is_rev, short},
+    lander::train,
     lock_change,
     manifest::{Entry, MANIFEST_FILE, Manifest},
     mr_ref::MrRef,
@@ -147,6 +154,8 @@ pub struct Rules<'a> {
     /// Whether a lock node's URLs name a repo (`Config::url_names_repo`).
     pub names_repo: &'a dyn Fn(&Value, &str) -> bool,
     pub relock: Relock<'a>,
+    /// The MR's head branch, when known: a train's leg allows rule (iv).
+    pub head_ref: Option<&'a str>,
 }
 
 /// The locked source and rev of the node at an input path.
@@ -697,7 +706,36 @@ impl Rules<'_> {
             }
         }
         let decl = decl.unwrap_or_else(|| (self.declared)(root, false));
+        if old_rev != new_rev
+            && let Some(leg) = self.head_ref.filter(|h| train::is_branch(h))
+            && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
+            && matches!(&decl, Ok(Some(d)) if !d.changed)
+        {
+            self.train_relock(root, leg, &new_rev, &source, out);
+            return;
+        }
         self.declared_branch(root, decl, &new_rev, &source, out);
+    }
+
+    /// Rule (iv): on the train's leg `leg`, the input `root` of common is
+    /// relocked to `rev`, the head of common's leg.
+    fn train_relock(&self, root: &str, leg: &str, rev: &str, source: &Source, out: &mut Judgement) {
+        let common_leg = train::branch(COMMON_REPO);
+        match self.history.branch_head(source, &common_leg) {
+            Ok(head) if head == rev => out.notes.push(format!(
+                "{root}: {} is the head of {common_leg} of {source}: the train's relock on {leg}",
+                short(rev)
+            )),
+            Ok(head) => out.errors.push(format!(
+                "{root}: {} is not the head of {common_leg} of {source} ({}), which a train's \
+                 relock on {leg} moves it to",
+                short(rev),
+                short(&head)
+            )),
+            Err(e) => out.errors.push(format!(
+                "{root}: cannot read the head of {common_leg} of {source}: {e}"
+            )),
+        }
     }
 
     /// The lock below the moved inputs is what nix locks for them at their
@@ -833,6 +871,16 @@ mod tests {
                 .ok_or("rate limited")?;
             self.known(r, tip)
         }
+
+        fn branch_head(&self, source: &Source, branch: &str) -> Result<String, String> {
+            self.asked
+                .borrow_mut()
+                .push(format!("branch_head {source} {branch}"));
+            self.tips
+                .get(&(source.to_string(), branch.to_string()))
+                .cloned()
+                .ok_or_else(|| "rate limited".to_string())
+        }
     }
 
     struct Api(BTreeMap<u64, PrState>);
@@ -954,6 +1002,7 @@ mod tests {
             history: h,
             names_repo: &names_repo,
             relock: &relock,
+            head_ref: None,
         }
         .judge()
         .unwrap();
@@ -1124,6 +1173,92 @@ mod tests {
         ok(&judge(&old, &new, &[], &[], &h));
     }
 
+    /// The rules on an MR whose head branch is `head_ref`.
+    fn judge_on(old: &Value, new: &Value, head_ref: Option<&str>, h: &FakeHistory) -> Judgement {
+        let api = Api(BTreeMap::new());
+        let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
+        Rules {
+            old,
+            new,
+            removed: &BTreeMap::new(),
+            declared: &declared,
+            api: &api,
+            history: h,
+            names_repo: &names_repo,
+            relock: &relock,
+            head_ref,
+        }
+        .judge()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_train_leg_relocks_common_to_the_head_of_commons_leg_and_nothing_else_does() {
+        // common and the idle common-next at a; common's leg at f, ahead of
+        // a, not in swan-lake-current (b).
+        let mut old = lock();
+        old["nodes"]["root"]["inputs"]["common-next"] = json!("next");
+        old["nodes"]["next"] = old["nodes"]["common"].clone();
+        let mut new = old.clone();
+        set_rev(&mut new, "common", 'f');
+        set_rev(&mut new, "next", 'f');
+        let mut h = history();
+        h.pairs.push((rev('a'), rev('f')));
+        let leg = (
+            "github:binarin/swan-lake-common".to_string(),
+            "swl-train/swan-lake-common".to_string(),
+        );
+        h.tips.insert(leg.clone(), rev('f'));
+        let j = judge_on(&old, &new, Some("swl-train/swan-lake"), &h);
+        ok(&j);
+        assert!(
+            j.notes.iter().any(|n| n
+                == "common: ffffffffffff is the head of swl-train/swan-lake-common of \
+                    github:binarin/swan-lake-common: the train's relock on swl-train/swan-lake"),
+            "{:?}",
+            j.notes
+        );
+        assert!(
+            j.notes
+                .iter()
+                .any(|n| n.starts_with("common-next: ffffffffffff is the head of ")),
+            "{:?}",
+            j.notes
+        );
+        // Another branch, or none: the rev must be in swan-lake-current.
+        for head_ref in [Some("sl-9-x"), None] {
+            fails(
+                &judge_on(&old, &new, head_ref, &h),
+                "common: ffffffffffff is not in swan-lake-current of github:binarin/swan-lake-common",
+            );
+        }
+        // Another rev than the head of common's leg.
+        h.tips.insert(leg, rev('b'));
+        fails(
+            &judge_on(&old, &new, Some("swl-train/swan-lake"), &h),
+            "common: ffffffffffff is not the head of swl-train/swan-lake-common of \
+             github:binarin/swan-lake-common (bbbbbbbbbbbb), which a train's relock on \
+             swl-train/swan-lake moves it to",
+        );
+        // Backwards stays refused; other inputs keep their own rule.
+        let back = judge_on(&new, &old, Some("swl-train/swan-lake"), &h);
+        fails(
+            &back,
+            "common: ffffffffffff -> aaaaaaaaaaaa is not a forward move",
+        );
+        let mut nixpkgs = lock();
+        set_rev(&mut nixpkgs, "nixpkgs", '2');
+        let mut h2 = history();
+        h2.tips.insert(
+            ("github:NixOS/nixpkgs".into(), "nixos-unstable".into()),
+            rev('1'),
+        );
+        fails(
+            &judge_on(&lock(), &nixpkgs, Some("swl-train/swan-lake"), &h2),
+            "is not in nixos-unstable of github:NixOS/nixpkgs",
+        );
+    }
+
     #[test]
     fn forward_moves_only() {
         let old = lock();
@@ -1292,6 +1427,7 @@ mod tests {
             history: &history(),
             names_repo: &names_repo,
             relock: &relock,
+            head_ref: None,
         }
         .judge()
         .unwrap();
@@ -1330,6 +1466,7 @@ mod tests {
             history: &history(),
             names_repo: &names_repo,
             relock: &relock,
+            head_ref: None,
         }
         .judge()
         .unwrap();

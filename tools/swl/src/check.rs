@@ -1,7 +1,8 @@
 //! `swl check`: the CI gate. On an MR, `flake.lock` is unchanged against
 //! the merge base with the target branch, or changed only by a landing,
-//! forward moves or experiment retargets (`lock_rules`), and `swl.toml` is
-//! valid. On master, there is no `swl.toml` and the common pin policy holds.
+//! forward moves, experiment retargets or, on a merge train's leg, the
+//! train's relock of common (`lock_rules`), and `swl.toml` is valid. On
+//! master, there is no `swl.toml` and the common pin policy holds.
 //!
 //! Merge commits, on an MR or on its base (a merge train's), are commits
 //! like any other: an MR is compared with its one merge base, and a moved
@@ -226,12 +227,13 @@ pub(crate) fn node_names_repo(config: &Config, node: &Value, repo: &str) -> bool
 }
 
 /// The lock rules for an MR whose `flake.lock` differs from the merge base
-/// `mb`: a landing, forward moves or experiment retargets (`lock_rules`),
-/// and the pin policy.
+/// `mb`: a landing, forward moves, experiment retargets or a train's relock
+/// on the MR's head branch `head_ref` (`lock_rules`), and the pin policy.
 #[allow(clippy::too_many_arguments)]
 fn check_lock_change(
     root: &Path,
     mb: &str,
+    head_ref: Option<&str>,
     head: &Manifest,
     config: &Config,
     api: &dyn PrReader,
@@ -273,6 +275,7 @@ fn check_lock_change(
         history,
         names_repo: &names_repo,
         relock: &relock,
+        head_ref,
     }
     .judge()?;
     out.notes.extend(j.notes);
@@ -399,9 +402,12 @@ pub struct Outcome {
     pub notes: Vec<String>,
 }
 
+/// The checks of an MR into `base` whose head branch is `head_ref`, when
+/// known.
 pub fn check_mr(
     root: &Path,
     base: &str,
+    head_ref: Option<&str>,
     config: &Config,
     api: &dyn PrReader,
     history: &dyn History,
@@ -426,7 +432,7 @@ pub fn check_mr(
     };
     if file_differs(root, &mb, "flake.lock")? {
         check_lock_change(
-            root, &mb, &manifest, config, api, history, &mut decls, &mut out,
+            root, &mb, head_ref, &manifest, config, api, history, &mut decls, &mut out,
         )?;
     } else if file_differs(root, &mb, "flake.nix")? {
         // A declaration changed without its lock (a retarget not relocked)
@@ -496,10 +502,14 @@ pub fn check_master(root: &Path, nix: &Nix) -> Result<Outcome> {
     Ok(out)
 }
 
+/// `swl check` in `dir`: an MR's head branch is `head_ref`, else
+/// `GITHUB_HEAD_REF`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     dir: &Path,
     event: Option<Event>,
     base: Option<&str>,
+    head_ref: Option<&str>,
     config: &Config,
     api: &dyn PrReader,
     history: &dyn History,
@@ -513,7 +523,18 @@ pub fn run(
     let out = match event {
         Event::Mr => {
             let base = mr_base(&root, base, &var)?;
-            check_mr(&root, &base, config, api, history, &Nix::find)?
+            let head_ref = head_ref
+                .map(str::to_string)
+                .or_else(|| var("GITHUB_HEAD_REF").filter(|h| !h.is_empty()));
+            check_mr(
+                &root,
+                &base,
+                head_ref.as_deref(),
+                config,
+                api,
+                history,
+                &Nix::find,
+            )?
         }
         Event::Master => check_master(&root, &Nix::find()?)?,
     };

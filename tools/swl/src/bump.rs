@@ -390,8 +390,9 @@ fn locked_rev(lock: &Value, path: &str) -> Option<String> {
 /// A relock: the lock nix makes for the flake in `dir` from `old` with each
 /// moved input `(name, its locked source, the new rev)` locked at that rev,
 /// as `swl check` relocks to compare; and the bytes nix wrote. Nothing else
-/// may change, and each input must be at its new rev.
-fn relock(
+/// may change, and each input must be at its new rev. A train's closing
+/// commit relocks so too ([`train_moves`]).
+pub(crate) fn relock(
     nix: &Nix,
     dir: &Path,
     old: &Value,
@@ -799,7 +800,7 @@ fn report_plan(report: &Report, plans: &[InputPlan]) {
 
 /// The repos of the config other than common whose base branch locks
 /// common, each fetched.
-fn consumers(config: &Config, fetcher: &Fetcher) -> Result<Vec<Consumer>> {
+pub(crate) fn consumers(config: &Config, fetcher: &Fetcher) -> Result<Vec<Consumer>> {
     Ok(consumers_and_unread(config, fetcher)?.0)
 }
 
@@ -1050,7 +1051,11 @@ pub(crate) struct PromotionTarget {
 
 /// The promotion target that `consumers` declare; `cmd` names who refuses
 /// none or several branches.
-fn target_of(config: &Config, consumers: &[Consumer], cmd: &str) -> Result<PromotionTarget> {
+pub(crate) fn target_of(
+    config: &Config,
+    consumers: &[Consumer],
+    cmd: &str,
+) -> Result<PromotionTarget> {
     if consumers.is_empty() {
         bail!(
             "no repo of the swl config locks {COMMON_REPO}: {cmd} needs its consumers, whose \
@@ -1106,6 +1111,42 @@ pub(crate) fn promotion_target_of(
         }
     }
     target_of(config, &consumers, cmd)
+}
+
+/// What a merge train's closing commit moves in the consumer lock `lock` to
+/// common's head in the train, `rev`, as [`relock`] takes it: each root
+/// input of common (`common`), and each idle experiment input (declared at
+/// `promoted`, the branch common is promoted to), not at `rev` yet; a
+/// running experiment's input stays. Forward moves only, asked of
+/// `common_src`: an input that `rev` does not descend from stays, with a
+/// line in the log of why.
+pub(crate) fn train_moves(
+    config: &Config,
+    lock: &Value,
+    rev: &str,
+    promoted: &str,
+    common_src: &Path,
+) -> Result<Vec<(String, Value, String)>> {
+    let idle = next_inputs(config, lock)
+        .into_iter()
+        .filter(|i| i.branch.as_deref() == Some(promoted));
+    let mut moves = Vec::new();
+    for i in common_inputs(config, lock)?.into_iter().chain(idle) {
+        if i.rev == rev {
+            continue;
+        }
+        if !is_ancestor(common_src, &i.rev, rev) {
+            tracing::warn!(
+                input = %i.name,
+                locked = %i.rev,
+                %rev,
+                "not relocked: not a forward move"
+            );
+            continue;
+        }
+        moves.push((i.name, i.locked, rev.to_string()));
+    }
+    Ok(moves)
 }
 
 /// What the consumers' bump MRs move their inputs of common to.

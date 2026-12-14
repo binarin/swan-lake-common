@@ -133,6 +133,8 @@ pub trait History {
     /// Whether `rev` is in the history of `branch` (the default branch for
     /// `None`).
     fn in_branch(&self, source: &Source, rev: &str, branch: Option<&str>) -> Result<bool, String>;
+    /// The head of `branch`.
+    fn branch_head(&self, source: &Source, branch: &str) -> Result<String, String>;
 }
 
 /// The real sources: a history-only fetch for git, the compare API for
@@ -361,6 +363,18 @@ impl History for RemoteHistory {
                 is_ancestor(url, rev, &tip, false)
             }
         }
+    }
+
+    /// By `ls-remote`, of GitHub's git URL for a GitHub source.
+    fn branch_head(&self, source: &Source, branch: &str) -> Result<String, String> {
+        if !valid_branch(branch) {
+            return Err(format!("{branch:?} is not a branch name"));
+        }
+        let url = match source {
+            Source::GitHub { owner, repo } => crate::github::git_url(owner, repo),
+            Source::Git { url } => url.clone(),
+        };
+        remote_head(&url, &format!("refs/heads/{branch}"))
     }
 }
 
