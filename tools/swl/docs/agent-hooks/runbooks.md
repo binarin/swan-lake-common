@@ -23,6 +23,9 @@ hosts, preconditions, commands and checks in it, not a pointer to this hook.
   the queue has no work, exit 0 once it landed. Then check that
   master has the commit by its subject: a landing may rebase it, or merge
   it in a merge train.
+- A key, token or certificate the owner makes goes into a change the
+  runbook starts from master (`swl start`), never an open MR's branch:
+  that lands first.
 - Views come to master with `swl views`, never a hand `git merge` or
   `git pull`; then check the commit is in the view, against `HEAD`. The
   lander runs `swl views` after each landing, so after a landing step
