@@ -13,14 +13,17 @@ runbook review FILE ID[@ROW] --accept | --reject "reason"
 ```
 
 - It runs on your host, from the file as it is on disk. `next` lists the
-  unfinished steps nothing earlier blocks; a matrix cell is `ID@ROW`.
+  unfinished steps nothing earlier blocks, leaving out `FAIL` and `AGNT`
+  ones; a matrix cell is `ID@ROW` (`primary-inspect@primary`: the cell
+  `primary-inspect` in the row whose `:ID:` is `primary`).
 - Sensitive values kept on the human's Emacs host show as `"••••"` with
   `"resolvable_here": false`, and `$sl_tmp` as `"generated":
   "emacs-host"`: that is expected, not a problem. Such a block has no
   `hash`. A local execution location is reported as `"emacs-host"`;
   its directory resolves only in the human's Emacs.
 - `review` is its only write: atomic (a temporary file renamed over the
-  runbook), refused for a step that is not `AGNT`. Exit 1 is a refusal,
+  runbook), refused for a step that is not `AGNT` and for an `AGNT` step
+  without `:REVIEW: agent` (a phase checkpoint). Exit 1 is a refusal,
   with nothing written; exit 2 a usage error.
 
 ## Verify after editing
@@ -142,9 +145,9 @@ re-run unchanged; derive the id in the block (see `patterns.md`).
 A step with `:REVIEW: agent` that passed is `AGNT`: the human's run
 waits on you. Read its results (`runbook status FILE --json`, its
 `result_tail` and `log`), then:
-- `runbook review FILE ID --accept` when the output is what the step
-  needed: the step becomes `DONE` and the next one can run. Tell the
-  human in chat.
+- `runbook review FILE ID --accept` (`ID@ROW` for a matrix cell, such as
+  `primary-inspect@primary`) when the output is what the step needed: the
+  step becomes `DONE` and the next one can run. Tell the human in chat.
 - `runbook review FILE ID --reject "what is wrong"` otherwise: the step
   becomes `FAIL`, with the reason as a line under it. Fix it as any
   `FAIL` (above).
@@ -176,7 +179,7 @@ them. The runner removes the tag on the step's first run.
 A later phase that can't be written from known inputs holds one `AGNT`
 checkpoint without blocks. It names the evidence needed and where it
 comes from. Stop there; don't override the blocker or accept the
-checkpoint as if it were a review point.
+checkpoint as if it were a review point (`runbook review` refuses it).
 
 ```org
 * Point the app at db2

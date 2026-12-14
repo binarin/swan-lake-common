@@ -69,16 +69,16 @@
             # Refusals write nothing and exit 1; usage errors exit 2.
             cp "$book" "$TMPDIR/before.org"
             status=0
-            runbook review "$book" primary-inspect --accept 2>/dev/null || status=$?
+            runbook review "$book" primary-inspect@primary --accept 2>/dev/null || status=$?
             [ "$status" = 1 ] || { echo "review of a TODO step exited $status, not 1" >&2; exit 1; }
             cmp "$book" "$TMPDIR/before.org"
             status=0
-            runbook review "$book" primary-inspect 2>/dev/null || status=$?
+            runbook review "$book" primary-inspect@primary 2>/dev/null || status=$?
             [ "$status" = 2 ] || { echo "review without a verdict exited $status, not 2" >&2; exit 1; }
 
             # A review point that passed, settled by the agent.
             sed -i '0,/^\*\*\* TODO Inspect$/s//*** AGNT Inspect/' "$book"
-            [ "$(runbook review "$book" primary-inspect --accept)" = "primary-inspect: AGNT -> DONE" ]
+            [ "$(runbook review "$book" primary-inspect@primary --accept)" = "primary-inspect@primary: AGNT -> DONE" ]
             grep -qx ':REVIEWED_BY: agent' "$book"
             runbook status "$book" --json |
               jq -e '[.steps[1].rows[0].steps[] | .status] == ["TODO", "DONE", "TODO"]' >/dev/null

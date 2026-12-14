@@ -200,7 +200,7 @@ systemctl is-active app
   only where its output needs your interpretation before anything goes
   on, such as a diff or a plan to judge. A run that passes leaves it
   `AGNT`, blocking later steps, until you read it and run `runbook review
-  FILE ID --accept`, or `--reject "reason"` (then `FAIL`; fix it as for
+  FILE ID --accept` (`ID@ROW` for a matrix cell), or `--reject "reason"` (then `FAIL`; fix it as for
   any `FAIL`). Never for what `:expect` can check.
 - **Plan phase by phase:** write every phase heading and goal up front.
   Make runnable phases complete. A later phase that needs unknown

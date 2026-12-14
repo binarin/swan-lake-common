@@ -433,7 +433,8 @@ runbook check FILE
 runbook review FILE ID[@ROW] --accept | --reject REASON
 ```
 
-- `status`: `n/m done` and the steps that are next, then a line per step
+- `status`: `n/m done` and the steps that are next (unfinished, not
+  blocked, and not `FAIL` or `AGNT`), then a line per step
   (keyword, id, attempts, exit, verdict, review, blocker), a matrix phase
   as a grid of keywords with a line for each `NEXT`, `FAIL` or `AGNT`
   cell. `--json` gives `{file, counts, next, steps, variables,
@@ -471,8 +472,9 @@ runbook review FILE ID[@ROW] --accept | --reject REASON
   Warnings alone exit 0; errors or an unreadable file exit 1; bad
   arguments exit 2. The check neither runs the blocks nor reads logs or
   the sensitive store.
-- `review`: the only write. It refuses a step that is not `AGNT`;
-  `--accept` makes it `DONE`, `--reject REASON` makes it `FAIL` and adds
+- `review`: the only write. It refuses a step that is not `AGNT`, and an
+  `AGNT` step that is not a review point (no `:REVIEW: agent`, such as a
+  placeholder stub); `--accept` makes it `DONE`, `--reject REASON` makes it `FAIL` and adds
   `Rejected in review by the agent [time]: REASON` under its properties.
   It writes a temporary file next to the runbook and renames it over it,
   after checking nothing else wrote the file meanwhile, so Emacs reverts
@@ -534,9 +536,10 @@ run Identify and Inspect in both rows: the backup key's Inspect fails
 (`FAIL`), the primary key's passes and stops at `AGNT`, so its Record
 waits. On the agent's host, `runbook status FILE` and `--json` show both,
 and `phrase` as `••••`, not resolvable there; `runbook preview FILE
-primary-record` shows it blocked by `primary-inspect (AGNT)`, its `sl_tmp`
-generated on the Emacs host; `runbook review FILE primary-inspect
---accept` settles the review. The buffer
+primary-record@primary` shows it blocked by `primary-inspect (AGNT)`, its
+`sl_tmp` generated on the Emacs host; neither cell is in `next`. `runbook
+review FILE primary-inspect@primary --accept` settles the review, and
+`primary-record@primary` is next. The buffer
 reloads by itself, the grid shows `DONE`, and Record can run.
 
 `examples/sl-336-demo.org` uses only fixture labels, local shell commands and

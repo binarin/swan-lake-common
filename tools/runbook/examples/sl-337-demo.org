@@ -9,7 +9,8 @@ first. Then, in each row, run Identify and Inspect. The backup key's Inspect
 fails; leave it failed. The primary key's Inspect passes, but it is a review
 point: it stops at AGNT, which holds back its Record. The agent then reads
 the state with =runbook status= and =runbook preview=, and settles the review
-with =runbook review FILE primary-inspect --accept=; this buffer reloads and
+with =runbook review FILE primary-inspect@primary --accept= (a matrix cell is
+=ID@ROW=); this buffer reloads and
 the primary key's Record can run.
 
 * Preconditions
