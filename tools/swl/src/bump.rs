@@ -1116,10 +1116,11 @@ pub(crate) fn promotion_target_of(
 /// What a merge train's closing commit moves in the consumer lock `lock` to
 /// common's head in the train, `rev`, as [`relock`] takes it: each root
 /// input of common (`common`), and each idle experiment input (declared at
-/// `promoted`, the branch common is promoted to), not at `rev` yet; a
-/// running experiment's input stays. Forward moves only, asked of
-/// `common_src`: an input that `rev` does not descend from stays, with a
-/// line in the log of why.
+/// `promoted`, the branch common is promoted to, and locked at a rev of a
+/// `common` input), not at `rev` yet; a running experiment's input stays,
+/// as `swl check` wants it. Forward moves only, asked of `common_src`: an
+/// input that `rev` does not descend from stays, with a line in the log of
+/// why.
 pub(crate) fn train_moves(
     config: &Config,
     lock: &Value,
@@ -1127,11 +1128,14 @@ pub(crate) fn train_moves(
     promoted: &str,
     common_src: &Path,
 ) -> Result<Vec<(String, Value, String)>> {
-    let idle = next_inputs(config, lock)
+    let common = common_inputs(config, lock)?;
+    let idle: Vec<CommonInput> = next_inputs(config, lock)
         .into_iter()
-        .filter(|i| i.branch.as_deref() == Some(promoted));
+        .filter(|i| i.branch.as_deref() == Some(promoted))
+        .filter(|i| common.iter().any(|c| c.rev == i.rev))
+        .collect();
     let mut moves = Vec::new();
-    for i in common_inputs(config, lock)?.into_iter().chain(idle) {
+    for i in common.into_iter().chain(idle) {
         if i.rev == rev {
             continue;
         }

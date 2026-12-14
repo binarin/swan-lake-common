@@ -559,6 +559,20 @@ impl Queue {
         self.finished.drain(..over);
     }
 
+    /// The entry that lands on its own and holds back the next train: the
+    /// first live one that does not board it, which the lander runs before
+    /// any train forms.
+    fn holding_trains(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|o| {
+                o.state.live()
+                    && !matches!(o.state, EntryState::LandsWith { .. })
+                    && !train::boards(self, o)
+            })
+            .map(|o| o.name.as_str())
+    }
+
     /// The rows of the entries at `now` (seconds since the epoch), then
     /// those that left the queue at `since` or later, for `swl ls` and
     /// `--watch`.
@@ -588,12 +602,16 @@ impl Queue {
                     let (_, _, message) = state.stage();
                     ("running", Tone::Plain, message)
                 }
-                (_, EntryState::Queued) => match &self.train {
-                    Some(t) if train::boards(self, e) => (
+                (_, EntryState::Queued) => match (&self.train, train::boards(self, e)) {
+                    (Some(t), true) => (
                         "queued",
                         Tone::Plain,
                         format!("for the train after train {}", t.number),
                     ),
+                    (None, true) => match self.holding_trains() {
+                        Some(holder) => ("queued", Tone::Plain, format!("waits for {holder}")),
+                        None => ("queued", Tone::Plain, e.flags_text()),
+                    },
                     _ => ("queued", Tone::Plain, e.flags_text()),
                 },
                 (_, state) => state.stage(),
@@ -852,6 +870,26 @@ mod tests {
         assert_eq!(q.bump, None);
         q.drop_entry(BUMP, 102);
         assert!(!q.has_work());
+    }
+
+    #[test]
+    fn a_change_for_the_train_says_which_entry_landing_on_its_own_holds_it_back() {
+        let mut q = Queue::default();
+        q.enqueue(
+            &[direct(mr("swan-lake#1", &[])), mr("swan-lake#2", &[])],
+            100,
+        );
+        q.entries[0].state = EntryState::Waiting {
+            message: "CI".into(),
+        };
+        let rows = q.rows(101, None);
+        assert_eq!(rows[1].name, "swan-lake#2");
+        assert_eq!(
+            (rows[1].stage.as_str(), rows[1].message.as_str()),
+            ("queued", "waits for swan-lake#1")
+        );
+        q.drop_entry("swan-lake#1", 102);
+        assert_eq!(q.rows(103, None)[0].message, "");
     }
 
     #[test]

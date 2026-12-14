@@ -1936,14 +1936,20 @@ Exit status 1 with one line per problem.
       may not (it stays as the idle slot). Any other input whose declaration
       changes is still refused, `common` included.
     - (iv) a merge train's relock (see [Merge trains](#merge-trains)): on an
-      MR whose head branch is a train's leg, `swl-train/<repo>`
-      (`--head-ref`, else `$GITHUB_HEAD_REF`), an input of swan-lake-common
-      (`common`, an idle `common-next`) moved as in (ii), its declaration
+      MR whose head branch (`--head-ref`, else `$GITHUB_HEAD_REF`) is this
+      repo's own train leg, `swl-train/<repo>` (the repo named by
+      `$GITHUB_REPOSITORY`, else the configured repo that `origin` names),
+      an input of swan-lake-common moved as in (ii), its declaration
       unchanged, but to the head of `swl-train/swan-lake-common` in its
       locked source (asked by `ls-remote`) instead of a rev in its declared
-      branch: the train's closing commit, which lands common with it. Any
-      other branch, or another rev, needs (ii). On master, after the
-      train landed, the rev is in `swan-lake-current`.
+      branch: the train's closing commit, which lands common with it. The
+      input is `common`, or an idle `common-next…`: declared at the branch a
+      `common` input is declared at, and locked at the merge base at that
+      input's rev (a running experiment's keeps (ii) and (iii)). On that
+      leg, a rev other than that head is refused. On any other branch,
+      another repo's leg or another `swl-train/…` included, the move needs
+      (ii). On master, after the train landed, the rev is in
+      `swan-lake-current`.
 
     Besides, no other root input was removed, only a landing or a retarget
     adds one, a reformatted lock is not a change, nothing else in the lock
@@ -2592,7 +2598,8 @@ in the train, and runs the follow engine (below) over the other live
 entries (queued with `--direct` or `--force`, or whose `swl.toml` names
 `common/zwanenzang`), one plan, with no deadline, never while a train
 runs: they wait for the running train to end, and no train forms while
-one of them has not settled. Among them, an entry queued while others land joins the end
+one of them has not settled (`swl ls` says `queued: waits for <entry>` of
+a change for the train meanwhile). Among them, an entry queued while others land joins the end
 of its lanes at once (the order rules stay: within what is queued
 together, common first, then the changes that land an MR of common, then
 the rest; a landing of common holds the later lanes until it is promoted;
@@ -2659,7 +2666,8 @@ what is queued with `--direct` or `--force` and the changes whose
 common), which land on their own, as above: consumer MRs, common's MRs
 alone, shared changes (a consumer MR or workspace with the common MRs its
 `swl.toml` names) and changes of several consumers. One train runs at a
-time; what is queued meanwhile waits for the next.
+time; what is queued meanwhile boards the next train, or this one when it
+is built again (below).
 
 A train has a leg per repo: common, each consumer (a repo whose master
 locks common), and any other repo with an MR aboard. A leg is the branch
@@ -2698,7 +2706,8 @@ Trains are numbered (`train 3`) and logged as `[train]`, each change's
 lines under its own name.
 
 A change boards whole or not at all: the entries that share an MR (their
-own, or one their `swl.toml` names) or land with one another, and the
+own, or one their `swl.toml` names, read from the MR's head as the train
+is built, so that a republished `swl.toml` counts) or land with one another, and the
 common MRs their `swl.toml` names. As it is built, it is left out, parked
 for anyone in one notification (`swl land: swan-lake#12,
 swan-lake-common#5 stopped (anyone)` for several entries), when one of
@@ -2721,7 +2730,8 @@ and whatever was queued meanwhile; nothing is notified. A leg that comes
 out as it was (its master, MRs and relock unchanged) keeps its head and
 its CI result: common's master moved, every leg is built again and every
 CI runs again (the consumers relock to the new head); only a consumer's
-master moved, that leg alone.
+master moved, that leg alone, unless what was queued meanwhile boards
+other legs too.
 
 Red, in any leg: a train of one change parks it, `stopped (anyone): train
 CI red in <repo> (…)`; of several, parks them all, `stopped (owner):
@@ -2739,7 +2749,8 @@ other leg's master, fast-forward, never forced: the owner's pushes, as
 forward: the legs pushed stay landed, that leg is rebuilt on its new
 master (its relock already at the promoted common) and pushed once its CI
 is green again, with no notification unless that fails (a conflict or red
-CI parks its changes for the owner). Each MR of a landed leg is marked
+CI parks its changes for the owner; their MRs in legs that landed
+already, common's among them, are still marked merged). Each MR of a landed leg is marked
 merged at its head (Forgejo's "manually merged", as `--direct` marks it),
 its unfinished CI runs cancelled (`cancel_after_merge`), its branch
 deleted; an entry whose MRs all are leaves the queue and its workspace is
@@ -2748,7 +2759,8 @@ push is queued again: its new commits ride the next train. Each master's
 `--first-parent` log is then the log of the trains' merges and closing
 commits, and no consumer is behind `swan-lake-current`. A look that fails
 (a fetch, the forge, nix) is tried again at the next; after 3 in a row the
-train's entries fail.
+train's entries fail, but once common has landed the landing goes on,
+however many looks fail.
 
 The train is kept in the queue (`train`), so that a lander that restarts
 goes on with it. It holds every repo's run lock.

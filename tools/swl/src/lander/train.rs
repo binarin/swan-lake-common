@@ -21,8 +21,9 @@
 //! GitHub mirror) does not have yet, the consumers' legs wait for it.
 //!
 //! A change boards whole or not at all ([`changes`]): an entry with the
-//! common MRs its `swl.toml` names, and the entries that share an MR with
-//! it or land with it. One MR of it left out (a draft, its own CI failing,
+//! common MRs its `swl.toml` names (as its MR's head has it now,
+//! [`named_now`]), and the entries that share an MR with it or land with
+//! it. One MR of it left out (a draft, its own CI failing,
 //! closed, into another branch, waiting for a publish, conflicting with
 //! master or an MR ahead of it in its repo) leaves the whole change out,
 //! parked for anyone, in one notification; the train goes on without it.
@@ -50,7 +51,8 @@
 //! workspace removed when clean, unless `--keep`. No bump follows.
 //!
 //! A look that fails (a fetch, the forge, nix) is tried again at the next
-//! one; after [`ERRORS_TO_FAIL`] in a row the train's entries fail.
+//! one; after [`ERRORS_TO_FAIL`] in a row the train's entries fail, but for
+//! a landing train, which goes on until every leg has landed.
 //!
 //! [`Trains`] takes up the queue's entries and train before each look,
 //! looks, and writes back what the looks did, as the engine does for its
@@ -100,16 +102,7 @@ use super::{
 
 /// The branch of the train's leg in `repo`.
 pub(crate) fn branch(repo: &str) -> String {
-    format!("{BRANCH_PREFIX}{repo}")
-}
-
-/// What the branch of every leg starts with.
-const BRANCH_PREFIX: &str = "swl-train/";
-
-/// Whether `name` is the branch of a train's leg ([`branch`]).
-pub(crate) fn is_branch(name: &str) -> bool {
-    name.strip_prefix(BRANCH_PREFIX)
-        .is_some_and(|repo| !repo.is_empty())
+    format!("swl-train/{repo}")
 }
 
 /// The train MR's title: a draft.
@@ -548,7 +541,21 @@ impl<'a> Trains<'a> {
             Err(e) => {
                 let e = format!("{e:#}");
                 let n = line.failing.as_ref().map_or(0, |(n, _)| *n) + 1;
-                match n >= ERRORS_TO_FAIL {
+                let landing = line.train.as_ref().is_some_and(|t| t.landing);
+                match n >= ERRORS_TO_FAIL && !landing {
+                    // Common has landed: the train goes on until every leg
+                    // has, however long the forge or a fetch fails.
+                    false if landing => {
+                        said.train(
+                            Tone::Error,
+                            format!(
+                                "error: {e} ({n} in a row; common has landed, the landing goes \
+                                 on at the next look)"
+                            ),
+                        );
+                        line.failing = Some((n, e));
+                        false
+                    }
                     true => {
                         said.train(
                             Tone::Error,
@@ -941,6 +948,37 @@ fn changes(candidates: &[Entry]) -> Vec<Vec<Entry>> {
     out.into_iter().map(|(_, es)| es).collect()
 }
 
+/// The `candidates`, each MR's with the MRs its `swl.toml` names as its
+/// head has it now (republished since it was queued), where that can be
+/// read; else as queued. What [`changes`] groups them by, as [`board`]
+/// boards them.
+fn named_now(work: &Work, repos: &Repos, candidates: &[Entry]) -> Vec<Entry> {
+    let read = |e: &Entry| -> Option<BTreeSet<String>> {
+        let EntryTarget::Mr { from, .. } = &e.target else {
+            return None;
+        };
+        let (repo, n) = start::parse_from(from).ok()?;
+        let base = repos.base(&repo).ok()?;
+        let info = work.reader.pr(&repo, n).ok()??;
+        if info.state != PrState::Open {
+            return None;
+        }
+        base.fetch_head(&repo, n, &info.head_sha).ok()?;
+        let named = manifest_at(&base.src, &info.head_sha).ok()?;
+        Some(named.iter().map(|m| mr_name(&m.repo, m.mr)).collect())
+    };
+    candidates
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            if let Some(named) = read(&e) {
+                e.manifest = named;
+            }
+            e
+        })
+        .collect()
+}
+
 /// Builds the train on `repos`' bases, again when one runs: each change
 /// that boards, in queue order, merged onto the legs so far; the others
 /// left out ([`board`]). Then the legs ([`legs`]) and what they wait for
@@ -951,7 +989,7 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
     let mut heads: BTreeMap<String, String> = BTreeMap::new();
     let mut riders: BTreeMap<String, Vec<Rider>> = BTreeMap::new();
     let mut aboard: Vec<Vec<String>> = Vec::new();
-    for change in changes(&line.candidates) {
+    for change in changes(&named_now(work, repos, &line.candidates)) {
         let names: Vec<String> = change.iter().map(|e| e.name.clone()).collect();
         match board(work, repos, &change, &heads, &riders)? {
             Boarding::Landed(why) => {
@@ -1289,17 +1327,18 @@ fn push_leg(work: &Work, repos: &Repos, train: &mut Train, i: usize) -> Result<S
 }
 
 /// What a declared source of common (its mirror) lacks of the train's
-/// common head, which a consumer's closing commit relocks to, on common's
-/// leg ([`branch`]): `<url> to have <rev>`; `None` when each has it.
+/// common head, which a consumer's closing commit relocks to: common's leg
+/// ([`branch`]) at that head exactly, as `swl check` wants it (a tip that
+/// has it, left by an earlier train, is not it): `<url> to have <rev>`;
+/// `None` when each has it.
 fn mirror_lacks(repos: &Repos, train: &Train) -> Option<String> {
     let promotion = repos.promotion.as_ref()?;
     let rev = &train.common_head;
     let on = branch(COMMON_REPO);
     let refname = format!("refs/heads/{on}");
     promotion.mirrors.iter().find_map(|url| {
-        let has = ancestry::remote_head(url, &refname)
-            .and_then(|tip| ancestry::is_ancestor(url, rev, &tip, false));
-        (has != Ok(true)).then(|| format!("{url} to have {} on {on}", short(rev)))
+        let tip = ancestry::remote_head(url, &refname);
+        (tip.as_ref() != Ok(rev)).then(|| format!("{url} to have {} on {on}", short(rev)))
     })
 }
 
@@ -1785,6 +1824,7 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
         if let Some(leg) = train.legs.iter_mut().find(|l| l.repo == COMMON_REPO) {
             leg.landed = true;
         }
+        line.train = Some(train.clone());
     }
     let mut moved = false;
     let mut i = 0;
@@ -1820,7 +1860,9 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
                 train
                     .changes
                     .retain(|c| !c.iter().any(|n| names.contains(n)));
-                for l in &mut train.legs {
+                // The MRs of the legs that landed are on their master: they
+                // are still marked merged.
+                for l in train.legs.iter_mut().filter(|l| !l.landed) {
                     l.riders.retain(|r| !names.contains(&r.entry));
                 }
                 line.park(&names, &train.label(), state);
@@ -2139,7 +2181,9 @@ fn entry_done(train: &Train, name: &str) -> bool {
 }
 
 /// The entry `name` of `train` landed: it leaves the queue, its workspace
-/// removed when clean ([`remove_workspace`]), unless parked meanwhile.
+/// removed when clean ([`remove_workspace`]), unless parked meanwhile (as
+/// the train landed, or by this look), its MRs of landed legs merged all
+/// the same.
 fn landed_entry(
     work: &Work,
     line: &mut Line,
@@ -2147,7 +2191,8 @@ fn landed_entry(
     name: &str,
     said: &mut Said,
 ) -> Result<()> {
-    if line.outcomes.iter().any(|(n, _)| n == name) {
+    let parked = !train.entries().iter().any(|n| n == name);
+    if parked || line.outcomes.iter().any(|(n, _)| n == name) {
         return Ok(());
     }
     if let Some(e) = line.candidates.iter().find(|c| c.name == name).cloned() {

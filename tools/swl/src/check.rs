@@ -228,12 +228,13 @@ pub(crate) fn node_names_repo(config: &Config, node: &Value, repo: &str) -> bool
 
 /// The lock rules for an MR whose `flake.lock` differs from the merge base
 /// `mb`: a landing, forward moves, experiment retargets or a train's relock
-/// on the MR's head branch `head_ref` (`lock_rules`), and the pin policy.
+/// on this repo's own train leg `train_leg` (`lock_rules`), and the pin
+/// policy.
 #[allow(clippy::too_many_arguments)]
 fn check_lock_change(
     root: &Path,
     mb: &str,
-    head_ref: Option<&str>,
+    train_leg: Option<&str>,
     head: &Manifest,
     config: &Config,
     api: &dyn PrReader,
@@ -275,7 +276,7 @@ fn check_lock_change(
         history,
         names_repo: &names_repo,
         relock: &relock,
-        head_ref,
+        train_leg,
     }
     .judge()?;
     out.notes.extend(j.notes);
@@ -402,12 +403,12 @@ pub struct Outcome {
     pub notes: Vec<String>,
 }
 
-/// The checks of an MR into `base` whose head branch is `head_ref`, when
-/// known.
+/// The checks of an MR into `base`; `train_leg` is its head branch when that
+/// is this repo's own train leg ([`own_train_leg`]).
 pub fn check_mr(
     root: &Path,
     base: &str,
-    head_ref: Option<&str>,
+    train_leg: Option<&str>,
     config: &Config,
     api: &dyn PrReader,
     history: &dyn History,
@@ -432,7 +433,7 @@ pub fn check_mr(
     };
     if file_differs(root, &mb, "flake.lock")? {
         check_lock_change(
-            root, &mb, head_ref, &manifest, config, api, history, &mut decls, &mut out,
+            root, &mb, train_leg, &manifest, config, api, history, &mut decls, &mut out,
         )?;
     } else if file_differs(root, &mb, "flake.nix")? {
         // A declaration changed without its lock (a retarget not relocked)
@@ -465,6 +466,34 @@ pub fn check_mr(
             .push(format!("no pending entries in {MANIFEST_FILE}"));
     }
     Ok(out)
+}
+
+/// The MR's head branch `head_ref` when it is the train leg of this repo,
+/// `repo` ([`crate::lander::train::branch`]): the only branch on which a
+/// train's relock is accepted. Another repo's leg, or a repo not known, is
+/// none.
+pub(crate) fn own_train_leg<'a>(head_ref: Option<&'a str>, repo: Option<&str>) -> Option<&'a str> {
+    let (head_ref, repo) = (head_ref?, repo?);
+    (head_ref == crate::lander::train::branch(repo)).then_some(head_ref)
+}
+
+/// The repo checked, in `root`: the name in `GITHUB_REPOSITORY`
+/// (`owner/repo`) in CI, else the configured repo that the `origin` URL
+/// names ([`Config::repo_of_url`]); `None` when neither tells.
+fn own_repo(root: &Path, config: &Config, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(repo) = var("GITHUB_REPOSITORY")
+        .as_deref()
+        .and_then(|r| r.rsplit('/').next())
+        .filter(|r| !r.is_empty())
+    {
+        return Some(repo.to_string());
+    }
+    let url = git_ok(root, &["remote", "get-url", "origin"])?;
+    let mut candidates = vec![url.clone(), format!("git+{url}")];
+    if url.starts_with('/') {
+        candidates.push(format!("git+file://{url}"));
+    }
+    candidates.iter().find_map(|u| config.repo_of_url(u))
 }
 
 pub fn check_master(root: &Path, nix: &Nix) -> Result<Outcome> {
@@ -503,7 +532,8 @@ pub fn check_master(root: &Path, nix: &Nix) -> Result<Outcome> {
 }
 
 /// `swl check` in `dir`: an MR's head branch is `head_ref`, else
-/// `GITHUB_HEAD_REF`.
+/// `GITHUB_HEAD_REF`; this repo is `GITHUB_REPOSITORY`'s, else the
+/// configured repo its `origin` names ([`own_repo`]).
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     dir: &Path,
@@ -526,10 +556,11 @@ pub fn run(
             let head_ref = head_ref
                 .map(str::to_string)
                 .or_else(|| var("GITHUB_HEAD_REF").filter(|h| !h.is_empty()));
+            let repo = own_repo(&root, config, &var);
             check_mr(
                 &root,
                 &base,
-                head_ref.as_deref(),
+                own_train_leg(head_ref.as_deref(), repo.as_deref()),
                 config,
                 api,
                 history,
@@ -568,6 +599,25 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn a_trains_relock_counts_only_on_this_repos_own_leg() {
+        let leg = |h: Option<&'static str>, r: Option<&str>| own_train_leg(h, r);
+        assert_eq!(
+            leg(Some("swl-train/swan-lake"), Some("swan-lake")),
+            Some("swl-train/swan-lake")
+        );
+        for other in [
+            "swl-train/nixos-config",
+            "swl-train/x",
+            "swl-train/",
+            "sl-9-x",
+        ] {
+            assert_eq!(leg(Some(other), Some("swan-lake")), None, "{other}");
+        }
+        assert_eq!(leg(Some("swl-train/swan-lake"), None), None);
+        assert_eq!(leg(None, Some("swan-lake")), None);
     }
 
     #[test]

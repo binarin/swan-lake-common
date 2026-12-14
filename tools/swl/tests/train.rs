@@ -477,16 +477,19 @@ fn a_shared_change_and_an_unrelated_mr_land_in_one_train_with_common_promoted_an
         "{log}"
     );
     assert!(log.contains("MR checks passed"), "{log}");
-    let out = check("sl-2");
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(
-        text(&out).contains(&format!(
-            "lib: {} is not in current of ",
-            short(&common_head)
-        )),
-        "{}",
-        text(&out)
-    );
+    // Another branch, another repo's leg, or any other swl-train/ branch.
+    for head_ref in ["sl-2", "swl-train/nixos-config", "swl-train/x"] {
+        let out = check(head_ref);
+        assert_eq!(out.status.code(), Some(1), "{head_ref}: {}", text(&out));
+        assert!(
+            text(&out).contains(&format!(
+                "lib: {} is not in current of ",
+                short(&common_head)
+            )),
+            "{head_ref}: {}",
+            text(&out)
+        );
+    }
     // Green in every repo: common's master and current at its head, each
     // consumer's master at its leg, the MRs merged.
     t.set_ci(&train, "success");
@@ -1006,6 +1009,17 @@ fn a_consumer_push_that_meets_a_moved_master_rolls_forward_after_common_landed()
             "Merge nixos-config#1: change 1".to_string()
         ]
     );
+    // The forge fails its reads more often in a row than a train may fail:
+    // common has landed, so the landing goes on.
+    let status = format!("repos/binarin/{NC}/commits/{head}/status");
+    t.f.api.fail_next_reads(&status, 4);
+    t.wait_until("4 failed looks", || {
+        t.log()
+            .contains("(4 in a row; common has landed, the landing goes on at the next look)")
+    });
+    assert!(!t.log().contains("its entries fail"), "{}", t.log());
+    assert_eq!(t.state("nixos-config#1").as_deref(), Some("in-train"));
+    assert_eq!(t.train()["landing"], true);
     // Its CI green: it lands too, with no stop told.
     t.f.api.set_status(NC, &head, "success");
     t.watch(0);
@@ -1016,6 +1030,137 @@ fn a_consumer_push_that_meets_a_moved_master_rolls_forward_after_common_landed()
         "{}",
         t.f.notifications()
     );
+}
+
+#[test]
+fn a_leg_parked_as_the_train_lands_leaves_the_mrs_of_landed_legs_marked_merged() {
+    let t = Trains::with_nixos_config("train-park-landing");
+    t.mr(COMMON, 1, "common.txt", "common 1");
+    t.shared_mr(NC, 2, 1, "two.txt");
+    // The forge refuses nixos-config's master, after common has landed.
+    t.f.hook(
+        NC,
+        "update",
+        "#!/bin/sh\n[ \"$1\" = refs/heads/master ] && { echo 'master is protected'; exit 1; }\nexit 0\n",
+    );
+    stdout(&t.queue(&["nixos-config#2"]));
+    let train = t.wait_for_train(&["nixos-config#2"]);
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    t.set_ci(&train, "success");
+    t.watch(3);
+    // Common landed with its MR, which is marked merged; the change is
+    // parked for the owner; swan-lake, relocked, landed too.
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    assert_eq!(t.f.api.pr_state(COMMON, 1), "merged");
+    assert_eq!(t.f.api.pr_state(NC, 2), "open");
+    assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
+    assert_eq!(t.state("nixos-config#2").as_deref(), Some("stopped"));
+    assert_eq!(
+        t.entry("nixos-config#2").unwrap()["state"]["waits"],
+        "owner"
+    );
+    assert!(
+        t.reason("nixos-config#2")
+            .starts_with("pushing nixos-config's master to the head of train 1 was refused ("),
+        "{}",
+        t.reason("nixos-config#2")
+    );
+    assert!(t.train().is_null(), "{}", t.train());
+    t.wait_until("its notification", || {
+        t.f.notifications()
+            .contains("swl land: nixos-config#2 stopped (owner) | pushing nixos-config's master")
+    });
+}
+
+#[test]
+fn the_consumers_wait_for_the_mirror_to_have_commons_head_also_when_it_moved_back() {
+    let t = Trains::new("train-mirror-back");
+    let mirror = t.f.mirror_common();
+    // Common's master is ahead of current: swan-lake relocks in each train.
+    let ahead = t.f.commit_on_forge(COMMON, "master", "c2");
+    t.mr(COMMON, 1, "common.txt", "common 1");
+    t.mr(SL, 2, "two.txt", "two");
+    stdout(&t.queue(&["swan-lake-common#1"]));
+    t.wait_until("the wait for the mirror", || {
+        t.train()["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("waits for "))
+    });
+    t.f.sync_mirror(&mirror);
+    let train = t.wait_for_train(&["swan-lake-common#1"]);
+    let first = train["common_head"].as_str().unwrap().to_string();
+    assert_ne!(first, ahead);
+    t.set_ci(&train, "failure");
+    t.wait_until("swan-lake-common#1 parked", || {
+        t.state("swan-lake-common#1").as_deref() == Some("stopped")
+    });
+    // The next train has no MR of common: its head is common's master,
+    // behind the mirror's leg, which has it in its history. The consumers
+    // wait until the mirror's leg is at it.
+    let sl_leg = t.branch_head(SL);
+    stdout(&t.queue(&["swan-lake#2"]));
+    t.wait_until("the second wait for the mirror", || {
+        let train = t.train();
+        train["common_head"] == ahead.as_str()
+            && train["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("waits for ") && m.contains("/mirror/"))
+    });
+    assert_eq!(t.branch_head(COMMON).as_deref(), Some(ahead.as_str()));
+    let mirrored = t.f.git(
+        &mirror,
+        &["rev-parse", "refs/heads/swl-train/swan-lake-common"],
+    );
+    assert_eq!(mirrored, first);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(Trains::leg(&t.train(), SL)["ci"], "unbuilt");
+    assert_eq!(t.branch_head(SL), sl_leg);
+    t.f.sync_mirror(&mirror);
+    let train = t.wait_for_train(&["swan-lake#2"]);
+    assert_eq!(Trains::leg(&train, SL)["relock"], ahead.as_str());
+}
+
+#[test]
+fn a_common_mr_named_by_a_republished_swl_toml_boards_once_with_it() {
+    let t = Trains::with_nixos_config("train-republished");
+    // An entry that lands on its own holds the train back while it runs.
+    t.mr(NC, 9, "nine.txt", "nine");
+    let pulls = format!("repos/binarin/{NC}/pulls/9");
+    stdout(&t.queue(&["nixos-config#9", "--direct"]));
+    t.f.api.delay(&pulls, std::time::Duration::from_secs(8));
+    t.wait_until("nixos-config#9 running", || {
+        t.lander_queue()["running"] == "nixos-config#9"
+    });
+    let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    t.mr(SL, 2, "two.txt", "two");
+    stdout(&t.queue(&["swan-lake-common#1", "swan-lake#2"]));
+    let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
+    for name in ["swan-lake-common#1", "swan-lake#2"] {
+        let row = ls
+            .lines()
+            .find(|l| l.trim_start().starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} in {ls}"));
+        assert!(
+            row.contains("queued") && row.ends_with("waits for nixos-config#9"),
+            "{ls}"
+        );
+    }
+    // Meanwhile swan-lake#2 is published again, naming common#1.
+    let manifest = format!("[inputs.lib]\nrepo = \"{COMMON}\"\nmr = 1\n");
+    let head = t.f.commit_file_on_forge(SL, "sl-2", "swl.toml", &manifest);
+    t.open(SL, 2, "sl-2", &head);
+    t.f.api.delay(&pulls, std::time::Duration::ZERO);
+    // One change, common#1 merged once.
+    let train = t.wait_for_train(&["swan-lake-common#1", "swan-lake#2"]);
+    assert_eq!(
+        train["changes"],
+        serde_json::json!([["swan-lake-common#1", "swan-lake#2"]])
+    );
+    let common = Trains::leg(&train, COMMON);
+    assert_eq!(common["riders"].as_array().unwrap().len(), 1, "{common}");
+    assert_eq!(common["riders"][0]["head"], c1.as_str());
+    assert_eq!(Trains::leg(&train, SL)["drops_manifest"], true);
+    assert_eq!(t.f.api.pr_state(NC, 9), "merged");
 }
 
 #[test]

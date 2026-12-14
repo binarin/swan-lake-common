@@ -16,11 +16,13 @@
 //!   at a rev in the declared branch (the default branch without one; not
 //!   asked for a declared rev). An experiment input with a label may also be
 //!   removed, with its declaration; `common-next` stays, as the idle slot.
-//! - (iv) a merge train's relock: on an MR whose head branch is a train's
-//!   leg (`swl-train/<repo>`), an input of swan-lake-common (`common`, an
-//!   idle `common-next…`) moved as in (ii), but to the head of common's leg
-//!   (`swl-train/swan-lake-common`) instead of a rev in its declared branch:
-//!   the closing commit of the train, which lands common with it.
+//! - (iv) a merge train's relock: on an MR whose head branch is this repo's
+//!   own train leg (`swl-train/<repo>`), an input of swan-lake-common
+//!   (`common`, or an idle `common-next…`: declared at `common`'s branch and
+//!   locked at the merge base as `common` is) moved as in (ii), but to the
+//!   head of common's leg (`swl-train/swan-lake-common`) instead of a rev in
+//!   its declared branch: the closing commit of the train, which lands
+//!   common with it. On the leg, another rev is refused.
 //!
 //! Besides: no other root input was removed, only a landing or a retarget
 //! adds one, nothing else in the lock changed (`lock_change::verify`), and
@@ -154,8 +156,10 @@ pub struct Rules<'a> {
     /// Whether a lock node's URLs name a repo (`Config::url_names_repo`).
     pub names_repo: &'a dyn Fn(&Value, &str) -> bool,
     pub relock: Relock<'a>,
-    /// The MR's head branch, when known: a train's leg allows rule (iv).
-    pub head_ref: Option<&'a str>,
+    /// The MR's head branch when it is this repo's own train leg
+    /// (`swl-train/<repo>`, [`crate::check::own_train_leg`]): rule (iv)
+    /// applies on it alone.
+    pub train_leg: Option<&'a str>,
 }
 
 /// The locked source and rev of the node at an input path.
@@ -707,14 +711,39 @@ impl Rules<'_> {
         }
         let decl = decl.unwrap_or_else(|| (self.declared)(root, false));
         if old_rev != new_rev
-            && let Some(leg) = self.head_ref.filter(|h| train::is_branch(h))
+            && let Some(leg) = self.train_leg
             && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
-            && matches!(&decl, Ok(Some(d)) if !d.changed)
+            && let Ok(Some(d)) = &decl
+            && !d.changed
+            && self.relocks_with_common(root, d)
         {
             self.train_relock(root, leg, &new_rev, &source, out);
             return;
         }
         self.declared_branch(root, decl, &new_rev, &source, out);
+    }
+
+    /// Whether the input `root` of common, declared as `decl`, moves with
+    /// `common` in a train's relock: `common` itself, or an idle experiment
+    /// input, declared at the branch a `common` input is declared at and
+    /// locked at the merge base at that input's rev. A running experiment's
+    /// input is not.
+    fn relocks_with_common(&self, root: &str, decl: &Declaration) -> bool {
+        if !pin_policy::is_next_name(root) {
+            return true;
+        }
+        let Ok(inputs) = lock_change::root_inputs(self.old) else {
+            return false;
+        };
+        let rev = |name: &str| locked_at(self.old, name).ok().map(|(_, r)| r);
+        let at = rev(root);
+        inputs.keys().any(|common| {
+            !pin_policy::is_next_name(common)
+                && root_node(self.old, common).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
+                && at.is_some()
+                && rev(common) == at
+                && matches!((self.declared)(common, false), Ok(Some(c)) if c.branch == decl.branch)
+        })
     }
 
     /// Rule (iv): on the train's leg `leg`, the input `root` of common is
@@ -1002,7 +1031,7 @@ mod tests {
             history: h,
             names_repo: &names_repo,
             relock: &relock,
-            head_ref: None,
+            train_leg: None,
         }
         .judge()
         .unwrap();
@@ -1173,8 +1202,8 @@ mod tests {
         ok(&judge(&old, &new, &[], &[], &h));
     }
 
-    /// The rules on an MR whose head branch is `head_ref`.
-    fn judge_on(old: &Value, new: &Value, head_ref: Option<&str>, h: &FakeHistory) -> Judgement {
+    /// The rules on an MR whose own train leg is `train_leg`.
+    fn judge_on(old: &Value, new: &Value, train_leg: Option<&str>, h: &FakeHistory) -> Judgement {
         let api = Api(BTreeMap::new());
         let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
         Rules {
@@ -1186,7 +1215,7 @@ mod tests {
             history: h,
             names_repo: &names_repo,
             relock: &relock,
-            head_ref,
+            train_leg,
         }
         .judge()
         .unwrap()
@@ -1225,13 +1254,30 @@ mod tests {
             "{:?}",
             j.notes
         );
-        // Another branch, or none: the rev must be in swan-lake-current.
-        for head_ref in [Some("sl-9-x"), None] {
-            fails(
-                &judge_on(&old, &new, head_ref, &h),
-                "common: ffffffffffff is not in swan-lake-current of github:binarin/swan-lake-common",
-            );
-        }
+        // Not on this repo's own leg (check::own_train_leg): the rev must be
+        // in swan-lake-current.
+        fails(
+            &judge_on(&old, &new, None, &h),
+            "common: ffffffffffff is not in swan-lake-current of github:binarin/swan-lake-common",
+        );
+        // A running experiment (common-next locked elsewhere than common)
+        // keeps its own rule on the leg too.
+        let mut running = old.clone();
+        set_rev(&mut running, "next", 'c');
+        h.pairs.push((rev('c'), rev('f')));
+        let j = judge_on(&running, &new, Some("swl-train/swan-lake"), &h);
+        assert!(
+            j.notes
+                .iter()
+                .any(|n| n.starts_with("common: ffffffffffff is the head of ")),
+            "{:?}",
+            j.notes
+        );
+        fails(
+            &j,
+            "common-next: ffffffffffff is not in swan-lake-current of \
+             github:binarin/swan-lake-common",
+        );
         // Another rev than the head of common's leg.
         h.tips.insert(leg, rev('b'));
         fails(
@@ -1427,7 +1473,7 @@ mod tests {
             history: &history(),
             names_repo: &names_repo,
             relock: &relock,
-            head_ref: None,
+            train_leg: None,
         }
         .judge()
         .unwrap();
@@ -1466,7 +1512,7 @@ mod tests {
             history: &history(),
             names_repo: &names_repo,
             relock: &relock,
-            head_ref: None,
+            train_leg: None,
         }
         .judge()
         .unwrap();
