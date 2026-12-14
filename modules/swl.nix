@@ -53,6 +53,7 @@ in
               "promote"
             ];
             status = [
+              "ci_log"
               "forge_reads"
               "github_reads"
               "ls"

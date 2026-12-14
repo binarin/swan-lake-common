@@ -216,6 +216,9 @@ pub struct ActionRun {
     /// `#N` for a run of MR N.
     pub prettyref: Option<String>,
     pub commit_sha: String,
+    /// The run's web page, which names it by its number in the repo, not
+    /// by `id`; empty when the API gives none.
+    pub html_url: String,
 }
 
 impl ActionRun {
@@ -232,6 +235,7 @@ impl ActionRun {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             commit_sha: s("commit_sha").to_string(),
+            html_url: s("html_url").to_string(),
         })
     }
 
@@ -261,6 +265,33 @@ impl ActionRun {
                 .prettyref
                 .as_deref()
                 .is_none_or(|r| r == format!("#{number}"))
+    }
+}
+
+/// A job of a Forgejo Actions run, as `GET
+/// /repos/{owner}/{repo}/actions/runs/{run}/jobs` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionJob {
+    pub id: u64,
+    /// The job's name; a matrix job's has its values after it in
+    /// parentheses, `t:swl (map[label:t:swl name:test-swl])`.
+    pub name: String,
+    /// As a run's: `success`, `failure`, `running`, ….
+    pub status: String,
+    /// 1 for the first attempt, one more for each rerun.
+    pub attempt: u64,
+}
+
+impl ActionJob {
+    /// Parses one job of the list; `None` without an id.
+    pub fn from_api(v: &Value) -> Option<Self> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
+        Some(Self {
+            id: v.get("id").and_then(Value::as_u64)?,
+            name: s("name").to_string(),
+            status: s("status").to_string(),
+            attempt: v.get("attempt").and_then(Value::as_u64).unwrap_or(1),
+        })
     }
 }
 
@@ -746,6 +777,81 @@ fn read_head_runs(
     Ok(out)
 }
 
+/// The run `id` of `repo`, from `GET /repos/{owner}/{repo}/actions/runs/{id}`.
+fn read_action_run(get: Get, repo: &str, id: u64) -> Result<Option<ActionRun>> {
+    let path = format!("repos/{}/actions/runs/{id}", slug(repo));
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
+            ActionRun::from_api(&v)
+                .map(Some)
+                .ok_or_else(|| anyhow!("GET {path}: no run id"))
+        }
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
+    }
+}
+
+/// The jobs of the run `run` of `repo`, from `GET
+/// /repos/{owner}/{repo}/actions/runs/{run}/jobs`: Forgejo 17 answers a
+/// list of every job, unpaged; a `jobs` field holding it is read too.
+fn read_run_jobs(get: Get, repo: &str, run: u64) -> Result<Option<Vec<ActionJob>>> {
+    let path = format!("repos/{}/actions/runs/{run}/jobs", slug(repo));
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
+            let jobs = match v.get("jobs").unwrap_or(&v) {
+                Value::Array(jobs) => jobs.as_slice(),
+                Value::Null => &[],
+                _ => bail!("GET {path}: not a list of jobs"),
+            };
+            Ok(Some(jobs.iter().filter_map(ActionJob::from_api).collect()))
+        }
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
+    }
+}
+
+/// The log of the job `job` of `repo`, as text, from `GET
+/// /repos/{owner}/{repo}/actions/jobs/{job}/logs`.
+fn read_job_log(get: Get, repo: &str, job: u64) -> Result<Option<String>> {
+    let path = format!("repos/{}/actions/jobs/{job}/logs", slug(repo));
+    let answer = get(&path)?;
+    match answer.code {
+        200 => Ok(Some(answer.body)),
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
+    }
+}
+
+/// The full sha of the commit `rev` of `repo` (a sha, short or full, or a
+/// branch), from `GET /repos/{owner}/{repo}/git/commits/{rev}`.
+fn read_commit_sha(get: Get, repo: &str, rev: &str) -> Result<Option<String>> {
+    let path = format!(
+        "repos/{}/git/commits/{}?stat=false&verification=false&files=false",
+        slug(repo),
+        encode_path(rev, false)
+    );
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {
+            let v: Value = serde_json::from_str(&answer.body)
+                .with_context(|| format!("GET {path}: not JSON"))?;
+            v.get("sha")
+                .and_then(Value::as_str)
+                .filter(|s| crate::git::is_rev(s))
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| anyhow!("GET {path}: no commit sha"))
+        }
+        404 => Ok(None),
+        _ => Err(http_error(&path, &answer)),
+    }
+}
+
 /// `s` for a URL path: anything but letters, digits, `._-` and, with
 /// `keep_slash`, `/` percent-encoded.
 fn encode_path(s: &str, keep_slash: bool) -> String {
@@ -1153,6 +1259,38 @@ impl PrReader for ForgeReader {
         match self.token {
             Some(_) => "no such MR",
             None => NOT_FOUND_WITHOUT_LOGIN,
+        }
+    }
+}
+
+/// The reads of `swl ci log`: runs, jobs and job logs, with fj's login as
+/// the other reads; `Ok(None)` is a 404.
+impl ForgeReader {
+    pub fn action_run(&self, repo: &str, id: u64) -> Result<Option<ActionRun>> {
+        self.found(read_action_run(&|p| self.get(p), repo, id))
+    }
+
+    pub fn run_jobs(&self, repo: &str, run: u64) -> Result<Option<Vec<ActionJob>>> {
+        self.found(read_run_jobs(&|p| self.get(p), repo, run))
+    }
+
+    pub fn job_log(&self, repo: &str, job: u64) -> Result<Option<String>> {
+        self.found(read_job_log(&|p| self.get(p), repo, job))
+    }
+
+    pub fn commit_sha(&self, repo: &str, rev: &str) -> Result<Option<String>> {
+        self.found(read_commit_sha(&|p| self.get(p), repo, rev))
+    }
+
+    /// What a 404 of `what` (`run 12`, `commit abc`) of `repo` means for
+    /// this reader.
+    pub fn missing(&self, repo: &str, what: &str) -> String {
+        match self.token {
+            Some(_) => format!("{repo}: no {what}"),
+            None => format!(
+                "{repo}: {what} not readable anonymously, and no fj login (fj auth login): \
+                 no such {what}, or the repo is private"
+            ),
         }
     }
 }

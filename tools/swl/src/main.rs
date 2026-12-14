@@ -4,6 +4,7 @@ mod behind_promoted;
 mod bump;
 mod check;
 mod ci;
+mod ci_log;
 mod common_next;
 mod config;
 mod env;
@@ -365,7 +366,7 @@ enum Commands {
         #[arg(long, value_name = "REV")]
         base: Option<String>,
     },
-    /// Commands for CI jobs
+    /// Commands for CI jobs, and reading CI's runs and logs
     Ci {
         #[command(subcommand)]
         command: CiCommands,
@@ -584,6 +585,25 @@ enum CiCommands {
     Env {
         /// The repo CI checked out [default: current directory]
         dir: Option<PathBuf>,
+    },
+    // In `about`, not a doc comment, so that rustdoc does not read the
+    // placeholders as HTML tags.
+    #[command(
+        about = "Print CI's runs and jobs at an MR's head, a commit or a run, and the failed jobs' logs (or a job's): read with fj's login, read-only",
+        after_help = "A log is its last 60 lines, after the failing lines before them (error, fail, panicked; at most 30), unless --full. Exit status: 0 when printed, also when CI failed; 2 on errors."
+    )]
+    Log {
+        /// <repo>#<MR> (the runs at its head), <repo>@<commit> (a sha, short or full, or a branch), or <repo> with --run
+        #[arg(value_name = "REPO#MR|REPO@COMMIT|REPO")]
+        target: String,
+        /// The job whose log to print: its id, its name (a matrix job's also without its values in parentheses), or a part of its name that only it has [default: every failed job]
+        job: Option<String>,
+        /// A run, by its API id (13193), not the number in its web URL (runs/1480)
+        #[arg(long, value_name = "ID")]
+        run: Option<u64>,
+        /// Print the whole log
+        #[arg(long)]
+        full: bool,
     },
     /// What the wrapper of `ci env` runs
     #[command(hide = true)]
@@ -1563,6 +1583,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
             command: CiCommands::Env { dir },
         } => {
             return ci::run_env(&workspace_dir(dir)?, &AnonApi::from_env(), &swl_exe()?);
+        }
+        Commands::Ci {
+            command:
+                CiCommands::Log {
+                    target,
+                    job,
+                    run,
+                    full,
+                },
+        } => {
+            let parsed = ci_log::Target::parse(&target, run)?;
+            let again = match run {
+                Some(id) => format!("swl ci log {target} --run {id}"),
+                None => format!("swl ci log {target}"),
+            };
+            return ci_log::run(
+                &forge::ForgeReader::from_env(),
+                &parsed,
+                job.as_deref(),
+                full,
+                &again,
+            );
         }
         Commands::Ci {
             command:

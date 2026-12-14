@@ -37,7 +37,7 @@ The stages, from least to most advanced:
   (`swl start <consumer>#<MR>` does it too).
 - `pushed`: pushed, no MR yet or it cannot be read.
 - `MR open`, `MR open (draft)`, then `CI pending`, `CI failing`,
-  `CI green`: CI failing is yours to fix.
+  `CI green`: CI failing is yours to fix (`swl ci log <repo>#<MR>`).
 - `merged`, `promoted`: the shared MR merged, then reached the declared
   branch (`swan-lake-current` for common).
 - `landing pushed`: the consumer's lock commit is pushed; the owner's.

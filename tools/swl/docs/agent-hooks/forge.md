@@ -20,6 +20,20 @@ A forge that cannot be reached makes the rows that need it `unknown (...
 unreachable ...)`; `swl ls` then still lists every workspace and ends with
 `swl ls: forge unreachable: try swl ls --no-fetch`.
 
+## CI logs
+
+Read why CI failed with `swl ci log` (read-only: run it). It reads with
+fj's login as `status` does; never read fj's `keys.json` or use its token
+yourself.
+
+- `swl ci log swan-lake#12`: the runs and jobs at the MR's head, then
+  each failed job's log: its last 60 lines, after the failing lines
+  (`error`, `fail`, `panicked`) before them. `--full`: all of it.
+- `swl ci log swan-lake#12 <job>`: that job's log; a job id, its name, or
+  a part of the name that only it has.
+- `<repo>@<commit>` reads a commit's runs, `<repo> --run <id>` one run, by
+  the API id that `swl ci log` lists (not the number in its web URL).
+
 ## Writing
 
 `publish` (and the owner's `land`, `bump` and writing experiment runs)

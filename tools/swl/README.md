@@ -86,6 +86,7 @@ swl shim nix --workspace <ws> -- ARGS…    # what the wrappers run
 swl publish swan-lake                     # push, open MRs, write swl.toml
 swl check                                 # CI: the MR or master gate
 swl ci env                                # CI: nix wrapper with the MR overrides
+swl ci log swan-lake#12 [JOB] [--full]    # CI's runs and jobs at the MR's head, the failed jobs' logs (or JOB's); with fj's login, read-only
 swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander, which merges, promotes, finalizes, merges, cleans up; returns at once
 swl land swan-lake#12 swan-lake#13        # consumer MRs without swl.toml entries: one merge train, swl-train/swan-lake, one CI round, merge commits on master
@@ -2061,6 +2062,57 @@ MR (a new option, a new output) would fail before the wrapper exists. `swl
 ci env` is therefore the first nix step of every job that evaluates the
 consumer. A common MR that changes swl is tested with the previous swl.
 
+### `swl ci log <repo>#<MR>|<repo>@<commit>|<repo> --run <id> [JOB] [--full]`
+
+Reads why CI failed, from anywhere (no config or workspace needed), with
+fj's login as `status` reads (see [Forge access](#forge-access)): the
+token goes to curl on stdin and never into the output. Read-only, so
+agents may run it.
+
+The runs it reads:
+
+- `<repo>#<MR>`: every run at the MR's head (`GET
+  /repos/{owner}/{repo}/pulls/{n}`, then `GET .../actions/runs?head_sha=`),
+  of any workflow and event;
+- `<repo>@<commit>`: every run at a commit, a full sha, or a short one or
+  a branch that the forge resolves (`GET .../git/commits/{rev}`);
+- `<repo> --run <id>`: one run by its API id (`GET .../actions/runs/{id}`),
+  as `swl ci log` lists it, not the number in the run's web URL
+  (`.../actions/runs/1480` is the run with id 13193, say).
+
+Without JOB it prints a line per run (id, workflow, event and ref,
+status, web page) with a line per job below it (`GET
+.../actions/runs/{id}/jobs`; of a job rerun, its latest attempt only):
+status, name and job id. Then the log of each failed job (status
+`failure`; `GET .../actions/jobs/{id}/logs`), or, when none failed, `no
+failed job`.
+
+```
+swan-lake-common#169 (https://…/pulls/169) at a821ee8e63d5: 4 runs
+run 13193 common-workflow.yaml (pull_request #169): failure  https://…/actions/runs/1480
+  failure  common-workflow  job 106990
+…
+swl ci log: job 106990 common-workflow of run 13193 common-workflow.yaml: failure
+swl ci log: lines 1-81 of 141 left out (--full prints them); no failing lines among them
+swl ci log: lines 82-141:
+…
+```
+
+With JOB it prints that job's log alone. JOB is a job id, a job's name,
+a matrix job's name without its values in parentheses (`t:swl` for `t:swl
+(map[label:t:swl name:test-swl])`), or a part of the name that only one
+job has; one that names several jobs or none is an error, which lists
+the ones it names.
+
+A log is printed as the forge gives it, but trimmed: a log of more than
+60 lines is its last 60, after the lines before them that have `error`,
+`fail` or `panicked` (in any case; at most the last 30 of them, each with
+its line number), with a `swl ci log:` line saying what was left out.
+`--full` prints the whole log.
+
+Exit status: 0 when printed, also when CI failed; 2 on errors (no such
+MR, commit, run or job; a job that is not unique; the forge).
+
 ### `swl finalize [DIR] [--wait [--timeout S] [--interval S]]`
 
 On the consumer's MR branch, after shared MRs have merged:
@@ -2922,6 +2974,9 @@ login what the anonymous API cannot see is `unknown`.
 swl has no token configuration of its own. A list of open MRs skips an MR
 that swl cannot read (a field missing or of the wrong type), with a
 warning naming it (`<repo>#<n>`); a read of one MR fails instead.
+
+`ci log` reads the same way: an MR, the runs at a commit or one run (`GET
+/repos/{owner}/{repo}/actions/runs`), their jobs and the jobs' logs.
 
 `status`, `ls` and `ws prune` ask each URL once per run, sharing the
 answers between `status`'s rows and the `removable` judgement, and ask no
