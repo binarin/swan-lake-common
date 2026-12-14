@@ -17,8 +17,8 @@
 ;; without a remote :WHERE: runs is the Emacs host's business too, so
 ;; its directory is not resolved here.  Logs (FILE.d/) sit next to the
 ;; runbook and are read as they are.  `review' is the only write: it
-;; settles a step waiting on the agent (AGNT) and replaces the file
-;; through a temporary file and a rename, so an Emacs visiting it
+;; settles a review point waiting on the agent (AGNT) and replaces the
+;; file through a temporary file and a rename, so an Emacs visiting it
 ;; reverts to the whole new text.
 
 ;;; Code:
@@ -39,12 +39,16 @@ usage: runbook status FILE [--json]
        runbook check FILE
        runbook review FILE ID[@ROW] --accept | --reject REASON
 
-status   each step's keyword, attempts, exit, verdict and blockers;
+status   each step's keyword, attempts, exit, verdict and blockers, and the
+         steps next (unfinished, unblocked, not FAIL or AGNT);
          --json adds results, logs, variables and problems
 preview  what running the step (default: the first one next) would do, as JSON
 check    read-only authoring diagnostics (warnings do not fail the check)
-review   settle a step waiting on the agent (AGNT): --accept makes it DONE,
-         --reject REASON makes it FAIL and adds REASON under it
+review   settle a review point (:REVIEW: agent) waiting on the agent (AGNT):
+         --accept makes it DONE, --reject REASON makes it FAIL and adds
+         REASON under it
+
+A matrix cell is ID@ROW, ROW being its row's :ID:.
 
 Exit status: 0 done, 1 refused (nothing written), 2 usage error."
   "The usage text of the runbook command.")
@@ -348,9 +352,11 @@ Use LAYOUT when supplied."
   (member (plist-get step :status) runbook--finished-statuses))
 
 (defun runbook-cli--next (steps)
-  "Return those of STEPS that are next: unfinished and not blocked."
+  "Return those of STEPS that are next: unfinished, unblocked, not FAIL or AGNT.
+A FAIL step waits on a fix, an AGNT one on the agent."
   (cl-remove-if (lambda (step)
                   (or (runbook-cli--finished-p step)
+                      (member (plist-get step :status) runbook--failed-statuses)
                       (plist-get (plist-get step :resolution) :blocked-by)))
                 steps))
 
@@ -623,9 +629,12 @@ blockers."
 TARGET is ID or ID@ROW; without it, the first step that is next."
   (let ((pos (if target
                  (runbook-cli--find-target target)
-               (plist-get (or (car (runbook-cli--next (runbook-cli--steps)))
-                              (error "No step is next: every step is done or skipped"))
-                          :pos))))
+               (let ((steps (runbook-cli--steps)))
+                 (plist-get (or (car (runbook-cli--next steps))
+                                (if (cl-every #'runbook-cli--finished-p steps)
+                                    (error "No step is next: every step is done or skipped")
+                                  (error "No step is next: the unfinished ones are FAIL, AGNT or blocked; name one")))
+                            :pos)))))
     (runbook-cli--resolution-json (runbook-resolve-step-at pos))))
 
 
@@ -973,8 +982,9 @@ when it was read: something else wrote it meanwhile."
   "Settle the step TARGET of the runbook FILE, which waits on the agent.
 VERDICT is `accept', which makes it DONE, or `reject', which makes it
 FAIL and adds REASON as a line under the step.  Either records
-:REVIEWED_BY: agent and :REVIEWED_AT:.  Refuse a step that is not AGNT.
-Return a line saying what was done."
+:REVIEWED_BY: agent and :REVIEWED_AT:.  Refuse a step that is not AGNT,
+and one that is not a review point (no :REVIEW: agent), such as a
+placeholder stub.  Return a line saying what was done."
   (when (eq verdict 'reject)
     (setq reason (and reason (string-trim (replace-regexp-in-string "[ \t\n\r]+" " " reason))))
     (when (or (null reason) (string-empty-p reason))
@@ -987,6 +997,8 @@ Return a line saying what was done."
              (now (format-time-string (org-time-stamp-format t t))))
         (unless (equal status "AGNT")
           (error "Step %s is %s, not AGNT: only a step waiting on the agent is reviewed" target status))
+        (unless (equal (runbook--step-review pos) "agent")
+          (error "Step %s has no :REVIEW: agent: it is not a review point, so it is not reviewed" target))
         (org-with-wide-buffer
          (goto-char pos)
          (runbook--set-status new-status)

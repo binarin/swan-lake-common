@@ -197,8 +197,8 @@ echo done
       (should (equal (alist-get 'AGNT counts) 1))
       (should (equal (alist-get 'FAIL counts) 1))
       (should (equal (alist-get 'TODO counts) 3))
-      ;; Each row's first unfinished cell is next, also a failed one.
-      (should (equal (alist-get 'next status) '("a-inspect@a" "b-inspect@b")))
+      ;; Neither row has a cell next: one waits on the agent, one failed.
+      (should-not (alist-get 'next status))
       (should (alist-get 'matrix matrix))
       (should (equal (alist-get 'phase matrix) "Keys"))
       (should (equal (alist-get 'row row-b) "b"))
@@ -237,7 +237,7 @@ echo done
     (runbook-test-run "a-inspect" "inspect key-a\n" 0)
     (runbook-test-run "b-inspect" "inspect key-b\n" 1)
     (should (equal (runbook-cli-run (list "status" file))
-                   (concat file ": 0/5 done, next: a-inspect@a, b-inspect@b
+                   (concat file ": 0/5 done
 Keys (matrix)
   row  Inspect  Record
   a    AGNT     TODO
@@ -247,6 +247,25 @@ Keys (matrix)
 Wrap up
   TODO finish  blocked by a-inspect (AGNT) (+3 more)
 ")))))
+
+(ert-deftest runbook-cli-test-next-leaves-out-agnt-and-fail ()
+  (runbook-test-with-book runbook-cli-test-matrix
+    (should (equal (alist-get 'next (runbook-cli-test-json "status" file "--json"))
+                   '("a-inspect@a" "b-inspect@b")))
+    (runbook-test-run "a-inspect" "inspect key-a\n" 0)
+    (should (equal (alist-get 'next (runbook-cli-test-json "status" file "--json"))
+                   '("b-inspect@b")))
+    (runbook-test-run "b-inspect" "inspect key-b\n" 1)
+    (should-not (alist-get 'next (runbook-cli-test-json "status" file "--json")))
+    (should (equal (cadr (should-error (runbook-cli-run (list "preview" file))))
+                   "No step is next: the unfinished ones are FAIL, AGNT or blocked; name one"))
+    ;; Once the agent accepts the cell, the one after it in its row is next.
+    (runbook-cli-run (list "review" file "a-inspect@a" "--accept"))
+    (should (equal (alist-get 'next (runbook-cli-test-json "status" file "--json"))
+                   '("a-record@a")))
+    (should (string-prefix-p (concat file ": 1/5 done, next: a-record@a\n")
+                             (runbook-cli-run (list "status" file))))
+    (should (equal (alist-get 'id (runbook-cli-test-json "preview" file)) "a-record"))))
 
 (ert-deftest runbook-cli-test-status-reports-problems ()
   (runbook-test-with-book (concat runbook-cli-test-book "* Later\n:PROPERTIES:\n:VAR-Bad: x\n:END:\n")
@@ -742,6 +761,33 @@ Final prose.
       (should (equal (cadr (should-error (runbook-cli-run (list "review" file "look" "--accept"))))
                      "Step look is FAIL, not AGNT: only a step waiting on the agent is reviewed"))
       (should-error (runbook-cli-run (list "review" file "act" "--accept")))
+      (should (equal (runbook-test-disk-text file) before))
+      (should (equal (file-attribute-inode-number (file-attributes file)) inode)))))
+
+(ert-deftest runbook-cli-test-review-refuses-an-agnt-step-not-a-review-point ()
+  (runbook-test-with-book "\
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+* Point the app at db2
+** AGNT Fill in this phase once db2's address is known
+:PROPERTIES:
+:ID: point-app-stub
+:END:
+The agent replaces this step with the real ones.
+* Wrap up
+** TODO Finish
+:PROPERTIES:
+:ID: finish
+:END:
+#+begin_src sh
+echo done
+#+end_src
+"
+    (let ((before (runbook-test-disk-text file))
+          (inode (file-attribute-inode-number (file-attributes file))))
+      (should-not (alist-get 'next (runbook-cli-test-json "status" file "--json")))
+      (should (equal (cadr (should-error (runbook-cli-run (list "review" file "point-app-stub" "--accept"))))
+                     "Step point-app-stub has no :REVIEW: agent: it is not a review point, so it is not reviewed"))
+      (should-error (runbook-cli-run (list "review" file "point-app-stub" "--reject" "not yet")))
       (should (equal (runbook-test-disk-text file) before))
       (should (equal (file-attribute-inode-number (file-attributes file)) inode)))))
 
