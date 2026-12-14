@@ -34,7 +34,8 @@
       # which needs a pty; requiring runbook-ghostel first keeps it from
       # being skipped. It loads runbook-tests.el for its helpers, so a
       # selector keeps those tests out. Then a smoke test of the runbook
-      # command as packaged, on a copy of the review demo.
+      # command as packaged, on a copy of the review demo, and of
+      # `runbook check` on the authoring checks demo.
       tests.runbook =
         pkgs.runCommand "runbook-tests"
           {
@@ -58,6 +59,28 @@
             mkdir -p "$TMPDIR/books"
             cp ${../tools/runbook/examples/sl-337-demo.org} "$book"
             chmod u+w "$book"
+
+            # Authoring checks: errors exit 1, warnings alone 0.
+            bad=${../tools/runbook/examples/sl-391-bad.org}
+            status=0
+            runbook check "$bad" >"$TMPDIR/check.txt" || status=$?
+            [ "$status" = 1 ] || { echo "check of sl-391-bad.org exited $status, not 1" >&2; exit 1; }
+            diff -u - <(cut -d: -f1-2 "$TMPDIR/check.txt") <<'EOF'
+            check-dev block 1: error undeclared-variable
+            check-home block 1: warning quoted-variable
+            copy-build block 1: error placeholder
+            copy-build: error duplicate-id
+            render-config block 1: warning long-block
+            write-config block 1: warning no-expect
+            EOF
+            status=0
+            runbook check "$bad" --json >"$TMPDIR/check.json" || status=$?
+            [ "$status" = 1 ] || { echo "check --json of sl-391-bad.org exited $status, not 1" >&2; exit 1; }
+            jq -e '.errors == 3 and .warnings == 3 and [.findings[] | .id + " " + .code] == [
+                "check-dev undeclared-variable", "check-home quoted-variable",
+                "copy-build placeholder", "copy-build duplicate-id",
+                "render-config long-block", "write-config no-expect"]' "$TMPDIR/check.json" >/dev/null
+            runbook check "$book" --json | jq -e '.errors == 0' >/dev/null
 
             runbook status "$book" | grep -qxF "$book: 0/8 done, next: phrase"
             runbook status "$book" --json |

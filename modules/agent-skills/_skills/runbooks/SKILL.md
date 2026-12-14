@@ -16,9 +16,9 @@ Also read, when you need them:
   slots, `:extract`, input steps, manual steps, other hosts, `$sl_tmp`,
   preflight probes, retries, delayed evidence, DNS, commits, deploys,
   libraries, one-use ids and build-ahead.
-- `reading-state.md`: the `runbook` command, keywords, properties, slots
-  and masked values, logs, blocking, fixing a `FAIL`, review points, late
-  steps and phase checkpoints.
+- `reading-state.md`: the `runbook` command and `runbook check`'s codes,
+  keywords, properties, slots and masked values, logs, blocking, fixing a
+  `FAIL`, review points, late steps and phase checkpoints.
 
 Project instructions may add conventions; follow them.
 
@@ -60,6 +60,16 @@ Write it atomically: write `<topic>.org.tmp` in the same directory, then
 into the file after every run, so read it again right before each edit.
 Coordinate with the human: don't edit a running step until its attempt
 has been recorded. This is coordination, not a runner safeguard.
+
+## Checking it
+
+Run `runbook check FILE` after every edit, and before you tell the human
+a runbook is ready. Fix every error (it exits 1): the problems `status`
+and `preview` report, undeclared `$x`, placeholders, a duplicate `:ID:`,
+a step heading run into the text before it.
+Fix a warning or leave it, as you judge, with no explanation needed; a
+block that keeps one on purpose says `:nocheck CODE[,CODE]` (only block
+warnings; errors can't be silenced). Codes: `reading-state.md`.
 
 ## Reading its state
 
