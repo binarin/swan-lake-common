@@ -1910,7 +1910,20 @@ impl Forge {
         for (k, v) in extra_env {
             c.env(k, v);
         }
-        c.current_dir(dir).args(args).output().unwrap()
+        c.current_dir(dir).args(args);
+        // An `exe` just copied is busy while a child that another test's
+        // thread forked during the copy holds it open, until that child
+        // execs.
+        let mut tries = 0;
+        loop {
+            match c.output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                out => return out.unwrap(),
+            }
+        }
     }
 
     /// Kills the lander, if one runs, and waits until it is gone.
