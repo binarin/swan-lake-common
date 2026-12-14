@@ -16,6 +16,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, Write},
     path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::{Context, Result, bail};
@@ -25,11 +26,12 @@ use crate::{config::Config, start::common_dir};
 /// The lock file's name, in a source's git directory.
 pub(crate) const LOCK_FILE: &str = "swl-land.lock";
 
-/// The locks of one run; released when dropped.
+/// The locks of one run; released when its last handle is dropped.
 #[derive(Debug)]
 pub(crate) struct RunLock {
-    /// The repos locked, and their files.
-    held: Vec<(String, LockedFile)>,
+    /// The repos locked, and their files; shared by the handles of
+    /// [`RunLock::share`].
+    held: Arc<Mutex<Vec<(String, LockedFile)>>>,
     /// What the files name.
     what: String,
 }
@@ -47,20 +49,35 @@ impl Drop for LockedFile {
 impl RunLock {
     /// Locks `repos` too, those not held yet, all or none: a batch `land`
     /// that bumps at its end.
-    pub(crate) fn extend(&mut self, config: &Config, repos: &BTreeSet<String>) -> Result<()> {
+    pub(crate) fn extend(&self, config: &Config, repos: &BTreeSet<String>) -> Result<()> {
+        let mut held = self.held();
         let missing: BTreeSet<String> = repos
             .iter()
-            .filter(|r| !self.held.iter().any(|(h, _)| h == *r))
+            .filter(|r| !held.iter().any(|(h, _)| h == *r))
             .cloned()
             .collect();
         let more = acquire(config, &missing, &self.what)?;
-        self.held.extend(more.held);
+        held.append(&mut more.held());
         Ok(())
     }
 
     /// Lets go of every repo; [`RunLock::extend`] locks them again.
-    pub(crate) fn release(&mut self) {
-        self.held.clear();
+    pub(crate) fn release(&self) {
+        self.held().clear();
+    }
+
+    /// Another handle on the same locks, for another part of the run (the
+    /// lander's trains beside its changes): what either extends or
+    /// releases, both hold or let go of.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            held: Arc::clone(&self.held),
+            what: self.what.clone(),
+        }
+    }
+
+    fn held(&self) -> MutexGuard<'_, Vec<(String, LockedFile)>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -116,7 +133,7 @@ pub(crate) fn acquire(config: &Config, repos: &BTreeSet<String>, what: &str) -> 
         held.push((repo.clone(), file));
     }
     Ok(RunLock {
-        held,
+        held: Arc::new(Mutex::new(held)),
         what: what.to_string(),
     })
 }
@@ -170,7 +187,7 @@ mod tests {
         drop(acquire(&config, &set(&["a", "nowhere"]), "swl land a#1").unwrap());
         drop(first);
         // A run that holds some locks takes the rest too, all or none.
-        let mut land = acquire(&config, &set(&["a"]), "swl land a#1").unwrap();
+        let land = acquire(&config, &set(&["a"]), "swl land a#1").unwrap();
         let other = acquire(&config, &set(&["c"]), "swl land c#1").unwrap();
         let err = land.extend(&config, &set(&["a", "b", "c"])).unwrap_err();
         assert!(
@@ -187,6 +204,14 @@ mod tests {
         land.extend(&config, &set(&["b"])).unwrap();
         assert!(acquire(&config, &set(&["b"]), "swl bump").is_err());
         assert!(acquire(&config, &set(&["a"]), "swl bump").is_ok());
+        // A shared handle extends the same locks, and holds them after the
+        // first is dropped, until it releases them.
+        let shared = land.share();
+        shared.extend(&config, &set(&["a", "b"])).unwrap();
+        drop(land);
+        assert!(acquire(&config, &set(&["a"]), "swl bump").is_err());
+        shared.release();
+        drop(acquire(&config, &set(&["a", "b"]), "swl bump").unwrap());
     }
 
     #[test]
@@ -196,7 +221,7 @@ mod tests {
         let tmp = TempDir::new("swl-run-lock").unwrap();
         let config = config(&tmp, &["a"]);
         let first = acquire(&config, &set(&["a"]), "swl land a#1").unwrap();
-        let copy = first.held[0].1.0.try_clone().unwrap();
+        let copy = first.held()[0].1.0.try_clone().unwrap();
         drop(first);
         let second = acquire(&config, &set(&["a"]), "swl bump").unwrap();
         drop(copy);

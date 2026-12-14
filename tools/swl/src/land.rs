@@ -354,16 +354,55 @@ enum CiAge<'a> {
 }
 
 /// A repo's base branch as just fetched into its source, for a merge.
-struct FetchedBase {
-    src: PathBuf,
-    remote: String,
-    branch: String,
-    tip: String,
+pub(crate) struct FetchedBase {
+    pub(crate) src: PathBuf,
+    pub(crate) remote: String,
+    pub(crate) branch: String,
+    pub(crate) tip: String,
 }
 
 impl FetchedBase {
+    /// The base branch of `repo`, fetched into its source now.
+    pub(crate) fn fetch(config: &Config, repo: &str) -> Result<Self> {
+        let rc = config.repo(repo)?;
+        let (src, base) = (&rc.source, rc.base());
+        let remote = base_remote(src, base)?.with_context(|| {
+            format!("{repo}'s base {base} names no remote of {}", src.display())
+        })?;
+        let branch = base.split_once('/').map_or(base, |(_, b)| b);
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        let refspec = format!("+refs/heads/{branch}:{tracking}");
+        git(src, &["fetch", "--quiet", &remote, &refspec])
+            .with_context(|| format!("fetching {base} into {}", src.display()))?;
+        let tip = known_commit(src, &tracking)
+            .with_context(|| format!("{tracking} is not in {}", src.display()))?;
+        Ok(FetchedBase {
+            src: src.clone(),
+            remote,
+            branch: branch.to_string(),
+            tip,
+        })
+    }
+
+    /// Makes sure that the source has `head`, the head of `repo`'s MR
+    /// `number`: fetched from the MR's pull ref when it lacks it.
+    pub(crate) fn fetch_head(&self, repo: &str, number: u64, head: &str) -> Result<()> {
+        if known_commit(&self.src, head).is_none() {
+            let pull = format!("refs/pull/{number}/head");
+            let _ = git(&self.src, &["fetch", "--quiet", &self.remote, &pull]);
+        }
+        known_commit(&self.src, head).map(|_| ()).with_context(|| {
+            format!(
+                "the head {} of {} is not in {}",
+                short(head),
+                MrRef::new(repo, number).mention(),
+                self.src.display()
+            )
+        })
+    }
+
     /// Whether the base has `rev`.
-    fn has(&self, rev: &str) -> bool {
+    pub(crate) fn has(&self, rev: &str) -> bool {
         git_ok(&self.src, &["merge-base", "--is-ancestor", rev, &self.tip]).is_some()
     }
 
@@ -376,6 +415,19 @@ impl FetchedBase {
     fn is_base_of(&self, info: &PrInfo) -> bool {
         info.base_ref.as_deref() == Some(self.branch.as_str())
     }
+}
+
+/// `rev` as the commit it names in the repo at `dir`, when it has it.
+fn known_commit(dir: &Path, rev: &str) -> Option<String> {
+    git_ok(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
 }
 
 /// The unique MRs of the consumers' manifests, nested input paths first
@@ -1228,47 +1280,9 @@ impl Lander<'_> {
     /// for a repo not in the config, a base without a remote, a fetch that
     /// fails, a head that cannot be fetched.
     fn fetch_base(&self, repo: &str, info: &PrInfo) -> Result<FetchedBase> {
-        let rc = self.config.repo(repo)?;
-        let (src, base) = (&rc.source, rc.base());
-        let remote = base_remote(src, base)?.with_context(|| {
-            format!("{repo}'s base {base} names no remote of {}", src.display())
-        })?;
-        let branch = base.split_once('/').map_or(base, |(_, b)| b);
-        let tracking = format!("refs/remotes/{remote}/{branch}");
-        let known = |r: &str| {
-            git_ok(
-                src,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{r}^{{commit}}"),
-                ],
-            )
-        };
-        let refspec = format!("+refs/heads/{branch}:{tracking}");
-        git(src, &["fetch", "--quiet", &remote, &refspec])
-            .with_context(|| format!("fetching {base} into {}", src.display()))?;
-        if known(&info.head_sha).is_none() {
-            let pull = format!("refs/pull/{}/head", info.number);
-            let _ = git(src, &["fetch", "--quiet", &remote, &pull]);
-        }
-        let tip =
-            known(&tracking).with_context(|| format!("{tracking} is not in {}", src.display()))?;
-        known(&info.head_sha).with_context(|| {
-            format!(
-                "the head {} of {} is not in {}",
-                short(&info.head_sha),
-                MrRef::new(repo, info.number).mention(),
-                src.display()
-            )
-        })?;
-        Ok(FetchedBase {
-            src: src.clone(),
-            remote,
-            branch: branch.to_string(),
-            tip,
-        })
+        let base = FetchedBase::fetch(self.config, repo)?;
+        base.fetch_head(repo, info.number, &info.head_sha)?;
+        Ok(base)
     }
 
     /// Requests the merge of `info`'s head. Forgejo answers a 500 to a
@@ -1861,7 +1875,7 @@ impl Lander<'_> {
     /// merged by hand; then deletes its branch. A forge that refuses it is
     /// for the owner ([`refused_marking`]); a rerun marks it. The MR has
     /// landed by the push already: its CI runs are cancelled first.
-    fn mark_merged(
+    pub(crate) fn mark_merged(
         &self,
         which: &str,
         repo: &str,
@@ -2682,7 +2696,7 @@ fn refresh_records(ws: &Workspace, config: &Config) {
 /// directory. A consumer whose MR was closed as obsolete, by its row in
 /// `rows`, goes by [`ws_prune::judge_obsolete`] instead. The other
 /// checkouts are kept, and said so.
-fn remove_workspace(
+pub(crate) fn remove_workspace(
     report: &Report,
     ws: &Workspace,
     rows: &[Row],

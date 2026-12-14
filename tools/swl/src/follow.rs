@@ -86,7 +86,7 @@ const RERUN_PERIOD: Duration = Duration::from_secs(60);
 
 /// An item whose runs fail this many times in a row fails ([`State::Failed`]);
 /// before that, each failure waits for nobody.
-const ERRORS_TO_FAIL: u32 = 3;
+pub(crate) const ERRORS_TO_FAIL: u32 = 3;
 
 /// The shortest `--interval` of a follow run, so that it never spins.
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
