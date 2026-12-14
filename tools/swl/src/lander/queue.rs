@@ -20,6 +20,10 @@
 //! every repo ([`super::train`]). A queue written by an older swl reads:
 //! its per-repo trains (`trains`) are dropped, their entries board the
 //! next train, and a bump it made due after a landing is dropped.
+//!
+//! The file names its [`FORMAT`]; one without reads as this swl's. A swl
+//! that finds a newer format than its own reads nothing and writes nothing
+//! ([`NewerQueue`]): it says to update swl.
 
 use std::{
     collections::BTreeSet,
@@ -44,6 +48,31 @@ use super::{
 
 /// How many of the entries that left the queue it keeps, for `--watch`.
 const FINISHED_KEPT: usize = 50;
+
+/// The format of the queue file that this swl writes. Raise it when a
+/// queue that this swl writes would not read right in a swl of the format
+/// before (a new kind of state, a field whose meaning changes), so that
+/// such a swl says to update instead of misreading it.
+pub(crate) const FORMAT: u32 = 1;
+
+/// The queue file is from a newer swl, of format `format`, which this one
+/// cannot read.
+#[derive(Debug)]
+pub(crate) struct NewerQueue {
+    pub(crate) format: u32,
+}
+
+impl std::fmt::Display for NewerQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "the lander queue is from a newer swl (format {}): update swl",
+            self.format
+        )
+    }
+}
+
+impl std::error::Error for NewerQueue {}
 
 /// The lander's queue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,15 +672,48 @@ impl Queue {
 /// The bump entry's name.
 pub(crate) const BUMP: &str = "bump";
 
-/// The queue at `paths` as it is now; empty when there is none.
+/// The queue at `paths` as it is now; empty when there is none. A
+/// [`NewerQueue`] error when a newer swl wrote it.
 pub(crate) fn read(paths: &Paths) -> Result<Queue> {
     let path = paths.queue();
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("reading the lander's queue {}", path.display())),
+        Ok(text) => match parse(&text, FORMAT) {
+            Err(e) if !e.is::<NewerQueue>() => {
+                Err(e.context(format!("reading the lander's queue {}", path.display())))
+            }
+            parsed => parsed,
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Queue::default()),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// The queue file's format, as it names it.
+#[derive(Deserialize)]
+struct FormatOf {
+    #[serde(default)]
+    format: Option<u32>,
+}
+
+/// The queue file as written, its format first.
+#[derive(Serialize)]
+struct OnDisk<'a> {
+    format: u32,
+    #[serde(flatten)]
+    queue: &'a Queue,
+}
+
+/// The queue of the file `text`, read by a swl of format `known`: a
+/// [`NewerQueue`] error, before anything else is read, when the file names
+/// a newer format; one that names none is of `known`.
+fn parse(text: &str, known: u32) -> Result<Queue> {
+    let format = serde_json::from_str::<FormatOf>(text)?
+        .format
+        .unwrap_or(known);
+    if format > known {
+        return Err(NewerQueue { format }.into());
+    }
+    Ok(serde_json::from_str(text)?)
 }
 
 /// Changes the queue at `paths` with `change`, under the queue's lock;
@@ -685,7 +747,10 @@ pub(crate) fn update<R>(paths: &Paths, change: impl FnOnce(&mut Queue) -> R) -> 
 fn write(paths: &Paths, queue: &Queue) -> Result<()> {
     let path = paths.queue();
     let aside = path.with_extension(format!("json.{}", std::process::id()));
-    let text = serde_json::to_string_pretty(queue)?;
+    let text = serde_json::to_string_pretty(&OnDisk {
+        format: FORMAT,
+        queue,
+    })?;
     fs::write(&aside, text + "\n").with_context(|| format!("writing {}", aside.display()))?;
     fs::rename(&aside, &path).with_context(|| format!("writing {}", path.display()))
 }
@@ -938,5 +1003,48 @@ mod tests {
             }
         });
         assert_eq!(read(&paths).unwrap().entries.len(), 9);
+    }
+
+    #[test]
+    fn the_queue_names_its_format_and_a_swl_of_an_older_one_says_to_update() {
+        let tmp = TempDir::new("swl-lander-queue-format").unwrap();
+        let paths = Paths::at(tmp.path(), None);
+        update(&paths, |q| q.enqueue(&[mr("swan-lake#1", &[])], 100)).unwrap();
+        let text = fs::read_to_string(paths.queue()).unwrap();
+        assert!(
+            text.starts_with(&format!("{{\n  \"format\": {FORMAT},\n")),
+            "{text}"
+        );
+        assert_eq!(names(&parse(&text, FORMAT).unwrap()), ["swan-lake#1"]);
+        // A swl of the format before reads none of it.
+        let older = parse(&text, FORMAT - 1).unwrap_err();
+        assert_eq!(
+            format!("{older:#}"),
+            format!("the lander queue is from a newer swl (format {FORMAT}): update swl")
+        );
+        // Nor does this swl read or change a newer queue: it says so, with
+        // no parse error, and leaves the file as it is.
+        let newer = text.replacen(
+            &format!("\"format\": {FORMAT}"),
+            &format!("\"format\": {}, \"unknown\": [1]", FORMAT + 1),
+            1,
+        );
+        fs::write(paths.queue(), &newer).unwrap();
+        let said = format!("{:#}", read(&paths).unwrap_err());
+        let expected = format!(
+            "the lander queue is from a newer swl (format {}): update swl",
+            FORMAT + 1
+        );
+        assert_eq!(said, expected);
+        let err = update(&paths, |q| q.request_bump()).unwrap_err();
+        assert_eq!(err.downcast_ref::<NewerQueue>().unwrap().format, FORMAT + 1);
+        assert_eq!(fs::read_to_string(paths.queue()).unwrap(), newer);
+        // A queue without a format is of this swl's.
+        let unnamed: Queue = parse(r#"{"bump": "forced"}"#, FORMAT).unwrap();
+        assert_eq!(unnamed.bump, Some(BumpDue::Forced));
+        // A file that is no queue is still a parse error, naming the file.
+        fs::write(paths.queue(), "{\"format\": \"x\"}").unwrap();
+        let said = format!("{:#}", read(&paths).unwrap_err());
+        assert!(said.starts_with("reading the lander's queue "), "{said}");
     }
 }

@@ -2598,6 +2598,14 @@ executable) makes the lander restart: it lets the run in flight end,
 writes the queue and exits, and the client starts its own swl as the next
 lander, which waits for the old one's lock.
 
+`queue.json` names its format (`"format": 1`; a file without one is of
+the running swl's). A swl that finds a newer format than its own reads
+nothing and changes nothing: `swl land` (also `--drop` and `--watch`)
+fails with `the lander queue is from a newer swl (format 2): update swl`,
+without saying hello to the lander (which would restart it as the older
+swl), and `swl ls` says so in place of the queue. A lander that finds it
+leaves it be, without work, until the newer swl's hello restarts it.
+
 The lander lands what boards its merge train ([Merge trains](#merge-trains))
 in the train, and runs the follow engine (below) over the other live
 entries (queued with `--direct` or `--force`, or whose `swl.toml` names
