@@ -81,7 +81,8 @@ or `test-<name>`.
 
 CI builds an MR against the heads of the MRs its `swl.toml` names, and
 gates the MR with `swl check`: `flake.lock` may change only by a landing,
-a forward move or an experiment retarget, which swl makes. `CI green`,
+a forward move, an experiment retarget or a merge train's relock, which
+swl makes. `CI green`,
 `CI failing` or `CI pending` in `swl status` is the MR head's combined
 commit status.
 

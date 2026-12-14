@@ -56,7 +56,7 @@ the fix on stderr.
 
 After the rows: consumers whose base locks common behind its promotion
 branch (`consumers behind swan-lake-current …`), a landed change of
-common that `swl bump` has not moved them to; `swan-lake-current … is
+common that no merge train has relocked them to; `swan-lake-current … is
 behind common's master …` for unpromoted commits: `(swl bump promotes
 them)` after a stopped bump, else `not promoted (swl promote …)` (all the
 owner's). Then, for a workspace, the running swl and its wrappers' one;
@@ -71,7 +71,7 @@ All work in progress, from anywhere:
 - consumers whose locked experiment of common is behind their locked
   common;
 - consumers whose base locks common behind its promotion branch
-  (`swan-lake-current`): promoted, not bumped (`swl bump`, the owner's);
+  (`swan-lake-current`): the owner's next merge train relocks them;
 - the forge's open MRs that no workspace holds, grouped by ticket, each
   group with the `swl start --from <consumer>#<MR>` that joins it;
 - the owner's lander queue (`swl land`): each change's stage, such as

@@ -53,19 +53,19 @@ mr = 7
   rewrites it in a fixed form. Master never has one.
 - CI builds the consumer MR with those inputs overridden by the MRs'
   heads, and `swl check` gates it.
-- The owner lands the change (`swl land`): once each consumer MR is on its
-  base and its CI is green against the shared MRs' current heads (a
-  failing consumer stops it before anything merges), the shared MRs merge,
-  common is promoted, and the entries become a lock commit on the consumer branch
-  (`swl finalize`). `swl land A B` queues changes for the owner's lander,
-  a daemon. Consumer MRs without `swl.toml` entries land together in a
-  merge train per repo: `swl-train/<repo>`, master plus a merge of each
-  MR (never rebased), whose draft MR `swl: train <repo>` runs the one CI
-  round that gates them all; master gets merge commits. The other changes
-  land one by one in a lane per consumer, common first, then `swl bump`
-  runs when a consumer is behind the promoted common. A change that stops
-  stays in the queue (`swl ls`). Not for agents: report the MRs and stop;
-  never push `swl-train/*` or touch the train MRs.
+- The owner lands the change (`swl land`), which queues it for the
+  owner's lander, a daemon: everything queued lands together in a merge
+  train across every repo, a leg `swl-train/<repo>` per repo (master
+  plus a merge of each MR, never rebased; a consumer's ends in swl's
+  commit relocking common to common's head in the train and deleting
+  `swl.toml`), each with a draft MR `swl: train <repo>` running its one
+  CI round; once every leg is green, common's master and
+  `swan-lake-current`, then each consumer's master, land at their heads;
+  no bump MRs. A shared change boards whole or not at all. Changes
+  queued with `--direct`, or naming `common/zwanenzang`, land on their
+  own: shared MRs merge, common is promoted, `swl finalize`. A change
+  that stops stays in the queue (`swl ls`). Not for agents: report the
+  MRs and stop; never push `swl-train/*` or touch the train MRs.
 
 ## After publishing
 
