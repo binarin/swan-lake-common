@@ -10,14 +10,17 @@
 //! file is replaced whole (written aside, then renamed), so that a reader
 //! without the lock ([`read`]) sees one or the other.
 //!
-//! An entry is live while it is queued, waits for nobody, or lands with
-//! another live entry; the lander runs those. One that stopped (waiting
-//! for the owner or anyone), failed or was skipped stays in the queue,
-//! parked, until `swl land` of it queues it again ([`Queue::enqueue`]) or
-//! `--drop` removes it. One that landed leaves it.
+//! An entry is live while it is queued, waits for nobody, lands with
+//! another live entry, or rides a train; the lander runs those. One that
+//! stopped (waiting for the owner or anyone), failed or was skipped stays
+//! in the queue, parked, until `swl land` of it queues it again
+//! ([`Queue::enqueue`]) or `--drop` removes it. One that landed leaves it.
+//!
+//! Beside the entries, the trains that run, one per repo at most
+//! ([`super::train`]).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     path::PathBuf,
     time::Duration,
@@ -32,7 +35,10 @@ use crate::{
     style::Tone,
 };
 
-use super::paths::Paths;
+use super::{
+    paths::Paths,
+    train::{self, Train},
+};
 
 /// How many of the entries that left the queue it keeps, for `--watch`.
 const FINISHED_KEPT: usize = 50;
@@ -53,6 +59,12 @@ pub(crate) struct Queue {
     /// The entries that left the queue lately, the newest last.
     #[serde(default)]
     pub(crate) finished: Vec<Finished>,
+    /// The trains that run, by repo.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) trains: BTreeMap<String, Train>,
+    /// How many trains the lander has formed: the last one's number.
+    #[serde(default)]
+    pub(crate) trains_formed: u64,
 }
 
 /// A bump that is due.
@@ -138,6 +150,8 @@ pub(crate) enum EntryState {
     /// Not run: it needs an MR of an entry that did not land, or lands
     /// with one that did not; parked.
     Skipped { reason: String },
+    /// It rides the train of `repo`, which says `message`.
+    InTrain { repo: String, message: String },
 }
 
 /// Whom a stopped entry waits for.
@@ -165,7 +179,10 @@ impl EntryState {
     pub(crate) fn live(&self) -> bool {
         matches!(
             self,
-            EntryState::Queued | EntryState::Waiting { .. } | EntryState::LandsWith { .. }
+            EntryState::Queued
+                | EntryState::Waiting { .. }
+                | EntryState::LandsWith { .. }
+                | EntryState::InTrain { .. }
         )
     }
 
@@ -194,6 +211,11 @@ impl EntryState {
             } => ("stopped (anyone)", Tone::Warn, reason.clone()),
             EntryState::Failed { error } => ("failed", Tone::Error, error.clone()),
             EntryState::Skipped { reason } => ("skipped", Tone::Warn, reason.clone()),
+            EntryState::InTrain { repo, message } => (
+                "in train",
+                Tone::Plain,
+                format!("{}: {message}", train::branch(repo)),
+            ),
         }
     }
 
@@ -213,6 +235,9 @@ impl EntryState {
             }
             EntryState::Failed { error } => State::Failed(error.clone()),
             EntryState::Skipped { reason } => State::Skipped(reason.clone()),
+            EntryState::InTrain { repo, message } => {
+                State::Waiting(format!("{}: {message}", train::branch(repo)))
+            }
         }
     }
 }
@@ -558,7 +583,14 @@ impl Queue {
                     let (_, _, message) = state.stage();
                     ("running", Tone::Plain, message)
                 }
-                (_, EntryState::Queued) => ("queued", Tone::Plain, e.flags_text()),
+                (_, EntryState::Queued) => match train::boards(e) {
+                    Some(repo) if self.trains.contains_key(repo) => (
+                        "queued",
+                        Tone::Plain,
+                        format!("for the train after {}'s", train::branch(repo)),
+                    ),
+                    _ => ("queued", Tone::Plain, e.flags_text()),
+                },
                 (_, state) => state.stage(),
             };
             let elapsed = e
@@ -578,6 +610,7 @@ impl Queue {
                 sub: false,
             });
         }
+        out.extend(self.trains.values().map(|t| t.row(now)));
         out
     }
 }

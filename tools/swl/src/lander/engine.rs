@@ -8,6 +8,11 @@
 //! skipped is parked there and leaves the engine. Once no other entry is
 //! live, a bump that is due joins as the last entry.
 //!
+//! With trains ([`Engine::with_trains`]), the entries that board one
+//! ([`train::boards`]) land through their repo's train instead
+//! ([`Trains`]), which takes up the queue, looks and writes back beside
+//! the follow engine.
+//!
 //! [`LanderDriver`] is the follow engine's driver: `swl land`'s
 //! ([`LandDriver`]), which before a run locks the repos of the entry
 //! ([`crate::run_lock`]) and marks it running in the queue.
@@ -30,6 +35,7 @@ use crate::{
 use super::{
     paths::Paths,
     queue::{self, BumpDue, Entry, EntryState, EntryTarget, Queue, Stopper},
+    train::{self, Trains},
 };
 
 /// What a look did to an entry, for the log and the notifications.
@@ -44,15 +50,25 @@ pub(crate) enum Event {
     },
     /// It stopped, failed or was skipped: parked.
     Parked { name: String, state: EntryState },
+    /// The entries `names` of the train `train` stopped together: parked,
+    /// told once.
+    ParkedTogether {
+        train: String,
+        names: Vec<String>,
+        state: EntryState,
+    },
     /// It stopped while `swl land` changed it: queued again.
     Requeued { name: String },
 }
 
-/// The follow engine over the queue's live entries.
+/// The follow engine over the queue's live entries, and the trains.
 pub(crate) struct Engine<'a> {
     follow: Follow<'a>,
     /// The generation of each entry in the engine, as it was taken up.
     synced: BTreeMap<String, u64>,
+    /// The trains of the entries that board one; without, every entry
+    /// lands through the follow engine.
+    trains: Option<Trains<'a>>,
 }
 
 impl<'a> Engine<'a> {
@@ -61,18 +77,36 @@ impl<'a> Engine<'a> {
         Self {
             follow,
             synced: BTreeMap::new(),
+            trains: None,
         }
     }
 
-    /// Whether an entry in the engine has not settled.
+    /// The engine, whose entries that board a train land in it.
+    pub(crate) fn with_trains(self, trains: Trains<'a>) -> Self {
+        Self {
+            trains: Some(trains),
+            ..self
+        }
+    }
+
+    /// Whether the follow engine follows `e`: a live entry that boards no
+    /// train.
+    fn follows(&self, e: &Entry) -> bool {
+        e.state.live() && (self.trains.is_none() || train::boards(e).is_none())
+    }
+
+    /// Whether an entry in the engine has not settled, or a train runs or
+    /// waits to be formed.
     pub(crate) fn live(&self) -> bool {
         self.follow.items().any(|(_, s)| !s.settled())
+            || self.trains.as_ref().is_some_and(Trains::live)
     }
 
     /// Takes up the queue `q` at `now`: first the bump, when one is due and
     /// no other entry is live; then each live entry the engine does not
-    /// have, or has at another generation; the engine's entries no longer
-    /// live in the queue leave it; and the engine's order is the queue's.
+    /// have, or has at another generation, but those that board a train,
+    /// which the trains take up; the engine's entries no longer live in the
+    /// queue (or boarding) leave it; and the engine's order is the queue's.
     pub(crate) fn take_up(&mut self, q: &mut Queue, now: u64) {
         if let Some(due) = q.bump
             && !q.entries.iter().any(|e| e.state.live() && !e.is_bump())
@@ -95,7 +129,7 @@ impl<'a> Engine<'a> {
             }
             q.bump = None;
         }
-        let live: Vec<&Entry> = q.entries.iter().filter(|e| e.state.live()).collect();
+        let live: Vec<&Entry> = q.entries.iter().filter(|e| self.follows(e)).collect();
         for e in &live {
             match self.synced.get(&e.name) {
                 Some(g) if *g == e.generation => continue,
@@ -129,6 +163,9 @@ impl<'a> Engine<'a> {
         }
         let order: Vec<&str> = live.iter().map(|e| e.name.as_str()).collect();
         self.follow.order_by(&order);
+        if let Some(trains) = &mut self.trains {
+            trains.take_up(q);
+        }
     }
 
     /// Every entry has settled: the driver lets go of what it holds.
@@ -136,9 +173,12 @@ impl<'a> Engine<'a> {
         self.follow.idle();
     }
 
-    /// One look ([`Follow::look`]); whether something moved.
+    /// One look ([`Follow::look`]), and one at the trains; whether
+    /// something moved.
     pub(crate) fn look(&mut self) -> bool {
-        self.follow.look()
+        let moved = self.follow.look();
+        let trains = self.trains.as_mut().is_some_and(Trains::look);
+        moved || trains
     }
 
     /// Writes how the engine's entries stand into the queue `q`, at `now`:
@@ -146,6 +186,7 @@ impl<'a> Engine<'a> {
     /// own); one that stopped, failed or was skipped is parked, or queued
     /// again when `swl land` changed it meanwhile; either leaves the
     /// engine. An entry that lands with another stands as that one does.
+    /// Then what the trains did ([`Trains::write_back`]).
     pub(crate) fn write_back(&mut self, q: &mut Queue, now: u64) -> Vec<Event> {
         let states: BTreeMap<String, State> = self
             .follow
@@ -237,6 +278,9 @@ impl<'a> Engine<'a> {
         for name in leave {
             self.follow.remove(&name);
             self.synced.remove(&name);
+        }
+        if let Some(trains) = &mut self.trains {
+            events.extend(trains.write_back(q, now));
         }
         events
     }

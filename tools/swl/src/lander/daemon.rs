@@ -38,6 +38,7 @@ use super::{
     notify::notify,
     paths::Paths,
     queue,
+    train::Trains,
 };
 
 /// How long the lander stays without work.
@@ -219,7 +220,9 @@ fn serve(
         follow::inner_options(&opts),
     );
     let what = format!("the lander, pid {}", std::process::id());
-    inner.lock = Some(run_lock::acquire(config, &BTreeSet::new(), &what)?);
+    let lock = run_lock::acquire(config, &BTreeSet::new(), &what)?;
+    let trains_lock = lock.share();
+    inner.lock = Some(lock);
     let mut driver = LanderDriver::new(inner, config, paths, restart);
     let mut clock = SystemClock;
     let mut display = Display::sink("swl land", log.sink());
@@ -234,7 +237,16 @@ fn serve(
         &mut display,
         follow_opts,
     );
-    let mut engine = Engine::new(follow);
+    let trains = Trains::new(
+        config,
+        &paths.umbrella,
+        &reader,
+        &writer,
+        trains_lock,
+        restart,
+        log.sink(),
+    );
+    let mut engine = Engine::new(follow).with_trains(trains);
     let mut busy = false;
     let mut idle_since = Instant::now();
     let mut first = true;
@@ -302,6 +314,18 @@ fn report(log: &Log, event: Event) {
             log.line(Some(&name), &format!("parked: {}", state.text()));
             let (stage, _, reason) = state.stage();
             notify(log, &format!("swl land: {name} {stage}"), &reason);
+        }
+        Event::ParkedTogether {
+            train,
+            names,
+            state,
+        } => {
+            for name in &names {
+                log.line(Some(name), &format!("parked: {}", state.text()));
+            }
+            let (stage, _, reason) = state.stage();
+            let summary = format!("swl land: {train}: {} {stage}", names.join(", "));
+            notify(log, &summary, &reason);
         }
         Event::Requeued { name } => log.line(
             Some(&name),

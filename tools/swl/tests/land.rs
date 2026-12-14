@@ -4614,7 +4614,9 @@ fn land_waits_for_the_owner_when_no_run_reports_a_required_check() {
 }
 
 // The lander: `swl land` without `--foreground` queues the changes and
-// returns; the lander that it starts lands them.
+// returns; the lander that it starts lands them. A consumer MR without
+// `swl.toml` entries rides a merge train (tests/train.rs); a change with
+// entries lands on its own, as `swl land --foreground` lands it.
 
 /// A consumer of zwanenzang alone, not of common: no bump follows its
 /// landing.
@@ -4718,15 +4720,16 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
     t.wait_until("the consumer's scheduled merge", || {
         t.f.api.is_scheduled("swan-lake", 2)
     });
-    // Another change joins the queue meanwhile, in its own lane.
+    // Another change joins the queue meanwhile: a consumer MR without
+    // entries, it rides nixos-config's train beside the change's landing.
     let said = stdout(&t.queue(&["nixos-config#3"]));
     assert_eq!(
         said,
         "swl land: nixos-config#3: queued\nswl land: the lander takes it up; swl land --watch \
          shows the queue, swl ls lists it",
     );
-    t.wait_until("nixos-config#3 waiting", || {
-        t.entry_state("nixos-config#3").as_deref() == Some("waiting")
+    t.wait_until("nixos-config#3 in its train", || {
+        t.entry_state("nixos-config#3").as_deref() == Some("in-train")
     });
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
     let queue = ls.split_once("the lander's queue:\n").unwrap().1;
@@ -4747,7 +4750,10 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
     let forge_consumer = t.f.forge_repo("swan-lake");
     let landing = t.f.git(&forge_consumer, &["rev-parse", "sl-0020-land"]);
     t.f.api.set_status("swan-lake", &landing, "success");
-    t.f.api.set_status("nixos-config", &other, "success");
+    let forge_other = t.f.forge_repo("nixos-config");
+    let train =
+        t.f.git(&forge_other, &["rev-parse", "swl-train/nixos-config"]);
+    t.f.api.set_status("nixos-config", &train, "success");
     let out = t.queue(&["--watch"]);
     let watched = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{watched}{}", text(&out));
@@ -4771,9 +4777,19 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
             t.lander_log()
         );
     }
+    // The change merged by the forge, by fast-forward; the MR as a merge
+    // commit of its train.
     assert_eq!(t.f.git(&forge_consumer, &["rev-parse", "master"]), landing);
-    let forge_other = t.f.forge_repo("nixos-config");
-    assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), other);
+    assert!(
+        t.f.api
+            .writes()
+            .iter()
+            .any(|w| w.starts_with("POST /api/v1/repos/binarin/swan-lake/pulls/2/merge ")),
+        "{:?}",
+        t.f.api.writes()
+    );
+    assert_eq!(t.f.git(&forge_other, &["rev-parse", "master"]), train);
+    assert_eq!(t.f.git(&forge_other, &["rev-parse", "master^2"]), other);
     assert!(!t.ws.exists());
     t.wait_until("the drained queue's notification", || {
         t.f.notifications()

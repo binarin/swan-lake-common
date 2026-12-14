@@ -42,7 +42,10 @@ in
       swlIntegrationTestAreas =
         let
           areas = {
-            land = [ "land" ];
+            land = [
+              "land"
+              "train"
+            ];
             bump = [
               "bump"
               "experiment"

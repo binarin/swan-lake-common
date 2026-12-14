@@ -32,6 +32,7 @@ pub(crate) mod log;
 pub(crate) mod notify;
 pub(crate) mod paths;
 pub(crate) mod queue;
+pub(crate) mod train;
 pub(crate) mod watch;
 
 use serde::{Deserialize, Serialize};
