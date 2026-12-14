@@ -11,18 +11,21 @@ same thing.
   Emacs host or over TRAMP on another.
 - `runbook-library.el`: data-only calls and same-file noweb expansion.
 - `runbook-matrix.el`: row and step discovery, the status grid and its links.
-- `runbook-cli.el`: the `runbook` command (`status`, `preview`, `check`, `review`),
-  for agents on any host, in `emacs --batch`.
+- `runbook-cli.el`: the `runbook` command (`status`, `preview`, `review`,
+  `check`), for agents on any host, in `emacs --batch`.
+- `runbook-check.el`: `runbook check`, the authoring checks.
 - `package.nix`: the Emacs package of all but the runner;
   `ghostel-package.nix`: the ghostel runner, which alone needs ghostel.
   The `runbook` command is `packages.runbook` (`modules/runbook.nix`).
 - `examples/sl-337-demo.org`: a review point and the `runbook` command.
+- `examples/sl-391-bad.org`: a badly written runbook, for `runbook check`.
 - `examples/sl-336-demo.org`: a four-key matrix; no hardware needed.
 - `examples/demo.org`: a four-step demo.
 - `examples/sl-335-demo.org`: variables, `:extract`, an input step, a
   manual step and a step on another host.
 - `test/`: ERT suites. The package build runs `runbook-tests.el`,
-  `runbook-matrix-tests.el` and `runbook-cli-tests.el`;
+  `runbook-matrix-tests.el`, `runbook-cli-tests.el` and
+  `runbook-check-tests.el`;
   `runbook-ghostel-tests.el`, which runs real terminals, and a smoke test of
   the `runbook` command are `nix build .#legacyPackages.x86_64-linux.tests.runbook`.
 
@@ -206,6 +209,8 @@ some-command --flag
   - `lines 3`, `lines ">=1"` (non-empty lines; `=`, `<`, `<=`, `>`, `>=`)
 - **`:sensitive t`**: the output is never stored, neither in the file nor
   in a log; only the exit code and the expect verdict are.
+- **`:nocheck CODE[,CODE]`**: silences those warnings of `runbook check`
+  (below) on the block; nothing else reads it.
 - Header arguments may also come from `:header-args:` properties.
 
 ### Variables
@@ -429,8 +434,8 @@ path, and the same resolution as the preview.
 ```sh
 runbook status FILE [--json]
 runbook preview FILE [ID[@ROW]]
-runbook check FILE
 runbook review FILE ID[@ROW] --accept | --reject REASON
+runbook check FILE [--json]
 ```
 
 - `status`: `n/m done` and the steps that are next (unfinished, not
@@ -448,30 +453,6 @@ runbook review FILE ID[@ROW] --accept | --reject REASON
   commands with `<<noweb>>` and `#+CALL` resolved, where, variables with
   their sources, flags, blockers and problems. Without an id, the first
   step that is next. A cell is `ID@ROW` or its `ID`.
-- `check`: a read-only authoring check over all steps, using the same
-  layout, calls and noweb expansion as preview. Each diagnostic has a
-  1-based line, severity and rule ID; it never includes shell text,
-  values, output or raw preview errors. It reports invalid runbook
-  structure and preview settings, not step ordering. An empty slot is
-  not an error in `check`. A visibly unfinished shell marker (`XXX` as a
-  bare word, a `# ←` comment, or a bare angle hole like `<...>` where it
-  cannot be a valid redirect) is an error. For
-  simple straight-line `sh` and `bash`, lowercase references must be
-  supplied by the runbook or assigned earlier in the block. The check
-  does not infer a runtime environment. It skips uncertain syntax
-  (for example compound commands, complex substitutions, and heredocs)
-  rather than claiming shell correctness. It warns if a simple standalone
-  shell assignment precedes a read of the same empty slot in the block,
-  including simple command substitutions on the assignment's right hand
-  side. This is a warning because an earlier step may still fill that
-  slot before the block runs. Warnings also flag an expanded block over
-  five nonblank lines, several recognized top-level commands, or Org
-  results markers definitely unclaimed by a surviving source block or
-  call. A surviving association does not establish that the results are
-  fresh. The check never reads the payload or removes the marker.
-  Warnings alone exit 0; errors or an unreadable file exit 1; bad
-  arguments exit 2. The check neither runs the blocks nor reads logs or
-  the sensitive store.
 - `review`: the only write. It refuses a step that is not `AGNT`, and an
   `AGNT` step that is not a review point (no `:REVIEW: agent`, such as a
   placeholder stub); `--accept` makes it `DONE`, `--reject REASON` makes it `FAIL` and adds
@@ -480,6 +461,35 @@ runbook review FILE ID[@ROW] --accept | --reject REASON
   after checking nothing else wrote the file meanwhile, so Emacs reverts
   the buffer to the whole new text.
 
+- `check`: authoring mistakes, for the agent to run after each edit and
+  before it says a runbook is ready. A line per finding, by line in the
+  file: `ID[@ROW] block N: error|warning CODE: message` (`line N` for a
+  heading that is no step: a phase, a row, the file); `--json` gives
+  `{errors, warnings, findings: [{id, row, block, line, level, code,
+  message}]}`. Errors make it exit 1, warnings alone 0. Library blocks
+  are checked through the steps that call them or pull them in.
+
+  | code | level | what |
+  |---|---|---|
+  | `problem` | error | what `status` and `preview` report: no `:ID:`, matrix rows, an unknown `#+CALL` or `:REVIEW:`, `:where`, mixed runners, declarations, ... (not blockers, not slots still empty) |
+  | `undeclared-variable` | error | a lowercase `$x` or `${x}` that is no runbook variable in scope, not `sl_*`, and not assigned earlier in the block (`x=`, `for x in`, `read [-flags] x`, `local`, `export`, `declare`, `readonly`, `mapfile`, `printf -v`, `((x=...))`): the shell would get it unset |
+  | `placeholder` | error | `<word>`, `XXX`, `TODO`, `FIXME`, `CHANGEME`, `# ←` or a lone `...` argument in a command, or in a `:VAR-x:`, `:WHERE:`/`:where` or `:expect` value; `<`, `<<`, `<<<`, `<(` and heredoc bodies are no `<word>` |
+  | `duplicate-id` | error | a step outside a matrix row with the `:ID:` of an earlier one |
+  | `bad-nocheck` | error | `:nocheck` naming no warning a block can silence |
+  | `quoted-variable` | warning | an undeclared lowercase `$x` in single quotes or a quoted heredoc (`<<'EOF'`), left to whatever runs that text, usually a remote shell; not when that text assigns it |
+  | `long-block` | warning | a block of more than 5 non-blank lines, continuations and heredoc bodies included |
+  | `manual-commands` | warning | several top-level commands in a block of a `:RUNNER: manual` step, whose copy has no errexit; a pipeline, `&&`/`\|\|` list or compound command is one |
+  | `no-expect` | warning | a step whose last block has no `:expect`; not input or manual steps, steps of a Preconditions phase, or a last block with `:extract` |
+  | `agnt-stub` | warning | an `AGNT` step without blocks: a phase checkpoint, the phase not written yet |
+  | `long-phase` | warning | a phase with more than 7 steps (a matrix phase counts its columns) |
+  | `first-phase` | warning | a first phase (top-level heading with steps) that is not Preconditions: its title's first word, or a `:preconditions:` tag |
+
+  A block silences `quoted-variable`, `long-block`, `manual-commands`
+  and `no-expect` (its step's, as its last block) with `:nocheck CODE`;
+  errors can never be silenced. The shell is scanned by a heuristic,
+  quotes, escapes, `$(...)`, heredocs and compound commands included,
+  never run.
+
 Values only the Emacs host has are never read: a sensitive value it
 keeps is `"value": "••••", "masked": true, "resolvable_here": false`,
 `sl_tmp` is `"generated": "emacs-host"`, and neither is a problem. A
@@ -487,7 +497,7 @@ block that gets one has no `hash` (it would differ from the Emacs host's);
 its `state` is the one stored at its place. A step without a remote
 `:WHERE:` runs on `"emacs-host"`, whose directories are not resolved
 here. Logs are read from `FILE.d/` as they are. Exit status: 0 done, 1
-refused (nothing written), 2 usage error.
+refused (nothing written) or, for `check`, errors found, 2 usage error.
 
 ## Demo
 
@@ -541,6 +551,16 @@ primary-record@primary` shows it blocked by `primary-inspect (AGNT)`, its
 review FILE primary-inspect@primary --accept` settles the review, and
 `primary-record@primary` is next. The buffer
 reloads by itself, the grid shows `DONE`, and Record can run.
+
+`examples/sl-391-bad.org` has one mistake per step, and is not to be
+run. `nix run .#runbook -- check tools/runbook/examples/sl-391-bad.org`
+prints six findings and exits 1: an undeclared `$devv`
+(error), a single-quoted `$app_home` (warning), a `<host>` placeholder
+(error), a duplicate `:ID:` (error), a block of 9 lines (warning) and a
+step whose last block has no `:expect` (warning); `write-config`'s
+6-line block is silenced by `:nocheck long-block`. `--json` gives the
+same findings. `runbook check tools/runbook/examples/sl-337-demo.org`
+exits 0: two warnings, no errors.
 
 `examples/sl-336-demo.org` uses only fixture labels, local shell commands and
 `sl_tmp`. Copy it to `/tmp/sl-336-demo.org` and open that copy with

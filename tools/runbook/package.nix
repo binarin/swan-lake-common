@@ -15,10 +15,13 @@ trivialBuild {
       ./runbook-library.el
       ./runbook-matrix.el
       ./runbook-cli.el
+      ./runbook-check.el
       ./test/runbook-tests.el
       ./test/runbook-matrix-tests.el
       ./test/runbook-cli-tests.el
-      ./examples/sl-335-demo.org
+      ./test/runbook-check-tests.el
+      # runbook-check-tests.el checks every example.
+      ./examples
     ];
   };
   turnCompilationWarningToError = true;
@@ -32,6 +35,7 @@ trivialBuild {
       -l test/runbook-tests.el \
       -l test/runbook-matrix-tests.el \
       -l test/runbook-cli-tests.el \
+      -l test/runbook-check-tests.el \
       -f ert-run-tests-batch-and-exit
     runHook postCheck
   '';

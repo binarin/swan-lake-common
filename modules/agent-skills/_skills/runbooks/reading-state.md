@@ -10,6 +10,7 @@ runbook status FILE            # n/m done, next steps, a line per step
 runbook status FILE --json     # also results, logs, variables, problems
 runbook preview FILE [ID[@ROW]]  # JSON: what running it would do
 runbook review FILE ID[@ROW] --accept | --reject "reason"
+runbook check FILE [--json]      # authoring errors and warnings
 ```
 
 - It runs on your host, from the file as it is on disk. `next` lists the
@@ -26,13 +27,45 @@ runbook review FILE ID[@ROW] --accept | --reject "reason"
   without `:REVIEW: agent` (a phase checkpoint). Exit 1 is a refusal,
   with nothing written; exit 2 a usage error.
 
+## runbook check
+
+One line per finding, `ID[@ROW] block N: error|warning CODE: message`
+(`line N` off a step); `--json` gives `{errors, warnings, findings:
+[{id, row, block, line, level, code, message}]}`. Exit 1 when there is
+an error, 0 with warnings alone. Library blocks are checked in the
+steps that call them.
+
+Errors, never silenced:
+- `problem`: what `status`/`preview` report (no `:ID:`, matrix rows, an
+  unknown `#+CALL` or `:REVIEW:`, `:where`, mixed runners,
+  declarations); not blockers or slots still empty.
+- `undeclared-variable`: a lowercase `$x` that is no runbook variable in
+  scope, not `sl_*`, and not assigned earlier in the block (`x=`, `for x
+  in`, `read x`, `local`, `export`, ...). Declare it, or fix the typo.
+- `placeholder`: `<word>`, `XXX`, `TODO`, `FIXME`, `CHANGEME`, `# ←` or
+  a lone `...` in a command or a `:VAR-x:`, `:WHERE:` or `:expect`
+  value.
+- `duplicate-id`; `bad-nocheck`, a `:nocheck` naming no block warning.
+
+Warnings; a block silences the first four with `:nocheck CODE[,CODE]`:
+- `quoted-variable`: an undeclared `$x` in single quotes or a quoted
+  heredoc, so not this shell's: fine for a remote shell's own variable.
+- `long-block`: more than 5 lines.
+- `manual-commands`: several commands in a manual step's block, copied
+  without errexit.
+- `no-expect`: a step's last block has no `:expect` (not input, manual
+  or Preconditions steps, nor an `:extract` block).
+- `agnt-stub` (a phase checkpoint), `long-phase` (more than 7 steps),
+  `first-phase` (not Preconditions).
+
 ## Verify after editing
 
-Reopen the saved file. When the CLI is available, use `runbook status
-FILE` to confirm affected and neighboring step IDs are still present and
-in order. Use `runbook preview FILE ID` (or `ID@ROW`) on the affected
-steps to confirm the commands and effective hosts/directories,
-including inherited `WHERE`. Otherwise check the Org heading boundaries,
+Reopen the saved file. When the CLI is available, run `runbook check
+FILE` and fix its errors, then use `runbook status FILE` to confirm
+affected and neighboring step IDs are still present and in order. Use
+`runbook preview FILE ID` (or `ID@ROW`) on the affected steps to
+confirm the commands and effective hosts/directories, including
+inherited `WHERE`. Otherwise check the Org heading boundaries,
 IDs and location properties in the file, and use Emacs preview if
 available. Preview verifies the plan, not that it ran successfully.
 

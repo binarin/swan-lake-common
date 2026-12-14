@@ -1,0 +1,90 @@
+# -*- mode: org; mode: runbook -*-
+#+TITLE: runbook check demo: a badly written runbook (do not run it)
+#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+
+Each step has one mistake that =runbook check= reports; read it with
+
+: runbook check tools/runbook/examples/sl-391-bad.org
+: runbook check tools/runbook/examples/sl-391-bad.org --json
+
+The block of =write-config= has 6 lines too, but its =:nocheck
+long-block= silences that warning.
+
+* Preconditions
+:PROPERTIES:
+:VAR-dev: /dev/hidraw0
+:END:
+Everything the later phases need is in place.
+
+** TODO Check the key's device
+:PROPERTIES:
+:ID: check-dev
+:END:
+A typo: =$devv= is no runbook variable, so the shell would get it unset.
+#+begin_src bash :expect contains "hidraw"
+ls -l "$devv"
+#+end_src
+
+** TODO Check the app's home on web1
+:PROPERTIES:
+:ID: check-home
+:END:
+In single quotes =$app_home= is expanded by web1's shell, if at all.
+#+begin_src bash :expect contains "app"
+ssh web1 'ls -d $app_home'
+#+end_src
+
+* Deploy
+:PROPERTIES:
+:VAR-release: 2026.12.14
+:END:
+Release the build to web1.
+
+** TODO Copy the build
+:PROPERTIES:
+:ID: copy-build
+:END:
+A placeholder left in the command.
+#+begin_src bash :expect contains "sent"
+rsync -av "./build/$release/" <host>:/srv/app/
+#+end_src
+
+** TODO Copy the build again
+:PROPERTIES:
+:ID: copy-build
+:END:
+The same :ID: twice.
+#+begin_src bash :expect contains "sent"
+rsync -av "./build/$release/" web1:/srv/app/
+#+end_src
+
+** TODO Render the configuration
+:PROPERTIES:
+:ID: render-config
+:END:
+A block of 9 lines: a heredoc's body counts.
+#+begin_src bash :expect contains "release"
+cat >"$sl_tmp/app.conf" <<EOF
+listen 8080
+workers 4
+user app
+timeout 30
+release $release
+log /var/log/app.log
+EOF
+cat "$sl_tmp/app.conf"
+#+end_src
+
+** TODO Write the configuration
+:PROPERTIES:
+:ID: write-config
+:END:
+Its last block has no =:expect=: nothing checks the change.
+#+begin_src bash :nocheck long-block
+scp "$sl_tmp/app.conf" web1:/srv/app/app.conf
+ssh web1 'install -d /srv/app/conf.d'
+ssh web1 'chmod 0644 /srv/app/app.conf'
+ssh web1 'chown app: /srv/app/app.conf'
+ssh web1 'systemctl reload app'
+ssh web1 'systemctl is-active app'
+#+end_src
