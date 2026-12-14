@@ -65,7 +65,8 @@ has been recorded. This is coordination, not a runner safeguard.
 
 Run `runbook check FILE` after every edit, and before you tell the human
 a runbook is ready. Fix every error (it exits 1): the problems `status`
-and `preview` report, undeclared `$x`, placeholders, a duplicate `:ID:`.
+and `preview` report, undeclared `$x`, placeholders, a duplicate `:ID:`,
+a step heading run into the text before it.
 Fix a warning or leave it, as you judge, with no explanation needed; a
 block that keeps one on purpose says `:nocheck CODE[,CODE]` (only block
 warnings; errors can't be silenced). Codes: `reading-state.md`.

@@ -15,16 +15,24 @@
 ;;   undeclared-variable  a lowercase $x that is no runbook variable in
 ;;                        scope, not sl_*, and not assigned earlier in the
 ;;                        block: the shell would get it unset
-;;   placeholder          <word>, XXX, TODO, FIXME, CHANGEME, "# ←" or a
-;;                        lone "..." argument in a command, or in a
-;;                        :VAR-x:, :WHERE: or :expect value
+;;   placeholder          <word> (outside quotes), XXX, TODO, FIXME,
+;;                        CHANGEME, "# ←" or a lone "..." argument in a
+;;                        command, or one of them in a :VAR-x: or :WHERE:
+;;                        value; any but <word> in an :expect value
 ;;   duplicate-id         a step outside a matrix row with the :ID: of an
 ;;                        earlier one
+;;   displaced-step       a step heading run into the text before it, so
+;;                        Org sees no heading there
 ;;   bad-nocheck          a :nocheck naming no warning a block can silence
 ;;
 ;; Warnings, which a block silences with `:nocheck CODE[,CODE]':
 ;;   quoted-variable      an undeclared lowercase $x in single quotes or a
 ;;                        quoted heredoc: expanded by another shell, if any
+;;   placeholder-quoted   a <word> in quotes in a command, or in an :expect
+;;                        value: a placeholder, or literal text
+;;   empty-slot-assignment
+;;                        a block assigns an empty runbook slot in the
+;;                        shell and reads it after: that fills no slot
 ;;   long-block           a block of more than 5 lines
 ;;   manual-commands      several top-level commands in a block of a
 ;;                        :RUNNER: manual step, which is copied without
@@ -40,6 +48,7 @@
 ;;                        counts its columns)
 ;;   first-phase          a first phase that is not Preconditions (by its
 ;;                        title's first word, or a :preconditions: tag)
+;;   orphan-result        a #+RESULTS: marker no src block or #+CALL claims
 ;;
 ;; Library blocks are checked through the steps that call them or pull
 ;; them in, so a library parameter counts as declared there.  The shell
@@ -59,7 +68,7 @@
 (require 'runbook-cli)
 
 (defconst runbook-check-block-warnings
-  '("quoted-variable" "long-block" "manual-commands" "no-expect")
+  '("quoted-variable" "placeholder-quoted" "empty-slot-assignment" "long-block" "manual-commands" "no-expect")
   "The warnings a block can silence with :nocheck.")
 
 (defconst runbook-check-max-block-lines 5
@@ -86,6 +95,15 @@ Then `single' (single quotes, $'...') or `heredoc' (a quoted heredoc).")
 
 (defvar runbook-check--heredocs nil
   "The heredoc bodies found, as (BEG . END).")
+
+(defvar runbook-check--quoted nil
+  "The quoted text found, as (BEG . END): in single or double quotes,
+not in a $(...) or `...` inside double quotes.")
+
+(defvar runbook-check--standalone-assignments nil
+  "The block's shell's own assignments that are a whole command, newest first.
+Each is (NAME . POS), POS as in `runbook-check--events'.  Not those in
+a subshell, a pipeline or a $(...), which do not reach later commands.")
 
 (defvar runbook-check--pending-heredocs nil
   "Heredocs whose body starts after the next newline, newest first.
@@ -118,6 +136,11 @@ Return a plist:
              (POS counts from 1)
   :words     (TEXT . POS) of the words the shell sees, in order
   :heredocs  (BEG . END) of the heredoc bodies
+  :quoted    (BEG . END) of the quoted text
+  :standalone-assignments
+             (NAME . POS) of the assignments that are a whole command,
+             at the top level, in order; see
+             `runbook-check--standalone-assignments'
   :commands  how many top-level commands it holds"
   (with-temp-buffer
     (insert command)
@@ -126,22 +149,30 @@ Return a plist:
           (runbook-check--literal nil)
           (runbook-check--words nil)
           (runbook-check--heredocs nil)
+          (runbook-check--quoted nil)
+          (runbook-check--standalone-assignments nil)
           (runbook-check--pending-heredocs nil)
           (runbook-check--commands 0))
       (runbook-check--scan-list nil t)
       (list :events (sort (nreverse runbook-check--events) (lambda (a b) (< (nth 2 a) (nth 2 b))))
             :words (nreverse runbook-check--words)
             :heredocs (nreverse runbook-check--heredocs)
+            :quoted (nreverse runbook-check--quoted)
+            :standalone-assignments (nreverse runbook-check--standalone-assignments)
             :commands runbook-check--commands))))
 
 (defun runbook-check--scan-list (closer top)
   "Scan commands from point to the end, or past CLOSER, the char `)'.
 TOP non-nil counts the top-level commands in `runbook-check--commands'."
-  (let (words stack in-element continued redirect)
-    (cl-flet* ((finish ()
+  (let (words stack in-element continued redirect piped)
+    (cl-flet* ((finish (&optional pipe)
+                 ;; PIPE: a | follows, so the command is in a pipeline,
+                 ;; as is one after a |.
                  (when words
-                   (runbook-check--command-words (nreverse words))
-                   (setq words nil))
+                   (runbook-check--command-words
+                    (nreverse words)
+                    (and top (not runbook-check--literal) (not piped) (not pipe) (not (memq '\( stack))))
+                   (setq words nil piped pipe))
                  (setq redirect nil))
                (separate ()
                  (finish)
@@ -166,7 +197,11 @@ TOP non-nil counts the top-level commands in `runbook-check--commands'."
             (unless continued (separate)))
            ((eq (char-after) ?#) (skip-chars-forward "^\n"))
            ((looking-at ";;&?\\|;&\\|;") (goto-char (match-end 0)) (separate))
-           ((looking-at "&&\\|||\\||&\\||") (goto-char (match-end 0)) (finish) (setq continued t))
+           ((looking-at "&&\\|||\\||&\\||")
+            (let ((pipe (member (match-string 0) '("|&" "|"))))
+              (goto-char (match-end 0))
+              (finish pipe))
+            (setq continued t))
            ((looking-at "[<>](")
             (start)
             (push (runbook-check--read-word) words))
@@ -192,7 +227,7 @@ TOP non-nil counts the top-level commands in `runbook-check--commands'."
               (push '\( stack)))
            ((eq (char-after) ?\))
             (forward-char)
-            (cond ((eq (car stack) '\() (pop stack) (finish))
+            (cond ((eq (car stack) '\() (finish) (pop stack))
                   ((memq 'case stack) (finish))
                   ((eq closer ?\)) (finish) (throw 'done nil))))
            (t
@@ -211,8 +246,10 @@ TOP non-nil counts the top-level commands in `runbook-check--commands'."
                          (push (if (equal text "case") 'case 'compound) stack))))
                 (push word words)))))))))))
 
-(defun runbook-check--command-words (words)
-  "Record the assignments of the simple command of WORDS, (TEXT . POS) in order."
+(defun runbook-check--command-words (words standalone)
+  "Record the assignments of the simple command of WORDS, (TEXT . POS) in order.
+STANDALONE non-nil: assignments that are the whole command reach the
+block's later commands, see `runbook-check--standalone-assignments'."
   (while (and words (member (caar words) runbook-check--reserved-words))
     (pop words))
   (cl-flet ((assign (name pos) (runbook-check--event 'assign name pos))
@@ -220,10 +257,15 @@ TOP non-nil counts the top-level commands in `runbook-check--commands'."
     (if (member (caar words) '("for" "select"))
         (when (and (cadr words) (runbook-check--name-p (car (cadr words))))
           (assign (car (cadr words)) (cdr (cadr words))))
-      (let ((case-fold-search nil))
+      (let ((case-fold-search nil)
+            assignments)
         (while (and words (string-match "\\`\\([A-Za-z_][A-Za-z0-9_]*\\)\\(?:\\[[^]=]*\\]\\)?\\+?=" (caar words)))
           (assign (match-string 1 (caar words)) (word-end (car words)))
+          (push (cons (match-string 1 (caar words)) (word-end (car words))) assignments)
           (pop words))
+        (when (and standalone (null words))
+          (setq runbook-check--standalone-assignments
+                (append assignments runbook-check--standalone-assignments)))
         (pcase (caar words)
           ("read" (runbook-check--read-names (cdr words) "dinNptu" "a" #'assign))
           ((or "mapfile" "readarray")
@@ -308,20 +350,27 @@ usually is, for whoever runs it: its own assignments count for it."
 (defun runbook-check--single-quoted ()
   "Move past the single-quoted string at point, scanning it."
   (forward-char)
-  (let ((beg (point)))
-    (if (search-forward "'" nil 'move)
-        (runbook-check--scan-literal beg (1- (point)) 'single)
-      (runbook-check--scan-literal beg (point) 'single))))
+  (let ((beg (point))
+        (end (if (search-forward "'" nil 'move) (1- (point)) (point))))
+    (push (cons beg end) runbook-check--quoted)
+    (runbook-check--scan-literal beg end 'single)))
 
 (defun runbook-check--double-quoted ()
   "Move past the double-quoted string at point, scanning its expansions."
   (forward-char)
-  (while (and (not (eobp)) (not (eq (char-after) ?\")))
-    (pcase (char-after)
-      (?\\ (runbook-check--skip-escape))
-      (?$ (runbook-check--dollar))
-      (?` (runbook-check--backquoted))
-      (_ (forward-char))))
+  (let ((beg (point)))
+    (cl-flet ((substitution (scan)
+                ;; A $(...) or `...` is shell text of its own, not quoted.
+                (push (cons beg (point)) runbook-check--quoted)
+                (funcall scan)
+                (setq beg (point))))
+      (while (and (not (eobp)) (not (eq (char-after) ?\")))
+        (pcase (char-after)
+          (?\\ (runbook-check--skip-escape))
+          (?$ (if (looking-at "\\$(") (substitution #'runbook-check--dollar) (runbook-check--dollar)))
+          (?` (substitution #'runbook-check--backquoted))
+          (_ (forward-char)))))
+    (push (cons beg (point)) runbook-check--quoted))
   (unless (eobp) (forward-char)))
 
 (defun runbook-check--backquoted ()
@@ -355,6 +404,7 @@ usually is, for whoever runs it: its own assignments count for it."
       (let ((beg (point)))
         (while (and (not (eobp)) (not (eq (char-after) ?\')))
           (if (eq (char-after) ?\\) (runbook-check--skip-escape) (forward-char)))
+        (push (cons beg (point)) runbook-check--quoted)
         (runbook-check--scan-literal beg (point) 'single)
         (unless (eobp) (forward-char))))
      ((looking-at "\\$\"") (forward-char) (runbook-check--double-quoted))
@@ -483,15 +533,28 @@ STRIP is non-nil for <<-, which strips leading tabs."
 
 (defun runbook-check-command-placeholders (command scan)
   "Return the placeholders in COMMAND, whose `runbook-check-scan-shell' is SCAN.
-A <word> counts outside heredoc bodies, \"...\" as a word of its own."
-  (let ((outside (copy-sequence command)))
+Each is (TEXT . QUOTED), QUOTED non-nil for a <word> in quotes, which
+may be literal text.  A <word> counts outside heredoc bodies, \"...\"
+as a word of its own."
+  (let ((outside (copy-sequence command))
+        (case-fold-search nil)
+        (start 0)
+        words)
     (pcase-dolist (`(,beg . ,end) (plist-get scan :heredocs))
       (cl-loop for i from (1- beg) below (1- end)
                unless (eq (aref outside i) ?\n)
                do (aset outside i ?\s)))
-    (append (runbook-check--matches runbook-check--placeholder-word-regexp outside 1)
-            (runbook-check--marker-placeholders command)
-            (and (assoc "..." (plist-get scan :words)) '("...")))))
+    (while (string-match runbook-check--placeholder-word-regexp outside start)
+      (let ((pos (1+ (match-beginning 1))))
+        (cl-pushnew (cons (match-string 1 outside)
+                          (and (cl-some (lambda (region) (and (<= (car region) pos) (< pos (cdr region))))
+                                        (plist-get scan :quoted))
+                               t))
+                    words :test #'equal)
+        (setq start (match-end 1))))
+    (append (nreverse words)
+            (mapcar #'list (runbook-check--marker-placeholders command))
+            (and (assoc "..." (plist-get scan :words)) '(("..."))))))
 
 
 ;;; Findings
@@ -610,6 +673,29 @@ for a finding and LINE-OF a function from a scan position to its line."
               findings))))
     (nreverse findings)))
 
+(defun runbook-check--slot-assignment-findings (scan variables where line-of)
+  "Return a warning for each empty slot the block assigns, then reads.
+SCAN is the block's `runbook-check-scan-shell', VARIABLES those of its
+`runbook--resolve-block', WHERE and LINE-OF as for
+`runbook-check--variable-findings'.  Only an assignment that is a whole
+command counts, and a read by the block's shell after it."
+  (let (findings)
+    (dolist (variable variables)
+      (when-let* ((name (plist-get variable :empty-slot-name))
+                  (assignment (assoc name (plist-get scan :standalone-assignments)))
+                  ((cl-some (lambda (event)
+                              (pcase-let ((`(,kind ,event-name ,pos ,literal) event))
+                                (and (eq kind 'ref) (equal event-name name) (not literal)
+                                     (> pos (cdr assignment)))))
+                            (plist-get scan :events))))
+        (push (runbook-check--finding
+               (plist-put (copy-sequence where) :line (funcall line-of (cdr assignment)))
+               'warning "empty-slot-assignment"
+               (format "%s= in the shell does not fill the empty slot %s, and the step is refused while it is empty: drop the declaration if %s is only the block's own, or fill the slot with :extract in an earlier block or :INPUT in an earlier step"
+                       name (plist-get variable :source) name))
+              findings)))
+    (nreverse findings)))
+
 (defun runbook-check--block-findings (block info step-where declared runner)
   "Return the findings of one block of a step, before :nocheck.
 BLOCK is its plist of `runbook--resolve-block', INFO its
@@ -632,17 +718,29 @@ step's runner."
     (setq findings
           (runbook-check--variable-findings
            scan (append declared (mapcar #'car (plist-get call :defaults))) where line-of))
-    (dolist (placeholder (runbook-check-command-placeholders command scan))
-      (push (runbook-check--finding where 'error "placeholder"
-                                    (format "placeholder %s in the command; use a runbook variable" placeholder))
+    (pcase-dolist (`(,placeholder . ,quoted) (runbook-check-command-placeholders command scan))
+      (push (if quoted
+                (runbook-check--finding where 'warning "placeholder-quoted"
+                                        (format "placeholder %s in quotes in the command: use a runbook variable, or, if it is literal text, :nocheck placeholder-quoted"
+                                                placeholder))
+              (runbook-check--finding where 'error "placeholder"
+                                      (format "placeholder %s in the command; use a runbook variable" placeholder)))
             findings))
     (pcase-dolist (`(,key . ,label) '((:where . ":where") (:expect . ":expect")))
       (when-let* ((value (cdr (assq key params))))
         (dolist (placeholder (runbook-check-value-placeholders (format "%s" value)))
-          (push (runbook-check--finding where 'error "placeholder"
-                                        (format "placeholder %s in %s %s; write the real value"
-                                                placeholder label value))
+          ;; :expect holds text to look for, where a <word> may be literal.
+          (push (if (and (eq key :expect) (string-prefix-p "<" placeholder))
+                    (runbook-check--finding where 'warning "placeholder-quoted"
+                                            (format "placeholder %s in %s %s: write the real value, or, if it is literal text, :nocheck placeholder-quoted"
+                                                    placeholder label value))
+                  (runbook-check--finding where 'error "placeholder"
+                                          (format "placeholder %s in %s %s; write the real value"
+                                                  placeholder label value)))
                 findings))))
+    (setq findings (append (reverse (runbook-check--slot-assignment-findings
+                                     scan (plist-get block :variables) where line-of))
+                           findings))
     (when-let* ((body (plist-get info :body))
                 (lines (cl-count-if-not #'string-blank-p (split-string body "\n")))
                 ((> lines runbook-check-max-block-lines)))
@@ -822,6 +920,83 @@ A phase is a top-level heading holding steps."
             findings))
     (nreverse findings)))
 
+;;; Org structure
+
+(defun runbook-check--displaced-steps (tree)
+  "Return positions in Org TREE with a fused heading before a displaced ID drawer.
+A heading run into the text before it (\"... text.** TODO Step\") is no
+heading, so its :PROPERTIES: drawer is a plain `drawer', not the
+`property-drawer' of a step."
+  (org-element-map tree 'drawer
+    (lambda (drawer)
+      (when (and (string-equal-ignore-case (org-element-property :drawer-name drawer) "PROPERTIES")
+                 (eq (org-element-type (org-element-parent drawer)) 'section))
+        (let ((case-fold-search t)
+              (start (org-element-begin drawer)))
+          (when (org-with-point-at (org-element-contents-begin drawer)
+                  (re-search-forward "^[ \t]*:ID:[ \t]+[^ \t\n]" (org-element-contents-end drawer) t))
+            (org-with-point-at start
+              (forward-line -1)
+              (let ((case-fold-search nil))
+                (when (and (eq (org-element-type (org-element-at-point)) 'paragraph)
+                           (looking-at (concat "[ \t]*[^* \t\n].*\\*+ +" (regexp-opt runbook--statuses t)
+                                               " +[^ \t\n]")))
+                  (point))))))))))
+
+(defun runbook-check--orphan-results (tree)
+  "Return positions of results markers in Org TREE that no src or CALL claims.
+Use Babel's positional association for anonymous results.  A surviving
+name prevents warning on ambiguous duplicate markers.  Neither says
+anything about the freshness of the results, whose text is not read."
+  (let ((names (make-hash-table :test #'equal))
+        (positions (make-hash-table :test #'eql))
+        (case-fold-search t)
+        orphans)
+    (org-element-map tree '(src-block babel-call)
+      (lambda (block)
+        (if-let* ((name (org-element-property :name block)))
+            (puthash (downcase name) t names)
+          (when-let* ((pos (org-with-point-at (org-element-post-affiliated block)
+                             (org-babel-where-is-src-block-result))))
+            (puthash pos t positions)))))
+    (org-element-map tree org-element-all-elements
+      (lambda (element)
+        (let ((keyword (eq (org-element-type element) 'keyword)))
+          (when (or keyword (org-element-property :results element))
+            ;; Look only at the parsed keyword and affiliated headers,
+            ;; never at the result element's body.
+            (let* ((body (org-element-post-affiliated element))
+                   (limit (if keyword (org-with-point-at body (line-end-position)) body)))
+              (org-with-point-at (org-element-begin element)
+                (while (re-search-forward org-babel-result-regexp limit t)
+                  (let ((pos (match-beginning 0))
+                        (name (string-trim-right (buffer-substring-no-properties (point) (line-end-position)))))
+                    (unless (or (gethash pos positions) (gethash (downcase name) names))
+                      (push pos orphans))))))))))
+    (nreverse orphans)))
+
+(defun runbook-check--structure-findings (steps)
+  "Return the findings of the Org structure: displaced steps, orphan results.
+STEPS as `runbook-check-findings' has them; an orphan result under a
+step is reported on that step."
+  (let ((tree (org-element-parse-buffer)))
+    (append
+     (mapcar (lambda (pos)
+               (runbook-check--finding
+                (list :line (runbook-check--line pos)) 'error "displaced-step"
+                "a step heading run into the text before it, its :PROPERTIES: drawer with an :ID: below: Org sees no heading there; start the heading on a line of its own"))
+             (runbook-check--displaced-steps tree))
+     (mapcar (lambda (pos)
+               (let* ((heading (org-with-point-at pos
+                                  (unless (org-before-first-heading-p) (org-back-to-heading t) (point))))
+                      (where (if (and heading (cl-find heading steps :key (lambda (step) (plist-get step :pos))))
+                                 (runbook-check--heading-where heading steps)
+                               (list :line (runbook-check--line pos)))))
+                 (runbook-check--finding
+                  (plist-put where :line (runbook-check--line pos)) 'warning "orphan-result"
+                  "a #+RESULTS: marker no src block or #+CALL claims, left by one removed or moved: delete it with its output")))
+             (runbook-check--orphan-results tree)))))
+
 (defun runbook-check-findings ()
   "Return the findings of the runbook in the current buffer, by line.
 Each is a plist :id :row :block :line :level :code :message; :level is
@@ -841,6 +1016,7 @@ Each is a plist :id :row :block :line :level :code :message; :level is
                 (car scopes)
                 (runbook-check--duplicate-findings steps)
                 (runbook-check--phase-findings steps)
+                (runbook-check--structure-findings steps)
                 (mapcan (lambda (step) (runbook-check--step-findings step file-problems)) steps))
         #'< :key (lambda (finding) (plist-get finding :line)))))))
 

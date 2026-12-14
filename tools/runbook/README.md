@@ -473,22 +473,28 @@ runbook check FILE [--json]
   |---|---|---|
   | `problem` | error | what `status` and `preview` report: no `:ID:`, matrix rows, an unknown `#+CALL` or `:REVIEW:`, `:where`, mixed runners, declarations, ... (not blockers, not slots still empty) |
   | `undeclared-variable` | error | a lowercase `$x` or `${x}` that is no runbook variable in scope, not `sl_*`, and not assigned earlier in the block (`x=`, `for x in`, `read [-flags] x`, `local`, `export`, `declare`, `readonly`, `mapfile`, `printf -v`, `((x=...))`): the shell would get it unset |
-  | `placeholder` | error | `<word>`, `XXX`, `TODO`, `FIXME`, `CHANGEME`, `# ←` or a lone `...` argument in a command, or in a `:VAR-x:`, `:WHERE:`/`:where` or `:expect` value; `<`, `<<`, `<<<`, `<(` and heredoc bodies are no `<word>` |
+  | `placeholder` | error | `<word>` outside quotes, `XXX`, `TODO`, `FIXME`, `CHANGEME`, `# ←` or a lone `...` argument in a command, or one of them in a `:VAR-x:` or `:WHERE:`/`:where` value; any but `<word>` in an `:expect` value; `<`, `<<`, `<<<`, `<(` and heredoc bodies are no `<word>` |
   | `duplicate-id` | error | a step outside a matrix row with the `:ID:` of an earlier one |
+  | `displaced-step` | error | a step heading run into the text before it (`... text.** TODO Step` above a `:PROPERTIES:` drawer with an `:ID:`), which Org sees as no heading |
   | `bad-nocheck` | error | `:nocheck` naming no warning a block can silence |
   | `quoted-variable` | warning | an undeclared lowercase `$x` in single quotes or a quoted heredoc (`<<'EOF'`), left to whatever runs that text, usually a remote shell; not when that text assigns it |
+  | `placeholder-quoted` | warning | a `<word>` in single or double quotes in a command (not in a `$(...)` there), or in an `:expect` value: a placeholder, or literal text such as `'<title>'` |
+  | `empty-slot-assignment` | warning | a block assigns a declared slot that is still empty (`x=...` as a command of its own, not in a pipeline, subshell or `$(...)`) and reads `$x` after it: a shell assignment fills no slot, and the step is refused while the slot is empty; a warning, as an earlier step may fill it |
   | `long-block` | warning | a block of more than 5 non-blank lines, continuations and heredoc bodies included |
   | `manual-commands` | warning | several top-level commands in a block of a `:RUNNER: manual` step, whose copy has no errexit; a pipeline, `&&`/`\|\|` list or compound command is one |
   | `no-expect` | warning | a step whose last block has no `:expect`; not input or manual steps, steps of a Preconditions phase, or a last block with `:extract` |
   | `agnt-stub` | warning | an `AGNT` step without blocks: a phase checkpoint, the phase not written yet |
   | `long-phase` | warning | a phase with more than 7 steps (a matrix phase counts its columns) |
   | `first-phase` | warning | a first phase (top-level heading with steps) that is not Preconditions: its title's first word, or a `:preconditions:` tag |
+  | `orphan-result` | warning | a `#+RESULTS:` marker no src block or `#+CALL` claims, by name or by position, left by a removed block; its text is not read |
 
-  A block silences `quoted-variable`, `long-block`, `manual-commands`
-  and `no-expect` (its step's, as its last block) with `:nocheck CODE`;
+  A block silences `quoted-variable`, `placeholder-quoted`,
+  `empty-slot-assignment`, `long-block`, `manual-commands` and
+  `no-expect` (its step's, as its last block) with `:nocheck CODE`;
   errors can never be silenced. The shell is scanned by a heuristic,
   quotes, escapes, `$(...)`, heredocs and compound commands included,
-  never run.
+  never run. The check writes nothing and reads neither logs, results
+  nor the sensitive store.
 
 Values only the Emacs host has are never read: a sensitive value it
 keeps is `"value": "••••", "masked": true, "resolvable_here": false`,

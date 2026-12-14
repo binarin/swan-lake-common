@@ -42,21 +42,30 @@ Errors, never silenced:
 - `undeclared-variable`: a lowercase `$x` that is no runbook variable in
   scope, not `sl_*`, and not assigned earlier in the block (`x=`, `for x
   in`, `read x`, `local`, `export`, ...). Declare it, or fix the typo.
-- `placeholder`: `<word>`, `XXX`, `TODO`, `FIXME`, `CHANGEME`, `# ←` or
-  a lone `...` in a command or a `:VAR-x:`, `:WHERE:` or `:expect`
-  value.
-- `duplicate-id`; `bad-nocheck`, a `:nocheck` naming no block warning.
+- `placeholder`: `<word>` outside quotes, `XXX`, `TODO`, `FIXME`,
+  `CHANGEME`, `# ←` or a lone `...` in a command or a `:VAR-x:` or
+  `:WHERE:` value; any but `<word>` in an `:expect` value.
+- `duplicate-id`; `displaced-step`, a step heading run into the text
+  before it, which Org does not see; `bad-nocheck`, a `:nocheck` naming
+  no block warning.
 
-Warnings; a block silences the first four with `:nocheck CODE[,CODE]`:
+Warnings; a block silences the first six with `:nocheck CODE[,CODE]`:
 - `quoted-variable`: an undeclared `$x` in single quotes or a quoted
   heredoc, so not this shell's: fine for a remote shell's own variable.
+- `placeholder-quoted`: a `<word>` in quotes in a command, or in
+  `:expect`: a placeholder, or literal text such as `'<title>'`.
+- `empty-slot-assignment`: the block assigns a declared, still empty
+  slot (`x=...`) and reads it; that fills no slot, and the step is
+  refused while it is empty. Drop the declaration for the block's own
+  variable, or fill the slot by `:extract` or `:INPUT` earlier.
 - `long-block`: more than 5 lines.
 - `manual-commands`: several commands in a manual step's block, copied
   without errexit.
 - `no-expect`: a step's last block has no `:expect` (not input, manual
   or Preconditions steps, nor an `:extract` block).
 - `agnt-stub` (a phase checkpoint), `long-phase` (more than 7 steps),
-  `first-phase` (not Preconditions).
+  `first-phase` (not Preconditions), `orphan-result` (a `#+RESULTS:`
+  marker no block claims: delete it).
 
 ## Verify after editing
 

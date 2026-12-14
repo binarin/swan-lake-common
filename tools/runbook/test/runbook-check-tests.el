@@ -131,17 +131,32 @@ DECLARED are the names of the runbook variables in scope."
 ;;; Placeholders
 
 (defun runbook-check-test-placeholders (command)
-  "Return the placeholders in COMMAND."
+  "Return the placeholders in COMMAND, (TEXT . QUOTED) each."
   (runbook-check-command-placeholders command (runbook-check-scan-shell command)))
 
 (ert-deftest runbook-check-test-command-placeholders ()
-  (should (equal (runbook-check-test-placeholders "rsync -a build/ <host>:/srv/") '("<host>")))
-  (should (equal (runbook-check-test-placeholders "ssh \"root@<your-host.example>\"") '("<your-host.example>")))
+  (should (equal (runbook-check-test-placeholders "rsync -a build/ <host>:/srv/") '(("<host>"))))
   (dolist (marker '("XXX" "TODO" "FIXME" "CHANGEME"))
-    (should (equal (runbook-check-test-placeholders (format "curl -H 'Token: %s' x" marker)) (list marker))))
-  (should (equal (runbook-check-test-placeholders "systemctl restart app # ← the unit") '("# ←")))
-  (should (equal (runbook-check-test-placeholders "ls -l ...") '("...")))
-  (should (equal (runbook-check-test-placeholders "cat <<EOF\npassword CHANGEME\nEOF") '("CHANGEME"))))
+    (should (equal (runbook-check-test-placeholders (format "curl -H 'Token: %s' x" marker)) (list (list marker)))))
+  (should (equal (runbook-check-test-placeholders "systemctl restart app # ← the unit") '(("# ←"))))
+  (should (equal (runbook-check-test-placeholders "ls -l ...") '(("..."))))
+  (should (equal (runbook-check-test-placeholders "cat <<EOF\npassword CHANGEME\nEOF") '(("CHANGEME"))))
+  ;; Ported from the check that was in runbook-cli.el.
+  (dolist (command '("echo <...>" "echo <target-host>" "echo XXX" "echo ready # ← finish"))
+    (should (runbook-check-test-placeholders command))
+    (should-not (cl-some #'cdr (runbook-check-test-placeholders command)))))
+
+(ert-deftest runbook-check-test-quoted-placeholders ()
+  ;; A <word> in quotes may be literal text: it is QUOTED.
+  (should (equal (runbook-check-test-placeholders "ssh \"root@<your-host.example>\"") '(("<your-host.example>" . t))))
+  (should (equal (runbook-check-test-placeholders "echo '<b>' $'<i>'") '(("<b>" . t) ("<i>" . t))))
+  (should (equal (runbook-check-test-placeholders "ssh <host> \"echo <host>\"") '(("<host>") ("<host>" . t))))
+  ;; A $(...) or `...` in double quotes is no quoted text.
+  (should (equal (runbook-check-test-placeholders "echo \"$(ssh <host> uptime) `cat <file>`\"")
+                 '(("<host>") ("<file>"))))
+  (should (equal (runbook-check-test-placeholders "echo \"$(echo '<x>')\"") '(("<x>" . t))))
+  ;; Markers are placeholders in quotes too.
+  (should (equal (runbook-check-test-placeholders "echo \"XXX\"") '(("XXX")))))
 
 (ert-deftest runbook-check-test-not-placeholders ()
   ;; Redirections and heredocs.
@@ -161,6 +176,39 @@ DECLARED are the names of the runbook variables in scope."
                      "grep '\\<word\\>' f"
                      "echo TODOS MY_FIXME"))
     (should-not (runbook-check-test-placeholders command))))
+
+(ert-deftest runbook-check-test-placeholder-quoted ()
+  ;; In a command: a warning in quotes, an error outside them.
+  (should (equal (runbook-check-test-findings
+                  (concat runbook-check-test-head
+                          (runbook-check-test-step "quoted" "grep -c '<title>' page.html")
+                          (runbook-check-test-step "bare" "ssh <host> uptime")))
+                 '("quoted block 1: warning placeholder-quoted" "bare block 1: error placeholder")))
+  ;; In :expect: a <word> warns, other placeholders are errors.
+  (should (equal (runbook-check-test-findings
+                  (concat runbook-check-test-head
+                          "** TODO Page\n:PROPERTIES:\n:ID: page\n:END:\n"
+                          "#+begin_src bash :expect contains \"<title>\"\ncat page.html\n#+end_src\n"
+                          "** TODO Marker\n:PROPERTIES:\n:ID: marker\n:END:\n"
+                          "#+begin_src bash :expect contains \"XXX\"\ncat page.html\n#+end_src\n"))
+                 '("page block 1: warning placeholder-quoted" "marker block 1: error placeholder")))
+  (should (equal (runbook-check-test-messages
+                  (concat runbook-check-test-head (runbook-check-test-step "quoted" "grep -c '<title>' page.html")))
+                 '("quoted block 1: warning placeholder-quoted: placeholder <title> in quotes in the command: use a runbook variable, or, if it is literal text, :nocheck placeholder-quoted")))
+  ;; Warnings alone exit 0.
+  (should (equal (cdr (runbook-check-test-run
+                       (concat runbook-check-test-head (runbook-check-test-step "quoted" "grep -c \"<title>\" page.html"))))
+                 0))
+  ;; :nocheck placeholder-quoted silences the warnings, never the error.
+  (should-not (runbook-check-test-findings
+               (concat runbook-check-test-head
+                       "** TODO Page\n:PROPERTIES:\n:ID: page\n:END:\n"
+                       "#+begin_src bash :expect contains \"<title>\" :nocheck placeholder-quoted\n"
+                       "grep '<title>' page.html\n#+end_src\n")))
+  (should (equal (runbook-check-test-findings
+                  (concat runbook-check-test-head
+                          (runbook-check-test-step "bare" "ssh <host> uptime" nil ":nocheck placeholder-quoted")))
+                 '("bare block 1: error placeholder"))))
 
 (ert-deftest runbook-check-test-value-placeholders ()
   (should (equal (runbook-check-test-findings
@@ -324,6 +372,167 @@ helper() { echo \"$1 $typo\"; }
                  (concat runbook-check-test-head (runbook-check-test-step "auto" "a\nb"))))))
 
 
+;;; Empty slots assigned in the shell
+
+(defun runbook-check-test-slot-book (command &optional value)
+  "Return a book whose step `use' runs COMMAND, with a slot `slot' of VALUE."
+  (concat "#+TODO: TODO NEXT FAIL AGNT | DONE CNCL\n#+PROPERTY: VAR-slot" (if value (concat " " value) "") "\n"
+          "* Preconditions\n" (runbook-check-test-step "use" command)))
+
+(ert-deftest runbook-check-test-empty-slot-assignment ()
+  (dolist (command '("slot=$(printf %s fixture)\nprintf '%s\\n' \"$slot\""
+                     "slot=\"$(printf '%s' fixture)\"\nprintf '%s\\n' \"$slot\""
+                     "slot=ready; echo \"${slot}\""
+                     "if true; then slot=x; fi\necho \"$slot\""))
+    (should (equal (cons command (runbook-check-test-findings (runbook-check-test-slot-book command)))
+                   (list command "use block 1: warning empty-slot-assignment"))))
+  (should (equal (runbook-check-test-messages (runbook-check-test-slot-book "slot=ready; echo \"$slot\""))
+                 '("use block 1: warning empty-slot-assignment: slot= in the shell does not fill the empty slot #+PROPERTY: VAR-slot, and the step is refused while it is empty: drop the declaration if slot is only the block's own, or fill the slot with :extract in an earlier block or :INPUT in an earlier step")))
+  ;; On the assignment's line.
+  (let ((json (json-parse-string (car (runbook-check-test-run (runbook-check-test-slot-book "echo ok\nslot=1\necho \"$slot\"") "--json"))
+                                 :object-type 'alist :array-type 'list :null-object nil)))
+    (should (equal (alist-get 'line (car (alist-get 'findings json))) 10)))
+  ;; Not when the slot is filled, nor undeclared, nor silenced.
+  (should-not (runbook-check-test-findings (runbook-check-test-slot-book "slot=ready; echo \"$slot\"" "sample")))
+  (should-not (runbook-check-test-findings
+               (concat runbook-check-test-head (runbook-check-test-step "use" "slot=ready; echo \"$slot\""))))
+  (should-not (runbook-check-test-findings
+               (concat "#+TODO: TODO NEXT FAIL AGNT | DONE CNCL\n#+PROPERTY: VAR-slot\n* Preconditions\n"
+                       (runbook-check-test-step "use" "slot=ready; echo \"$slot\"" nil ":nocheck empty-slot-assignment")))))
+
+(ert-deftest runbook-check-test-empty-slot-assignment-needs-standalone-assignment-and-read ()
+  ;; An assignment for one command, in a pipeline, a subshell or quotes,
+  ;; or a read before it or in quotes, is no such assignment.
+  (dolist (command '("printf '%s' 'slot=$(printf %s literal)'\nprintf '%s' \"$slot\""
+                     "echo slot=argument\necho \"$slot\""
+                     "slot=only_for_true true\necho \"$slot\""
+                     "slot=pipe | echo \"$slot\""
+                     "echo x | slot=pipe\necho \"$slot\""
+                     "(slot=subshell)\necho \"$slot\""
+                     "echo \"$(slot=inner)\" \"$slot\""
+                     "echo \"$slot\"\nslot=too_late"
+                     "slot=first\necho '$slot' \\$slot"
+                     "# slot=comment\necho \"$slot\""
+                     "cat <<EOF\nslot=heredoc\nEOF\necho \"$slot\""))
+    (should-not (and (member "use block 1: warning empty-slot-assignment"
+                             (runbook-check-test-findings (runbook-check-test-slot-book command)))
+                     command))))
+
+(ert-deftest runbook-check-test-empty-slot-filled-earlier ()
+  ;; A slot an earlier step fills by :extract is state, and a block that
+  ;; only reads it is fine.
+  (should-not (runbook-check-test-findings
+               (concat "#+TODO: TODO NEXT FAIL AGNT | DONE CNCL\n#+PROPERTY: VAR-temporal_ip\n* Preconditions\n"
+                       (runbook-check-test-step "stage" "printf '%s\\n' sample" nil ":extract (temporal_ip \"^sample$\")")
+                       (runbook-check-test-step "consume" "printf '%s\\n' \"$temporal_ip\""))))
+  ;; A #+CALL argument from an input slot is fine; from no variable, a problem.
+  (let ((book (concat "#+TODO: TODO NEXT FAIL AGNT | DONE CNCL\n#+PROPERTY: VAR-future\n* Preconditions\n"
+                      "** TODO Ask\n:PROPERTIES:\n:ID: input\n:INPUT: future\n:END:\n"
+                      "** TODO Use\n:PROPERTIES:\n:ID: use\n:END:\n#+CALL: show(label=$future)\n"
+                      "* Library :library:\n#+name: show\n#+begin_src sh :var label=default :expect contains \"x\"\n"
+                      "printf '%s' \"$label\"\n#+end_src\n")))
+    (should-not (runbook-check-test-findings book))
+    (should (equal (runbook-check-test-findings (string-replace "label=$future" "label=$absent" book))
+                   '("use block 1: error problem")))))
+
+
+;;; Org structure
+
+(ert-deftest runbook-check-test-displaced-step ()
+  (let ((book "#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+* Preconditions
+** TODO Previous step
+:PROPERTIES:
+:ID: previous
+:END:
+This mentions ** TODO without an attached drawer.
+Previous prose was fused.** TODO The lost step
+:PROPERTIES:
+:ID: lost
+:WHERE: fixture:/srv
+:END:
+#+begin_src sh :expect contains \"ready\"
+echo ready
+#+end_src
+"))
+    (should (equal (runbook-check-test-findings book) '("line 8: error displaced-step")))
+    (should (equal (cdr (runbook-check-test-run book)) 1))
+    ;; Not on prose that only mentions a heading, nor once it is fixed.
+    (should-not (runbook-check-test-findings
+                 (string-replace "Previous prose was fused.\n"
+                                 "#+begin_src sh :expect contains \"p\"\necho p\n#+end_src\n"
+                                 (string-replace "fused.** TODO" "fused.\n** TODO" book))))))
+
+(ert-deftest runbook-check-test-orphan-result ()
+  (let ((book "#+TODO: TODO NEXT FAIL AGNT | DONE CNCL
+* Preconditions
+** TODO First
+:PROPERTIES:
+:ID: first
+:END:
+#+begin_src sh :expect contains \"unchanged\"
+echo unchanged
+#+end_src
+
+#+RESULTS:
+: historical output, not proof of freshness
+* Notes
+#+begin_src sh
+echo now removed
+#+end_src
+
+#+RESULTS[abcdef]:
+: private-orphan-payload
+"))
+    (should-not (runbook-check-test-findings book))
+    (let ((removed (string-replace "#+begin_src sh\necho now removed\n#+end_src\n\n" "" book)))
+      (cl-letf (((symbol-function 'org-babel-read-result)
+                 (lambda (&rest _) (ert-fail "check read a result's text"))))
+        (should (equal (runbook-check-test-messages removed)
+                       '("line 14: warning orphan-result: a #+RESULTS: marker no src block or #+CALL claims, left by one removed or moved: delete it with its output")))
+        ;; A warning: exit 0.
+        (should (equal (cdr (runbook-check-test-run removed)) 0))
+        ;; Under a step, it is the step's.
+        (should (equal (runbook-check-test-findings
+                        (string-replace "#+begin_src sh :expect contains \"unchanged\"\necho unchanged\n#+end_src\n\n" ""
+                                        book))
+                       '("first: error problem" "first: warning orphan-result")))))))
+
+(ert-deftest runbook-check-test-orphan-result-names-and-positions ()
+  (should (equal (runbook-check-test-findings "* Sources in a separate section
+#+name: named-source
+#+begin_src sh
+echo named
+#+end_src
+#+name: named-call
+#+CALL: named-source()
+* Results and a call
+#+RESULTS[abc]: NAMED-SOURCE
+: named at a distance
+#+RESULTS[def]: named-source
+: duplicate name could belong to the surviving block
+#+RESULTS: named-call
+: named call at a distance
+
+#+CALL: named-source()
+
+#+RESULTS:
+: anonymous call result
+
+#+begin_example
+#+RESULTS: literal-not-a-marker
+#+end_example
+
+#+RESULTS[abc]: deleted-name
+: a named orphan
+
+#+RESULTS:
+
+Final prose.
+")
+                 '("line 25: warning orphan-result" "line 28: warning orphan-result"))))
+
+
 ;;; :nocheck
 
 (ert-deftest runbook-check-test-nocheck ()
@@ -376,9 +585,53 @@ b-inspect@b block 1: warning long-block: 6 lines, more than 5: split it into blo
     (should (equal (cdr (runbook-check-test-run warned)) 0))
     (should (equal (runbook-check-test-run (concat runbook-check-test-head (runbook-check-test-step "a" "echo ok")) "--json")
                    (cons "{\"errors\":0,\"warnings\":0,\"findings\":[]}\n" 0))))
+  ;; It reads no sensitive store, logs or results, and writes nothing.
+  (runbook-check-test-with-file
+   (concat runbook-check-test-head
+           ":PROPERTIES:\n:VAR-kept+sensitive: ••••\n:END:\n"
+           (runbook-check-test-step "a" "echo \"${#kept}\" ok")
+           "#+RESULTS:\n: private-result\n")
+   (lambda (file)
+     (let ((before (with-temp-buffer (insert-file-contents-literally file) (buffer-string))))
+       (cl-letf (((symbol-function 'runbook--read-store) (lambda (&rest _) (ert-fail "Read the sensitive store")))
+                 ((symbol-function 'runbook-cli--result-tail) (lambda (&rest _) (ert-fail "Read results")))
+                 ((symbol-function 'runbook-cli--logs) (lambda (&rest _) (ert-fail "Read logs"))))
+         (should (equal (runbook-cli-run (list "check" file)) '("" . 0))))
+       (should (equal before (with-temp-buffer (insert-file-contents-literally file) (buffer-string)))))))
   (should-error (runbook-cli-run '("check")) :type 'runbook-cli-usage)
   (should-error (runbook-cli-run '("check" "a" "b")) :type 'runbook-cli-usage)
   (should-error (runbook-cli-run '("check" "/nonexistent/book.org"))))
+
+
+;;; The batch command
+
+(defun runbook-check-test-batch (&rest args)
+  "Run `runbook-cli-batch' on ARGS; return (EXIT-STATUS OUTPUT MESSAGE)."
+  (let ((command-line-args-left (cons "--" args))
+        message-text)
+    (cl-letf (((symbol-function 'kill-emacs) (lambda (status &rest _) (throw 'exit status)))
+              ((symbol-function 'message)
+               (lambda (pattern &rest fmt-args) (setq message-text (apply #'format pattern fmt-args)))))
+      (let* (status
+             (output (with-output-to-string (setq status (catch 'exit (runbook-cli-batch))))))
+        (list status output message-text)))))
+
+(ert-deftest runbook-check-test-batch-exit-status ()
+  (runbook-check-test-with-file
+   (concat runbook-check-test-head (runbook-check-test-step "a" "a\nb\nc\nd\ne\nf"))
+   (lambda (file)
+     (should (equal (seq-take (runbook-check-test-batch "check" file) 2)
+                    '(0 "a block 1: warning long-block: 6 lines, more than 5: split it into blocks, or move a long prefix into the library\n")))))
+  (runbook-check-test-with-file
+   (concat runbook-check-test-head (runbook-check-test-step "a" "echo XXX"))
+   (lambda (file)
+     (pcase-let ((`(,status ,output ,_) (runbook-check-test-batch "check" file "--json")))
+       (should (= status 1))
+       (should (string-search "\"code\":\"placeholder\"" output)))))
+  (pcase-let ((`(,status ,_ ,message) (runbook-check-test-batch "check")))
+    (should (= status 2))
+    (should (string-search "wrong arguments for check" message)))
+  (should (= (car (runbook-check-test-batch "check" "/nonexistent/book.org")) 1)))
 
 
 ;;; The examples
