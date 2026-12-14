@@ -7,6 +7,21 @@ service, `kc` is kubectl for its cluster (see the library pattern), and
 
 ## Variables and slots
 
+If `dev` isn't a runbook variable, this is an ordinary Bash assignment:
+
+```org
+#+begin_src bash
+dev=/dev/hidraw3; printf '%s\n' "$dev"
+#+end_src
+```
+
+It works in this block only; the next block starts in a fresh shell. If
+an empty `:VAR-dev:` is in scope, the same block is refused: the runner
+resolves `$dev` before Bash can assign it. Use a different shell name
+(e.g. `found_dev`) to compute the value and print it for `:extract`, or
+let the human provide it with `:INPUT`. Read the slot from a later step,
+not another block of the producer.
+
 A value known when you write the runbook is a property on the phase
 (or `#+PROPERTY: VAR-x value` for the whole file); its steps use it as
 `"$x"`. A value known only at run time fills a slot: declare it empty on
@@ -41,8 +56,8 @@ fido2-token -I "$dev"
 #+end_src
 ```
 
-The runner sets `dev=...` before each command that mentions `$dev`; a
-step whose slot is still empty is refused, so the order is enforced.
+`find-key` fills the slot from its output; `check-pin` gets `dev=...` in
+its own shell. A step that references the empty slot is refused.
 The preview shows `dev = /dev/hidraw3 ← :VAR-dev: on "Enrol the key on
 web1", set by find-key`.
 
@@ -56,23 +71,27 @@ Write the regexp so it matches exactly the value you need: several
 distinct matches make the human pick one from a checkbox list, and no
 match fails the step and asks the human to type it.
 
-A one-use id derived in a block is extracted the same way:
+For a changing API or CLI call, capture the ID from the successful
+response and check that exact resource. Don't look up the latest result
+or pick one from history: another action may have created it.
 
 ```org
 ** TODO Start the migration job
 :PROPERTIES:
 :ID: start-migration
 :END:
-Each run starts a new job, named by the time it starts.
-#+begin_src bash :expect contains "created" :extract (job "^job: \\(.*\\)$")
+Check the job returned by this creation, then record it for later steps.
+#+begin_src bash :expect regex "^job\\.batch/migrate-[0-9]+$" :extract (job "^job\\.batch/migrate-[0-9]+$")
 <<kc>>
-id=migrate-$(date +%Y%m%d-%H%M%S); echo "job: $id"
-kc create job "$id" --from=cronjob/migrate
+stamp=$(date +%s%N)
+created=$(kc create job "migrate-$stamp" --from=cronjob/migrate -o name)
+[[ $created =~ ^job\.batch/migrate-[0-9]+$ ]]
+kc get "$created" -o name
 #+end_src
 ```
 
-with `:VAR-job:` declared empty on the phase; later steps use
-`job/"$job"`.
+With `:VAR-job:` declared empty on the phase, `created` stays local to
+this block; `job` carries the verified resource name to later steps.
 
 A secret printed by a command goes into a sensitive slot, from a
 sensitive block: `:VAR-token+sensitive:` on the phase, and
@@ -98,6 +117,15 @@ Emacs host only, and masked everywhere (`••••`).
 :INPUT: user
 :END:
 The account you log in to the dashboard with.
+
+** TODO Show the selected account
+:PROPERTIES:
+:ID: show-account
+:END:
+Confirm which account to use before asking for its code.
+#+begin_src bash :expect regex "^account: .+$"
+printf 'account: %s\n' "$user"
+#+end_src
 
 ** TODO Type the one-time code
 :PROPERTIES:
@@ -203,6 +231,22 @@ ssh -n -o BatchMode=yes web1 'systemctl is-active app'
 Shell variables inside the single quotes expand remotely. To pass a
 runbook variable, expand and shell-quote it locally for the remote shell.
 
+For several hosts, check each probe's exit and require meaningful
+output; empty stdout is not success. Check the assignment itself when
+capturing output, not `echo "$(...)"`, which returns `echo`'s status.
+If the remote command has several parts, propagate their failures there
+as well (e.g. use `&&`, not `;`, between required commands).
+
+```org
+#+begin_src bash :expect lines 2
+for host in web1 web2; do
+  state=$(timeout 8s ssh -n -o BatchMode=yes "$host" 'systemctl is-active app') || { printf 'probe failed on %s\n' "$host" >&2; exit 1; }
+  [[ $state == active ]] || { printf 'unexpected state on %s: %s\n' "$host" "$state" >&2; exit 1; }
+  printf '%s: %s\n' "$host" "$state"
+done
+#+end_src
+```
+
 ## Files between blocks
 
 `$sl_tmp` is a directory on the Emacs host, the same for every step,
@@ -212,10 +256,26 @@ one reads. It doesn't exist on another host's steps.
 
 ```org
 #+begin_src bash
-curl -fsS https://app.example.com/api/status > "$sl_tmp/status.json"
+curl -fsS --connect-timeout 2 --max-time 5 https://app.example.com/api/status > "$sl_tmp/status.json"
 #+end_src
 #+begin_src bash :expect contains "ready"
 jq -r .state "$sl_tmp/status.json"
+#+end_src
+```
+
+## Targeted API and network preflight
+
+From the host that will make the real request, check the route, access
+and response shape with the smallest read-only request using the same
+credentials. Bound connection and request time. Query one resource or
+use a narrow filter and a page limit; don't fetch all history to prove
+access. Use a probe that doesn't alter what the demo will observe (see
+DNS below).
+
+```org
+#+begin_src bash :expect lines ">=1"
+curl -fsS --connect-timeout 2 --max-time 5 https://app.example.com/api/status \
+  | jq -er '.state | select(type == "string" and length > 0)'
 #+end_src
 ```
 
@@ -242,9 +302,10 @@ not-found result, don't infer absence from an unsuccessful call.
 
 ## Retry loop with a timeout
 
-For anything eventually consistent: a service coming up, a record
-propagating. Commands in an `if` condition don't trip errexit, so a
-failed try just loops. Say the timeout in the failure message.
+For eventually consistent checks, bound each request and wrap the whole
+loop (including sleeps) in `timeout`. A fixed number of tries alone
+isn't a deadline. An `until` condition can fail without tripping errexit;
+only print success after the probe passes.
 
 ```org
 ** TODO Check the app answers
@@ -252,13 +313,26 @@ failed try just loops. Say the timeout in the failure message.
 :ID: app-reachable
 :END:
 It may take a minute after the deploy.
-#+begin_src bash :expect contains "up after"
-for i in $(seq 30); do
-  if curl -fsS -o /dev/null https://app.example.com/healthz; then echo "up after $i tries"; exit 0; fi
-  sleep 10
-done; echo "not up after 5 minutes"; exit 1
+#+begin_src bash :expect contains "app is up"
+timeout --kill-after=2s 5m bash -euo pipefail -c '
+  until curl -fsS --connect-timeout 2 --max-time 5 https://app.example.com/healthz | grep -Fx ready >/dev/null; do sleep 10; done
+  echo "app is up"
+' || { rc=$?; echo "health check failed (exit $rc; deadline 5 minutes)" >&2; exit "$rc"; }
 #+end_src
 ```
+
+## Evidence that depends on a later event
+
+Name the exact resource and the earliest valid time (with time zone) or
+required event. Make the check refuse to pass until that gate is met;
+record the time or invocation ID of the actual event on the target host.
+An early result or a hand-marked `DONE` isn't proof.
+
+For a scheduled tmpfiles cleanup demo, use `stat` to record the test
+file's relevant timestamps without reading its contents: a read can
+refresh atime and change whether the file qualifies. Check the exact file
+after the age threshold and a recorded scheduled cleanup after that
+threshold; don't trigger a cleanup just to get a passing result.
 
 ## DNS: never query a name before it exists
 
@@ -286,13 +360,12 @@ cd ~/src/infra/dns && dnscontrol preview
 :PROPERTIES:
 :ID: dns-resolves
 :END:
-Waits a minute before the first lookup, then retries for ten.
+Waits a minute before the first lookup, with an overall 11-minute deadline.
 #+begin_src bash :expect contains "app canary"
-sleep 60
-for i in $(seq 20); do
-  if dig +short TXT canary.example.com | grep -F 'app canary'; then exit 0; fi
-  sleep 30
-done; echo "no record after 11 minutes"; exit 1
+timeout --kill-after=2s 11m bash -euo pipefail -c '
+  sleep 60
+  until dig +time=2 +tries=1 +short TXT canary.example.com | grep -F "app canary"; do sleep 30; done
+' || { rc=$?; echo "DNS check failed (exit $rc; deadline 11 minutes)" >&2; exit "$rc"; }
 #+end_src
 ```
 
@@ -354,7 +427,7 @@ inline (`foo <<name>> bar`) and never `<<name(args)>>`.
 The app switches over only once the data is copied.
 #+begin_src bash :expect contains "condition met"
 <<kc>>
-kc wait --for=condition=complete --timeout=10m job/"$job"
+kc wait --for=condition=complete --timeout=10m "$job"
 #+end_src
 
 * Library                                                         :library:
@@ -368,11 +441,10 @@ kc() {
 
 ## One-use ids
 
-A step that creates something that can exist only once (a job name)
-derives the id in the block, prints it, and extracts it into a slot (see
-"Extract a value from the output"), so a re-run gets a fresh one and
-fills the slot again. Later steps use the variable; you read the value
-from the slot or the results.
+For a step that needs a fresh resource name on each run, generate a
+name in the block or let the service allocate it. Extract the verified
+ID returned by the action (see "Extract a value from the output"). A
+re-run fills the slot again; use it, not a search, in later steps.
 
 ## Build ahead, in Preconditions
 

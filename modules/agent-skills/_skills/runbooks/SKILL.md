@@ -14,8 +14,8 @@ state; don't repeat it in chat.
 Also read, when you need them:
 - `patterns.md` (next to this file): copy-ready steps for variables and
   slots, `:extract`, input steps, manual steps, other hosts, `$sl_tmp`,
-  retries, DNS, commits, deploys, libraries, one-use ids and
-  build-ahead.
+  preflight probes, retries, delayed evidence, DNS, commits, deploys,
+  libraries, one-use ids and build-ahead.
 - `reading-state.md`: the `runbook` command, keywords, properties, slots
   and masked values, logs, blocking, fixing a `FAIL`, review points, late
   steps and phase checkpoints.
@@ -38,11 +38,15 @@ to start from that state without the chat or your shell, checkout or
 cached credentials. Distinguish prerequisites, actions and evidence
 that the intended result actually happened.
 
-Do the routine and offline checks you can do yourself. Record what you
-actually checked, where, against which input or revision, and the result
-or log path; don't pass it off as evidence from the human's run. Leave
-genuinely owner-only actions to the human. Prefer executable,
-non-changing checks where possible; don't invent UI navigation.
+Read project guidance first and, if you need an example, use one relevant,
+checked example; don't trawl old runbooks. Learn the interfaces and expected
+behavior you need to write the steps, and test examples offline. Put access,
+tools, credentials and other conditions that depend on the real execution
+host into runnable, non-changing Preconditions there. Don't pre-run the
+step the demo is meant to exercise. Record what you checked, where,
+against which input or revision, and the result or log path; that's not
+evidence from the human's run. Leave owner-only actions to the human;
+don't invent UI navigation.
 
 ## Where it lives
 
@@ -144,12 +148,14 @@ systemctl is-active app
   checked.
 - **Idempotent:** a re-run, or a step the human already did by hand, must
   pass, e.g. `git diff --cached --quiet || git commit ...`.
-- **Eventually consistent checks** (DNS, a service coming up) use a retry
-  loop with a timeout, never one lookup. Never query a DNS name before the
+- **Eventually consistent checks** (DNS, a service coming up) bound both
+  each probe and the whole retry loop. Never query a DNS name before the
   record exists (see `patterns.md`).
-- **Log checks** judge the state after the change: query the current
-  state, or read only the log lines after a marker the same block wrote;
-  never a time window.
+- **Evidence** must match the change. Check the exact returned ID when
+  there is one. Tie log evidence to the real event (e.g. an invocation
+  ID or a marker the block wrote), not just a time window. Don't change
+  the state you mean to observe. For delayed checks, verify the required
+  date or event has actually passed before observing the result.
 - **Sensitive:** `:sensitive t` on any block that may print a secret,
   token or key; its output is never stored.
 - **Where:** set `:WHERE:` on a step or ancestor, or `#+PROPERTY: WHERE`
@@ -159,10 +165,10 @@ systemctl is-active app
   TRAMP name supported by the human's Emacs, e.g. `/rpc:host:dir`;
   `host:dir` means `/ssh:host:dir`. No variables in `WHERE`.
   A command can also call `ssh` explicitly (see `patterns.md`).
-- **No state between blocks:** each block starts in a fresh shell at its
-  effective `WHERE`. The default directory is the runbook's directory,
-  or the human's home when the file is remote. Use absolute paths; `cd`
-  inside the block where needed. Files that must
+- **Fresh shell per block:** shell-local assignments are fine within a
+  block; they don't carry to the next one. The default directory is the
+  runbook's directory, or the human's home when the file is remote. Use
+  absolute paths; `cd` inside the block where needed. Files that must
   outlive a block go into `$sl_tmp`, a directory on the Emacs host kept
   until the runbook is finished (not on a remote `:where`), instead of
   `mktemp`. Results and logs are best effort: output that must be kept,
@@ -173,8 +179,10 @@ systemctl is-active app
   `#+PROPERTY: VAR-x value` for the file); a value known only at run time
   fills an empty slot, `:VAR-x:` declared on the heading above both the
   step that produces it and the steps that use it, by an `:extract`
-  block or an input step (`:INPUT: x`). Commands use `"$x"`. Names are
-  lowercase; nothing passes between sibling phases. See `patterns.md`.
+  block or an input step (`:INPUT: x`). The runner resolves references
+  to declared slots before Bash, so a block can't supply its own empty
+  slot by assigning to that name. Commands use `"$x"`. Names are lowercase;
+  nothing passes between sibling phases. See `patterns.md`.
 - **Secrets** (PIN, token, passphrase) go into `:VAR-x+sensitive:` slots,
   filled by `:INPUT: x+sensitive` or an `:extract` on a `:sensitive t`
   block. The file shows `••••`; the value never reaches you. Never write

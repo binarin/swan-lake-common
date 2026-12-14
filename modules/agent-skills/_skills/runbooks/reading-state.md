@@ -72,11 +72,14 @@ On each step heading:
 ## Variables and slots
 
 - `:VAR-x: value` on a heading (or `#+PROPERTY: VAR-x value`) is a
-  variable for the steps under it. Empty, it is a slot not filled yet:
-  steps that use `$x` are refused until it is.
+  variable for the steps under it. The runner resolves declared variables
+  before Bash starts. A reference to an empty slot blocks the step even
+  if the block assigns that name before using it. An undeclared shell
+  local won't appear in preview's variables and lasts only for its block.
 - `:SET_BY-x: step-id` next to it names the step that filled the slot
-  (an `:extract` block, or an input step with `:INPUT: x`). Read the
-  value from the slot; a re-run fills it again.
+  (an `:extract` block, or an input step with `:INPUT: x`). For a changing
+  action, verify the ID came from the intended attempt before acting on
+  it; a slot may still hold the value from an earlier attempt.
 - `••••` in a `:VAR-x+sensitive:` slot: the value is set, but kept only
   on the human's Emacs host; you can't read it, and you don't need to.
   After a reboot of that host it is gone, and the step that filled it
@@ -153,8 +156,10 @@ you have not read.
 
 `DONE` with `:SET_BY: hand` is unverified: the human did it outside the
 runner, or just marked it. Its `:EXIT:` and results may be from an earlier,
-failed run. Before relying on it, ask the human what they did, or add a
-check step and have them run it.
+failed run. Ask the human what they did and get independent evidence before
+counting it as proof. For a delayed check, verify the required time or
+event had passed when the evidence was collected on the target host;
+even a passing attempt collected too early needs a fresh check.
 
 ## Steps added late
 
