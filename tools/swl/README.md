@@ -2693,10 +2693,11 @@ The train is kept in the queue (`trains`), so that a lander that restarts
 goes on with it. It holds the run lock of its repo, as an entry does.
 
 Forge setup, once per consumer repo: the owner may push master (as for
-`--direct`); "manually merged" is an allowed merge style; swl (the owner)
-may force-push `swl-train/*`, which a branch protection rule of
-`swl-train/*` should allow for the owner alone; the `pull_request`
-workflows run for draft MRs. With "autodetect manual merge" on, Forgejo
+`--direct`); "manually merged" is an allowed merge style; no branch
+protection rule may match `swl-train/*`, since swl force-pushes it and
+Forgejo refuses a force-push to a protected branch for everyone, admins
+included, with no allowlist; the `pull_request` workflows run for draft
+MRs. With "autodetect manual merge" on, Forgejo
 marks the train MR merged once master reaches its head; the next train
 opens a new one.
 
