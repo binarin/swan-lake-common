@@ -3015,7 +3015,15 @@ rebases the change's open MR branches onto their bases' current tips and
 pushes them, bottom-up: the shared MRs that the consumers' `swl.toml`
 entries name (nested input paths first), then the consumers' own MRs. It
 reads the state as `swl status` does; an MR that is not open is not a part
-of it. Common's MR of a running experiment (see [Landing](#landing)) is
+of it. Without an open MR it says `nothing to refresh in <workspace>`, then
+a line per checkout or entry: its MR and why nothing is done
+(`<repo>#<n>: merged as <commit>: nothing to rebase`, `closed without
+merging`), or why it has none (`<checkout>: no MR (<stage>; next:
+<step>)`, as `swl status` has them). A consumer whose pushed branch is in
+its base already (pushed there by a merge train or `land --direct`), whose
+MR `status` does not look up, has the MR of its branch looked up (an open
+one first, then one in any state): `<repo>#<n>: open; <branch> is in
+<base> already: nothing to rebase`. Common's MR of a running experiment (see [Landing](#landing)) is
 not rebased: the consumers' locks pin its revs. `refresh` stops at it, for
 the owner (exit 3), before anything is written: `<repo>#<n> is the running
 experiment <input> of <consumer>: swl refresh does not rebase it, the
@@ -3024,7 +3032,9 @@ consumers' locks pin its revs; swl experiment promote lands it`. Per MR:
 1. The base branch is fetched into the repo's source
    (`+refs/heads/<b>:refs/remotes/<remote>/<b>`), and the MR's head (its
    pull ref, when the source lacks it). A head that contains the base's tip
-   is up to date: nothing to do, whatever its branch or repo.
+   is up to date: nothing to do, whatever its branch or repo (`<branch>
+   contains <base> already: nothing to rebase`, or `is in <base> already`
+   when the base has the head too).
 2. Else the MR must be the change's own: into the repo's base branch (the
    forge's `base.ref`), from the repo itself (`head.repo`, not a fork), on
    a branch swl may rewrite (below); and its branch, fetched likewise, must
