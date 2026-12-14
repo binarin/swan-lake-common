@@ -1529,10 +1529,39 @@ echo \"$greeting $serial\"
       (should-not (runbook-test-variable sibling "serial"))
       (should-not (plist-get sibling :problems))
       ;; Empty slots are unresolved and refuse the run.
-      (should (equal (plist-get use :problems)
-                     '("dev is unresolved: :VAR-dev: on \"Find the key\" is empty"
-                       "serial is unresolved: :VAR-serial: on \"Find the key\" is empty")))
+      (let ((problems (plist-get use :problems)))
+        (should (= (length problems) 2))
+        (should (string-prefix-p "dev is unresolved: :VAR-dev: on \"Find the key\" is empty" (car problems)))
+        (should (string-prefix-p "serial is unresolved: :VAR-serial: on \"Find the key\" is empty" (cadr problems))))
       (should-error (runbook-test-run "use-key" "x" 0) :type 'user-error))))
+
+(ert-deftest runbook-test-shell-assignment-does-not-fill-empty-slot ()
+  (runbook-test-with-book "* Phase
+:PROPERTIES:
+:VAR-temporal_ip:
+:END:
+** TODO Inspect the fixture
+:PROPERTIES:
+:ID: inspect
+:END:
+#+begin_src bash
+temporal_ip=$(printf %s sample)
+printf '%s\\n' \"$temporal_ip\"
+#+end_src
+"
+    (runbook-test-preview "inspect")
+    (with-current-buffer runbook-buffer-name
+      (let ((preview (runbook-test-visible-text)))
+        (should (string-match-p "^✗ temporal_ip is unresolved: :VAR-temporal_ip: on \"Phase\" is empty" preview))
+        (dolist (hint '("shell assignments do not fill runbook slots" ":extract in an earlier block"
+                        ":INPUT in an earlier step" "remove the declaration"))
+          (should (string-search hint preview)))))
+    (should-error (runbook-test-run "inspect" "sample\n" 0) :type 'user-error)
+    (should-not runbook-test-runs)
+    (runbook-test-replace-in-book ":VAR-temporal_ip:\n" "")
+    (let ((resolution (runbook-resolve-step "inspect")))
+      (should-not (plist-get resolution :problems))
+      (should-not (runbook-test-variable resolution "temporal_ip")))))
 
 (ert-deftest runbook-test-uppercase-and-generated-declarations-are-refused ()
   (runbook-test-with-book "\

@@ -640,6 +640,7 @@ TARGET is ID or ID@ROW; without it, the first step that is next."
     (step-resolution error "Preview refuses the step; inspect its settings, blocks and bindings locally.")
     (placeholder error "Replace the unfinished author marker or placeholder.")
     (unsourced-variable error "Supply the lowercase shell variable before use or declare it in scope.")
+    (empty-slot-shell-assignment warning "A shell assignment before a read does not fill an empty runbook slot. Remove the declaration for a shell local, or fill the slot with :extract in an earlier block or :INPUT in an earlier step.")
     (orphan-result warning "No surviving source block or call claims this Org results marker.")
     (long-command warning "The expanded block has more than five nonblank lines.")
     (multiple-commands warning "The expanded block has several top-level commands; consider separate blocks."))
@@ -698,10 +699,23 @@ Return nil for assignments only; throw `uncertain' for complex heads."
       (throw 'uncertain nil))
     head))
 
-(defun runbook-cli--check-simple-shell (command)
+(defconst runbook-cli--check-assignment-substitution
+  (rx (group (any "a-zA-Z_") (* (any "a-zA-Z_0-9")) "="
+             (group-n 2 (? "\"")) "$("
+             (+ (any "a-zA-Z0-9_./:+-"))
+             (* (+ (any " \t"))
+                (or (+ (any "a-zA-Z0-9_./:+%=-"))
+                    (seq "'" (* (not (any "'\n\r"))) "'")))
+             (* (any " \t")) ")" (backref 2))
+      (or (any " \t\n;|&") buffer-end))
+  "An assignment word whose entire RHS is a simple `$(command args)'.")
+
+(defun runbook-cli--check-simple-shell (command &optional allow-assignment-substitution)
   "Recognize a small subset of shell COMMAND, never executing it.
 Return words grouped into commands, and flags for author markers, lists
-or pipelines.  Skip unsupported syntax rather than guessing its meaning."
+or pipelines.  Skip unsupported syntax rather than guessing its meaning.
+ALLOW-ASSIGNMENT-SUBSTITUTION treats a simple substitution on an
+assignment's right hand side as opaque, only for the empty-slot rule."
   (with-temp-buffer
     (insert command)
     (goto-char (point-min))
@@ -732,6 +746,9 @@ or pipelines.  Skip unsupported syntax rather than guessing its meaning."
             (push '("XXX") words)
             (setq placeholder t)
             (goto-char (match-beginning 1)))
+           ((and allow-assignment-substitution (looking-at runbook-cli--check-assignment-substitution))
+            (push (list (match-string-no-properties 1)) words)
+            (goto-char (match-end 1)))
            (t
             (let ((word (runbook-cli--check-shell-word)))
               (when (equal (car word) "XXX") (setq placeholder t))
@@ -769,19 +786,43 @@ that may change the shell's variable environment in an unmodeled way."
             (unless head
               (push (runbook-cli--check-assignment (car word)) bindings))))))))
 
+(defun runbook-cli--check-empty-slot-assignment-p (analysis empty-slots)
+  "Whether ANALYSIS reads a name from EMPTY-SLOTS after a standalone assignment."
+  (unless (plist-get analysis :joined)
+    (let ((case-fold-search nil) assigned)
+      (catch 'found
+        (dolist (words (plist-get analysis :commands))
+          (dolist (word words)
+            (when (cl-intersection (cdr word) assigned :test #'equal)
+              (throw 'found t)))
+          (unless (runbook-cli--check-shell-command-head words)
+            (dolist (word words)
+              (let ((name (runbook-cli--check-assignment (car word))))
+                (when (member name empty-slots)
+                  (cl-pushnew name assigned :test #'equal))))))))))
+
 (defun runbook-cli--check-block-rules (block)
   "Return lint rules triggered by a preview BLOCK."
   (when (assoc (plist-get block :lang) runbook--shells)
     (let* ((command (plist-get block :command))
-           (analysis (runbook-cli--check-simple-shell command)))
+           (analysis (runbook-cli--check-simple-shell command))
+           (posix-shell (member (plist-get block :lang) '("sh" "bash")))
+           (variables (plist-get block :variables))
+           (empty-slots (and posix-shell
+                             (cl-loop for var in variables
+                                      for name = (plist-get var :name)
+                                      when (equal name (plist-get var :empty-slot-name))
+                                      collect name))))
       (delq nil
             (list (and (plist-get analysis :placeholder) 'placeholder)
-                  (and (member (plist-get block :lang) '("sh" "bash"))
-                       (not (plist-get analysis :joined))
+                  (and posix-shell (not (plist-get analysis :joined))
                        (runbook-cli--check-unsourced-p (plist-get analysis :commands)
-                                                      (mapcar (lambda (var) (plist-get var :name))
-                                                              (plist-get block :variables)))
+                                                      (mapcar (lambda (var) (plist-get var :name)) variables))
                        'unsourced-variable)
+                  (and empty-slots
+                       (runbook-cli--check-empty-slot-assignment-p
+                        (or analysis (runbook-cli--check-simple-shell command t)) empty-slots)
+                       'empty-slot-shell-assignment)
                   (and (> (cl-count-if-not #'string-blank-p (split-string command "\n")) 5) 'long-command)
                   (and (> (or (plist-get analysis :sequences) 0) 1) 'multiple-commands))))))
 

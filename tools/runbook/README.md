@@ -231,9 +231,11 @@ environment (not its command line), as plain, unexported variables.
   declaration of the name that it sees; with none the step is refused.
   Declare the slot on a heading above both the producer and the steps
   that use it (the phase, or the file). An empty slot is unresolved: a
-  step using it is refused, even with `C-u`. A run fills it again. The
-  slot records the step that filled it in `:SET_BY-x:` (for the file
-  `#+PROPERTY: SET_BY-x`), and the preview says so (`set by find-key`).
+  step using it is refused, even with `C-u`. A shell assignment does not
+  fill a runbook slot; leave the name undeclared if it is only a shell
+  local. A run fills its slots again. The slot records the step that
+  filled it in `:SET_BY-x:` (for the file `#+PROPERTY: SET_BY-x`), and the
+  preview says so (`set by find-key`).
   A variable filled by a step is there for the steps after it, not for
   the step's own blocks.
 - **`:extract (dev "^\\(/dev/hidraw[0-9]+\\)")`**: a block header
@@ -449,15 +451,19 @@ runbook review FILE ID[@ROW] --accept | --reject REASON
   layout, calls and noweb expansion as preview. Each diagnostic has a
   1-based line, severity and rule ID; it never includes shell text,
   values, output or raw preview errors. It reports invalid runbook
-  structure and preview settings, not step ordering or slots that
-  input or extraction can fill later. A visibly unfinished shell
-  marker (`XXX` as a bare word, a `# ←` comment, or a bare angle hole
-  like `<...>` where it cannot be a valid redirect) is an error. For
+  structure and preview settings, not step ordering. An empty slot is
+  not an error in `check`. A visibly unfinished shell marker (`XXX` as a
+  bare word, a `# ←` comment, or a bare angle hole like `<...>` where it
+  cannot be a valid redirect) is an error. For
   simple straight-line `sh` and `bash`, lowercase references must be
   supplied by the runbook or assigned earlier in the block. The check
   does not infer a runtime environment. It skips uncertain syntax
-  (for example compound commands, substitutions, and heredocs) rather
-  than claiming shell correctness. Warnings flag an expanded block over
+  (for example compound commands, complex substitutions, and heredocs)
+  rather than claiming shell correctness. It warns if a simple standalone
+  shell assignment precedes a read of the same empty slot in the block,
+  including simple command substitutions on the assignment's right hand
+  side. This is a warning because an earlier step may still fill that
+  slot before the block runs. Warnings also flag an expanded block over
   five nonblank lines, several recognized top-level commands, or Org
   results markers definitely unclaimed by a surviving source block or
   call. A surviving association does not establish that the results are

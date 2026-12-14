@@ -433,6 +433,72 @@ ls \"$sl_tmp\"
   (runbook-test-with-book (runbook-cli-test-check-book "echo \"${#too_early}\"; too_early=later")
     (should (string-match-p "^5: error unsourced-variable:" (runbook-cli-test-check-error file)))))
 
+(ert-deftest runbook-cli-test-check-empty-slot-shell-assignment ()
+  (runbook-test-with-book "* Phase
+:PROPERTIES:
+:VAR-temporal_ip:
+:END:
+** TODO Inspect the fixture
+:PROPERTIES:
+:ID: inspect
+:END:
+#+begin_src bash
+temporal_ip=$(printf %s private-fixture)
+printf '%s\\n' \"$temporal_ip\"
+#+end_src
+"
+    (let* ((before (runbook-cli--file-bytes file))
+           (report (runbook-cli-run (list "check" file))))
+      (should (string-prefix-p "9: warning empty-slot-shell-assignment:" report))
+      (should (= (length (split-string report "\n" t)) 1))
+      (dolist (text '("temporal_ip" "printf" "private-fixture" "••••"))
+        (should-not (string-search text report)))
+      (should (equal before (runbook-cli--file-bytes file))))
+    (runbook-test-replace-in-book "$(printf %s private-fixture)" "\"$(printf '%s' private-fixture)\"")
+    (should (string-prefix-p "9: warning empty-slot-shell-assignment:" (runbook-cli-run (list "check" file))))
+    (runbook-test-replace-in-book ":VAR-temporal_ip:\n" "")
+    (should (equal (runbook-cli-run (list "check" file)) "No authoring issues found.\n"))))
+
+(ert-deftest runbook-cli-test-check-empty-slot-assignment-needs-standalone-assignment-and-read ()
+  (dolist (command '("printf '%s' 'slot=$(printf %s literal)'\nprintf '%s' \"$slot\""
+                     "echo slot=argument\necho \"$slot\""
+                     "slot=only_for_true true\necho \"$slot\""
+                     "slot=pipe | echo \"$slot\""
+                     "echo \"$slot\"\nslot=too_late"
+                     "slot=first\necho '$slot' \\$slot"
+                     "# slot=comment\necho \"$slot\""
+                     "cat <<EOF\nslot=heredoc\nEOF\necho \"$slot\""))
+    (runbook-test-with-book (concat "#+PROPERTY: VAR-slot\n" (runbook-cli-test-check-book command))
+      (should-not (string-search "empty-slot-shell-assignment" (runbook-cli-run (list "check" file))))))
+  (runbook-test-with-book (concat "#+PROPERTY: VAR-slot\n"
+                                 (runbook-cli-test-check-book "slot=ready; echo \"${slot}\""))
+    (should (string-match-p "^6: warning empty-slot-shell-assignment:" (runbook-cli-run (list "check" file))))))
+
+(ert-deftest runbook-cli-test-check-empty-slot-shell-assignment-allows-staged-slot ()
+  (runbook-test-with-book "#+PROPERTY: VAR-temporal_ip
+* TODO Stage value
+:PROPERTIES:
+:ID: stage
+:END:
+#+begin_src bash :extract (temporal_ip \"^sample$\")
+printf '%s\\n' sample
+#+end_src
+* TODO Consume value
+:PROPERTIES:
+:ID: consume
+:END:
+#+begin_src bash
+printf '%s\\n' \"$temporal_ip\"
+#+end_src
+"
+    (should (equal (runbook-cli-run (list "check" file)) "No authoring issues found.\n"))
+    (runbook-test-run "stage" "sample\n" 0)
+    (should-not (plist-get (runbook-resolve-step "consume") :problems))
+    ;; Even an assignment and read are not this issue once the slot is filled.
+    (runbook-test-replace-in-book "printf '%s\\n' \"$temporal_ip\""
+                                 "temporal_ip=$(printf %s local)\nprintf '%s\\n' \"$temporal_ip\"")
+    (should (equal (runbook-cli-run (list "check" file)) "No authoring issues found.\n"))))
+
 (ert-deftest runbook-cli-test-check-expanded-call-and-noweb-style ()
   (runbook-test-with-book "* TODO Call it
 :PROPERTIES:

@@ -569,7 +569,10 @@ nil) a kept value has no value and no problem: only that host knows."
   (let ((name (plist-get declaration :name))
         (value (plist-get declaration :value)))
     (cond ((string-empty-p value)
-           (cons nil (format "%s is unresolved: %s is empty" name (runbook--describe-slot declaration))))
+           (cons nil (format (concat "%s is unresolved: %s is empty; shell assignments do not fill runbook slots. "
+                                     "Use :extract in an earlier block or :INPUT in an earlier step, "
+                                     "or remove the declaration if this is only a shell local.")
+                             name (runbook--describe-slot declaration))))
           ((and (plist-get declaration :sensitive) (equal value runbook-mask))
            (let ((kept (runbook--store-value store declaration)))
              (cond
@@ -608,8 +611,9 @@ DECLARATIONS are those the block's step sees, STORE the kept sensitive
 values and WHERE where the block runs.  Names that are neither declared
 nor generated are the block's own shell variables and are left out.
 Return a list of plists :name :value :sensitive :source :stored :set-by,
-:problem when the variable is unresolved, and :host-only when only the
-Emacs host has its value (see `runbook-on-emacs-host')."
+:empty-slot-name for an empty declaration, :problem when the variable is
+unresolved, and :host-only when only the Emacs host has its value (see
+`runbook-on-emacs-host')."
   (let (variables)
     (dolist (name names)
       (let ((declaration (cdr (assoc name declarations))))
@@ -643,6 +647,7 @@ Emacs host has its value (see `runbook-on-emacs-host')."
                         :stored stored
                         :host-only (and stored (not runbook-on-emacs-host))
                         :set-by by
+                        :empty-slot-name (when (string-empty-p (plist-get declaration :value)) name)
                         :source (concat (runbook--describe-slot declaration)
                                         (if (and by value) (format ", set by %s" by) ""))
                         :problem problem)
@@ -1010,8 +1015,9 @@ The result is a plist:
     :setting-sources    origins of a library call's settings
     :variables          the runbook variables it gets; each a plist
                         :name :value :sensitive :source :stored
-                        :set-by, :problem when it is unresolved, and
-                        :host-only when only the Emacs host has it
+                        :set-by, :empty-slot-name for an empty declaration,
+                        :problem when it is unresolved, and :host-only
+                        when only the Emacs host has it
     :hash               `runbook-block-hash' of the command and :expect;
                         nil when unresolved, including a :host-only
                         variable away from the Emacs host
