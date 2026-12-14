@@ -2,6 +2,10 @@
 //! the merge base with the target branch, or changed only by a landing,
 //! forward moves or experiment retargets (`lock_rules`), and `swl.toml` is
 //! valid. On master, there is no `swl.toml` and the common pin policy holds.
+//!
+//! Merge commits, on an MR or on its base (a merge train's), are commits
+//! like any other: an MR is compared with its one merge base, and a moved
+//! rev is judged by ancestry, never by a linear history.
 
 use std::{collections::BTreeMap, fs, path::Path, process::ExitCode};
 

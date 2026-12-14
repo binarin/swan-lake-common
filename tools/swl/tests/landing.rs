@@ -1325,6 +1325,71 @@ fn check_accepts_forward_moves_and_refuses_backwards() {
     );
 }
 
+/// Merge commits, as merge trains put on master, pass `check`: on master,
+/// on an MR whose branch merged its base and whose base has merges, and as
+/// the new rev of a forward move.
+#[test]
+fn check_accepts_merge_commits_on_master_on_an_mr_and_in_a_forward_move() {
+    let w = World::new("merges");
+    // Common's `current` moves by a merge of c2 (`feature`) onto it, as a
+    // train lands.
+    let forge_common = w.forge_repo("swan-lake-common").display().to_string();
+    w.git(&w.common, &["checkout", "-qb", "train", "origin/current"]);
+    w.git(
+        &w.common,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge swan-lake-common#1: c2",
+            "feature",
+        ],
+    );
+    w.git(&w.common, &["push", "-q", &forge_common, "HEAD:current"]);
+    let merge = w.git(&w.common, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        w.git(&w.common, &["rev-list", "--count", "--merges", "HEAD^!"]),
+        "1"
+    );
+    // The consumer's master gets a train of its own: a merge of `feat`.
+    w.git(&w.consumer, &["checkout", "-qb", "train", "origin/master"]);
+    w.git(
+        &w.consumer,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge swan-lake#2: consumer-2",
+            "feat",
+        ],
+    );
+    let master = w.git(&w.consumer, &["rev-parse", "HEAD"]);
+    let out = stdout(&w.swl(&w.consumer, &["check", "--event", "master"], &[]));
+    assert!(out.contains("master checks passed"), "{out}");
+    // An MR off the old master that merged the new one, then moved lib
+    // forward to common's merge commit: against that master, a forward
+    // move.
+    w.git(&w.consumer, &["checkout", "-qb", "bump", "origin/master"]);
+    fs::write(w.consumer.join("other.txt"), "other").unwrap();
+    w.git(&w.consumer, &["add", "other.txt"]);
+    w.git(&w.consumer, &["commit", "-qm", "other"]);
+    w.git(
+        &w.consumer,
+        &["merge", "-q", "--no-ff", "-m", "Merge master", &master],
+    );
+    stdout(&w.nix(&w.consumer, &["flake", "update", "lib"]));
+    w.git(&w.consumer, &["commit", "-qam", "lib: bump"]);
+    let lock = fs::read_to_string(w.consumer.join("flake.lock")).unwrap();
+    assert!(lock.contains(&merge), "{lock}");
+    let check = ["check", "--event", "mr", "--base", &master];
+    let out = stdout(&w.swl(&w.consumer, &check, &[]));
+    assert!(out.contains("lib: forward move "), "{out}");
+    assert!(out.contains(&format!("-> {}", &merge[..12])), "{out}");
+    assert!(out.contains("MR checks passed"), "{out}");
+}
+
 /// `check` evaluates the MR's flake.nix in restricted mode: it reads
 /// nothing outside the repo, and sees no environment.
 #[test]
