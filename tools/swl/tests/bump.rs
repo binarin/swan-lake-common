@@ -2502,12 +2502,41 @@ fn bump_follow_waits_for_the_bump_mrs_ci_in_process() {
             ("SWL_ALLOW_FILE_URLS", "1"),
         ],
     );
+    // Its stdout as it comes, read on a thread.
+    let stdout_so_far = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let reader = {
+        let stdout_so_far = stdout_so_far.clone();
+        let mut pipe = std::io::BufReader::new(child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while std::io::BufRead::read_line(&mut pipe, &mut line).unwrap() > 0 {
+                stdout_so_far.lock().unwrap().push_str(&line);
+                line.clear();
+            }
+        })
+    };
     // Common is bumped and promoted; the bump MRs wait for CI, and the
-    // run with them.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !CONSUMERS.iter().all(|c| t.f.api.is_scheduled(c, 1)) {
-        assert!(child.try_wait().unwrap().is_none(), "swl bump ended early");
-        assert!(std::time::Instant::now() < deadline, "no bump MRs in time");
+    // run with them. Their CI turns green only once the run has said so:
+    // between scheduling a merge and saying that it waits, swl reads the
+    // MR's CI again, and on green merges it at once instead.
+    let waits = CONSUMERS.map(|c| format!("{c}#1 waits for CI, then it merges"));
+    // Past swl's own --timeout, which ends a slow run first: this only
+    // stops a hung one.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(130);
+    while !waits
+        .iter()
+        .all(|w| stdout_so_far.lock().unwrap().contains(w.as_str()))
+    {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "swl bump ended early:\n{}",
+            stdout_so_far.lock().unwrap()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no bump MRs waiting in time:\n{}",
+            stdout_so_far.lock().unwrap()
+        );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let bumped = t.rev(COMMON, "master");
@@ -2516,7 +2545,8 @@ fn bump_follow_waits_for_the_bump_mrs_ci_in_process() {
         t.f.api.set_status(c, &tip, "success");
     }
     let out = child.wait_with_output().unwrap();
-    let log = out_text(&out);
+    reader.join().unwrap();
+    let log = stdout_so_far.lock().unwrap().clone();
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(
         log.starts_with("swl bump: following bump for up to 2m00s, looking every 1s\n"),
