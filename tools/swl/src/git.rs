@@ -103,6 +103,15 @@ pub fn git_no_prompt(dir: &Path, args: &[&str]) -> Result<String> {
     run_git(cmd, dir, args)
 }
 
+/// [`git`] with `GIT_EDITOR=true`, whatever the caller's: a command that
+/// would open an editor (`git rebase --continue`) keeps the message as it
+/// is, and never waits for one.
+pub fn git_no_editor(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = command();
+    cmd.env("GIT_EDITOR", "true");
+    run_git(cmd, dir, args)
+}
+
 fn run_git(mut cmd: Command, dir: &Path, args: &[&str]) -> Result<String> {
     let out = crate::logging::output(cmd.arg("-C").arg(dir).args(args))
         .with_context(|| format!("running {GIT}"))?;
