@@ -88,6 +88,7 @@ swl check                                 # CI: the MR or master gate
 swl ci env                                # CI: nix wrapper with the MR overrides
 swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander, which merges, promotes, finalizes, merges, cleans up; returns at once
+swl land swan-lake#12 swan-lake#13        # consumer MRs without swl.toml entries: one merge train, swl-train/swan-lake, one CI round, merge commits on master
 swl land --direct [--force] swan-lake#12  # the same, the owner pushing each MR to its base instead of merging, first in its lane; --force implies --direct
 swl land [swan-lake#12] --watch           # the lander's queue live, until it has no work; Ctrl-C ends the watch only
 swl land --drop swan-lake#12              # out of the lander's queue
@@ -1877,7 +1878,11 @@ Exit status 1 with one line per problem.
 - On an MR, against the merge base of HEAD and the base: `--base REV`,
   else `origin/$GITHUB_BASE_REF`, which `check` fetches (`--unshallow` in a
   shallow checkout; `fetch-depth: 0` is better). Several merge bases
-  (criss-cross merges) fail the check: rebase onto the base.
+  (criss-cross merges) fail the check: rebase onto the base. Merge commits
+  are commits like any other, on the MR and on its base (a merge train's,
+  see [Merge trains](#merge-trains)): `check` compares the MR with its one
+  merge base, and judges every move of a rev by ancestry (below), never
+  by a linear history.
   - `flake.lock` at HEAD equals the one at the merge base, or changes only
     by the three accepted kinds of change. The removed entries are those named
     in `swl.toml` at the merge base or at any commit since, minus HEAD's
@@ -2520,8 +2525,9 @@ executable) makes the lander restart: it lets the run in flight end,
 writes the queue and exits, and the client starts its own swl as the next
 lander, which waits for the old one's lock.
 
-The lander runs the follow engine (below) over its live entries, one
-plan, with no deadline: an entry queued while others land joins the end
+The lander runs the follow engine (below) over its live entries but those
+that ride a merge train ([Merge trains](#merge-trains)), one plan, with no
+deadline: an entry queued while others land joins the end
 of its lanes at once (the order rules stay: within what is queued
 together, common first, then the changes that land an MR of common, then
 the rest; a landing of common holds the later lanes until it is promoted;
@@ -2550,7 +2556,10 @@ once the queue drains.
 
 `swl ls` (also `--local`) lists the queue after the workspaces: a row per
 entry, its lanes, stage (`queued`, `running`, `waits: nobody`, `lands
-with`, or parked) and what it waits on, then the bump when one is due.
+with`, `in train`, or parked) and what it waits on, a row per running
+train (`swl-train/<repo>`, its number, what it waits for and its MRs), then
+the bump when one is due. An entry queued while its repo's train runs says
+`queued: for the train after swl-train/<repo>'s`.
 `swl land --watch` shows it live (with the lines of the log under it on a
 terminal, the lines as they come elsewhere) until the queue has no work,
 then the table as the summary, the entries that left it since the watch
@@ -2561,6 +2570,74 @@ newest log, `swl land --log X` the lines about X in every log.
 
 `--timeout`, `--interval` and `--follow` are refused without
 `--foreground`; queueing, `--drop` and `--log` exit 0, or 2 on errors.
+
+#### Merge trains
+
+The lander lands a repo's consumer MRs together, in a merge train, with
+one CI round for them all. An entry boards when it changes one consumer
+repo, not common, and its `swl.toml` names no MR: a consumer MR
+(`swl land swan-lake#12`), or the workspace of one; queued with `--direct`
+or `--force` it lands on its own instead. Common's MRs, changes with
+`swl.toml` entries and the bump land one by one, as above. Each repo has
+one train at a time; the trains of several repos run side by side, each
+landing on its own, beside the entries that land one by one.
+
+A train is the branch `swl-train/<repo>`: master, then a `--no-ff` merge
+of each entry's MR head in queue order, `Merge <repo>#<n>: <title>` (the
+MR's URL as the body). MR branches are never rebased: an MR need not be
+on its base to land. swl force-pushes the branch at each build, and keeps
+one draft MR of it per repo, `WIP: swl: train <repo>`, opened when there
+is none and left open between trains; its body lists the train's MRs.
+That MR's CI (the `pull_request` workflows, `swl check` among them) is the
+train's gate. Trains are numbered (`train 3 of swan-lake`) and logged as
+`[swl-train/<repo>]`, each MR's lines under its own name.
+
+A train forms from every live entry of the repo that boards, when none
+runs; what is queued meanwhile waits for the next. As it is built, an
+entry is left out, parked for anyone with a notification, when its MR is
+a draft (`mark it ready`), its own CI is failing, it waits for a publish
+(its workspace, the entry's or `<workspaces>/<branch>`, has a row whose
+next step is `swl publish`: unpushed commits, changes, no MR), it is
+closed, or it merges into another branch. Its own CI still pending, it
+boards: the train's CI is the gate. One that does not merge cleanly onto
+the train so far is left out too, `stopped (anyone): conflicts with
+<master or MR>`, naming master when it conflicts with master alone, else
+the first MR of the train it conflicts with: queue order decides which of
+two conflicting MRs stays. An MR merged already leaves the queue landed.
+
+While its CI runs, each look fetches master and reads the train's MRs.
+When master moved (another landing, a bump, `--direct`, any push), an
+MR's head moved or it closed, or an entry left the queue (dropped, or
+queued again with `--direct`), the train is built again on the current
+master with its entries and whatever was queued meanwhile, and its CI
+runs again; nothing is notified. `--direct` lands its own entry at once
+and does not stop a running train, which is rebuilt once master moved.
+
+Green (the combined status of the train's head): master is
+fast-forwarded to the head by a push, the owner's, as `--direct` pushes
+(a push refused parks the train's MRs for the owner); then each MR is
+marked merged at its head (Forgejo's "manually merged", as `--direct`
+marks it), its unfinished CI runs cancelled (`cancel_after_merge`), its
+branch deleted, and its workspace removed when clean, unless `--keep`. An
+MR whose head moved after the push is queued again: its new commits ride
+the next train. Master's `--first-parent` log is then the log of the
+trains' merges. Red: a train of one MR parks it, `stopped (anyone): train
+CI red (…)`; of several, parks them all, `stopped (owner): train CI red
+(…) with …`, in one notification (`swl land: train 3 of swan-lake: …
+stopped (owner)`): the owner queues them again for another train, or each
+alone. A look that fails (a fetch, the forge) is tried again at the next;
+after 3 in a row the train's entries fail.
+
+The train is kept in the queue (`trains`), so that a lander that restarts
+goes on with it. It holds the run lock of its repo, as an entry does.
+
+Forge setup, once per consumer repo: the owner may push master (as for
+`--direct`); "manually merged" is an allowed merge style; swl (the owner)
+may force-push `swl-train/*`, which a branch protection rule of
+`swl-train/*` should allow for the owner alone; the `pull_request`
+workflows run for draft MRs. With "autodetect manual merge" on, Forgejo
+marks the train MR merged once master reaches its head; the next train
+opens a new one.
 
 #### Following: `--follow`
 

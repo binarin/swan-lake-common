@@ -58,10 +58,14 @@ mr = 7
   failing consumer stops it before anything merges), the shared MRs merge,
   common is promoted, and the entries become a lock commit on the consumer branch
   (`swl finalize`). `swl land A B` queues changes for the owner's lander,
-  a daemon that lands them in a lane per consumer, common first, going on
-  while CI, the mirror or the forge works, then runs `swl bump` when a
-  consumer is behind the promoted common; a change that stops stays in
-  its queue (`swl ls`). Not for agents: report the MRs and stop.
+  a daemon. Consumer MRs without `swl.toml` entries land together in a
+  merge train per repo: `swl-train/<repo>`, master plus a merge of each
+  MR (never rebased), whose draft MR `swl: train <repo>` runs the one CI
+  round that gates them all; master gets merge commits. The other changes
+  land one by one in a lane per consumer, common first, then `swl bump`
+  runs when a consumer is behind the promoted common. A change that stops
+  stays in the queue (`swl ls`). Not for agents: report the MRs and stop;
+  never push `swl-train/*` or touch the train MRs.
 
 ## After publishing
 

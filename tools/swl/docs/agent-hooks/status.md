@@ -76,7 +76,7 @@ All work in progress, from anywhere:
   group with the `swl start --from <consumer>#<MR>` that joins it (as `swl
   start <consumer>#<MR>`);
 - the owner's lander queue (`swl land`): each change's stage, such as
-  `stopped (owner)`. Any swl command may start the lander for it; fine.
+  `in train` or `stopped (owner)`. Any swl command may start the lander for it; fine.
 
 It fetches every source and asks the forge, workspaces read side by side;
 `--no-fetch` reads local workspaces and refs only. An unreachable forge
