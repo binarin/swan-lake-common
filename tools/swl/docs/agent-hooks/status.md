@@ -73,10 +73,10 @@ All work in progress, from anywhere:
 - consumers whose base locks common behind its promotion branch
   (`swan-lake-current`): promoted, not bumped (`swl bump`, the owner's);
 - the forge's open MRs that no workspace holds, grouped by ticket, each
-  group with the `swl start --from <consumer>#<MR>` that joins it (as `swl
-  start <consumer>#<MR>`);
+  group with the `swl start --from <consumer>#<MR>` that joins it;
 - the owner's lander queue (`swl land`): each change's stage, such as
-  `in train` or `stopped (owner)`. Any swl command may start the lander for it; fine.
+  `in train` or `stopped (owner)`. Any swl command may start the lander
+  for it; fine.
 
 It fetches every source and asks the forge, workspaces read side by side;
 `--no-fetch` reads local workspaces and refs only. An unreachable forge
