@@ -39,8 +39,7 @@ These documents come with the swl that runs; `swl <cmd> --help` has flags.
    `swl.toml`. Rerun after new commits.
 4. `swl status`: each checkout's stage, who it waits for, the next step;
    `swl status swan-lake#12` for a published change.
-   `swl ls`: all work in progress. `--follow` on either watches until
-   nothing moves on its own (read-only: agents may run it).
+   `swl ls`: all work in progress.
 
 ## Exit status
 
@@ -54,7 +53,7 @@ on stderr.
 
 | task | read |
 |---|---|
-| layout, `ws add/remove/prune`, `env`, selecting a workspace | `swl agent-hooks show-document workspace` |
+| layout, `ws`, `env`, selecting a workspace | `swl agent-hooks show-document workspace` |
 | `start`, joining an MR, rerunning them | `swl agent-hooks show-document start` |
 | building and testing, the wrappers, testing swl | `swl agent-hooks show-document testing` |
 | `publish`, `swl.toml`, `refresh` | `swl agent-hooks show-document publish` |
@@ -62,7 +61,7 @@ on stderr.
 | watching them: `--follow`, read-only | `swl agent-hooks show-document follow` |
 | forge logins, "must be public" errors | `swl agent-hooks show-document forge` |
 | experiments and forks, dry runs | `swl agent-hooks show-document experiment` |
-| authoring/reviewing runbooks: hosts, landing, views, deploys | `swl agent-hooks show-document runbooks` |
+| writing or reviewing runbooks | `swl agent-hooks show-document runbooks` |
 
 ## Delegating
 

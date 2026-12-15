@@ -54,13 +54,10 @@ at origin/master)` (a consumer added with `ws add --detached`),
 says `run fj auth login`). A misnamed checkout is noted on its row,
 the fix on stderr.
 
-After the rows: consumers whose base locks common behind its promotion
-branch (`consumers behind swan-lake-current …`), a landed change of
-common that no merge train has relocked them to; `swan-lake-current … is
-behind common's master …` for unpromoted commits: `(swl bump promotes
-them)` after a stopped bump, else `not promoted (swl promote …)` (all the
-owner's). Then, for a workspace, the running swl and its wrappers' one;
-if they differ, a warning says to rerun `swl env`.
+After the rows come notes for the owner: consumers whose base locks
+common behind `swan-lake-current`, and commits of common's master not
+yet promoted. Then, for a workspace, the running swl and its wrappers'
+one; if they differ, a warning says to rerun `swl env`.
 
 ## `swl ls [--no-fetch] [--width N]`, `swl ls --local`
 
@@ -76,8 +73,8 @@ All work in progress, from anywhere:
   group with the `swl start --from <consumer>#<MR>` that joins it
   (none for train MRs);
 - the owner's lander queue (`swl land`): each change's stage, such as
-  `in train` or `stopped (owner)`. Any swl command may start the lander
-  for it; fine.
+  `in train` or `stopped (owner)`. Any swl command may start the
+  lander; that is fine.
 
 It fetches every source and asks the forge, workspaces read side by side;
 `--no-fetch` reads local workspaces and refs only. An unreachable forge
@@ -94,9 +91,5 @@ uncommitted changes:
 ```
 
 Use `swl ls` or `swl status` for where a change stands. Output without
-colour (a pipe) ends each MR line with its URL.
-
-## `--follow`
-
-`swl status … --follow` and `swl ls --follow` keep watching, read-only;
-agents may run them: `swl agent-hooks show-document follow`.
+colour (a pipe) ends each MR line with its URL. Both take `--follow`
+(`swl agent-hooks show-document follow`).

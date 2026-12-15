@@ -54,16 +54,13 @@ mr = 7
 - CI builds the consumer MR with those inputs overridden by the MRs'
   heads, and `swl check` gates it.
 - The owner lands the change (`swl land`), which queues it for the
-  owner's lander, a daemon: everything queued lands together in a merge
-  train across every repo, a leg `swl-train/<repo>` per repo (master
-  plus a merge of each MR, never rebased; a consumer's ends in swl's
-  commit relocking common to common's head in the train and deleting
-  `swl.toml`), each with a draft MR `swl: train <repo>` running its one
-  CI round; once every leg is green, common's master and
-  `swan-lake-current`, then each consumer's master, land at their heads,
-  and the train MRs are marked merged; no bump MRs. A shared change
-  boards whole or not at all; queuing is the go-ahead for its `WIP:`
-  drafts (as `publish` opens common's MR), which the lander marks ready
+  owner's lander daemon: everything queued lands together in a merge
+  train, a branch `swl-train/<repo>` and draft MR `swl: train <repo>`
+  per repo (master plus a merge of each MR; consumers relocked to
+  common's train head, `swl.toml` dropped) with one CI round; once all
+  are green, each master lands at its train head. A shared change boards
+  whole or not at all; queuing is the go-ahead for its `WIP:` drafts,
+  which the lander marks ready
   as they board (title without the prefix); a draft without `WIP:`
   leaves the change out until someone marks it ready. Changes
   queued with `--direct`, or naming `common/zwanenzang`, land on their
@@ -87,12 +84,11 @@ when `status` says a branch is behind its base or the base moved
 `flake.lock`. `--dry-run` says what it would rebase and writes nothing.
 Each checkout must be clean, on the MR's branch and at its remote head;
 an MR with merge commits since its base waits for you to rebase it by
-hand. With nothing to rebase it names each MR and why: its branch
-contains its base or is in it already, or the MR is merged or closed;
-or the checkout without an MR, with its stage and next step. A running
-experiment's MR is never rebased (exit 3). Exit status: 0 when every MR
-branch contains its base or was rebased, 3 waits for the owner, 4 for
-anyone, 5 for nobody (rerun later), 2 on errors.
+hand. With nothing to rebase it names each MR and why (contains its
+base, already in it, merged or closed), or a checkout without an MR
+with its stage and next step. A running experiment's MR is never
+rebased (exit 3). Exit 0 when every MR branch contains its base or was
+rebased; otherwise the overview's exit statuses.
 
 ## swl's version bumps
 

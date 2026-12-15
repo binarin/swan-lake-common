@@ -22,13 +22,9 @@ direnv exec . nix build .#nixosConfigurations.<machine>.config.system.build.topl
 - Uncommitted changes in a shared checkout count (`git+file:` sees the
   working tree), but new files must be `git add`ed: a flake sees tracked
   files only, in consumers and shared checkouts alike.
-- While overrides apply, the shim refuses lock updates (exit 1):
-  `nix flake lock`, `nix flake update`, `--update-input`,
-  `--recreate-lock-file`, `--commit-lock-file`, `--output-lock-file`, and
-  nh's `-u`/`-U`. A change that needs a new lock goes through its MR and
-  landing, not by hand.
-- `swl status` shows, per shared checkout, the rev each consumer locks and
-  how far HEAD is ahead of it, which tells what the overrides change.
+- While overrides apply, the shim refuses every lock update (`nix flake
+  lock`/`update`, `--update-input` and the like, nh's `-u`/`-U`), exit 1.
+  A new lock comes by the MR's landing, not by hand.
 - After adding or removing a checkout, rerun `swl env` (then
   `direnv reload` in the consumers).
 - A shared checkout has no `.envrc.local`. To build it with the
