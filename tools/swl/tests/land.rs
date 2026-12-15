@@ -1569,6 +1569,154 @@ fn refresh_is_a_no_op_when_every_branch_contains_its_base() {
 }
 
 #[test]
+fn refresh_says_a_shared_mr_on_master_is_there_already() {
+    let t = Change::new("refresh-shared-in-base");
+    let c2 = t.common_head();
+    t.f.git(
+        &t.f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/heads/master", &c2],
+    );
+    let log = stdout(&t.refresh(&[]));
+    assert!(
+        log.contains(&format!(
+            "swl refresh: {}\n└─ sl-0020-land is in origin/master already: nothing to rebase",
+            mention("swan-lake-common", 1)
+        )),
+        "{log}"
+    );
+}
+
+/// Common's change alone in the workspace `SL-0109-in-base`, its branch
+/// pushed and common#1 open from it.
+fn common_alone_published(f: &Forge) -> (PathBuf, String) {
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0109-in-base", "swan-lake-common"]));
+    let ws = work.join("SL-0109-in-base");
+    let common = ws.join("swan-lake-common");
+    fs::write(common.join("value.txt"), "c2").unwrap();
+    f.git(&common, &["commit", "-qam", "c2"]);
+    f.git(&common, &["push", "-q", "origin", "sl-0109-in-base"]);
+    let c2 = f.git(&common, &["rev-parse", "HEAD"]);
+    f.git(
+        &f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/pull/1/head", &c2],
+    );
+    f.api
+        .set_pr("swan-lake-common", 1, "open", "sl-0109-in-base", &c2, None);
+    (ws, c2)
+}
+
+#[test]
+fn refresh_names_the_mr_of_a_branch_in_its_base_and_its_state() {
+    let f = Forge::new("refresh-in-base");
+    let keys = f.login().display().to_string();
+    let (ws, c2) = common_alone_published(&f);
+    let refresh = || {
+        let ws = ws.display().to_string();
+        let args = ["refresh", "--workspace", &ws, "--timeout", "0"];
+        stdout(&f.swl_env(&f.root, &args, &[("SWL_FJ_KEYS", &keys)]))
+    };
+    let nothing = format!("swl refresh: nothing to refresh in {}\n", ws.display());
+
+    // Behind nothing: the open MR is refreshed, with nothing to rebase.
+    let log = refresh();
+    assert!(
+        log.contains("└─ sl-0109-in-base contains origin/master already: nothing to rebase"),
+        "{log}"
+    );
+
+    // Its head pushed to master without the forge's merge (as a merge
+    // train or `land --direct` does), common#1 open still: named, and why
+    // nothing is done.
+    f.git(
+        &f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/heads/master", &c2],
+    );
+    let refs = f.git(&f.forge_repo("swan-lake-common"), &["for-each-ref"]);
+    let log = refresh();
+    assert_eq!(
+        log,
+        format!(
+            "{nothing}swl refresh: {}: open; sl-0109-in-base is in origin/master already: \
+             nothing to rebase",
+            mention("swan-lake-common", 1)
+        )
+    );
+    assert!(!log.contains("no open MR"), "{log}");
+
+    // Closed since: said so.
+    f.api.set_pr(
+        "swan-lake-common",
+        1,
+        "closed",
+        "sl-0109-in-base",
+        &c2,
+        None,
+    );
+    let log = refresh();
+    assert!(
+        log.contains(&format!(
+            "swl refresh: {}: closed without merging; sl-0109-in-base is in origin/master \
+             already: nothing to rebase",
+            mention("swan-lake-common", 1)
+        )),
+        "{log}"
+    );
+
+    // Merged: as status reads it.
+    f.api.set_pr(
+        "swan-lake-common",
+        1,
+        "merged",
+        "sl-0109-in-base",
+        &c2,
+        Some(&c2),
+    );
+    let log = refresh();
+    assert!(
+        log.contains(&format!(
+            "swl refresh: {}: merged as {}",
+            mention("swan-lake-common", 1),
+            &c2[..12]
+        )),
+        "{log}"
+    );
+    assert!(log.ends_with(": nothing to rebase"), "{log}");
+    assert!(f.api.writes().is_empty(), "{:?}", f.api.writes());
+    assert_eq!(
+        f.git(&f.forge_repo("swan-lake-common"), &["for-each-ref"]),
+        refs
+    );
+}
+
+#[test]
+fn refresh_says_why_a_workspace_without_an_mr_has_nothing_to_refresh() {
+    let f = Forge::new("refresh-no-mr");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0110-local", "swan-lake-common"]));
+    let ws = work.join("SL-0110-local");
+    let common = ws.join("swan-lake-common");
+    fs::write(common.join("value.txt"), "c2").unwrap();
+    f.git(&common, &["commit", "-qam", "c2"]);
+    let ws = ws.display().to_string();
+    let log = stdout(&f.swl_env(
+        &f.root,
+        &["refresh", "--workspace", &ws, "--timeout", "0"],
+        &[("SWL_FJ_KEYS", &keys)],
+    ));
+    assert_eq!(
+        log,
+        format!(
+            "swl refresh: nothing to refresh in {ws}\nswl refresh: swan-lake-common: no MR \
+             (local; next: swl publish swan-lake-common)"
+        )
+    );
+}
+
+#[test]
 fn refresh_stops_for_a_checkout_that_is_not_clean_or_not_at_the_remote_head() {
     let t = Change::new("refresh-stops");
     let c2 = t.common_head();

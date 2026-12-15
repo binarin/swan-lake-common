@@ -19,7 +19,7 @@ use crate::{
     bump::{BUMP_BRANCH, Scratch},
     config::Config,
     env, finalize,
-    forge::{PrInfo, PrReader, slug},
+    forge::{PrInfo, PrReader, PrState, slug},
     git::{base_lock_moved, git, git_ok, record_push, short, valid_branch},
     land::{
         DryRunWriter, Lander, Options, Rejection, Step, experiment_refusal, naming_entries,
@@ -28,7 +28,7 @@ use crate::{
     manifest::MANIFEST_FILE,
     mr_ref::MrRef,
     report::Report,
-    status::{self, MrFacts, MrRead, Row, RowFacts, Waits},
+    status::{self, ConsumerFacts, MrFacts, MrRead, Row, RowFacts, Waits},
     style::Tone,
     workspace::Workspace,
     workspace_link,
@@ -693,6 +693,63 @@ fn parts<'a>(ws: &'a Workspace, rows: &'a [Row]) -> Vec<(&'a Row, Part<'a>)> {
     shared.into_iter().chain(consumers).collect()
 }
 
+/// Why `row` has no open MR to rebase: its MR and why nothing is done, or
+/// why it has none. A consumer whose pushed branch is in its base has its
+/// MR not looked up by `swl status` (git alone says it landed, and an older
+/// MR can have the same head): it is looked up here by its branch.
+fn not_refreshed(row: &Row, reader: &dyn PrReader) -> String {
+    if let RowFacts::Consumer(f) = &row.facts {
+        if let (Some(branch), MrFacts::None, true) = (&f.topic, &f.mr, f.remote_in_base) {
+            return branch_in_base(f, branch, reader);
+        }
+        if let MrFacts::NotLookedUp(why) = &f.mr {
+            return format!("{}: its MR was not looked up ({why})", f.name);
+        }
+    }
+    if let (Some(mr), Some((_, read))) = (row.mr(), row.mr_read()) {
+        let obsolete = match &row.facts {
+            RowFacts::Consumer(f) if f.obsolete => format!(", its change is in {}", f.base),
+            _ => String::new(),
+        };
+        let state = mr.mention_in(&status::mr_state(&mr, read));
+        return format!("{state}{obsolete}: nothing to rebase");
+    }
+    let v = &row.verdict;
+    match v.next.as_str() {
+        "-" => format!("{}: no MR ({})", row.label(), v.stage),
+        next => format!("{}: no MR ({}; next: {next})", row.label(), v.stage),
+    }
+}
+
+/// [`not_refreshed`] for a consumer whose pushed `branch` is in its base:
+/// the branch's open MR, else its MR in any state, and that the branch is
+/// in the base.
+fn branch_in_base(f: &ConsumerFacts, branch: &str, reader: &dyn PrReader) -> String {
+    let base_branch = f.base.split_once('/').map_or(f.base.as_str(), |(_, b)| b);
+    let in_base = format!("{branch} is in {} already: nothing to rebase", f.base);
+    let found = match reader.open_pr_from(&f.name, base_branch, branch) {
+        Ok(None) => reader.pr_of_branch(&f.name, base_branch, branch),
+        open => open,
+    };
+    match found {
+        Ok(Some(info)) => {
+            let state = match &info.state {
+                PrState::Open if info.draft => "open (draft)".to_string(),
+                PrState::Open => "open".into(),
+                PrState::Merged { merge_commit } => format!("merged as {}", short(merge_commit)),
+                PrState::ClosedUnmerged => "closed without merging".into(),
+            };
+            let which = MrRef::new(&f.name, info.number).mention();
+            format!("{which}: {state}; {in_base}")
+        }
+        Ok(None) => format!("{}: no MR of {branch} found; {in_base}", f.name),
+        Err(e) => format!(
+            "{}: the MR of {branch} cannot be looked up ({e:#}); {in_base}",
+            f.name
+        ),
+    }
+}
+
 const CMD: &str = "swl refresh";
 
 /// `swl refresh`: every open MR branch of the workspace's change, bottom-up,
@@ -713,11 +770,11 @@ pub fn run(
     if parts.is_empty() {
         report.say(
             Tone::Plain,
-            format!(
-                "nothing to refresh: no open MR in {}",
-                workspace_link::path(&ws.root)
-            ),
+            format!("nothing to refresh in {}", workspace_link::path(&ws.root)),
         );
+        for row in &rows {
+            report.say(Tone::Plain, not_refreshed(row, reader));
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let mut pushed: Vec<String> = Vec::new();
@@ -734,15 +791,21 @@ pub fn run(
             "swl refresh does not rebase it, the consumers' locks pin its revs",
         );
         match refused.map_or_else(|| refresh(&lander, part), Ok)? {
-            Step::Done => report.end(
-                Tone::Plain,
-                format!(
-                    "{}: {} contains {} already",
-                    part.which,
-                    part.info.head_ref,
-                    config.base_for(part.repo)
-                ),
-            ),
+            Step::Done => {
+                let base = config.base_for(part.repo);
+                let source = &config.repo(part.repo)?.source;
+                let state = match is_ancestor(source, &part.info.head_sha, base) {
+                    true => "is in",
+                    false => "contains",
+                };
+                report.end(
+                    Tone::Plain,
+                    format!(
+                        "{}: {} {state} {base} already: nothing to rebase",
+                        part.which, part.info.head_ref
+                    ),
+                )
+            }
             Step::Progress => pushed.push(mr.mention()),
             Step::Planned(_) => {}
             Step::Stop(waits, msg) => {

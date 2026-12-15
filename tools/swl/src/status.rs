@@ -1576,7 +1576,7 @@ fn describe_mr(mr: &MrRef, read: &MrRead) -> String {
 }
 
 /// [`describe_mr`] without the line's end.
-fn mr_state(mr: &MrRef, read: &MrRead) -> String {
+pub(crate) fn mr_state(mr: &MrRef, read: &MrRead) -> String {
     let which = mr.link();
     match read {
         MrRead::Error(e) => format!("{which}: unknown ({e})"),
