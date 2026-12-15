@@ -68,8 +68,11 @@ mr = 7
   leaves the change out until someone marks it ready. Changes
   queued with `--direct`, or naming `common/zwanenzang`, land on their
   own: shared MRs merge, common is promoted, `swl finalize`. A change
-  that stops stays in the queue (`swl ls`). Not for agents: report the
-  MRs and stop; never push `swl-train/*` or touch the train MRs.
+  that stops stays in the queue (`swl ls`). `swl land --all` queues
+  every change that waits only on the owner or CI (`WIP:` drafts too):
+  publish only what is meant to land. The lander moves the views to
+  master after each landing. Not for agents: report the MRs and stop;
+  never push `swl-train/*` or touch the train MRs.
 
 ## After publishing
 

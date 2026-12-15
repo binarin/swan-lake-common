@@ -23,8 +23,10 @@
 //! other swl command that finds work in the queue and no lander running
 //! ([`client::ensure_running`]); it exits after
 //! [`daemon::IDLE`] without work. [`client`] is `swl land`'s side,
-//! [`daemon`] the lander's, [`watch`] `swl land --watch`.
+//! [`daemon`] the lander's, [`watch`] `swl land --watch`, [`all`] the set
+//! of `swl land --all`.
 
+pub(crate) mod all;
 pub(crate) mod client;
 pub(crate) mod daemon;
 pub(crate) mod engine;

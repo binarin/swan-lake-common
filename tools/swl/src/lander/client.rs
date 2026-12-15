@@ -1,7 +1,8 @@
 //! `swl land` without `--foreground`: the changes queued for the lander
 //! (or dropped, or the bump asked for), the lander woken or started; then,
-//! with `--watch`, the queue shown live. `--log` prints the lander's log.
-//! And [`ensure_running`], which any swl command runs.
+//! with `--watch`, the queue shown live. `--all` queues every change that
+//! is ready ([`all`]), once the owner says yes. `--log` prints the
+//! lander's log. And [`ensure_running`], which any swl command runs.
 
 use std::{
     fs::OpenOptions,
@@ -27,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    Hello, Reply,
+    Hello, Reply, all,
     log::{self, now_secs},
     paths::Paths,
     queue, watch,
@@ -51,6 +52,12 @@ pub(crate) struct Request {
     pub(crate) drop: bool,
     pub(crate) watch: bool,
     pub(crate) log: bool,
+    /// `--all`: every change that is ready, instead of the targets.
+    pub(crate) all: bool,
+    /// With `--all`: queue without asking.
+    pub(crate) yes: bool,
+    /// With `--all`: print the set and queue nothing.
+    pub(crate) dry_run: bool,
 }
 
 /// `swl land` with `config`, as `request` asks.
@@ -64,7 +71,13 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
         return drop_entries(config, &paths, &cwd, &request.targets);
     }
     let reader = forge::ForgeReader::from_env();
-    let targets = targets(config, &cwd, &request, &reader)?;
+    let targets = match request.all {
+        true => match all_targets(config, &cwd, &request)? {
+            Some(targets) => targets,
+            None => return Ok(ExitCode::SUCCESS),
+        },
+        false => targets(config, &cwd, &request, &reader)?,
+    };
     for target in &targets {
         if let Target::Workspace(root) = target {
             check_workspace(config, root)?;
@@ -119,6 +132,39 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
         true => watch::run(config, &paths, &watched),
         false => Ok(ExitCode::SUCCESS),
     }
+}
+
+/// What `swl land --all` queues: every change that is ready ([`all::read`]),
+/// printed with those left out; once the owner says yes on the terminal,
+/// or at once with `--yes`. `None` for `--dry-run`, which queues nothing.
+/// Refused without a terminal unless `--yes` (before the forge is read),
+/// and when the owner does not say yes (exit 2).
+fn all_targets(config: &Config, cwd: &Path, request: &Request) -> Result<Option<Vec<Target>>> {
+    let asks = !request.yes && !request.dry_run;
+    if asks && !all::can_ask() {
+        all::refuse_without_terminal()?;
+    }
+    if !request.dry_run {
+        // The lander pushes and merges with fj's login: none, nothing is
+        // asked or queued.
+        forge::FjWriter::from_env()?;
+    }
+    let reader = forge::ForgeReader::from_env().memoised();
+    let set = all::read(config, cwd, &reader);
+    for line in set.lines() {
+        style::out(line);
+    }
+    if request.dry_run {
+        style::say(CMD, Tone::Plain, "--dry-run: nothing was queued");
+        return Ok(None);
+    }
+    if set.ready.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    if asks && !all::confirm(set.ready.len())? {
+        bail!("not confirmed: nothing was queued");
+    }
+    Ok(Some(set.targets()))
 }
 
 /// What `request` names to queue: each argument, resolved as `swl land`

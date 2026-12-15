@@ -1615,7 +1615,7 @@ fn usable(
 /// Whether the draft `info` has a `WIP:` (or `[WIP]`) title, which it
 /// loses as it boards the train ([`ready_title`]); a draft without one is
 /// for anyone to mark ready.
-fn has_wip_title(info: &PrInfo) -> bool {
+pub(crate) fn has_wip_title(info: &PrInfo) -> bool {
     ready_title(&info.title) != info.title.trim_start()
 }
 

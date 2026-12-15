@@ -63,6 +63,14 @@ pub(crate) enum Event {
     Requeued { name: String },
 }
 
+impl Event {
+    /// Whether it is an entry that landed: in a train, on its own, or with
+    /// another (not the bump, which is `done`).
+    pub(crate) fn landed(&self) -> bool {
+        matches!(self, Event::Left { outcome, .. } if outcome == "landed")
+    }
+}
+
 /// The follow engine over the queue's live entries, and the trains.
 pub(crate) struct Engine<'a> {
     follow: Follow<'a>,

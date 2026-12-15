@@ -3,7 +3,8 @@
 //! run; a lander of the same swl that runs already leaves it be), listens
 //! on the socket, and runs the engine on its main thread: take up the
 //! queue, look, write back, then wait for the next `--interval` or a
-//! client's hello. It logs each entry's lines, notifies when an entry is
+//! client's hello. It logs each entry's lines, updates the views after a
+//! look that landed something ([`update_views`]), notifies when an entry is
 //! parked and when the queue drains, lets go of the repos' locks then, and
 //! exits after [`IDLE`] without work, when a client runs another swl, or
 //! when its directory is gone. A queue that a newer swl wrote
@@ -30,7 +31,7 @@ use crate::{
     ancestry,
     config::Config,
     follow::{self, Follow, LandDriver, Options, SystemClock, display::Display},
-    forge, land, run_lock,
+    forge, land, run_lock, style, views,
 };
 
 use super::{
@@ -271,8 +272,25 @@ fn serve(
             if engine.live() {
                 busy = true;
                 moved = engine.look();
-                let events = queue::update(paths, |q| engine.write_back(q, log::now_secs()))?;
+                // A landing marks the views' update in flight with what it
+                // writes back, so that `swl land --watch` waits for it.
+                let (events, landed) = queue::update(paths, |q| {
+                    let events = engine.write_back(q, log::now_secs());
+                    let landed = events.iter().any(Event::landed);
+                    if landed {
+                        q.running = Some(VIEWS_TAG.to_string());
+                    }
+                    (events, landed)
+                })?;
                 events.into_iter().for_each(|e| report(log, e));
+                if landed {
+                    update_views(config, log);
+                    queue::update(paths, |q| {
+                        if q.running.as_deref() == Some(VIEWS_TAG) {
+                            q.running = None;
+                        }
+                    })?;
+                }
             }
             Ok((moved, queue::read(paths)?))
         })();
@@ -363,6 +381,23 @@ fn report(log: &Log, event: Event) {
             Some(&name),
             "queued again: swl land changed it while its run was in flight",
         ),
+    }
+}
+
+/// What [`update_views`]'s lines are tagged with in the log, and the
+/// queue's run in flight while it runs.
+const VIEWS_TAG: &str = "views";
+
+/// After a look that landed entries (a train's, or one landed on its
+/// own): `swl views`, quietly, as a foreground `swl land` runs it at its
+/// end ([`views::after_landing`]). What moved and each problem, a warning,
+/// go to the log, tagged [`VIEWS_TAG`], which `swl land --watch` shows
+/// (`running views` meanwhile); no entry's state changes.
+fn update_views(config: &Config, log: &Log) {
+    let ((lines, progress), told) =
+        style::captured(|| style::captured_stdout(|| views::after_landing(config)));
+    for line in progress.into_iter().chain(told).chain(lines) {
+        log.line(Some(VIEWS_TAG), &line);
     }
 }
 
