@@ -188,17 +188,23 @@ fn move_checkout(dir: &Path, branch: &str, observed: &str, head: &str) -> Result
 }
 
 /// Rebases the detached HEAD of `dir` onto `onto`, without the repo's
-/// hooks; on a conflict aborts and says where: the commit and the files.
+/// hooks, `tools/swl/version.nix` with swl's merge driver; on a conflict
+/// aborts and says where: the commit and the files.
 fn rebase(dir: &Path, onto: &str) -> Result<Option<String>> {
-    let args = [
-        "-c",
-        "core.hooksPath=/dev/null",
-        "rebase",
-        "--quiet",
-        "--no-autosquash",
-        "--no-update-refs",
-        onto,
-    ];
+    let mut args = crate::merge_driver::git_args()?;
+    args.extend(
+        [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "rebase",
+            "--quiet",
+            "--no-autosquash",
+            "--no-update-refs",
+            onto,
+        ]
+        .map(String::from),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let Err(e) = git(dir, &args) else {
         return Ok(None);
     };

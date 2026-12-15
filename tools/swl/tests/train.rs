@@ -7,13 +7,14 @@
 //! without `WIP:`, unpublished, conflicting, a shared change whole) and
 //! red trains are parked and notified; a train is built again when a
 //! master moves under it, and a leg whose push meets a moved master rolls
-//! forward; `--watch` ends with how long the train and each MR took.
+//! forward; `--watch` ends with how long the train and each MR took; two
+//! bumps of swl's version merge with swl's driver into one past both.
 
 mod support;
 
 use std::{fs, path::PathBuf, process::Output};
 
-use support::{Forge, git_in, stdout, text};
+use support::{Forge, VERSION_ATTRIBUTES, VERSION_FILE, git_in, stdout, text, version_nix};
 
 const SL: &str = "swan-lake";
 const NC: &str = "nixos-config";
@@ -1427,5 +1428,53 @@ fn a_train_mr_the_forge_marked_merged_already_is_left_as_it_is() {
         )),
         "{}",
         t.log()
+    );
+}
+
+#[test]
+fn two_mrs_that_each_bump_swls_version_merge_in_the_train_into_one_bump_past_both() {
+    let t = Trains::new("train-version");
+    t.f.commit_file_on_forge(
+        COMMON,
+        "master",
+        VERSION_FILE,
+        &version_nix(17, "2026-12-14T18:46:32Z"),
+    );
+    // Both MRs bump 17 to 18, #1 later; both predate the attribute, which
+    // master gets after them, as the train reads it from the merges' tree.
+    let later = "2026-12-15T10:30:00Z";
+    t.mr(COMMON, 1, VERSION_FILE, &version_nix(18, later));
+    t.mr(
+        COMMON,
+        2,
+        VERSION_FILE,
+        &version_nix(18, "2026-12-15T09:00:00Z"),
+    );
+    t.f.commit_file_on_forge(COMMON, "master", ".gitattributes", VERSION_ATTRIBUTES);
+    let master = t.rev(COMMON, "master");
+    // The source's config has no driver: the train passes it.
+    assert_eq!(
+        git_in(
+            &t.f.source(COMMON),
+            &["config", "--get", "merge.swl-version.driver"]
+        ),
+        None
+    );
+    stdout(&t.queue(&["swan-lake-common#1", "swan-lake-common#2"]));
+    let train = t.wait_for_train(&["swan-lake-common#1", "swan-lake-common#2"]);
+    let head = Trains::head(&train, COMMON);
+    assert_eq!(
+        t.first_parents(COMMON, &format!("{master}..{head}")),
+        [
+            "Merge swan-lake-common#2: change 2",
+            "Merge swan-lake-common#1: change 1"
+        ]
+    );
+    assert_eq!(
+        t.f.git(
+            &t.forge(COMMON),
+            &["show", &format!("{head}:{VERSION_FILE}")]
+        ),
+        version_nix(19, later).trim_end()
     );
 }

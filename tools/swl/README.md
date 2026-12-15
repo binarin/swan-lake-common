@@ -108,7 +108,8 @@ swl experiment start swan-lake [<machine>...] [--input common-next-<label>] [--d
 swl experiment opt-in|opt-out swan-lake <machine>... [--input I] [--dry-run]   # machines on a running experiment, or back on common, by an MR
 swl experiment promote [<experiment>] [--dry-run] [--direct]   # a running experiment landed, promoted, ended in the consumers, cleaned up
 swl experiment abandon [<experiment>] [--dry-run]   # its MR closed, the consumers' slots idle again by MRs, its branches cleaned up
-swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases
+swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases; swl's merge driver set in each source's git config
+swl merge-driver version %O %A %B         # git's merge driver swl-version for tools/swl/version.nix (interim until SL-493)
 swl hook zsh|bash                         # the shell function swl, which cds after start (and out of a removed workspace): eval "$(swl hook zsh)"
 swl agent-hooks show-document overview    # the agents' guide bundled with this swl; init: the paragraph for AGENTS.md
 ```
@@ -631,6 +632,14 @@ just removed.
   `master` that the config's `view` keys name (see [Config](#config)), such
   as the umbrella's `nixos-config` or `swan-lake`. Repos without `view` are
   left out. For each view, in the order of the repo names:
+  - First, whatever becomes of the view, it sets swl's merge driver (see
+    [Version](#version)) in the repo-local git config of the repo's
+    `source`, which the view and every workspace worktree of it share:
+    `merge.swl-version.driver` to `swl merge-driver version %O %A %B`
+    (`swl` from `PATH`, no store path) and `merge.swl-version.name`, each
+    only when it differs (`set the merge driver swl-version in the git
+    config of <source>`), so a second run sets nothing. Interim until
+    SL-493.
   - A missing path, or one that is not the top of a git checkout, is
     skipped with a warning. So is a view on another branch than `master`,
     detached, or with uncommitted changes to tracked files (untracked files
@@ -649,14 +658,16 @@ just removed.
   swl views: nixos-config
   └─ fast-forwarded /home/binarin/personal-workspace/swan-lake-umbrella/nixos-config from 4f5d3c028d43 to 8ab4ff130b05 (origin/master)
   swl views: swan-lake
+  ├─ set the merge driver swl-version in the git config of /home/binarin/personal-workspace/bare-repos/swan-lake.git
   └─ skipped /home/binarin/personal-workspace/swan-lake-umbrella/swan-lake: it has uncommitted changes
   ```
 
   A skipped view is left as it is. Exit status: 0 when every view is up to
   date, fast-forwarded or skipped with a warning, 2 on errors (a fetch or
-  merge that fails; the other views are still done). `land` and `bump` run
-  it quietly at the end of a successful run (see [Landing](#landing) and
-  [Bump](#bump)).
+  merge that fails, or a git config that cannot be set; the other views
+  are still done). `land` and `bump` run it quietly at the end of a
+  successful run (see [Landing](#landing) and [Bump](#bump)), without the
+  git config.
 - `ws clone [REPO...]` sets up the sources and views of the named repos of
   the config, or of every one without a name, from the config alone (see
   [Config](#config)): a machine needs only `repos.toml`. For each repo, in
@@ -1524,9 +1535,34 @@ bumps it.
   output, the documents of `swl agent-hooks`) raises `changeNumber` by one
   and sets `changeTimestamp` to the current time in UTC
   (`date -u +%Y-%m-%dT%H:%M:%SZ`).
-- When a merge or rebase meets a bump on both sides, the bigger value wins:
-  take the larger `changeNumber` (or that plus one) and the later
-  `changeTimestamp`.
+- A merge or rebase that meets a bump on both sides needs no hand: git's
+  merge driver `swl-version` merges the file, which common's
+  `.gitattributes` names for it (`tools/swl/version.nix
+  merge=swl-version`). It is interim until SL-493, which ends the bumps
+  by hand; it goes then. `swl merge-driver version %O %A %B` is the
+  driver: of the base, ours and theirs, a side with the base's
+  `changeNumber` and `changeTimestamp` did not bump, and the other side's
+  values win; two sides with the same values give them; two different
+  bumps give the larger `changeNumber` plus one and the later
+  `changeTimestamp` (never the current time, so that the same merge
+  always gives the same file). The rest of the file comes from the side
+  that changed it. A file that does not parse (one `changeNumber = <n>;`
+  and one `changeTimestamp = "YYYY-MM-DDTHH:MM:SSZ";`, each on its own
+  line), or other changes on both sides, is left as a conflict, with
+  git's markers, and the driver exits 2.
+- The driver applies where git has it configured: `swl views` sets it in
+  each repo's shared git config (see [Commands](#commands)), so a plain
+  `git rebase` or `git merge` in a view or workspace uses it. swl's own
+  merges and rebases pass it with `-c`, the running swl as the command,
+  whatever the config: the train's merges (see [Merge
+  trains](#merge-trains)), `swl refresh` (and the rebases of `swl land`),
+  and the merges of master into an experiment branch by `swl bump`. Those
+  without a work tree (`git merge-tree` in the bare source) read the
+  attribute from the tree merged into (`--attr-source`), as git reads
+  `.gitattributes` only from a work tree otherwise. Forgejo's conflict
+  status and its Rebase button know nothing of it: rebase with `swl
+  refresh`. Without the config (before `swl views` ran), resolve it by
+  hand as the driver does.
 
 `modules/swl.nix` builds the binary as `packages.swl-unwrapped`, from swl's
 sources only (the paths below `tools/swl` that `tools/swl/src-fileset.json`
@@ -2695,7 +2731,8 @@ overridden to their new rev, nothing else changed; a running experiment
 is left as it is, to `swl bump` or `swl experiment`), and it deletes the
 `swl.toml` the merges brought (a leg of another repo deletes it too). An
 add/add conflict on `swl.toml` (two MRs that each add one) is no
-conflict: the merge drops it. A merely lagging consumer, with no MR
+conflict: the merge drops it. Nor is a bump of `tools/swl/version.nix` on
+both sides: swl's merge driver merges it (see [Version](#version)). A merely lagging consumer, with no MR
 aboard, gets a closing commit too, so every train relocks every consumer
 to common's head; and when common's master is ahead of
 `swan-lake-current` with no MR of common aboard (left by `--direct` or a
@@ -2999,7 +3036,8 @@ consumers' locks pin its revs; swl experiment promote lands it`. Per MR:
    pushed)` (with `--dry-run`, `it would be rebased (CI reruns once
    pushed)`). In a scratch worktree of the source, detached
    at the head, `git rebase <base tip>` (`--no-autosquash`,
-   `--no-update-refs`). A conflict is
+   `--no-update-refs`, `tools/swl/version.nix` with swl's merge driver:
+   see [Version](#version)). A conflict is
    aborted (`git rebase --abort`) and waits for anyone, naming the repo,
    the commit and the conflicting files; the checkout and the remote branch
    are left as they were. A branch with nothing left after the rebase (all
