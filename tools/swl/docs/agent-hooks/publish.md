@@ -87,11 +87,13 @@ when `status` says a branch is behind its base or the base moved
 `flake.lock`. `--dry-run` says what it would rebase and writes nothing.
 Each checkout must be clean, on the MR's branch and at its remote head;
 an MR with merge commits since its base waits for you to rebase it by
-hand. With nothing to rebase it names each MR and why (contains its
-base, already in it, merged or closed), or a checkout without an MR
-with its stage and next step. A running experiment's MR is never
-rebased (exit 3). Exit 0 when every MR branch contains its base or was
-rebased; otherwise the overview's exit statuses.
+hand. A conflict that rerere resolves from a recorded resolution does
+not stop it; it names those files, to review. With nothing to rebase it
+names each MR and why (contains its base, already in it, merged or
+closed), or a checkout without an MR with its stage and next step. A
+running experiment's MR is never rebased (exit 3). Exit 0 when every MR
+branch contains its base or was rebased; otherwise the overview's exit
+statuses.
 
 ## swl's version bumps
 

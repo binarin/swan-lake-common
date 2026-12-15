@@ -2,7 +2,9 @@
 //! branch whose head does not contain its base's tip is rebased onto it, in
 //! a scratch worktree, and pushed with `--force-with-lease` on the head that
 //! was read. The workspace checkout of the branch, which must be clean, on
-//! the branch and at that head, is then moved to the pushed head.
+//! the branch and at that head, is then moved to the pushed head. Conflicts
+//! that git's rerere resolves from recorded resolutions do not stop the
+//! rebase; it names them.
 //!
 //! Only the change's own MR branches are rewritten: never a base branch, a
 //! promotion branch (`swan-lake-current…`) or swl bump's branch. A consumer
@@ -20,7 +22,7 @@ use crate::{
     config::Config,
     env, finalize,
     forge::{PrInfo, PrReader, PrState, slug},
-    git::{base_lock_moved, git, git_ok, record_push, short, valid_branch},
+    git::{base_lock_moved, git, git_no_editor, git_ok, record_push, short, valid_branch},
     land::{
         DryRunWriter, Lander, Options, Rejection, Step, experiment_refusal, naming_entries,
         push_rejection, say_waits, stop, waits_code,
@@ -187,38 +189,84 @@ fn move_checkout(dir: &Path, branch: &str, observed: &str, head: &str) -> Result
     Ok(None)
 }
 
+/// What [`rebase`] came to.
+enum Rebased {
+    /// Rebased; each commit whose conflicts git's rerere resolved from
+    /// recorded resolutions, as `<short sha> <subject>: <files>`.
+    Done(Vec<String>),
+    /// Aborted on a conflict that no recorded resolution resolved: the
+    /// commit and the files, as `<short sha> <subject>: <files>`.
+    Conflict(String),
+}
+
 /// Rebases the detached HEAD of `dir` onto `onto`, without the repo's
-/// hooks, `tools/swl/version.nix` with swl's merge driver; on a conflict
-/// aborts and says where: the commit and the files.
-fn rebase(dir: &Path, onto: &str) -> Result<Option<String>> {
-    let mut args = crate::merge_driver::git_args()?;
-    args.extend(
+/// hooks, `tools/swl/version.nix` with swl's merge driver. A commit that
+/// stops it with every conflict resolved by git's rerere is committed as
+/// rerere resolved it (`git rebase --continue`, the message kept), and the
+/// rebase goes on; on any other conflict it aborts and says where.
+fn rebase(dir: &Path, onto: &str) -> Result<Rebased> {
+    // With rerere.autoUpdate, rerere stages each path it resolves and no
+    // other: a path left unmerged is a conflict to resolve by hand. The
+    // driver goes to `--continue` too, for the commits after the stop.
+    let mut options = crate::merge_driver::git_args()?;
+    options.extend(
         [
             "-c",
             "core.hooksPath=/dev/null",
-            "rebase",
-            "--quiet",
-            "--no-autosquash",
-            "--no-update-refs",
-            onto,
+            "-c",
+            "rerere.autoUpdate=true",
         ]
         .map(String::from),
     );
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Err(e) = git(dir, &args) else {
-        return Ok(None);
-    };
-    let files = git_ok(dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-    let commit = git_ok(dir, &["log", "-1", "--format=%h %s", "REBASE_HEAD"]);
-    let _ = git(dir, &["rebase", "--abort"]);
-    if files.is_empty() {
-        return Err(e.context("rebasing"));
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let run = |args: &[&str]| git_no_editor(dir, &[&options[..], args].concat());
+    let mut result = run(&[
+        "rebase",
+        "--quiet",
+        "--no-autosquash",
+        "--no-update-refs",
+        onto,
+    ]);
+    let mut by_rerere = Vec::new();
+    // The commit that the last `--continue` went on from: stopping at it
+    // again is not a conflict that rerere resolved.
+    let mut continued_from = None;
+    while let Err(e) = result {
+        let files = git_ok(dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let stopped_at = git_ok(dir, &["rev-parse", "--verify", "--quiet", "REBASE_HEAD"]);
+        let commit = git_ok(dir, &["log", "-1", "--format=%h %s", "REBASE_HEAD"]);
+        let commit = commit.as_deref().unwrap_or("a commit");
+        if files.is_empty() && stopped_at.is_some() && stopped_at != continued_from {
+            let resolved = resolved_paths(dir);
+            if !resolved.is_empty() {
+                by_rerere.push(format!("{commit}: {}", resolved.join(", ")));
+                continued_from = stopped_at;
+                result = run(&["rebase", "--continue"]);
+                continue;
+            }
+        }
+        let _ = git(dir, &["rebase", "--abort"]);
+        if files.is_empty() {
+            return Err(e.context("rebasing"));
+        }
+        return Ok(Rebased::Conflict(format!(
+            "{commit}: {}",
+            files.lines().collect::<Vec<_>>().join(", ")
+        )));
     }
-    Ok(Some(format!(
-        "{}: {}",
-        commit.as_deref().unwrap_or("a commit"),
-        files.lines().collect::<Vec<_>>().join(", ")
-    )))
+    Ok(Rebased::Done(by_rerere))
+}
+
+/// The paths of the index at `dir` that were unmerged and are resolved now
+/// (its resolve-undo records): those rerere staged at the commit a rebase
+/// stopped at, as a new merge starts the index afresh.
+fn resolved_paths(dir: &Path) -> Vec<String> {
+    let records = git_ok(dir, &["ls-files", "--resolve-undo"]).unwrap_or_default();
+    let paths: BTreeSet<&str> = records
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(_, path)| path))
+        .collect();
+    paths.into_iter().map(str::to_string).collect()
 }
 
 /// Reruns `swl env` for the workspace at `root`, for checkouts whose
@@ -480,20 +528,23 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
     // Dropped after the scratch worktree.
     let tmp_branch = TempBranch::new(source);
     let scratch = Scratch::new(source, part.repo, &start)?;
-    if let Some(conflict) = rebase(&scratch.dir, &base_tip)? {
-        let by_hand = match part.place {
-            Place::Checkout { dir, .. } => format!(" in {}", dir.display()),
-            Place::Scratch => String::new(),
-        };
-        return stop(
-            Waits::Anyone,
-            format!(
-                "{behind}, and rebasing it conflicts in {conflict}; nothing was changed: rebase it \
-                 by hand{by_hand}, push it{}",
-                l.rerun_tail(", then")
-            ),
-        );
-    }
+    let by_rerere = match rebase(&scratch.dir, &base_tip)? {
+        Rebased::Done(by_rerere) => by_rerere,
+        Rebased::Conflict(conflict) => {
+            let by_hand = match part.place {
+                Place::Checkout { dir, .. } => format!(" in {}", dir.display()),
+                Place::Scratch => String::new(),
+            };
+            return stop(
+                Waits::Anyone,
+                format!(
+                    "{behind}, and rebasing it conflicts in {conflict}; nothing was changed: \
+                     rebase it by hand{by_hand}, push it{}",
+                    l.rerun_tail(", then")
+                ),
+            );
+        }
+    };
     let mut head = git(&scratch.dir, &["rev-parse", "HEAD"])?;
     if head == base_tip {
         return stop(
@@ -553,6 +604,12 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
             short(&head)
         ),
     );
+    for resolved in by_rerere {
+        l.report.warn(format!(
+            "{which}: rebasing it conflicted in {resolved}, which git rerere resolved with \
+             recorded resolutions; review them"
+        ));
+    }
     if let Place::Checkout { dir, root } = part.place {
         let not_moved = move_checkout(dir, branch, &observed, &head)?;
         record_push(source, branch, &head)?;

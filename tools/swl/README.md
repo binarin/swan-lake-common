@@ -3118,12 +3118,17 @@ consumers' locks pin its revs; swl experiment promote lands it`. Per MR:
    pushed)` (with `--dry-run`, `it would be rebased (CI reruns once
    pushed)`). In a scratch worktree of the source, detached
    at the head, `git rebase <base tip>` (`--no-autosquash`,
-   `--no-update-refs`, `tools/swl/version.nix` with swl's merge driver:
-   see [Version](#version)). A conflict is
-   aborted (`git rebase --abort`) and waits for anyone, naming the repo,
-   the commit and the conflicting files; the checkout and the remote branch
-   are left as they were. A branch with nothing left after the rebase (all
-   of it in the base) waits for anyone: close the MR.
+   `--no-update-refs`, `-c rerere.autoUpdate=true`, `tools/swl/version.nix`
+   with swl's merge driver: see [Version](#version)). A commit whose
+   conflicts git's rerere (when the repo enables it) resolved, every one
+   from a recorded resolution, is committed so (`git rebase --continue`,
+   with `GIT_EDITOR=true`), and the rebase goes on; once pushed, a warning
+   per such commit names it and the files rerere resolved, to review. Any
+   other conflict is aborted (`git rebase --abort`) and waits for anyone,
+   naming the repo, the commit and the conflicting files that rerere left;
+   the checkout and the remote branch are left as they were. A branch with
+   nothing left after the rebase (all of it in the base) waits for anyone:
+   close the MR.
 5. `git push --force-with-lease=refs/heads/<branch>:<head read> <remote>
    <new head>:refs/heads/<branch>`. A lease that no longer holds (someone
    pushed meanwhile) waits for nobody: nothing was changed, rerun (which

@@ -9,7 +9,7 @@ mod support;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Command, Output},
 };
 
 use support::{
@@ -1849,6 +1849,196 @@ fn refresh_rebases_a_bump_of_swls_version_over_one_on_its_base_into_one_past_bot
         "{log}"
     );
     assert_eq!(t.common_head(), rebased);
+    assert_eq!(
+        fs::read_to_string(t.common.join(VERSION_FILE)).unwrap(),
+        version_nix(19, later)
+    );
+    assert_eq!(t.f.git(&t.common, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn refresh_goes_on_when_rerere_resolved_every_conflict_and_stops_at_any_other() {
+    let t = Change::new("refresh-rerere");
+    let c2 = t.common_head();
+    // A second commit of the MR, which conflicts too once c2 is rebased.
+    let c3 = t.commit(&t.common, "c3");
+    t.f.git(&t.common, &["push", "-q", "origin", "sl-0020-land"]);
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    t.f.git(&forge_common, &["update-ref", "refs/pull/1/head", &c3]);
+    t.f.api
+        .set_pr("swan-lake-common", 1, "draft", "sl-0020-land", &c3, None);
+    // Master changes the file that the MR changes.
+    let master = t.f.commit_on_forge("swan-lake-common", "master", "c-other");
+    // The source has rerere on, as the owner's git config has it, and a
+    // resolution recorded for c2's conflict, by a rebase in the checkout
+    // (aborted: the checkout is as it was).
+    let source = t.f.source("swan-lake-common");
+    t.f.git(&source, &["config", "rerere.enabled", "true"]);
+    t.f.git(&t.common, &["fetch", "-q", "origin"]);
+    let rebase_by_hand = |args: &[&str]| {
+        let mut c = Command::new("git");
+        t.f.env(&mut c, &t.f.base_path);
+        let out = c
+            .env("GIT_EDITOR", "true")
+            .arg("-C")
+            .arg(&t.common)
+            .arg("rebase")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "it stops: {}", text(&out));
+    };
+    let record = |value: &str| {
+        fs::write(t.common.join("value.txt"), value).unwrap();
+        t.f.git(&t.common, &["rerere"]);
+    };
+    rebase_by_hand(&["origin/master"]);
+    record("c2 on c-other");
+    t.f.git(&t.common, &["rebase", "--abort"]);
+
+    // rerere resolves c2's conflict, not c3's: that one stops it as any
+    // conflict, naming c3, and nothing is changed.
+    let refs = t.forge_refs();
+    let worktrees = t.worktrees("swan-lake-common");
+    let out = t.refresh(&[]);
+    failed(
+        &out,
+        4,
+        &format!(
+            "swan-lake-common#1: sl-0020-land does not contain origin/master at {}, and rebasing \
+             it conflicts in {} c3: value.txt; nothing was changed: rebase it by hand in {}, \
+             push it, then rerun swl refresh",
+            &master[..12],
+            &c3[..7],
+            t.common.display()
+        ),
+    );
+    assert!(!text(&out).contains("rerere resolved"), "{}", text(&out));
+    assert_eq!(t.forge_refs(), refs);
+    assert_eq!(t.common_head(), c3);
+    assert_eq!(t.f.git(&t.common, &["status", "--porcelain"]), "");
+    assert_eq!(t.worktrees("swan-lake-common"), worktrees);
+
+    // A resolution recorded for c3's conflict too (c2's applied by rerere
+    // on the way): the rebase goes through both, and refresh pushes it and
+    // names what rerere resolved.
+    rebase_by_hand(&["origin/master"]);
+    t.f.git(&t.common, &["add", "value.txt"]);
+    rebase_by_hand(&["--continue"]);
+    record("c3 on c-other");
+    t.f.git(&t.common, &["rebase", "--abort"]);
+    let log = stdout(&t.refresh(&[]));
+    let rebased = t.forge_head("swan-lake-common", "sl-0020-land");
+    assert!(
+        log.contains(&format!(
+            "pushed sl-0020-land at {}, rebased onto origin/master",
+            &rebased[..12]
+        )),
+        "{log}"
+    );
+    for (commit, subject) in [(&c2, "c2"), (&c3, "c3")] {
+        assert!(
+            log.contains(&format!(
+                "rebasing it conflicted in {} {subject}: value.txt, which git rerere resolved \
+                 with recorded resolutions; review them",
+                &commit[..7]
+            )),
+            "{log}"
+        );
+    }
+    assert_eq!(t.f.git(&t.common, &["rev-parse", "HEAD~2"]), master);
+    assert_eq!(
+        t.f.git(&t.common, &["log", "--format=%s", "-2"]),
+        "c3\nc2",
+        "their messages kept"
+    );
+    assert_eq!(
+        t.f.git(&t.common, &["show", "HEAD~:value.txt"]),
+        "c2 on c-other"
+    );
+    assert_eq!(
+        t.f.git(&t.common, &["show", "HEAD:value.txt"]),
+        "c3 on c-other"
+    );
+    assert_eq!(t.common_head(), rebased);
+    assert_eq!(t.f.git(&t.common, &["status", "--porcelain"]), "");
+    assert_eq!(t.worktrees("swan-lake-common"), worktrees);
+}
+
+#[test]
+fn refresh_goes_on_after_rerere_with_swls_merge_driver_for_a_later_version_bump() {
+    let t = Change::new("refresh-rerere-version");
+    let common = "swan-lake-common";
+    // Master has swl's version at 17 and the attribute; the MR, rebased
+    // onto it by hand, is c2 and then a bump to 18.
+    t.f.commit_file_on_forge(
+        common,
+        "master",
+        VERSION_FILE,
+        &version_nix(17, "2026-12-14T18:46:32Z"),
+    );
+    t.f.commit_file_on_forge(common, "master", ".gitattributes", VERSION_ATTRIBUTES);
+    t.f.git(&t.common, &["fetch", "-q", "origin"]);
+    t.f.git(&t.common, &["rebase", "-q", "origin/master"]);
+    let c2 = t.common_head();
+    let later = "2026-12-15T10:30:00Z";
+    fs::write(t.common.join(VERSION_FILE), version_nix(18, later)).unwrap();
+    t.f.git(&t.common, &["commit", "-qam", "bump swl"]);
+    t.f.git(
+        &t.common,
+        &["push", "-q", "--force", "origin", "sl-0020-land"],
+    );
+    // Then master changes the file that c2 changes, and bumps to 18 of its
+    // own, earlier.
+    t.f.commit_on_forge(common, "master", "c-other");
+    let master = t.f.commit_file_on_forge(
+        common,
+        "master",
+        VERSION_FILE,
+        &version_nix(18, "2026-12-15T09:00:00Z"),
+    );
+    // rerere on in the source, with a resolution recorded for c2's
+    // conflict; no driver in its config: refresh passes it, to the
+    // `--continue` after rerere's resolution too.
+    let source = t.f.source(common);
+    t.f.git(&source, &["config", "rerere.enabled", "true"]);
+    assert_eq!(
+        support::git_in(&source, &["config", "--get", "merge.swl-version.driver"]),
+        None
+    );
+    t.f.git(&t.common, &["fetch", "-q", "origin"]);
+    let mut c = Command::new("git");
+    t.f.env(&mut c, &t.f.base_path);
+    let out = c
+        .arg("-C")
+        .arg(&t.common)
+        .args(["rebase", "origin/master"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "it stops at c2: {}", text(&out));
+    fs::write(t.common.join("value.txt"), "c2 on c-other").unwrap();
+    t.f.git(&t.common, &["rerere"]);
+    t.f.git(&t.common, &["rebase", "--abort"]);
+
+    let log = stdout(&t.refresh(&[]));
+    assert!(
+        log.contains(&format!(
+            "rebasing it conflicted in {} c2: value.txt, which git rerere resolved with \
+             recorded resolutions; review them",
+            &c2[..7]
+        )),
+        "{log}"
+    );
+    assert_eq!(
+        t.f.git(&t.common, &["rev-parse", "HEAD~2"]),
+        master,
+        "{log}"
+    );
+    assert_eq!(t.common_head(), t.forge_head(common, "sl-0020-land"));
+    assert_eq!(
+        t.f.git(&t.common, &["show", "HEAD~:value.txt"]),
+        "c2 on c-other"
+    );
     assert_eq!(
         fs::read_to_string(t.common.join(VERSION_FILE)).unwrap(),
         version_nix(19, later)
