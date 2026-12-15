@@ -5205,3 +5205,62 @@ fn lander_refuses_what_is_for_foreground_and_queues_nothing_without_a_login() {
     assert_eq!(t.lander_queue(), serde_json::Value::Null);
     assert_eq!(t.f.lander_pid(), None);
 }
+
+#[test]
+fn lander_queue_of_a_newer_swl_says_to_update_and_is_left_as_it_is() {
+    let t = Change::new("lander-newer-queue");
+    // A queue that a newer swl wrote, in a format this one does not know.
+    let dir = t.f.root.join(".swl-lander");
+    fs::create_dir_all(&dir).unwrap();
+    let newer = r#"{
+  "format": 999,
+  "entries": [{"name": "swan-lake#2", "state": {"kind": "boarding-soon"}}]
+}
+"#;
+    fs::write(dir.join("queue.json"), newer).unwrap();
+    let update = "the lander queue is from a newer swl (format 999): update swl";
+    for args in [
+        &["SL-0020-land"][..],
+        &["--drop", "swan-lake#2"],
+        &["--watch"],
+        &["--bump"],
+    ] {
+        let out = t.queue(args);
+        failed(&out, 2, &format!("swl: {update}\n"));
+        assert!(
+            !text(&out).contains("reading the lander's queue"),
+            "{}",
+            text(&out)
+        );
+    }
+    // swl ls says it in place of the queue, and starts no lander.
+    let ls = stdout(&t.f.swl_env(&t.f.root, &["ls", "--local"], &[("SWL_FJ_KEYS", &t.keys)]));
+    assert!(
+        ls.contains(&format!("the lander's queue: {update}")),
+        "{ls}"
+    );
+    assert_eq!(t.f.lander_pid(), None);
+    // A lander of this swl leaves it be, does no work and exits when idle,
+    // without an error.
+    let log = dir.join("log/newer.log");
+    let out = t.f.swl_env(
+        &t.f.root,
+        &["lander-daemon", "--log-file", log.to_str().unwrap()],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let said = fs::read_to_string(&log).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}{said}", text(&out));
+    assert!(
+        said.contains(&format!(
+            "[lander] {update}; this lander waits for that swl to restart it"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "[lander] exits: no work it can read for 5s: {update}"
+        )),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(dir.join("queue.json")).unwrap(), newer);
+}

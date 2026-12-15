@@ -6,7 +6,9 @@
 //! client's hello. It logs each entry's lines, notifies when an entry is
 //! parked and when the queue drains, lets go of the repos' locks then, and
 //! exits after [`IDLE`] without work, when a client runs another swl, or
-//! when its directory is gone.
+//! when its directory is gone. A queue that a newer swl wrote
+//! ([`queue::NewerQueue`]) it leaves be, without work, until that swl's
+//! hello restarts it.
 
 use std::{
     collections::BTreeSet,
@@ -250,6 +252,7 @@ fn serve(
     let mut busy = false;
     let mut idle_since = Instant::now();
     let mut first = true;
+    let mut told_newer = false;
     loop {
         if restart.load(Ordering::SeqCst) {
             return Ok("a client runs another swl, which starts as the next lander".into());
@@ -257,20 +260,46 @@ fn serve(
         if !paths.dir.is_dir() {
             return Ok(format!("{} is gone", paths.dir.display()));
         }
-        queue::update(paths, |q| {
-            if std::mem::take(&mut first) {
-                q.running = None;
+        let looked = (|| -> Result<(bool, queue::Queue)> {
+            queue::update(paths, |q| {
+                if std::mem::take(&mut first) {
+                    q.running = None;
+                }
+                engine.take_up(q, log::now_secs());
+            })?;
+            let mut moved = false;
+            if engine.live() {
+                busy = true;
+                moved = engine.look();
+                let events = queue::update(paths, |q| engine.write_back(q, log::now_secs()))?;
+                events.into_iter().for_each(|e| report(log, e));
             }
-            engine.take_up(q, log::now_secs());
-        })?;
-        let mut moved = false;
-        if engine.live() {
-            busy = true;
-            moved = engine.look();
-            let events = queue::update(paths, |q| engine.write_back(q, log::now_secs()))?;
-            events.into_iter().for_each(|e| report(log, e));
-        }
-        let q = queue::read(paths)?;
+            Ok((moved, queue::read(paths)?))
+        })();
+        // A queue of a newer swl: this lander leaves it be, and waits for
+        // that swl's hello to restart it.
+        let (moved, q) = match looked {
+            Ok(looked) => looked,
+            Err(e) => match e.downcast_ref::<queue::NewerQueue>() {
+                Some(newer) => {
+                    if idle_since.elapsed() >= idle {
+                        return Ok(format!(
+                            "no work it can read for {}: {newer}",
+                            follow::display::duration_text(idle)
+                        ));
+                    }
+                    if !std::mem::replace(&mut told_newer, true) {
+                        log.line(
+                            None,
+                            &format!("{newer}; this lander waits for that swl to restart it"),
+                        );
+                    }
+                    let _ = woken.recv_timeout(idle.saturating_sub(idle_since.elapsed()));
+                    continue;
+                }
+                None => return Err(e),
+            },
+        };
         if engine.live() || q.has_work() {
             idle_since = Instant::now();
             if moved || !engine.live() {
