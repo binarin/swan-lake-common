@@ -8,7 +8,9 @@
 //! red trains are parked and notified; a train is built again when a
 //! master moves under it, and a leg whose push meets a moved master rolls
 //! forward; `--watch` ends with how long the train and each MR took; two
-//! bumps of swl's version merge with swl's driver into one past both.
+//! bumps of swl's version merge with swl's driver into one past both;
+//! `swl land --all` takes what is ready and says why the rest is left out,
+//! and the lander moves the views after a train lands.
 
 mod support;
 
@@ -81,6 +83,16 @@ impl Trains {
         self.f.git(&self.forge(repo), &["update-ref", &pull, head]);
         self.f.api.set_pr(repo, n, "open", branch, head, None);
         self.f.api.set_pr_title(repo, n, &format!("change {n}"));
+    }
+
+    /// MR `n` of `repo` merges into `base` (as the fake API says).
+    fn set_base(&self, repo: &str, n: u64, base: &str) {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
+        let mut responses = self.f.api.responses.lock().unwrap();
+        let pr = responses.get_mut(&path).expect("an MR set before");
+        let mut v: serde_json::Value = serde_json::from_str(pr).unwrap();
+        v["base"]["ref"] = base.into();
+        *pr = v.to_string();
     }
 
     /// `swl start swan-lake#<n>`: the MR's workspace, `work/sl-<n>`.
@@ -1476,5 +1488,169 @@ fn two_mrs_that_each_bump_swls_version_merge_in_the_train_into_one_bump_past_bot
             &["show", &format!("{head}:{VERSION_FILE}")]
         ),
         version_nix(19, later).trim_end()
+    );
+}
+
+/// The lines of `out`, each with its runs of spaces made one.
+fn squeezed(out: &str) -> Vec<String> {
+    out.lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn land_all_takes_every_ready_change_and_says_why_each_other_is_left_out() {
+    let t = Trains::with_nixos_config("all-set");
+    // A shared change: common's WIP: draft comes with the consumer MR whose
+    // swl.toml names it.
+    let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    t.f.api.set_pr(COMMON, 1, "draft", "sl-1", &c1, None);
+    t.f.api.set_pr_title(COMMON, 1, "WIP: change 1");
+    t.shared_mr(SL, 2, 1, "two.txt");
+    // Changes alone: nixos-config's, its CI pending; common's, green.
+    t.mr(NC, 1, "nc.txt", "nixos-config 1");
+    let c8 = t.mr(COMMON, 8, "eight.txt", "common 8");
+    t.f.api.set_status(COMMON, &c8, "success");
+    // Left out: its own CI red; a draft without a WIP: title; into another
+    // branch; its workspace waits for a publish; obsolete, for anyone to
+    // close; swl's own train and bump MRs.
+    let red = t.mr(SL, 3, "three.txt", "three");
+    t.f.api.set_status(SL, &red, "failure");
+    let draft = t.mr(SL, 4, "four.txt", "four");
+    t.f.api.set_pr(SL, 4, "draft", "sl-4", &draft, None);
+    t.f.api.set_pr_title(SL, 4, "change 4");
+    t.mr(SL, 5, "five.txt", "five");
+    t.set_base(SL, 5, "next");
+    t.mr(SL, 6, "six.txt", "six");
+    let ws = t.start(6);
+    fs::write(ws.join(SL).join("six.txt"), "six, unpublished").unwrap();
+    t.f.git(&ws.join(SL), &["commit", "-qam", "unpublished"]);
+    t.mr(SL, 7, "seven.txt", "seven");
+    t.f.commit_file_on_forge(SL, "master", "other.txt", "other");
+    t.f.commit_file_on_forge(SL, "master", "seven.txt", "seven");
+    let train =
+        t.f.commit_file_on_forge(SL, "swl-train/swan-lake", "train.txt", "a train");
+    t.open(SL, 9, "swl-train/swan-lake", &train);
+    let bump =
+        t.f.commit_file_on_forge(NC, "swl-bump-common", "bump.txt", "a bump");
+    t.open(NC, 2, "swl-bump-common", &bump);
+
+    // --dry-run: the set, and what is left out with why; nothing queued.
+    let out = t.queue(&["--all", "--dry-run"]);
+    let said = stdout(&out);
+    let lines = squeezed(&said);
+    let has = |line: &str| lines.iter().any(|l| l.starts_with(line));
+    for line in [
+        "swl land: --all: 3 changes are ready:",
+        "nixos-config#1 CI pending",
+        "swan-lake#2 (with swan-lake-common#1) ",
+        "swan-lake-common#8 CI green",
+        "swl land: --all: 7 left out:",
+        "nixos-config#2 swl's own: the MR of swl bump",
+        "swan-lake#3 swan-lake#3: its own CI is failing (failure)",
+        "swan-lake#4 swan-lake#4 is a draft without a WIP: title: mark it ready",
+        "swan-lake#5 swan-lake#5 merges into next, not master",
+        "swan-lake#6 its workspace sl-6 waits for a publish (swan-lake: swl publish swan-lake)",
+        "swan-lake#7 waits for anyone: close swan-lake#7",
+        "swan-lake#9 swl's own: the lander's train MR",
+        "swl land: --dry-run: nothing was queued",
+    ] {
+        assert!(has(line), "{line:?} in\n{said}");
+    }
+    // Common's #1 is no change of its own: it comes with swan-lake#2.
+    assert!(
+        !lines.iter().any(|l| l.starts_with("swan-lake-common#1")),
+        "{said}"
+    );
+    assert!(t.lander_queue().is_null(), "{}", t.lander_queue());
+
+    // Without a terminal to ask on, and without --yes: refused.
+    let out = t.queue(&["--all"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains(
+            "--all asks before it queues, and there is no terminal to ask on: give --yes"
+        ),
+        "{}",
+        text(&out)
+    );
+    assert!(t.lander_queue().is_null(), "{}", t.lander_queue());
+
+    // --yes: what is ready is queued, common's change first; none other.
+    let said = stdout(&t.queue(&["--all", "--yes"]));
+    for n in ["swan-lake-common#8", "swan-lake#2", "nixos-config#1"] {
+        assert!(said.contains(&format!("swl land: {n}: queued\n")), "{said}");
+    }
+    let names: Vec<String> = t.lander_queue()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["swan-lake-common#8", "swan-lake#2", "nixos-config#1"]
+    );
+}
+
+#[test]
+fn land_all_watch_queues_lands_and_the_lander_moves_the_views_warning_of_a_dirty_one() {
+    let t = Trains::new("all-views");
+    let view = t.f.add_view(SL);
+    // A view with uncommitted changes is skipped: a warning only.
+    let dirty = t.f.add_view(COMMON);
+    fs::write(dirty.join("value.txt"), "edited").unwrap();
+    let before = t.f.git(&view, &["rev-parse", "HEAD"]);
+    let one = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &one, "success");
+    let watch = t.f.swl_spawn(
+        &t.f.root,
+        &["land", "--all", "--yes", "--watch"],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    t.set_ci(&train, "success");
+    let out = watch.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{}{}", text(&out), t.log());
+    let master = t.rev(SL, "master");
+    assert_eq!(master, Trains::head(&train, SL));
+    // The view is at master without swl views; the dirty one as it was.
+    assert_eq!(t.f.git(&view, &["rev-parse", "HEAD"]), master);
+    assert_eq!(
+        fs::read_to_string(dirty.join("value.txt")).unwrap(),
+        "edited"
+    );
+    let moved = format!(
+        "[views] swl land: views: swan-lake: fast-forwarded {} from {} to {} (origin/master)",
+        view.display(),
+        short(&before),
+        short(&master)
+    );
+    let skipped = format!(
+        "[views] swl land: views: warning: swan-lake-common: skipped {}: it has uncommitted \
+         changes",
+        dirty.display()
+    );
+    for line in [
+        "swl land: --all: 1 change is ready:",
+        "swl land: swan-lake#1: queued",
+        &moved,
+        &skipped,
+    ] {
+        assert!(said.contains(line), "{line:?} in\n{said}");
+    }
+    // In the lander's log too; the entry landed all the same.
+    let log = t.log();
+    assert!(log.contains(&moved) && log.contains(&skipped), "{log}");
+    assert_eq!(t.f.api.pr_state(SL, 1), "merged");
+    let finished = t.lander_queue()["finished"].clone();
+    assert!(
+        finished
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "swan-lake#1" && f["outcome"] == "landed"),
+        "{finished}"
     );
 }

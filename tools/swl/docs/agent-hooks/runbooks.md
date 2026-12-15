@@ -25,7 +25,10 @@ hosts, preconditions, commands and checks in it, not a pointer to this hook.
   master has the commit by its subject: a landing may rebase it, or merge
   it in a merge train.
 - Views come to master with `swl views`, never a hand `git merge` or
-  `git pull`; then check the commit is in the view, against `HEAD`.
+  `git pull`; then check the commit is in the view, against `HEAD`. The
+  lander runs `swl views` after each landing, so after a landing step
+  the views are usually there already; a views step after it stays (it
+  catches a view the lander skipped, with a warning in its log).
 - After landing, build and deploy from the view, not the workspace:
   `swl land` removes the workspace, and master is what was landed.
 - `direnv allow` in a view before its first `direnv exec .`: an `.envrc`

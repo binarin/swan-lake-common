@@ -87,7 +87,8 @@ pub(crate) struct Queue {
         deserialize_with = "asked_bump"
     )]
     pub(crate) bump: Option<BumpDue>,
-    /// The entry whose run is in flight.
+    /// The entry whose run is in flight; `views` while the lander updates
+    /// the views after a landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) running: Option<String>,
     /// The entries that left the queue lately, the newest last.

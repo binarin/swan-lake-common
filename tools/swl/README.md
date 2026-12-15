@@ -92,6 +92,7 @@ swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander's merge trai
 swl land swan-lake#12 nixos-config#20     # a shared change (swan-lake#12 names swan-lake-common#5) and an unrelated MR: one train
 swl land --direct [--force] swan-lake#12  # on its own: merges, promotes, finalizes, the owner pushing each MR to its base, first in its lane; --force implies --direct
 swl land [swan-lake#12] --watch           # the lander's queue live, until it has no work; Ctrl-C ends the watch only
+swl land --all [--dry-run|--yes] [--watch]  # every change that is ready (open MRs that wait only on the owner or CI, with what their swl.toml names): listed with what is left out and why, queued after y/N
 swl land --drop swan-lake#12              # out of the lander's queue
 swl land --log [swan-lake#12]             # the lander's newest log, or an entry's lines in every log
 swl land --foreground [sl-60] [--dry-run] # in-process, one step at a time, as before the lander
@@ -2209,6 +2210,8 @@ rest has landed. `swl publish` refuses to push a lock change.
 
 `swl land [WORKSPACE|REPO#MR...] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--bump] [--watch]`
 queues changes for the lander, which lands them (see [The lander](#the-lander));
+`swl land --all [--dry-run | --yes] [--keep] [--direct [--force]] [--bump] [--watch]`
+queues every change that is ready (see [Landing everything ready](#landing-everything-ready));
 `swl land --foreground [WORKSPACE|REPO#MR...] [--dry-run] [--keep] [--direct [--force]] [--workspace NAME|TICKET|PATH] [--follow [--bump]] [--timeout S] [--interval S]`
 lands in-process, as described here (`--dry-run` is in-process too). It
 takes the workspace's change to master, and `swl land CONSUMER#MR` (or
@@ -2712,6 +2715,70 @@ refusal queues nothing.
 
 `--timeout`, `--interval` and `--follow` are refused without
 `--foreground`; queueing, `--drop` and `--log` exit 0, or 2 on errors.
+
+After each look that landed something (a train, or an entry landed on its
+own, also one found merged already), the lander runs `swl views` quietly,
+as a foreground run does at its end (step 5 of [Landing](#landing)): each view
+fast-forwarded is a line in its log, `[views] swl land: views:
+swan-lake: fast-forwarded <view> from <rev> to <rev> (origin/master)`, and
+each view skipped (on another branch, with uncommitted changes or commits
+of its own) or that failed (a fetch) a warning, `[views] swl land: views:
+warning: <repo>: <why>`; nothing for those up to date. A problem never
+changes an entry's state. `swl land --watch` shows these lines with the
+others, `running views` meanwhile, and ends only after them; so once a
+watch of a landing ends, the views are at master without `swl views`.
+
+#### Landing everything ready
+
+`swl land --all` queues every change that is ready, without naming them.
+It reads the open MRs of every configured repo (as `swl ls` lists them).
+A change is an open MR that no other open MR's `swl.toml` names, with the
+MRs its own `swl.toml` names, which come with it as with `swl land
+<MR>` (common's MR of a shared change is not queued on its own). It is
+ready when it waits only on the owner or on CI, as `swl status
+<repo>#<N>` tells it (its own CI still pending included: it boards),
+reading a `WIP:` (or `[WIP]`) draft as ready, for the lander marks it
+ready as it boards (`swl publish` opens every common MR so, also of a
+change of common alone). A step `swl refresh` (a base that moved
+`flake.lock`) does not leave it out: the landing rebases or relocks it.
+Left out, each with the reason:
+
+- swl's own MRs: a train MR (`swl-train/<repo>`), `swl bump`'s
+  (`swl-bump-common`), common's MR of a running experiment;
+- an MR into another branch than its repo's base (`merges into next, not
+  master`);
+- a change one of whose MRs is closed, a draft without a `WIP:` title
+  (`mark it ready`), or has its own CI failing;
+- a change whose status waits for anyone (`waits for anyone: <its next
+  step>`, such as an obsolete MR to close), or for a publish (also in its
+  workspace, found by its branch as the lander finds it: `its workspace
+  <name> waits for a publish (<row>: swl publish <consumer>)`), or cannot
+  be read.
+
+It prints the set and what is left out, the second column aligned:
+
+```
+swl land: --all: 3 changes are ready:
+  nixos-config#1                         CI pending (no status yet)
+  swan-lake#2 (with swan-lake-common#1)  CI pending (no status yet)
+  swan-lake-common#8                     CI green
+swl land: --all: 2 left out:
+  swan-lake#3                            swan-lake#3: its own CI is failing (failure)
+  swan-lake#9                            swl's own: the lander's train MR
+```
+
+(a repo whose MRs cannot be listed is a warning line after them). With
+`--dry-run` it ends there, `swl land: --dry-run: nothing was queued`, and
+needs no fj login. Else, on a terminal (stdin), it asks `queue these 3
+changes for the lander? [y/N]` before it queues anything: `y` or `yes`
+queues them as `swl land <MR>...` would (in the order of a batch, common
+first, with the flags given), anything else queues nothing and exits 2,
+`swl: not confirmed: nothing was queued`. `--yes` queues without asking;
+without a terminal and without `--yes` it refuses at once, exit 2, before
+reading the forge. With nothing ready it queues nothing and exits 0.
+`--all --watch` queues, then watches as `swl land X --watch`, its exit
+status that of the entries it queued. `--all` takes no change arguments,
+`--workspace`, `--from`, `--foreground`, `--drop` or `--log`.
 
 #### Merge trains
 

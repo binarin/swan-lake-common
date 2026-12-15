@@ -2,7 +2,8 @@
 //! that sets `view` in the config, fast-forwarded to the repo's base. Never
 //! a rebase: a view with uncommitted changes, on another branch or with
 //! commits of its own is skipped with a warning. `land` and `bump` run it
-//! quietly at the end of a successful run. `swl views` alone also sets swl's
+//! quietly at the end of a successful run, and the lander after each
+//! landing ([`after_landing`]). `swl views` alone also sets swl's
 //! merge driver for `tools/swl/version.nix` in each repo's shared git config
 //! (its source's), interim until SL-493 ([`crate::merge_driver`]).
 
@@ -158,23 +159,55 @@ pub fn run(config: &Config, fetcher: &Fetcher) -> Result<ExitCode> {
     })
 }
 
+/// What a quiet run of the views did: each view fast-forwarded
+/// ([`Tone::Good`]), or skipped or failed ([`Tone::Warn`]); nothing of
+/// those up to date.
+fn quiet_outcomes(config: &Config) -> Vec<(Tone, String)> {
+    let fetcher = Fetcher::new(true);
+    let mut out = Vec::new();
+    for (repo, view, base, _) in views(config) {
+        match update(view, base, &fetcher) {
+            Ok(Outcome::FastForwarded { from, to }) => out.push((
+                Tone::Good,
+                format!("{repo}: {}", ff_line(view, base, &from, &to)),
+            )),
+            Ok(Outcome::UpToDate(_)) => {}
+            Ok(Outcome::Skipped(why)) => out.push((Tone::Warn, format!("{repo}: {why}"))),
+            Err(e) => out.push((
+                Tone::Warn,
+                format!("{repo}: {e:#}; rerun swl views (or swl views --no-fetch)"),
+            )),
+        }
+    }
+    out
+}
+
 /// The views after a successful `land` or `bump` (`cmd`): one section,
 /// `views`, with what moved or was skipped; failures are warnings too.
 pub fn quietly(cmd: &'static str, config: &Config) {
     let report = Report::new(cmd);
     report.section("views");
-    let fetcher = Fetcher::new(true);
-    for (repo, view, base, _) in views(config) {
-        match update(view, base, &fetcher) {
-            Ok(Outcome::FastForwarded { from, to }) => report.outcome(
-                Tone::Good,
-                format!("{repo}: {}", ff_line(view, base, &from, &to)),
-            ),
-            Ok(Outcome::UpToDate(_)) => {}
-            Ok(Outcome::Skipped(why)) => report.warn(format!("{repo}: {why}")),
-            Err(e) => report.warn(format!(
-                "{repo}: {e:#}; rerun swl views (or swl views --no-fetch)"
-            )),
+    for (tone, text) in quiet_outcomes(config) {
+        match tone {
+            Tone::Warn => report.warn(text),
+            tone => report.outcome(tone, text),
         }
     }
+}
+
+/// The views after a landing by the lander: a line per view that moved
+/// (`swl land: views: <repo>: fast-forwarded …`) or that was skipped or
+/// failed (`swl land: views: warning: <repo>: …`), for its log; nothing
+/// when every view is up to date. A problem is a warning only.
+pub(crate) fn after_landing(config: &Config) -> Vec<String> {
+    quiet_outcomes(config)
+        .into_iter()
+        .map(|(tone, text)| {
+            let text = match tone {
+                Tone::Warn => format!("warning: {text}"),
+                _ => text,
+            };
+            style::line("swl land: views", tone, text)
+        })
+        .collect()
 }
