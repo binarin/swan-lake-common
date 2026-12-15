@@ -42,62 +42,109 @@
         terminal.hyperlinks = true;
       };
 
-      # pi rewrites settings.json itself (/model, changelog tracking), so a
-      # read-only Home Manager symlink would break it: merge the settings into
-      # the regular file instead. Untouched when they are already there; on a
-      # jq error (invalid JSON, not an object) it warns and leaves the file.
-      mergePiSettings = pkgs.writeShellApplication {
-        name = "merge-pi-settings";
+      jsonFormat = pkgs.formats.json { };
+      cfg = config.swanLake.pi.agentJsonOverrides;
+
+      # pi and its extensions rewrite their JSON files (/model, changelog
+      # tracking, /curator), so a read-only Home Manager symlink would break
+      # them: merge the overrides into the regular file and delete the listed
+      # top-level keys instead. Untouched when that changes nothing; on a jq
+      # error (invalid JSON, not an object) it warns and leaves the file.
+      mergePiAgentJson = pkgs.writeShellApplication {
+        name = "merge-pi-agent-json";
         runtimeInputs = [
           pkgs.coreutils
           pkgs.jq
         ];
         text = ''
-          settings=$1
-          overrides=${lib.escapeShellArg (builtins.toJSON piSettings)}
+          file=$1
+          overrides=$2
+          delete=$3
+          # shellcheck disable=SC2016
+          merged='def merged: (. * $overrides) | reduce $delete[] as $key (.; del(.[$key]));'
 
-          if [ -e "$settings" ] &&
-            jq -e --argjson overrides "$overrides" '. == (. * $overrides)' "$settings" >/dev/null 2>&1; then
+          if [ -e "$file" ] &&
+            jq -e --argjson overrides "$overrides" --argjson delete "$delete" \
+              "$merged . == merged" "$file" >/dev/null 2>&1; then
             exit 0
           fi
 
-          mkdir -p "$(dirname "$settings")"
-          tmp=$(mktemp "$settings.XXXXXX")
+          mkdir -p "$(dirname "$file")"
+          tmp=$(mktemp "$file.XXXXXX")
           trap 'rm -f "$tmp"' EXIT
           input=/dev/null
-          if [ -e "$settings" ]; then
-            input=$settings
+          if [ -e "$file" ]; then
+            input=$file
           fi
-          if ! jq --slurp --argjson overrides "$overrides" '
-            if length == 0 then $overrides
-            elif length == 1 and (.[0] | type) == "object" then .[0] * $overrides
+          if ! jq --slurp --argjson overrides "$overrides" --argjson delete "$delete" "$merged"'
+            if length == 0 then {} | merged
+            elif length == 1 and (.[0] | type) == "object" then .[0] | merged
             else error("expected a single JSON object")
             end' "$input" >"$tmp"; then
-            echo "merge-pi-settings: left $settings unchanged, it is not a JSON object" >&2
+            echo "merge-pi-agent-json: left $file unchanged, it is not a JSON object" >&2
             exit 0
           fi
-          if [ -f "$settings" ] && [ ! -L "$settings" ]; then
-            chmod --reference="$settings" "$tmp"
+          if [ -f "$file" ] && [ ! -L "$file" ]; then
+            chmod --reference="$file" "$tmp"
           fi
           chmod u+rw "$tmp"
-          mv -f "$tmp" "$settings"
+          mv -f "$tmp" "$file"
         '';
       };
     in
     {
       key = "swan-lake-common.modules.home.pi-coding-agent";
       imports = [ self.homeModules.agent-skills ];
-      # The runbook command, which the runbooks skill tells pi to use.
-      home.packages = [
-        pkgs.pi-with-extensions
-        self.packages.${pkgs.stdenv.hostPlatform.system}.runbook
-      ];
 
-      # Context file pi loads in every session, whatever its directory.
-      home.file.".pi/agent/AGENTS.md".source = ./_pi-agents.md;
+      options.swanLake.pi.agentJsonOverrides = lib.mkOption {
+        type = lib.types.attrsOf (
+          lib.types.submodule {
+            options = {
+              overrides = lib.mkOption {
+                type = jsonFormat.type;
+                default = { };
+                description = "Values merged recursively into the file's top-level object.";
+              };
+              delete = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                description = "Top-level keys deleted after the merge.";
+              };
+            };
+          }
+        );
+        default = { };
+        description = ''
+          JSON files in {file}`~/.pi/agent`, by name, kept writable and
+          updated at activation with these overrides and deletions.
+        '';
+      };
 
-      home.activation.pi-agent-settings = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-        run ${lib.getExe mergePiSettings} ${lib.escapeShellArg "${config.home.homeDirectory}/.pi/agent/settings.json"}
-      '';
+      config = {
+        # The runbook command, which the runbooks skill tells pi to use.
+        home.packages = [
+          pkgs.pi-with-extensions
+          self.packages.${pkgs.stdenv.hostPlatform.system}.runbook
+        ];
+
+        # Context file pi loads in every session, whatever its directory.
+        home.file.".pi/agent/AGENTS.md".source = ./_pi-agents.md;
+
+        swanLake.pi.agentJsonOverrides."settings.json".overrides = piSettings;
+
+        home.activation.pi-agent-settings = lib.hm.dag.entryAfter [ "writeBoundary" ] (
+          lib.concatStrings (
+            lib.mapAttrsToList (name: file: ''
+              run ${lib.getExe mergePiAgentJson} ${
+                lib.escapeShellArgs [
+                  "${config.home.homeDirectory}/.pi/agent/${name}"
+                  (builtins.toJSON file.overrides)
+                  (builtins.toJSON file.delete)
+                ]
+              }
+            '') cfg
+          )
+        );
+      };
     };
 }

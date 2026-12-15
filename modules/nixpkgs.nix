@@ -24,7 +24,7 @@ let
     self.overlays.pi-subagents
     self.overlays.pi-claude-bridge
     self.overlays.pi-interview
-    self.overlays.pi-web-search
+    self.overlays.pi-web-access
     self.overlays.pi-with-extensions
   ];
 
