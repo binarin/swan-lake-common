@@ -88,12 +88,11 @@ swl lives in swan-lake-common under `tools/swl` (Rust). From a checkout of
 swan-lake-common:
 
 ```
-nix build -L .#legacyPackages.x86_64-linux.tests.swl-lint
+nix build -L .#legacyPackages.x86_64-linux.tests.swl
 ```
 
-runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`;
-`tests.swl-<area>` (land, bump, status, workspace) runs the integration
-tests of that area in `tests/`, as CI does. `nix build .#swl` builds
+runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+and every integration test in `tests/`, as CI does. `nix build .#swl` builds
 the binary, run as `./result/bin/swl`, and runs the unit tests in `src/`
 on the way. The default dev shell has no cargo. The nix build sees
 only the paths that `tools/swl/src-fileset.json` lists, and only tracked
