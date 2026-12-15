@@ -190,9 +190,24 @@ mod tests {
             ),
         )
         .unwrap();
-        let started = Instant::now();
+        // A child that another test's thread forks while `exe` is open for
+        // writing holds it until it execs: running `exe` meanwhile fails
+        // with ETXTBSY, so try again for a while.
+        let busy_until = Instant::now() + Duration::from_secs(5);
+        let (started, wrapped) = loop {
+            let started = Instant::now();
+            let wrapped = wrapped_within(tmp.path(), Duration::from_millis(200));
+            match &wrapped {
+                Wrapped::Broken(why)
+                    if why.contains("Text file busy") && Instant::now() < busy_until =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break (started, wrapped),
+            }
+        };
         assert_eq!(
-            wrapped_within(tmp.path(), Duration::from_millis(200)),
+            wrapped,
             Wrapped::Broken(format!(
                 "{} --version did not finish in 0.2s",
                 exe.display()
