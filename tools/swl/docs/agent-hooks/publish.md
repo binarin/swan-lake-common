@@ -90,3 +90,12 @@ an MR with merge commits since its base waits for you to rebase it by
 hand. A running experiment's MR is never rebased (exit 3). Exit status:
 0 when every MR branch contains its base or was rebased, 3 waits for the
 owner, 4 for anyone, 5 for nobody (rerun later), 2 on errors.
+
+## swl's version bumps
+
+A change to swl's user-visible behaviour bumps `tools/swl/version.nix`
+(its header says how). A bump on both sides of a rebase or merge is no
+conflict: swl's merge driver (interim until SL-493) takes the larger
+`changeNumber` plus one and the later time, in `swl refresh` and the
+train, and in a plain `git rebase` once `swl views` has set the git
+config. A conflict in it means the config is missing: resolve it so.

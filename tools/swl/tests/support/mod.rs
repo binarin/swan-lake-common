@@ -59,6 +59,20 @@ pub const NEXT_FLAKE: &str = r#"{
 }
 "#;
 
+/// Swl's version in common, which swl's merge driver `swl-version` merges.
+pub const VERSION_FILE: &str = "tools/swl/version.nix";
+
+/// Common's `.gitattributes`, which names swl's merge driver for
+/// [`VERSION_FILE`].
+pub const VERSION_ATTRIBUTES: &str = "tools/swl/version.nix merge=swl-version\n";
+
+/// [`VERSION_FILE`] at the change `number` of `timestamp`.
+pub fn version_nix(number: u64, timestamp: &str) -> String {
+    format!(
+        "# swl's version.\n{{\n  changeNumber = {number};\n  changeTimestamp = \"{timestamp}\";\n}}\n"
+    )
+}
+
 /// The token the fake API wants for private repos.
 pub const TOKEN: &str = "test-token-0123";
 
@@ -1759,7 +1773,9 @@ impl Forge {
         } else {
             self.git(&dir, &["checkout", "-q", branch]);
         }
-        fs::write(dir.join(file), value).unwrap();
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value).unwrap();
         self.git(&dir, &["add", file]);
         self.git(&dir, &["commit", "-qm", &format!("{repo}: {value}")]);
         self.git(&dir, &["push", "-q", "origin", &format!("HEAD:{branch}")]);
@@ -1950,6 +1966,15 @@ impl Forge {
         let mut c = Command::new("git");
         self.env(&mut c, &self.base_path);
         stdout(&c.arg("-C").arg(dir).args(args).output().unwrap())
+    }
+
+    /// [`Forge::git`] with the tested swl first on `PATH`, as `swl` for
+    /// the merge driver that `swl views` configures.
+    pub fn git_with_swl(&self, dir: &Path, args: &[&str]) -> Output {
+        let swl_dir = Path::new(env!("CARGO_BIN_EXE_swl")).parent().unwrap();
+        let mut c = Command::new("git");
+        self.env(&mut c, &format!("{}:{}", swl_dir.display(), self.base_path));
+        c.arg("-C").arg(dir).args(args).output().unwrap()
     }
 
     pub fn nix(&self, dir: &Path, args: &[&str]) -> Output {

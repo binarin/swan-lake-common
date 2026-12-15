@@ -1673,10 +1673,13 @@ fn conflicts_with(base: &FetchedBase, repo: &str, riders: &[Rider], head: &str) 
 /// The tree of merging `theirs` into `ours` in the repo at `dir`; `None`
 /// when they conflict. A conflict in `swl.toml` alone (two MRs that each
 /// add one) is none: the tree has no `swl.toml`, which the closing commit
-/// deletes anyway.
+/// deletes anyway. `tools/swl/version.nix` merges with swl's driver, by
+/// the `.gitattributes` of `ours` (the source is bare).
 fn merge_tree(dir: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
     let mut cmd = crate::git::command();
-    cmd.arg("-C").arg(dir).args([
+    cmd.arg("-C").arg(dir);
+    cmd.args(crate::merge_driver::git_args_with_attr_source(ours)?);
+    cmd.args([
         "merge-tree",
         "--write-tree",
         "--no-messages",

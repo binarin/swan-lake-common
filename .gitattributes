@@ -1,0 +1,3 @@
+# swl's merge driver for its version bumps (`swl merge-driver version`,
+# configured by `swl views`); interim until SL-493 ends the bumps by hand.
+tools/swl/version.nix merge=swl-version
