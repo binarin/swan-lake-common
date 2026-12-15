@@ -23,6 +23,7 @@ let
     inputs.zwanenzang.overlays.default
     self.overlays.pi-subagents
     self.overlays.pi-claude-bridge
+    self.overlays.pi-interview
     self.overlays.pi-with-extensions
   ];
 

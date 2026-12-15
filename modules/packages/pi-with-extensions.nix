@@ -10,6 +10,7 @@ let
       pi,
       pi-subagents,
       pi-claude-bridge,
+      pi-interview,
     }:
     let
       # Double-click selection in fullscreen mode joins words across these
@@ -629,7 +630,7 @@ let
           --replace-fail 'exec "${piPatched}/libexec/pi/pi"' \
             "exec \"$out/libexec/pi/pi\""
         wrapProgram "$out/bin/pi" \
-          --add-flags ${lib.escapeShellArg "--extension ${pi-subagents} --extension ${pi-claude-bridge} --extension ${subagentsClaudeBridge}/subagents-claude-bridge"}
+          --add-flags ${lib.escapeShellArg "--extension ${pi-subagents} --extension ${pi-claude-bridge} --extension ${subagentsClaudeBridge}/subagents-claude-bridge --extension ${pi-interview}"}
 
         binary=$out/libexec/pi/pi
 
@@ -702,6 +703,7 @@ in
       pi-subagents = final.pi-subagents or (self.overlays.pi-subagents final prev).pi-subagents;
       pi-claude-bridge =
         final.pi-claude-bridge or (self.overlays.pi-claude-bridge final prev).pi-claude-bridge;
+      pi-interview = final.pi-interview or (self.overlays.pi-interview final prev).pi-interview;
     };
   };
 }
