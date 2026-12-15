@@ -54,7 +54,9 @@ let
         runHook preCheck
         sed -i "s|#!/usr/bin/env node|#!$(command -v node)|" test/*.mjs
         npm test -- ${
-          lib.escapeShellArgs (map (name: "--test-skip-pattern=^${lib.escapeRegex name}$") sandboxSkippedTests)
+          lib.escapeShellArgs (
+            map (name: "--test-skip-pattern=^${lib.escapeRegex name}$") sandboxSkippedTests
+          )
         }
         runHook postCheck
       '';
