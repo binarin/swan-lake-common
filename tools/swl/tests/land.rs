@@ -13,8 +13,8 @@ use std::{
 };
 
 use support::{
-    Forge, MergeReply, failed, link, mention, mr_run, mr_sync_run, mr_url, stdout, text,
-    visible_text,
+    Forge, MergeReply, VERSION_ATTRIBUTES, VERSION_FILE, failed, link, mention, mr_run,
+    mr_sync_run, mr_url, stdout, text, version_nix, visible_text,
 };
 
 /// A pre-receive hook that refuses pushes to `master`, as a protected branch
@@ -1596,6 +1596,65 @@ fn refresh_aborts_a_conflicting_rebase_and_leaves_everything_as_it_was() {
     assert_eq!(t.common_head(), c2);
     assert_eq!(t.f.git(&t.common, &["status", "--porcelain"]), "");
     assert_eq!(t.worktrees("swan-lake-common"), worktrees);
+}
+
+#[test]
+fn refresh_rebases_a_bump_of_swls_version_over_one_on_its_base_into_one_past_both() {
+    let t = Change::new("refresh-version");
+    let common = "swan-lake-common";
+    // Master has swl's version at 17; the MR, rebased onto it by hand,
+    // bumps it to 18.
+    t.f.commit_file_on_forge(
+        common,
+        "master",
+        VERSION_FILE,
+        &version_nix(17, "2026-12-14T18:46:32Z"),
+    );
+    t.f.git(&t.common, &["fetch", "-q", "origin"]);
+    t.f.git(&t.common, &["rebase", "-q", "origin/master"]);
+    let later = "2026-12-15T10:30:00Z";
+    fs::create_dir_all(t.common.join("tools/swl")).unwrap();
+    fs::write(t.common.join(VERSION_FILE), version_nix(18, later)).unwrap();
+    t.f.git(&t.common, &["add", VERSION_FILE]);
+    t.f.git(&t.common, &["commit", "-qm", "bump swl"]);
+    t.f.git(
+        &t.common,
+        &["push", "-q", "--force", "origin", "sl-0020-land"],
+    );
+    let bumped = t.common_head();
+    // Then master gets the attribute, which the MR lacks, and a bump to 18
+    // of its own, earlier. The source's config has no driver: refresh
+    // passes it.
+    t.f.commit_file_on_forge(common, "master", ".gitattributes", VERSION_ATTRIBUTES);
+    let master = t.f.commit_file_on_forge(
+        common,
+        "master",
+        VERSION_FILE,
+        &version_nix(18, "2026-12-15T09:00:00Z"),
+    );
+    assert_eq!(
+        support::git_in(
+            &t.f.source(common),
+            &["config", "--get", "merge.swl-version.driver"]
+        ),
+        None
+    );
+
+    let log = stdout(&t.refresh(&[]));
+    let rebased = t.forge_head(common, "sl-0020-land");
+    assert_ne!(rebased, bumped, "{log}");
+    // The MR's two commits, on the new master.
+    assert_eq!(
+        t.f.git(&t.common, &["rev-parse", "HEAD~2"]),
+        master,
+        "{log}"
+    );
+    assert_eq!(t.common_head(), rebased);
+    assert_eq!(
+        fs::read_to_string(t.common.join(VERSION_FILE)).unwrap(),
+        version_nix(19, later)
+    );
+    assert_eq!(t.f.git(&t.common, &["status", "--porcelain"]), "");
 }
 
 #[test]

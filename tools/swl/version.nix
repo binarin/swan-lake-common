@@ -5,10 +5,14 @@
 #
 # Bump it by hand in every change that alters swl's user-visible behaviour:
 # changeNumber one higher, changeTimestamp the current time in UTC
-# (`date -u +%Y-%m-%dT%H:%M:%SZ`). When a merge or rebase meets a bump on
-# both sides, the bigger value wins: take the larger changeNumber (or that
-# plus one) and the later changeTimestamp.
+# (`date -u +%Y-%m-%dT%H:%M:%SZ`). A merge or rebase that meets a bump on
+# both sides needs no hand: swl's merge driver (`.gitattributes`, `swl
+# merge-driver version`; interim until SL-493) takes the larger
+# changeNumber plus one and the later changeTimestamp. `swl views` sets it
+# in the repos' git config; swl's own merges and rebases pass it. Without
+# it, resolve it by hand the same way. Keep the two settings one per line,
+# as the driver parses them.
 {
-  changeNumber = 18;
-  changeTimestamp = "2026-12-14T18:46:32Z";
+  changeNumber = 19;
+  changeTimestamp = "2026-12-15T09:08:09Z";
 }

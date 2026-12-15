@@ -203,7 +203,9 @@ pub(super) fn merge_locks(
 
 /// The files that merging `theirs` into `ours` conflicts in, as `git
 /// merge-tree` tells it in the repository at `dir`, without a worktree;
-/// none for a clean merge.
+/// none for a clean merge. `tools/swl/version.nix` merges with swl's
+/// driver, by the `.gitattributes` of `theirs`, as in
+/// [`Bumper::merge_master`].
 fn merge_conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>> {
     let args = [
         "merge-tree",
@@ -213,8 +215,15 @@ fn merge_conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>> 
         ours,
         theirs,
     ];
-    let out = logging::output(crate::git::command().arg("-C").arg(dir).args(args))
-        .with_context(|| format!("running {GIT}"))?;
+    let driver = crate::merge_driver::git_args_with_attr_source(theirs)?;
+    let out = logging::output(
+        crate::git::command()
+            .arg("-C")
+            .arg(dir)
+            .args(driver)
+            .args(args),
+    )
+    .with_context(|| format!("running {GIT}"))?;
     match out.status.code() {
         Some(0) => Ok(Vec::new()),
         Some(1) => Ok(String::from_utf8_lossy(&out.stdout)
@@ -612,9 +621,11 @@ impl Bumper<'_> {
             "merge {t} into {branch} by hand, push it{}",
             self.lander.rerun_tail(", then")
         );
-        let merged = git(
-            dir,
-            &[
+        // `tools/swl/version.nix` merges with swl's driver, by the
+        // `.gitattributes` of `target`, as in [`merge_conflicts`].
+        let mut args = crate::merge_driver::git_args_with_attr_source(target)?;
+        args.extend(
+            [
                 "-c",
                 "core.hooksPath=/dev/null",
                 "merge",
@@ -622,8 +633,11 @@ impl Bumper<'_> {
                 "--no-ff",
                 "--no-commit",
                 target,
-            ],
+            ]
+            .map(String::from),
         );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let merged = git(dir, &args);
         let conflicted = git(dir, &["diff", "--name-only", "--diff-filter=U"])?;
         let other: Vec<&str> = conflicted.lines().filter(|f| *f != "flake.lock").collect();
         if !other.is_empty() {

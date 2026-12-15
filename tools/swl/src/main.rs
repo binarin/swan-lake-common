@@ -26,6 +26,7 @@ mod logging;
 mod ls;
 mod manifest;
 mod memo;
+mod merge_driver;
 mod mr_ref;
 mod nix;
 mod nix_args;
@@ -393,6 +394,11 @@ enum Commands {
         #[command(subcommand)]
         command: AgentHooksCommands,
     },
+    /// Git merge drivers that swl views configures; git runs them (interim until SL-493)
+    MergeDriver {
+        #[command(subcommand)]
+        command: MergeDriverCommands,
+    },
     /// The lander, which swl land starts; not for running by hand
     #[command(hide = true)]
     LanderDaemon {
@@ -410,6 +416,24 @@ enum AgentHooksCommands {
     ShowDocument {
         #[arg(value_name = "TOPIC")]
         topic: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum MergeDriverCommands {
+    // In `about`, not a doc comment, so that rustdoc does not read the
+    // placeholders as HTML tags.
+    #[command(
+        about = "Merge tools/swl/version.nix (git's driver swl-version, %O %A %B): a bump on both sides gives the larger changeNumber plus one and the later changeTimestamp; the result goes to <OURS>",
+        after_help = "Exit status: 0 when merged, 2 when it is left as a conflict (a file that does not parse, or both sides changed more than the version), with git's conflict markers in <OURS>."
+    )]
+    Version {
+        /// The merge base's version (git's %O)
+        base: PathBuf,
+        /// Ours (git's %A), which gets the result
+        ours: PathBuf,
+        /// Theirs (git's %B)
+        theirs: PathBuf,
     },
 }
 
@@ -810,6 +834,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             | Commands::Finalize { .. }
             | Commands::Hook { .. }
             | Commands::AgentHooks { .. }
+            | Commands::MergeDriver { .. }
             | Commands::LanderDaemon { .. }
             | Commands::Land { .. }
     );
@@ -1639,6 +1664,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::LanderDaemon { log_file } => {
             return lander::daemon::run(&Config::load(config_flag)?, log_file.as_deref());
         }
+        Commands::MergeDriver {
+            command: MergeDriverCommands::Version { base, ours, theirs },
+        } => return merge_driver::run(&base, &ours, &theirs),
         Commands::Hook { shell } => print!("{}", hook::script(shell)),
         Commands::AgentHooks {
             command: AgentHooksCommands::Init,
