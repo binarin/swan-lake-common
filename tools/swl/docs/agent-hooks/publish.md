@@ -61,7 +61,11 @@ mr = 7
   `swl.toml`), each with a draft MR `swl: train <repo>` running its one
   CI round; once every leg is green, common's master and
   `swan-lake-current`, then each consumer's master, land at their heads,
-  and the train MRs are marked merged; no bump MRs. A shared change boards whole or not at all. Changes
+  and the train MRs are marked merged; no bump MRs. A shared change
+  boards whole or not at all; queuing is the go-ahead for its `WIP:`
+  drafts (as `publish` opens common's MR), which the lander marks ready
+  as they board (title without the prefix); a draft without `WIP:`
+  leaves the change out until someone marks it ready. Changes
   queued with `--direct`, or naming `common/zwanenzang`, land on their
   own: shared MRs merge, common is promoted, `swl finalize`. A change
   that stops stays in the queue (`swl ls`). Not for agents: report the

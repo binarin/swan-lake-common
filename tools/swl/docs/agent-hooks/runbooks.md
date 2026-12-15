@@ -20,9 +20,10 @@ hosts, preconditions, commands and checks in it, not a pointer to this hook.
 - Landing is the owner's. A step that needs a merged MR holds
   `swl land --watch <consumer>#<MR>`, which the owner runs from the
   runbook (never you): it queues the MR for the lander and watches until
-  the queue has no work, exit 0 once it landed. Then check that master has
-  the commit by its subject: a landing may rebase it, or merge it in a
-  merge train.
+  the queue has no work, exit 0 once it landed; its last lines say how
+  long the train took and each MR from queued to landed. Then check that
+  master has the commit by its subject: a landing may rebase it, or merge
+  it in a merge train.
 - Views come to master with `swl views`, never a hand `git merge` or
   `git pull`; then check the commit is in the view, against `HEAD`.
 - After landing, build and deploy from the view, not the workspace:

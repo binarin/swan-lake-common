@@ -64,6 +64,9 @@ pub(crate) struct Queue {
     /// The entries that left the queue lately, the newest last.
     #[serde(default)]
     pub(crate) finished: Vec<Finished>,
+    /// The trains that landed lately, the newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) landed_trains: Vec<LandedTrain>,
     /// The train that runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) train: Option<Train>,
@@ -182,6 +185,26 @@ pub(crate) struct Finished {
     /// What it said, if anything.
     #[serde(default)]
     pub(crate) message: String,
+    pub(crate) at: u64,
+    /// When it was queued (last), for one that the lander landed: none for
+    /// one that landed before, or did not land.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) queued_at: Option<u64>,
+}
+
+/// A train that landed. Times in seconds since the epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LandedTrain {
+    pub(crate) number: u64,
+    /// Its legs' repos.
+    pub(crate) repos: Vec<String>,
+    /// The MRs it landed, `repo#N`.
+    pub(crate) mrs: Vec<String>,
+    /// Its first build.
+    pub(crate) began_at: u64,
+    /// The push of its last master.
+    pub(crate) pushed_at: u64,
+    /// When it ended, its MRs marked merged.
     pub(crate) at: u64,
 }
 
@@ -514,7 +537,7 @@ impl Queue {
             }
         }
         self.fold();
-        self.finish(&e.name, "dropped", "", now);
+        self.finish(&e.name, "dropped", "", None, now);
         Some(e.state.text())
     }
 
@@ -547,16 +570,32 @@ impl Queue {
         }
     }
 
-    /// Records that the entry `name` left the queue with `outcome`.
-    pub(crate) fn finish(&mut self, name: &str, outcome: &str, message: &str, now: u64) {
+    /// Records that the entry `name`, queued at `queued_at` when it
+    /// landed, left the queue with `outcome` at `now`.
+    pub(crate) fn finish(
+        &mut self,
+        name: &str,
+        outcome: &str,
+        message: &str,
+        queued_at: Option<u64>,
+        now: u64,
+    ) {
         self.finished.push(Finished {
             name: name.to_string(),
             outcome: outcome.to_string(),
             message: message.to_string(),
             at: now,
+            queued_at,
         });
         let over = self.finished.len().saturating_sub(FINISHED_KEPT);
         self.finished.drain(..over);
+    }
+
+    /// Records that the train `landed` landed.
+    pub(crate) fn train_landed(&mut self, landed: LandedTrain) {
+        self.landed_trains.push(landed);
+        let over = self.landed_trains.len().saturating_sub(FINISHED_KEPT);
+        self.landed_trains.drain(..over);
     }
 
     /// The entry that lands on its own and holds back the next train: the
@@ -573,9 +612,12 @@ impl Queue {
             .map(|o| o.name.as_str())
     }
 
-    /// The rows of the entries at `now` (seconds since the epoch), then
-    /// those that left the queue at `since` or later, for `swl ls` and
-    /// `--watch`.
+    /// The rows of the entries at `now` (seconds since the epoch), for
+    /// `swl ls` and `--watch`: first, with `since`, those that left the
+    /// queue at `since` or later (one that landed with the time from its
+    /// queueing to its landing), and the trains that landed since then
+    /// (with the time from their first build to the push of their last
+    /// master).
     pub(crate) fn rows(&self, now: u64, since: Option<u64>) -> Vec<TableRow> {
         let mut out: Vec<TableRow> = Vec::new();
         if let Some(since) = since {
@@ -584,14 +626,35 @@ impl Queue {
                     "dropped" => Tone::Plain,
                     _ => Tone::Good,
                 };
+                let queued_at = f.queued_at;
+                let message = match (queued_at, f.message.is_empty()) {
+                    (Some(_), true) => "from queued to landed".to_string(),
+                    (Some(_), false) => format!("from queued to landed; {}", f.message),
+                    (None, _) => f.message.clone(),
+                };
                 out.push(TableRow {
                     name: f.name.clone(),
                     lane: String::new(),
                     stage: f.outcome.clone(),
                     tone,
-                    message: f.message.clone(),
-                    elapsed: None,
+                    message,
+                    elapsed: queued_at.map(|q| Duration::from_secs(f.at.saturating_sub(q))),
                     change: f.name != BUMP,
+                    sub: false,
+                });
+            }
+            for t in self.landed_trains.iter().filter(|t| t.at >= since) {
+                out.push(TableRow {
+                    name: format!("train {}", t.number),
+                    lane: t.repos.join(", "),
+                    stage: "landed".to_string(),
+                    tone: Tone::Good,
+                    message: format!(
+                        "from its first build to the push of master, landing {}",
+                        t.mrs.join(", ")
+                    ),
+                    elapsed: Some(Duration::from_secs(t.pushed_at.saturating_sub(t.began_at))),
+                    change: false,
                     sub: false,
                 });
             }
@@ -813,6 +876,47 @@ mod tests {
         assert_eq!(rows[0].name, "nixos-config#2");
         assert_eq!(rows[0].stage, "dropped");
         assert_eq!(rows[1].stage, "queued");
+    }
+
+    #[test]
+    fn what_landed_since_says_how_long_from_queued_and_a_train_from_its_first_build() {
+        let mut q = Queue::default();
+        q.finish("swan-lake#1", "landed", "", Some(100), 1000);
+        q.finish("swan-lake#2", "landed", "merged already", None, 1000);
+        q.finish("swan-lake#3", "landed", "", Some(50), 200);
+        q.train_landed(LandedTrain {
+            number: 4,
+            repos: vec!["swan-lake-common".into(), "swan-lake".into()],
+            mrs: vec!["swan-lake-common#5".into(), "swan-lake#1".into()],
+            began_at: 300,
+            pushed_at: 962,
+            at: 1000,
+        });
+        let rows = q.rows(1000, Some(500));
+        let said: Vec<(&str, &str, Option<u64>, &str)> = rows
+            .iter()
+            .map(|r| {
+                let secs = r.elapsed.map(|d| d.as_secs());
+                (r.name.as_str(), r.stage.as_str(), secs, r.message.as_str())
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("swan-lake#1", "landed", Some(900), "from queued to landed"),
+                ("swan-lake#2", "landed", None, "merged already"),
+                (
+                    "train 4",
+                    "landed",
+                    Some(662),
+                    "from its first build to the push of master, landing swan-lake-common#5, \
+                     swan-lake#1"
+                ),
+            ]
+        );
+        assert_eq!(rows[2].lane, "swan-lake-common, swan-lake");
+        // swl ls shows neither.
+        assert!(q.rows(1000, None).is_empty());
     }
 
     #[test]

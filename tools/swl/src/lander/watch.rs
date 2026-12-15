@@ -236,7 +236,7 @@ mod tests {
             reason: "rebase it".into(),
         };
         q.entries.remove(1);
-        q.finish("swan-lake#2", "landed", "", 20);
+        q.finish("swan-lake#2", "landed", "", Some(10), 20);
         assert_eq!(exit_code(&q, &[], 5), 4);
         assert_eq!(exit_code(&q, &["swan-lake#2".into()], 5), 0);
         assert_eq!(exit_code(&q, &["swan-lake#1".into()], 5), 4);

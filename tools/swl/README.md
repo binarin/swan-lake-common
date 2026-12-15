@@ -2645,7 +2645,14 @@ train 3`.
 `swl land --watch` shows it live (with the lines of the log under it on a
 terminal, the lines as they come elsewhere) until the queue has no work,
 then the table as the summary, the entries that left it since the watch
-began included; `swl land X --watch` queues first. Ctrl-C ends the watch,
+began included: one that landed with the time from its queueing (the
+last) to its landing, `swan-lake#12  landed  14m02s  from queued to
+landed`, and each train that landed since, with the time from its first
+build (a train built again counts from its first) to the push of its last
+master, `train 3  landed  9m40s  from its first build to the push of
+master, landing <its MRs>` (the log says it too: `train 3 landed: common
+at <rev>, 9m40s from …`, `landed with train 3, 14m01s after it was
+queued`). `swl land X --watch` queues first. Ctrl-C ends the watch,
 not the landings. Its exit status is as `--foreground`'s (below) for the
 entries it queued, else for every entry. `swl land --log` prints the
 newest log, `swl land --log X` the lines about X in every log.
@@ -2717,11 +2724,17 @@ is built, so that a republished `swl.toml` counts) or land with one another, and
 common MRs their `swl.toml` names. As it is built, it is left out, parked
 for anyone in one notification (`swl land: swan-lake#12,
 swan-lake-common#5 stopped (anyone)` for several entries), when one of
-its MRs is a draft (`mark it ready`), its own CI is failing, it waits for
-a publish (its workspace, the entry's or `<workspaces>/<branch>`, has a
-row whose next step is `swl publish`: unpushed commits, changes, no MR),
-it is closed, or it merges into another branch. Its own CI still pending,
-it boards: the train's CI is the gate. One that does not merge cleanly
+its MRs is a draft without a `WIP:` title (`mark it ready`), its own CI is
+failing, it waits for a publish (its workspace, the entry's or
+`<workspaces>/<branch>`, has a row whose next step is `swl publish`:
+unpushed commits, changes, no MR), it is closed, or it merges into another
+branch. Its own CI still pending, it boards: the train's CI is the gate.
+A draft with a `WIP:` (or `[WIP]`) title, as `swl publish` opens a shared
+MR, boards: queuing it is the go-ahead. As its change boards, any of its
+MRs, common's or a consumer's, is marked ready, its title without the
+prefix (`swan-lake-common#5 is marked ready: "<title>"`, as `--foreground`
+marks it), the title its merge commit gets; it stays ready when the train
+goes red or the change is left out later. One that does not merge cleanly
 onto its leg so far is left out too, `stopped (anyone): <repo>#<n>
 conflicts with <master or MR>`, naming master when it conflicts with
 master alone, else the first MR of the leg it conflicts with: queue order
