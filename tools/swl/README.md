@@ -121,8 +121,8 @@ binary at build time, so that they match the swl that runs. `show-document
 <topic>` prints one (`overview` first; an unknown topic lists them, exit 2),
 and `init` prints the paragraph that a project's `AGENTS.md` carries to
 point agents at the overview. Neither needs a config or a workspace, and
-neither writes anything. A test in `tests/` (run by `tests.swl-workspace`,
-not by the build) caps their sizes (the overview at 3584 bytes, the others at
+neither writes anything. A test in `tests/` (run by `tests.swl`, not by
+the build) caps their sizes (the overview at 3584 bytes, the others at
 5120) and checks that every `show-document` they mention exists.
 
 `start` creates workspaces below the repos config's `workspaces` directory,
@@ -1494,13 +1494,10 @@ A workspace without checkouts says `no checkouts`; one that cannot be read,
 From a checkout of swan-lake-common:
 
 - `nix build -L .#swl`: the build runs the unit tests in `src/`.
-- `nix build -L .#legacyPackages.x86_64-linux.tests.swl-lint`: `cargo fmt
-  --check` and `cargo clippy --all-targets -- -D warnings`.
-- `nix build -L .#legacyPackages.x86_64-linux.tests.swl-<area>`, with
-  `<area>` one of `land`, `bump`, `status` and `workspace`: the
-  integration tests in `tests/` of that area. `swlIntegrationTestAreas` in
-  `modules/swl.nix` puts each file of `tests/` in one area; a file in none
-  fails `nix flake check`. CI runs each of these entries as its own job.
+- `nix build -L .#legacyPackages.x86_64-linux.tests.swl`: `cargo fmt
+  --check`, `cargo clippy --all-targets -- -D warnings`, then every
+  integration test in `tests/` (each of its files), from one `cargo test`.
+  CI runs it as one job, `test-swl`.
 - `nix flake check` only evaluates common's outputs and tests.
 
 The default dev shell has no Rust toolchain (no `cargo`), and its `swl`
