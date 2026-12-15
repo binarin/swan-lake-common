@@ -95,13 +95,13 @@ swan-lake-common:
 nix build -L .#legacyPackages.x86_64-linux.tests.swl-lint
 ```
 
-runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`;
-`tests.swl-<area>` (land, bump, status, workspace) runs the integration
-tests of that area in `tests/`, as CI does. `nix build .#swl` builds
-the binary, run as `./result/bin/swl`, and runs the unit tests in `src/`
-on the way. The default dev shell has no cargo. The nix build sees
-only the paths that `tools/swl/src-fileset.json` lists, and only tracked
-files: add a new file with `git add` before building.
+runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+and checks of these documents (sizes, references): run it after
+editing them. `tests.swl-<area>` (land, bump, status, workspace) runs
+the other tests in `tests/` of that area, as CI does. `nix build .#swl`
+builds `./result/bin/swl` and runs the unit tests in `src/`. The default
+dev shell has no cargo. The nix build sees only the tracked files of the
+paths in `tools/swl/src-fileset.json`: `git add` a new file first.
 
 ## Diagnostics
 

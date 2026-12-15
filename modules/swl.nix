@@ -35,10 +35,15 @@ in
           number = toString v.changeNumber;
           timestamp = v.changeTimestamp;
         };
-      # The files of tools/swl/tests/ by area, each area a CI matrix entry
-      # test-swl-<area>, so that runners take them in parallel. Each entry
-      # compiles swl anew, so an area holds several files, with the areas'
-      # run times roughly even. Every file must be in exactly one area.
+      # The files of tools/swl/tests/ that check the bundled agent documents'
+      # text, not swl's code: tests.swl-lint runs them, so that they fail
+      # early but never the build of swl.
+      swlLintTestFiles = [ "agent_documents" ];
+      # The other files of tools/swl/tests/ by area, each area a CI matrix
+      # entry test-swl-<area>, so that runners take them in parallel. Each
+      # entry compiles swl anew, so an area holds several files, with the
+      # areas' run times roughly even. Every file must be in exactly one
+      # area or in swlLintTestFiles.
       swlIntegrationTestAreas =
         let
           areas = {
@@ -85,13 +90,13 @@ in
               )
             )
           );
-          inAreas = lib.sort lib.lessThan (lib.concatLists (lib.attrValues areas));
+          inAreas = lib.sort lib.lessThan (lib.concatLists (lib.attrValues areas ++ [ swlLintTestFiles ]));
           inNoArea = lib.subtractLists inAreas testFiles;
           notInTests = lib.subtractLists testFiles inAreas;
           inSeveralAreas = lib.unique (lib.filter (f: lib.count (g: g == f) inAreas > 1) inAreas);
         in
         assert lib.assertMsg (inAreas == testFiles) ''
-          modules/swl.nix: swlIntegrationTestAreas must name each file of tools/swl/tests/ once.
+          modules/swl.nix: swlIntegrationTestAreas and swlLintTestFiles must name each file of tools/swl/tests/ once.
           In tests/ but in no area: ${toString inNoArea}
           In an area but not in tests/: ${toString notInTests}
           In several areas: ${toString inSeveralAreas}'';
@@ -164,7 +169,8 @@ in
             fi
             touch $out
           '';
-        # cargo fmt and clippy over every target of swl; no test runs.
+        # cargo fmt and clippy over every target of swl, then the tests of
+        # swlLintTestFiles: the checks of the agent documents' text.
         swl-lint = self'.packages.swl-unwrapped.overrideAttrs (old: {
           name = "swl-lint";
           nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
@@ -175,6 +181,7 @@ in
             runHook preBuild
             cargo fmt --check
             cargo clippy --all-targets -- -D warnings
+            cargo test ${lib.concatMapStringsSep " " (testFile: "--test ${testFile}") swlLintTestFiles}
             runHook postBuild
           '';
           doCheck = false;

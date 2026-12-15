@@ -120,9 +120,11 @@ binary at build time, so that they match the swl that runs. `show-document
 <topic>` prints one (`overview` first; an unknown topic lists them, exit 2),
 and `init` prints the paragraph that a project's `AGENTS.md` carries to
 point agents at the overview. Neither needs a config or a workspace, and
-neither writes anything. A test in `tests/` (run by `tests.swl-workspace`,
+neither writes anything. `tests/agent_documents.rs` (run by `tests.swl-lint`,
 not by the build) caps their sizes (the overview at 3584 bytes, the others at
-5120) and checks that every `show-document` they mention exists.
+5120), checks that every `show-document` they mention exists and that the
+overview routes to every topic, and that they hold no paths, README or file
+links.
 
 `start` creates workspaces below the repos config's `workspaces` directory,
 regardless of the current directory (also with `--from`). Its default is
@@ -1494,12 +1496,16 @@ From a checkout of swan-lake-common:
 
 - `nix build -L .#swl`: the build runs the unit tests in `src/`.
 - `nix build -L .#legacyPackages.x86_64-linux.tests.swl-lint`: `cargo fmt
-  --check` and `cargo clippy --all-targets -- -D warnings`.
+  --check`, `cargo clippy --all-targets -- -D warnings`, then the tests in
+  `tests/` that check the agent documents' text (`swlLintTestFiles` in
+  `modules/swl.nix`: `agent_documents`), so that a document over its cap
+  fails there and never the build of swl.
 - `nix build -L .#legacyPackages.x86_64-linux.tests.swl-<area>`, with
   `<area>` one of `land`, `bump`, `status` and `workspace`: the
   integration tests in `tests/` of that area. `swlIntegrationTestAreas` in
-  `modules/swl.nix` puts each file of `tests/` in one area; a file in none
-  fails `nix flake check`. CI runs each of these entries as its own job.
+  `modules/swl.nix` puts each other file of `tests/` in one area; a file
+  in none, or in an area and `swlLintTestFiles`, fails `nix flake check`.
+  CI runs each of these entries as its own job.
 - `nix flake check` only evaluates common's outputs and tests.
 
 The default dev shell has no Rust toolchain (no `cargo`), and its `swl`
