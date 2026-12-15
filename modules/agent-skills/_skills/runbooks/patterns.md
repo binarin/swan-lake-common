@@ -97,6 +97,10 @@ A secret printed by a command goes into a sensitive slot, from a
 sensitive block: `:VAR-token+sensitive:` on the phase, and
 `#+begin_src bash :sensitive t :extract (token "^token: \\(.*\\)$")`.
 
+Output lines lose trailing whitespace before `:expect` and `:extract` see
+them: don't anchor a regex on a trailing space, and join words with
+`paste -sd' '` rather than `tr '\n' ' '`.
+
 ## Ask the human for a value
 
 An input step has `:INPUT: name` and no block; `C-c C-c` asks for the
