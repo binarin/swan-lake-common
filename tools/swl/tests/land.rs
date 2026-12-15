@@ -624,6 +624,57 @@ fn land_from_rejoins_a_workspace_removed_by_hand() {
     assert!(!rejoined.exists(), "{log}");
 }
 
+/// A followed run that joins the consumer MR: what the `direnv allow` of
+/// `swl start` writes, on either stream, is the run's lines, never left to
+/// the terminal that the display redraws.
+#[test]
+fn land_follow_keeps_what_direnv_allow_writes_in_the_runs_lines() {
+    let t = Change::new("land-follow-direnv");
+    t.mirror_at_once();
+    t.f.api
+        .on_merge("swan-lake-common", 1, &[MergeReply::MergeNow]);
+    t.f.api.on_merge("swan-lake", 2, &[MergeReply::MergeNow]);
+    fs::remove_dir_all(&t.ws).unwrap();
+    fs::write(
+        t.f.root.join("fakebin/direnv"),
+        "#!/bin/sh\necho \"$*\" >> \"$DIRENV_LOG\"\n\
+         echo direnv-child-stdout\necho direnv-child-stderr >&2\n",
+    )
+    .unwrap();
+    let args = [
+        "land",
+        "--foreground",
+        "swan-lake#2",
+        "--follow",
+        "--interval",
+        "1",
+        "--timeout",
+        "120",
+    ];
+    let out = t.f.swl_env(&t.f.root, &args, &[("SWL_FJ_KEYS", &t.keys)]);
+    let log = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    let rejoined = t.f.root.join("work/sl-0020-land/swan-lake");
+    // The fixture's own swl start allowed the workspace before it was removed.
+    let calls = t.f.direnv_calls();
+    assert!(
+        calls.ends_with(&format!("\nallow {}\n", rejoined.display())),
+        "{calls}"
+    );
+    for line in [
+        "direnv-child-stdout\n".to_string(),
+        "direnv-child-stderr\n".to_string(),
+        format!("direnv allow {}\n", rejoined.display()),
+    ] {
+        assert!(log.contains(&line), "{log}");
+    }
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("direnv"),
+        "{}",
+        text(&out)
+    );
+}
+
 #[test]
 fn land_refuses_a_fresh_workspace_that_holds_no_change() {
     let f = Forge::new("land-fresh");

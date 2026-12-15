@@ -6,7 +6,6 @@
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -598,7 +597,10 @@ fn move_to_mr_head(
 }
 
 /// `direnv allow` for each consumer that has an `.envrc`, or a note when
-/// direnv is not on PATH.
+/// direnv is not on PATH. What direnv writes is read, never left to the
+/// terminal: its stdout as progress ([`style::out`]), its stderr as told
+/// lines ([`style::replay`]), so that `swl land --follow`, which captures
+/// both, keeps them in the run's lines instead of under its redraw.
 fn direnv_allow(consumers: &[PathBuf]) {
     let consumers: Vec<&PathBuf> = consumers
         .iter()
@@ -616,15 +618,21 @@ fn direnv_allow(consumers: &[PathBuf]) {
         return;
     };
     for dir in consumers {
-        let status = (|| {
-            let mut command = Command::new(&direnv);
-            command.arg("allow").arg(dir).stdin(Stdio::null());
-            if style::progress_to_stderr() {
-                command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
-            }
-            crate::logging::status(&mut command)
-        })();
-        match status {
+        let mut command = Command::new(&direnv);
+        command.arg("allow").arg(dir).stdin(Stdio::null());
+        let output = crate::logging::output(&mut command);
+        if let Ok(o) = &output {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .for_each(style::out);
+            style::replay(
+                String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+        match output.map(|o| o.status) {
             Ok(s) if s.success() => style::out(format!("direnv allow {}", dir.display())),
             Ok(s) => style::tell(
                 "swl start",
