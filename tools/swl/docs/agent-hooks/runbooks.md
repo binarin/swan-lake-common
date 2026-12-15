@@ -20,8 +20,7 @@ hosts, preconditions, commands and checks in it, not a pointer to this hook.
 - Landing is the owner's. A step that needs a merged MR holds
   `swl land --watch <consumer>#<MR>`, which the owner runs from the
   runbook (never you): it queues the MR for the lander and watches until
-  the queue has no work, exit 0 once it landed; its last lines say how
-  long the train took and each MR from queued to landed. Then check that
+  the queue has no work, exit 0 once it landed. Then check that
   master has the commit by its subject: a landing may rebase it, or merge
   it in a merge train.
 - Views come to master with `swl views`, never a hand `git merge` or
@@ -84,7 +83,7 @@ The demo plans master's commit, so swan-lake#203 must be on master first.
 swl land --watch swan-lake#203
 #+end_src
 #+begin_src bash :expect lines ">=1"
-cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && git fetch -q && git log -1 --format='%h %s' -F --grep='tofu/cloudflare: its comment no longer names the word the tofu daemon refuses' origin/master
+cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && git fetch -q && git log -1 --format='%h %s' -F --grep='tofu/cloudflare: fix its comment' origin/master
 #+end_src
 
 ** TODO Bring the views to master
@@ -96,7 +95,7 @@ The builds and deploys below run from the swan-lake view.
 swl views
 #+end_src
 #+begin_src bash :expect lines ">=1"
-cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && git log -1 --format='%h %s' -F --grep='tofu/cloudflare: its comment no longer names the word the tofu daemon refuses' HEAD
+cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && git log -1 --format='%h %s' -F --grep='tofu/cloudflare: fix its comment' HEAD
 #+end_src
 #+begin_src bash
 cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && direnv allow

@@ -79,17 +79,11 @@ one of these selectors (`swl agent-hooks show-document start`).
 ## What `ws remove` does and says
 
 - It checks every checkout first. One with uncommitted or untracked files,
-  or commits on no remote branch, is listed (`keeping <checkout>: ...`);
-  then nothing is removed and it exits 2. Commit and push (or publish),
-  or pass `--force` to remove it anyway.
-- With `--force`, a branch whose commits are on no remote branch is kept
-  in the source and said so: `kept the branch <branch> of <repo>, which
-  has commits on no remote branch`, with the `git branch -D` that drops
-  it. That is a warning, not a failure.
-- It exits 0 when it removed the workspace, warnings or not; the last line
-  of the workspace's section is `removed <dir>` (or `kept <dir>, which has
-  other files`). It exits 2 when it removed nothing, or stopped at a
-  checkout (`stopped at <checkout>`: what is not said removed is kept).
-- Run from inside the workspace, it ends by saying to `cd` out of it.
-- Ignored files (build outputs) do not keep a checkout; they are deleted
-  and listed.
+  or commits on no remote branch, is listed (`keeping <checkout>: ...`),
+  nothing is removed, exit 2: commit and push (or publish), or `--force`.
+  Ignored files (build outputs) are deleted and listed.
+- With `--force`, a branch with commits on no remote branch is kept in
+  the source, with a warning naming the `git branch -D` that drops it.
+- Exit 0 when it removed the workspace (last line `removed <dir>`, or
+  `kept <dir>, which has other files`); 2 when it removed nothing or
+  stopped at a checkout (what is not said removed is kept).
