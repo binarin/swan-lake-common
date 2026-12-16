@@ -14,5 +14,6 @@
   };
   config = {
     flake.lib.import-tree = inputs.import-tree;
+    flake.lib.ciSnapshotDemoMarker = "sl-0541-stacked-pr-proof-6d3e2bf4";
   };
 }
