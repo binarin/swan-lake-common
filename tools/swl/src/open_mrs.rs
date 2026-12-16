@@ -260,6 +260,9 @@ fn which(l: &MrLine) -> String {
 
 /// The state column of an MR's line.
 fn state(m: &OpenMr) -> &'static str {
+    if m.info.do_not_land() {
+        return "open (DO NOT LAND)";
+    }
     match m.info.draft {
         true => "open (draft)",
         false => "open",

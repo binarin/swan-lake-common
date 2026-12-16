@@ -76,6 +76,7 @@ pub enum Stage {
         draft: bool,
     },
     Ci(CiState),
+    DoNotLand,
     Merged,
     Promoted,
     /// The landing commit is on the open consumer MR's branch.
@@ -113,6 +114,7 @@ impl fmt::Display for Stage {
             Stage::Pushed => f.write_str("pushed"),
             Stage::MrOpen { draft: true } => f.write_str("MR open (draft)"),
             Stage::MrOpen { draft: false } => f.write_str("MR open"),
+            Stage::DoNotLand => f.write_str("DO NOT LAND"),
             Stage::Ci(CiState::None) => f.write_str("CI pending (no status yet)"),
             Stage::Ci(CiState::Pending) => f.write_str("CI pending"),
             Stage::Ci(CiState::Failing(s)) => write!(f, "CI failing ({s})"),
@@ -313,7 +315,18 @@ pub enum MrRead {
         head_ref: String,
         promotion: Option<Promotion>,
     },
-    Closed,
+    Closed {
+        info: PrInfo,
+    },
+}
+
+impl MrRead {
+    fn unmerged_info(&self) -> Option<&PrInfo> {
+        match self {
+            Self::Open { info, .. } | Self::Closed { info } => Some(info),
+            _ => None,
+        }
+    }
 }
 
 /// The MR a row follows.
@@ -597,8 +610,33 @@ fn experiment_detail(which: &str, inputs: &[ExperimentInput]) -> String {
     )
 }
 
+fn title_hold(which: &str, info: &PrInfo) -> Option<Verdict> {
+    info.landing_hold(which)
+        .map(|why| verdict(Stage::DoNotLand, why, Waits::Anyone))
+}
+
+fn mr_hold(which: &str, read: &MrRead) -> Option<Verdict> {
+    title_hold(which, read.unmerged_info()?)
+}
+
+fn own_hold(repo: &str, mr: &MrFacts) -> Option<Verdict> {
+    match mr {
+        MrFacts::Read { number, read } => mr_hold(&MrRef::new(repo, *number).link(), read),
+        _ => None,
+    }
+}
+
+pub(crate) fn landing_hold(rows: &[Row]) -> Option<&str> {
+    rows.iter()
+        .find(|row| row.verdict.stage == Stage::DoNotLand)
+        .map(|row| row.verdict.next.as_str())
+}
+
 /// The stage of an MR alone, as far as the forge says.
 fn mr_verdict(which: &str, read: &MrRead, consumer: &str) -> Verdict {
+    if let Some(hold) = mr_hold(which, read) {
+        return hold;
+    }
     match read {
         MrRead::Error(e) => error_verdict(e),
         MrRead::NotFound(why) => verdict(
@@ -611,7 +649,7 @@ fn mr_verdict(which: &str, read: &MrRead, consumer: &str) -> Verdict {
             promotion: Some(p), ..
         } => merged_verdict(p),
         MrRead::Merged { .. } => verdict(Stage::Merged, "-", Waits::Nobody),
-        MrRead::Closed => verdict(
+        MrRead::Closed { .. } => verdict(
             Stage::NeedsPublish,
             format!("reopen {which}, or swl publish {consumer} for a new MR"),
             Waits::Anyone,
@@ -620,6 +658,9 @@ fn mr_verdict(which: &str, read: &MrRead, consumer: &str) -> Verdict {
 }
 
 pub fn shared_verdict(f: &SharedFacts) -> Verdict {
+    if let Some(hold) = own_hold(&f.repo, &f.mr) {
+        return hold;
+    }
     let consumer = f.consumers.first().map_or("<consumer>", String::as_str);
     let publish = |c: &str| {
         verdict(
@@ -845,6 +886,19 @@ pub fn land_from_note(mr: &MrRef, branch: &str) -> String {
 /// for <repo>#<N> (<its next step>)`. Who it waits for is the entry's.
 pub const WAIT_FOR_ENTRY: &str = "wait for ";
 
+fn consumer_hold(f: &ConsumerFacts) -> Option<Verdict> {
+    own_hold(&f.name, &f.mr)
+        .or_else(|| {
+            let (info, _) = f.workspace_mr.as_ref()?;
+            title_hold(&MrRef::new(&f.name, info.number).link(), info)
+        })
+        .or_else(|| {
+            f.entries
+                .iter()
+                .find_map(|(_, v)| (v.stage == Stage::DoNotLand).then(|| v.clone()))
+        })
+}
+
 pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     let c = &f.name;
     let landed = || match &f.promotion {
@@ -857,6 +911,9 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     } = &f.mr
     {
         return landed();
+    }
+    if let Some(hold) = consumer_hold(f) {
+        return hold;
     }
     // At the base, with no overridden checkout changed: done, unless the
     // workspace's open MR is not checked out.
@@ -892,7 +949,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
         && matches!(
             f.mr,
             MrFacts::Read {
-                read: MrRead::Closed,
+                read: MrRead::Closed { .. },
                 ..
             }
         );
@@ -1010,7 +1067,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             ),
             MrFacts::Read {
                 number,
-                read: MrRead::Closed,
+                read: MrRead::Closed { .. },
             } => verdict(
                 Stage::NeedsPublish,
                 format!("reopen {} (the landing commit is pushed)", which(number)),
@@ -1046,7 +1103,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
         }
         MrFacts::Read { number, read } => match read {
             MrRead::Open { info, ci } => open_verdict(&which(number), info, ci, c),
-            MrRead::Closed => {
+            MrRead::Closed { .. } => {
                 return verdict(
                     Stage::NeedsPublish,
                     format!("reopen {}, or swl publish {c} for a new MR", which(number)),
@@ -1485,7 +1542,7 @@ impl Ctx<'_> {
                     promotion,
                 }
             }
-            PrState::ClosedUnmerged => MrRead::Closed,
+            PrState::ClosedUnmerged => MrRead::Closed { info },
         }
     }
 
@@ -1608,7 +1665,7 @@ pub(crate) fn mr_state(mr: &MrRef, read: &MrRead) -> String {
                 None => s,
             }
         }
-        MrRead::Closed => format!("{which}: closed without merging"),
+        MrRead::Closed { .. } => format!("{which}: closed without merging"),
     }
 }
 
@@ -1852,7 +1909,11 @@ fn shared_row(
         let mut on_experiment = false;
         let mut experiment = match &mr {
             MrFacts::Read { number, read } => {
-                let inputs = ctx.experiment(repo, read)?;
+                let inputs = if read.unmerged_info().is_some_and(PrInfo::do_not_land) {
+                    Vec::new()
+                } else {
+                    ctx.experiment(repo, read)?
+                };
                 if !inputs.is_empty() {
                     details.push(experiment_detail(
                         &MrRef::new(repo, *number).link(),
@@ -1866,7 +1927,9 @@ fn shared_row(
         };
         // Unknown for the branch alone: a detail line, the row as it is
         // (`land` reads only MRs).
-        if experiment.is_empty()
+        let held = own_hold(repo, &mr);
+        if held.is_none()
+            && experiment.is_empty()
             && let Some(b) = &branch
         {
             match ctx.experiment_branch(repo, b) {
@@ -1947,14 +2010,18 @@ fn shared_row(
             mr,
             base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
         };
-        let verdict = match (experiment.is_empty(), push) {
-            (true, _) => shared_verdict(&facts),
-            (false, None) => experiment_verdict(experiment),
-            (false, Some(push)) => Verdict {
-                next: push,
-                waits: Waits::Anyone,
-                ..experiment_verdict(experiment)
-            },
+        let verdict = if let Some(hold) = held {
+            hold
+        } else {
+            match (experiment.is_empty(), push) {
+                (true, _) => shared_verdict(&facts),
+                (false, None) => experiment_verdict(experiment),
+                (false, Some(push)) => Verdict {
+                    next: push,
+                    waits: Waits::Anyone,
+                    ..experiment_verdict(experiment)
+                },
+            }
         };
         Ok((verdict, follows, facts))
     })();
@@ -2133,7 +2200,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
         let mut obsolete = match (&mr, &remote_head) {
             (
                 MrFacts::Read {
-                    read: MrRead::Open { .. } | MrRead::Closed,
+                    read: MrRead::Open { .. } | MrRead::Closed { .. },
                     ..
                 },
                 Some(rh),
@@ -2227,7 +2294,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 && branch_record(&c.dir, t).as_deref() == Some(head.as_str())
                 && let MrFacts::Read {
                     number,
-                    read: read @ MrRead::Closed,
+                    read: read @ MrRead::Closed { .. },
                 } = ctx.consumer_mr(&c.dir, r, &c.name, &head)
                 && change_in_base(&c.dir, &head, &base)
             {
@@ -2258,9 +2325,11 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                         &mut details,
                         &mut branch_mr_error,
                     ) {
-                        Some(info) if info.state == PrState::Open => {
+                        Some(info) if info.state == PrState::Open || info.do_not_land() => {
                             let mr = MrRef::new(&c.name, info.number);
-                            details.push(land_from_note(&mr, &b));
+                            if !info.do_not_land() {
+                                details.push(land_from_note(&mr, &b));
+                            }
                             workspace_mr = Some((Box::new(info), b));
                         }
                         _ => {}
@@ -2271,30 +2340,35 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 (Some(t), _) if !head_in_base && !obsolete => {
                     if let Some(info) =
                         ctx.branch_mr(&c.name, base_branch, t, &mut details, &mut branch_mr_error)
-                        && let PrState::Merged { merge_commit } = &info.state
                     {
                         let mr = MrRef::new(&c.name, info.number);
-                        let merged = format!("{}: merged as {}", mr.link(), short(merge_commit));
-                        match ancestor(&c.dir, merge_commit, &head) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                details.push(format!(
+                        if info.do_not_land() {
+                            workspace_mr = Some((Box::new(info), t.clone()));
+                        } else if let PrState::Merged { merge_commit } = &info.state {
+                            let merged =
+                                format!("{}: merged as {}", mr.link(), short(merge_commit));
+                            match ancestor(&c.dir, merge_commit, &head) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    details.push(format!(
                                     "{merged}; {t} is gone on the remote, and the merge does not \
                                      have HEAD's commits outside {base}: from before a rebase, or \
                                      new work for a new branch{}",
                                     mr.line_end()
                                 ));
-                                merged_branch_mr = Some(MergedBranchMr::WithoutHead(info.number));
-                            }
-                            Err(e) => {
-                                details.push(format!(
-                                    "{merged}; whether HEAD has it is unknown ({e}){}",
-                                    mr.line_end()
-                                ));
-                                merged_branch_mr = Some(MergedBranchMr::Unknown(
-                                    info.number,
-                                    format!("{merged}, {e}"),
-                                ));
+                                    merged_branch_mr =
+                                        Some(MergedBranchMr::WithoutHead(info.number));
+                                }
+                                Err(e) => {
+                                    details.push(format!(
+                                        "{merged}; whether HEAD has it is unknown ({e}){}",
+                                        mr.line_end()
+                                    ));
+                                    merged_branch_mr = Some(MergedBranchMr::Unknown(
+                                        info.number,
+                                        format!("{merged}, {e}"),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -2314,29 +2388,33 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
                 "--no-fetch does not look it up".into(),
             ));
         }
-        // Common at the base, its branch kept on the remote after its MR
-        // merged: that MR (by branch, at the branch head), to promote.
-        if c.name == COMMON_REPO
-            && mr == MrFacts::None
+        // A pushed topic already in its base normally needs no MR lookup.
+        // A marked one still refuses; common's merged MR may need promotion.
+        if mr == MrFacts::None
             && head_in_base
             && remote_in_base
             && ctx.fetcher.enabled()
             && let (Some(t), Some(rh)) = (&topic, &remote_head)
             && let Some(info) =
                 ctx.branch_mr(&c.name, base_branch, t, &mut details, &mut branch_mr_error)
-            && let PrState::Merged { merge_commit } = &info.state
             && info.head_sha == *rh
         {
-            let read = MrRead::Merged {
-                merge_commit: merge_commit.clone(),
-                head_ref: info.head_ref.clone(),
-                promotion: None,
-            };
-            details.push(describe_mr(&MrRef::new(&c.name, info.number), &read));
-            mr = MrFacts::Read {
-                number: info.number,
-                read,
-            };
+            if info.do_not_land() {
+                workspace_mr = Some((Box::new(info), t.clone()));
+            } else if c.name == COMMON_REPO
+                && let PrState::Merged { merge_commit } = &info.state
+            {
+                let read = MrRead::Merged {
+                    merge_commit: merge_commit.clone(),
+                    head_ref: info.head_ref.clone(),
+                    promotion: None,
+                };
+                details.push(describe_mr(&MrRef::new(&c.name, info.number), &read));
+                mr = MrFacts::Read {
+                    number: info.number,
+                    read,
+                };
+            }
         }
         let force_pushed = force_pushed_facts(
             &c.dir,
@@ -2398,12 +2476,16 @@ fn consumer_experiment_verdict(
     f: &ConsumerFacts,
     details: &mut Vec<String>,
 ) -> Result<Verdict> {
+    let v = consumer_verdict(f);
+    if v.stage == Stage::DoNotLand {
+        return Ok(v);
+    }
     let MrFacts::Read { number, read } = &f.mr else {
-        return Ok(consumer_verdict(f));
+        return Ok(v);
     };
     let inputs = ctx.experiment(&f.name, read)?;
     if inputs.is_empty() {
-        return Ok(consumer_verdict(f));
+        return Ok(v);
     }
     details.push(experiment_detail(
         &MrRef::new(&f.name, *number).link(),
@@ -2473,7 +2555,8 @@ fn mr_row(
     let mut details = vec![format!("{consumer}: {path}"), describe_mr(&mr, &read)];
     let mut verdict = mr_verdict(&mr.link(), &read, consumer);
     // An open MR's head, when the source has it, against the base.
-    if let (Some(dir), MrRead::Open { info, .. }) = (&dir, &read)
+    if verdict.stage != Stage::DoNotLand
+        && let (Some(dir), MrRead::Open { info, .. }) = (&dir, &read)
         && let Some(b) = behind(dir, &info.head_sha, ctx.config.base_for(&entry.repo))
     {
         details.push(b.describe(ctx.config.base_for(&entry.repo)));
@@ -2481,7 +2564,11 @@ fn mr_row(
             verdict = refresh_first(verdict);
         }
     }
-    match ctx.experiment(&entry.repo, &read) {
+    match if verdict.stage == Stage::DoNotLand {
+        Ok(Vec::new())
+    } else {
+        ctx.experiment(&entry.repo, &read)
+    } {
         Ok(inputs) if inputs.is_empty() => {}
         Ok(inputs) => {
             details.push(experiment_detail(&mr.link(), &inputs));
@@ -2883,7 +2970,7 @@ pub fn collect_from(
     if let Ok(Some(lock)) = lock_at(&source, &head) {
         details.extend(ctx.next_behind(&lock));
     }
-    let obsolete = matches!(read, MrRead::Open { .. } | MrRead::Closed)
+    let obsolete = matches!(read, MrRead::Open { .. } | MrRead::Closed { .. })
         && !head_in_base
         && change_in_base(&source, &head, &base);
     if obsolete {
@@ -2925,9 +3012,9 @@ pub fn collect_from(
     // The MR head is the head of no branch: unknown, unless landed or
     // common's merged MR to promote.
     let headless = branches.is_empty()
-        && row
-            .as_ref()
-            .is_ok_and(|(v, f)| v.stage != Stage::Landed && f.promotion.is_none());
+        && row.as_ref().is_ok_and(|(v, f)| {
+            !matches!(v.stage, Stage::Landed | Stage::DoNotLand) && f.promotion.is_none()
+        });
     rows.push(match row {
         Ok((_, facts)) if headless => Row {
             name: consumer.clone(),
@@ -3235,7 +3322,12 @@ mod tests {
         );
         assert_eq!(
             s(SharedFacts {
-                mr: read(MrRead::Closed),
+                mr: read(MrRead::Closed {
+                    info: PrInfo {
+                        state: PrState::ClosedUnmerged,
+                        ..pr(false)
+                    }
+                }),
                 ..shared()
             }),
             "needs publish"

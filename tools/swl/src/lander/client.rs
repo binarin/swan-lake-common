@@ -20,7 +20,8 @@ use crate::{
     follow::{Flags, Item, Target, plan},
     forge::{self, PrReader},
     git::git_ok,
-    start,
+    mr_ref::MrRef,
+    start, status,
     style::{self, Tone},
     workspace::Workspace,
     workspace_link, workspace_location,
@@ -83,7 +84,7 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
             check_workspace(config, root)?;
         }
     }
-    let items = items(config, targets, request.flags, &Fetcher::new(true))?;
+    let items = items(config, targets, request.flags, &Fetcher::new(true), &reader)?;
     let mut watched: Vec<String> = Vec::new();
     if !items.is_empty() || request.bump {
         // The lander pushes and merges with fj's login: none, nothing is
@@ -252,10 +253,12 @@ fn items(
     targets: Vec<Target>,
     flags: Flags,
     fetcher: &Fetcher,
+    reader: &dyn PrReader,
 ) -> Result<Vec<Item>> {
     let mut items: Vec<Item> = Vec::new();
     for target in targets {
         let mut item = plan::item(config, target, fetcher)?;
+        check_titles(config, &item, fetcher, reader)?;
         item.flags = flags;
         if let Some(same) = items.iter().find(|i| i.target == item.target) {
             bail!("{} is given twice", same.name);
@@ -268,6 +271,30 @@ fn items(
         .into_iter()
         .map(|i| slots[i].take().expect("each index once"))
         .collect())
+}
+
+/// Check the requested MR and its named entries before touching the queue.
+fn check_titles(
+    config: &Config,
+    item: &Item,
+    fetcher: &Fetcher,
+    reader: &dyn PrReader,
+) -> Result<()> {
+    for from in item.own.iter().chain(&item.entries) {
+        let (repo, n) = start::parse_from(from)?;
+        if let Some(info) = reader.pr(&repo, n)?
+            && let Some(why) = info.landing_hold(&MrRef::new(&repo, n).link())
+        {
+            bail!("{why}; nothing was queued");
+        }
+    }
+    if let Target::Workspace(root) = &item.target {
+        let rows = status::collect(&Workspace::scan(root)?, config, reader, fetcher)?;
+        if let Some(why) = status::landing_hold(&rows) {
+            bail!("{why}; nothing was queued");
+        }
+    }
+    Ok(())
 }
 
 /// The name of the entry that `arg` names: an MR, or the name of the

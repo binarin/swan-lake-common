@@ -108,6 +108,21 @@ impl PrState {
 }
 
 impl PrInfo {
+    /// An explicit title hold is independent of CI and draft status and applies
+    /// until the MR merges or the marker is removed.
+    pub(crate) fn do_not_land(&self) -> bool {
+        !matches!(self.state, PrState::Merged { .. })
+            && self.title.to_ascii_uppercase().contains("DO NOT LAND")
+    }
+
+    pub(crate) fn landing_hold(&self, which: &str) -> Option<String> {
+        self.do_not_land().then(|| {
+            format!(
+                "{which} is marked DO NOT LAND: remove the marker from its title before landing"
+            )
+        })
+    }
+
     /// Parses `GET /repos/{owner}/{repo}/pulls/{n}`.
     pub fn from_api(v: &Value) -> Result<Self> {
         let s = |p: &str| v.pointer(p).and_then(Value::as_str);

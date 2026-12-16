@@ -109,7 +109,7 @@ fn rank(stage: &Stage) -> u8 {
         Stage::Local => 1,
         Stage::NeedsPublish | Stage::ForcePushed { .. } => 2,
         Stage::Pushed => 3,
-        Stage::MrOpen { .. } | Stage::Obsolete(_) | Stage::Experiment(_) => 4,
+        Stage::MrOpen { .. } | Stage::Obsolete(_) | Stage::Experiment(_) | Stage::DoNotLand => 4,
         Stage::Ci(_) => 5,
         Stage::Merged => 6,
         Stage::Promoted => 7,
@@ -141,14 +141,17 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
     }
     let roots: Vec<&Row> = rows
         .iter()
-        .filter(|r| r.under.is_empty() || matches!(r.verdict.stage, Stage::Experiment(_)))
+        .filter(|r| {
+            r.under.is_empty() || matches!(r.verdict.stage, Stage::Experiment(_) | Stage::DoNotLand)
+        })
         .collect();
     let Some((chosen, _)) = roots.iter().enumerate().min_by_key(|(i, r)| {
         let v = &r.verdict;
         let class = match (&v.stage, v.next == "-") {
-            (Stage::Unknown(_), _) => 0,
-            (_, false) => 1,
-            (_, true) => 2,
+            (Stage::DoNotLand, _) => 0,
+            (Stage::Unknown(_), _) => 1,
+            (_, false) => 2,
+            (_, true) => 3,
         };
         (class, rank(&v.stage), *i)
     }) else {
@@ -219,6 +222,7 @@ fn open_mrs(rows: &[Row]) -> Vec<(OpenMr, bool)> {
             RowFacts::Consumer(f) => f
                 .workspace_mr
                 .as_ref()
+                .filter(|(info, _)| info.state == crate::forge::PrState::Open)
                 .map(|(info, _)| (f.name.clone(), &**info)),
             _ => None,
         };
