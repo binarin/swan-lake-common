@@ -18,6 +18,7 @@
 # profile is checked as the system its `activate` links to. CI runs it on
 # every entry's output; consumers have it as `nix run
 # .#check-no-flake-source-leak` through flakeModules.ci-matrix.
+# Exit 1 means a confirmed leak; exit 2 means the check could not run.
 {
   perSystem =
     { pkgs, ... }:
@@ -80,7 +81,9 @@
 
           failed=0
           for store_path in "$@"; do
-            closure=$(nix-store -qR "$store_path")
+            if ! closure=$(nix-store -qR "$store_path"); then
+              exit 2
+            fi
             leaks=()
             while IFS= read -r src; do
               if [ -f "$src/flake.nix" ] && cmp -s "$src/flake.nix" "$flake/flake.nix"; then

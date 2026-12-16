@@ -1,0 +1,45 @@
+# PR matrix gate
+
+Build `.#ci-matrix-gate` from common, or from the consumer's matching
+locked common revision. It is a `legacyPackages.x86_64-linux` tool, not
+itself a CI matrix entry. No workflow uses it by default yet.
+
+From the clean PR checkout, run `ci-matrix-gate <expected-head-sha>` with
+the ordinary `ciMatrixLabels.x86_64-linux` JSON on stdin. The gate writes
+one JSON array of labels to stdout, in the original order. `[]` means no
+matrix entries need building. A confirmed source leak exits 3 and emits
+no array; the caller must fail the job. Infrastructure errors or an
+unprovable match between the ordinary CI inputs and the optimization
+return the original labels. If the caller cannot bootstrap or run the
+helper at all, it should likewise use the original labels.
+
+The eval runner needs the provisioned `determinate-nix` (3.25.0), stock
+Nix 2.35.6 and host `ci-gcroot`. The gate scopes the alternate client to
+`ci-gcroot nix` for one four-thread, daemon-backed evaluation, preserving
+its IFD roots. The manifest's internal version 1 records the system, head
+and exact default outputs by matrix entry. It stays in the defining job.
+The caller still roots the flake inputs and runs its ordinary checks.
+Hits require one selected output, locally valid output and derivation
+paths, confirming stock derivation metadata, and the same checker app
+as the ordinary workflow. Hit roots are opaque paths in the
+`ci-matrix-hits` slot, with substitution and builds disabled.
+`swl.toml` is not supported, and a different effective checker app is not
+assumed to use common's exit codes; both fall back to the full matrix.
+
+## Local integration fixture
+
+From the common checkout, with both Nix clients and `ci-gcroot` on PATH:
+
+```sh
+direnv exec . python3 tools/ci-matrix-gate/integration.py
+```
+
+This uses the real local daemon and temporary checkouts/GC root slots;
+it needs no Forgejo access, does not run GC, and builds only tiny fixture
+outputs plus the helper. It exercises mixed and all-hit matrices,
+stock output selection (including multi-output entries), IFD roots,
+rooting multiple opaque outputs without evaluation, full fallback and a
+real source leak. It runs outside Nix build sandboxes because it needs
+the daemon. The `determinate-nix` alias must execute the pinned client's
+`bin/nix` (as on the eval runner), not just be a differently named symlink
+to the binary.
