@@ -12,7 +12,8 @@ SYSTEM = "x86_64-linux"
 PUBLIC_REPOS = "https://forgejo.lynx-lizard.ts.net/binarin"
 
 
-def exercise_snapshot(work, common, swl, base_env, run, evaluate):
+def exercise_snapshot(work, common, swl, base_env, run, evaluate, *, ncf=None):
+    work.mkdir()
     forge = work / "forge"
     forge.mkdir()
     seed = work / "stacked-seed"
@@ -89,6 +90,9 @@ mr = 1
 repo = "matrix-gate-leaf"
 mr = 2
 """)
+    if ncf is not None:
+        Path(".gitattributes").write_text("*.jwe filter=git-crypt diff=git-crypt\n")
+        Path("demo.jwe").write_bytes(b"\0GITCRYPT\0harmless fixture")
     head = commit(seed, "Stacked PR")
     for checkout in (producer, worker):
         git("clone", "-q", "--depth", "1", seed.as_uri(), checkout)
@@ -168,6 +172,12 @@ mr = 2
 
     frozen = install(snapshot, producer)
     downstream = install(snapshot, worker)
+    if ncf is not None:
+        for checkout in (producer, worker):
+            run(ncf, "ci", "fake-unlock", cwd=checkout, env=env)
+            run(
+                ncf, "ci", "verify-pr-fixture", "--stacked", head, cwd=checkout, env=env
+            )
     installable = f".#ciMatrix.{SYSTEM}.package-frozen"
     locked = ["--no-update-lock-file", "--no-write-lock-file"]
 
@@ -198,13 +208,21 @@ mr = 2
         for client in ("nix", "determinate-nix")
     }
     (out,) = paths
-    assert Path(out).read_text() == "stack-pinned-leaf-pinned/leaf-pinned\n"
+    value = "stack-pinned-leaf-pinned/leaf-pinned"
+    if ncf is not None:
+        value += "/" + Path("demo.jwe").read_text()
+    assert Path(out).read_text() == value + "\n"
 
     def gate(file=snapshot, bin_dir=None, **kwargs):
-        return evaluate(labels, snapshot=file, **(wrapped(bin_dir or frozen) | kwargs))
+        return evaluate(
+            labels,
+            fixture=ncf is not None,
+            snapshot=file,
+            **(wrapped(bin_dir or frozen) | kwargs),
+        )
 
     misses, calls, slot = gate()
-    assert misses == [], (misses, calls)
+    assert misses == labels[1:], (misses, calls)
     assert {str(p.resolve()) for p in (slot / "ci-matrix-hits").iterdir()} == paths
     assert any(c[:3] == ["ci-gcroot", "nix", "--name"] for c in calls), calls
     assert {c[0] for c in calls if c[1:3] == ["flake", "metadata"]} == {
@@ -212,22 +230,57 @@ mr = 2
         "determinate-nix",
     }
     assert gate(file=None, failure="fallback (unsupported_swl_toml)")[0] == labels
-    assert (
-        gate(file=None, fixture=True, failure="fallback (unsupported_swl_toml)")[0]
-        == labels
-    )
-    assert (
-        gate(fixture=True, failure="fallback (unsupported_snapshot_fixture)")[0]
-        == labels
-    )
+    if ncf is not None:
+        (ifd,) = (slot / "ci-matrix-manifest").glob("ifd-*")
+        assert ifd.read_text() == "true"
+        manifest_call = next(
+            c for c in calls if c[0] == "determinate-nix" and "eval" in c
+        )
+        manifest = json.loads(run(*manifest_call, env=env))
+        for repo, bin_dir in ((producer, frozen), (worker, downstream)):
+            for client in ("nix", "determinate-nix"):
+                match = json.loads(
+                    run(
+                        client,
+                        "eval",
+                        *locked,
+                        "--json",
+                        installable,
+                        "--apply",
+                        "drv: { inherit (drv) drvPath; path = drv.outPath; }",
+                        cwd=repo,
+                        env=wrapped(bin_dir),
+                    )
+                )
+                metadata = json.loads(
+                    run(
+                        client,
+                        "flake",
+                        "metadata",
+                        *locked,
+                        "--json",
+                        ".",
+                        cwd=repo,
+                        env=wrapped(bin_dir),
+                    )
+                )
+                assert manifest["sourcePath"] == metadata["path"]
+                assert manifest["entries"]["package-frozen"] == {
+                    "drvPath": match["drvPath"],
+                    "outputs": {"out": match["path"]},
+                }
+        misses, calls, _ = gate(
+            failure="fallback (nixos_config_pr_fixture)", FIXTURE_WRONG_SOURCE=common
+        )
+        assert misses == labels and not any(c[0] == "ci-gcroot" for c in calls), calls
     assert gate(work / "missing.json", failure="fallback (local_io)")[0] == labels
 
-    def write_snapshot(name, checkout=head, inputs=None):
+    def write_snapshot(name, checkout=head, inputs=None, version=1):
         path = work / name
         path.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": version,
                     "checkout": checkout,
                     "inputs": captured["inputs"] if inputs is None else inputs,
                 }
@@ -236,6 +289,8 @@ mr = 2
         return path
 
     fake = write_snapshot("fake.json", checkout="1" * 40)
+    assert gate(fake, failure="fallback (invalid_swl_snapshot)")[0] == labels
+    fake = write_snapshot("fake.json", version=2)
     assert gate(fake, failure="fallback (invalid_swl_snapshot)")[0] == labels
     root, nested = captured["inputs"]
     for inputs in (
@@ -318,12 +373,46 @@ mr = 2
         )[0]
         == labels
     )
-    Path("flake.nix").write_text(Path("flake.nix").read_text() + "\n")
-    assert gate(bin_dir=frozen, failure="fallback (checkout_mismatch)")[0] == labels
-    git("restore", "flake.nix")
+    if ncf is not None:
+
+        def fixture_fallback():
+            misses, calls, _ = gate(failure="fallback (nixos_config_pr_fixture)")
+            assert misses == labels and not calls
+
+        for name in ("demo.jwe", "flake.nix", "swl.toml", "flake.lock"):
+            path = Path(name)
+            before = path.read_bytes()
+            path.write_bytes(before + b"\n")
+            fixture_fallback()
+            path.write_bytes(before)
+        Path("extra").touch()
+        fixture_fallback()
+        Path("extra").unlink()
+        # A regular worktree copy with the right bytes is not sufficient if the
+        # index, instead of HEAD, is what Nix would consider tracked.
+        git("rm", "--cached", "swl.toml")
+        fixture_fallback()
+        git("restore", "--staged", "swl.toml")
+
+        run(
+            "nix",
+            "build",
+            *locked,
+            "--no-link",
+            f".#ciMatrix.{SYSTEM}.nixos-config-leak",
+            cwd=worker,
+            env=wrapped(downstream),
+        )
+        assert gate(failure="source leak")[0] is None
+    else:
+        Path("flake.nix").write_text(Path("flake.nix").read_text() + "\n")
+        assert gate(bin_dir=frozen, failure="fallback (checkout_mismatch)")[0] == labels
+        git("restore", "flake.nix")
     assert (
         Path("flake.lock").read_bytes()
         == (worker / "flake.lock").read_bytes()
         == lock_before
     )
-    assert git("status", "--porcelain", "--untracked-files=no") == ""
+    assert git("status", "--porcelain", "--untracked-files=no") == (
+        "M demo.jwe" if ncf is not None else ""
+    )

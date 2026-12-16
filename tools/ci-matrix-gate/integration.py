@@ -73,7 +73,7 @@ def main(work, ncf, swl):
     for name, executable in real_tools.items():
         wrapper = wrappers / name
         wrapper.write_text(f"""#!{sys.executable}
-import json, os, sys
+import json, os, subprocess, sys
 args = sys.argv[1:]
 with open({str(trace)!r}, "a") as trace:
     trace.write(json.dumps([{name!r}, *args]) + "\\n")
@@ -81,6 +81,11 @@ if os.environ.get("FIXTURE_FAIL_METADATA") and args[:2] == ["flake", "metadata"]
     sys.exit(22)
 if os.environ.get("FIXTURE_OVERRIDE") and {name!r} == "nix" and args[:2] == ["flake", "metadata"]:
     args.extend(["--override-input", "common", os.environ["FIXTURE_OVERRIDE"]])
+if os.environ.get("FIXTURE_WRONG_SOURCE") and args[:2] == ["flake", "metadata"]:
+    data = json.loads(subprocess.check_output([{executable!r}, *args]))
+    data["path"] = os.environ["FIXTURE_WRONG_SOURCE"]
+    print(json.dumps(data))
+    sys.exit(0)
 if os.environ.get("FIXTURE_MUTATE") and {name!r} == "determinate-nix" and "eval" in args:
     with open("entries.json", "a") as changed:
         changed.write(" ")
@@ -357,7 +362,11 @@ os.execv({executable!r}, [{executable!r}, *args])
         assert evaluate(labels, fixture=True, failure="source leak")[0] is None
 
     if swl is not None:
-        exercise_snapshot(work, common, swl, env, run, evaluate)
+        exercise_snapshot(work / "snapshot-clean", common, swl, env, run, evaluate)
+        if ncf is not None:
+            exercise_snapshot(
+                work / "snapshot-fixture", common, swl, env, run, evaluate, ncf=ncf
+            )
 
     print("ci-matrix-gate integration passed")
 
