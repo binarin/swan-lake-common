@@ -17,6 +17,8 @@ let
         hash = "sha256-9A4JTzDnA6/2SmFRq+Aig/j199x08IzNN4KES5eFWy8=";
       };
 
+      patches = [ ./pi-interview-cancellation-confirmation.patch ];
+
       dontConfigure = true;
       dontBuild = true;
 

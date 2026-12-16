@@ -1,0 +1,13 @@
+diff --git a/index.ts b/index.ts
+--- a/index.ts
++++ b/index.ts
+@@ -1209,7 +1209,7 @@
+ 						} else if (hasAnyAnswers(responses)) {
+ 							const answered = filterAnsweredResponses(responses);
+-							text = `User cancelled the interview with partial responses.\n\nAnswered responses:\n${formatAnsweredResponsesForAgent(answered, questionsData.questions)}\n\nProceed with these inputs and use your best judgment for unanswered questions.`;
++							text = `User cancelled the interview.\n\nUnconfirmed partial responses (may include defaults):\n${formatAnsweredResponsesForAgent(answered, questionsData.questions)}\n\nAsk the user in chat before recording any decisions.`;
+ 						} else {
+-							text = "User skipped the interview without providing answers. Proceed with your best judgment - use recommended options where specified, make reasonable choices elsewhere. Don't ask for clarification unless absolutely necessary.";
++							text = "User cancelled the interview without providing answers. Ask the user in chat before recording any decisions.";
+ 						}
+ 					} else if (status === "timeout") {
