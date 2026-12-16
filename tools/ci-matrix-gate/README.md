@@ -2,7 +2,7 @@
 
 Build `.#ci-matrix-gate` from common, or from the consumer's matching
 locked common revision. It is a `legacyPackages.x86_64-linux` tool, not
-itself a CI matrix entry. No workflow uses it by default yet.
+itself a CI matrix entry. Common uses it on pull requests only.
 
 From the clean PR checkout, run `ci-matrix-gate <expected-head-sha>` with
 the ordinary `ciMatrixLabels.x86_64-linux` JSON on stdin. The gate writes
@@ -26,9 +26,20 @@ as the ordinary workflow. Hit roots are opaque paths in the
 `swl.toml` is not supported, and a different effective checker app is not
 assumed to use common's exit codes; both fall back to the full matrix.
 
-## Local integration fixture
+## Local integration fixtures
 
-From the common checkout, with both Nix clients and `ci-gcroot` on PATH:
+From the common checkout, test the PR producer's matrix output without
+Nix or Forgejo access:
+
+```sh
+bash tools/ci-matrix-gate/pr-workflow-fixture.sh
+```
+
+The producer adds one status-only `t:swl gate result` entry when the
+original matrix had SWL labels and all of them were verified. If any SWL
+build is queued, its real status supplies the required context instead.
+
+With both Nix clients and `ci-gcroot` on PATH, test the gate itself:
 
 ```sh
 direnv exec . python3 tools/ci-matrix-gate/integration.py
