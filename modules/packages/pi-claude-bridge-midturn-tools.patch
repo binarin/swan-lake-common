@@ -1,7 +1,7 @@
-diff --git a/CHANGELOG.md b/CHANGELOG.md
-index 6d480a7..89bb198 100644
---- a/CHANGELOG.md
-+++ b/CHANGELOG.md
+diff --git i/CHANGELOG.md w/CHANGELOG.md
+index ed574b1..5c5b50e 100644
+--- i/CHANGELOG.md
++++ w/CHANGELOG.md
 @@ -1,5 +1,9 @@
  # Changelog
  
@@ -9,23 +9,23 @@ index 6d480a7..89bb198 100644
 +
 +- **Fix: tools added or removed during a turn reach Claude Code in that turn** — When a tool registers or unregisters tools (or an MCP server) while it runs, the waiting Claude Code query is replaced by one that resumes the session and serves the current tools, instead of keeping the old set until the next prompt.
 +
- ## 0.11.0 — 2026-11-06
+ ## 0.13.3 — 2026-12-09
  
- - **Breaking: AskClaude moved to its own package** — Run `pi install npm:pi-claude-bridge-askclaude` if you want to keep using the AskClaude tool.
-diff --git a/src/index.ts b/src/index.ts
-index 54806b4..7388027 100644
---- a/src/index.ts
-+++ b/src/index.ts
-@@ -32,7 +32,7 @@ import { nonSystemMessages, toBridgeContext } from "./transcript.js";
+ - **Fix: the turn after an abort no longer starts without pi's tools (#306)** — After an aborted tool call, a restart or a compaction, Claude Code could send the next prompt before registering pi's tools, so the model couldn't call any. Thanks @Zikoat and @Termina1.
+diff --git i/src/index.ts w/src/index.ts
+index 24af3d3..84e6c1e 100644
+--- i/src/index.ts
++++ w/src/index.ts
+@@ -27,7 +27,7 @@ import { nonSystemMessages, toBridgeContext } from "./transcript.js";
  import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
  import { updateUsage, type SdkUsage } from "./usage.js";
  import { rateLimitResponse } from "./rate-limit.js";
 -import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 +import { BRIDGE_VERSION, digest, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
  import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
- import { CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
+ import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
  
-@@ -808,6 +808,23 @@ function resolveMcpTools(context: Context): {
+@@ -905,6 +905,23 @@ function resolveMcpTools(context: Context): {
  	return { mcpTools, customToolNameToSdk, customToolNameToPi };
  }
  
@@ -49,7 +49,7 @@ index 54806b4..7388027 100644
  // Creates an MCP server that bridges pi tools to the SDK. Each tool handler
  // blocks on a Promise until pi delivers the tool result via streamSimple.
  // Handlers receive their toolCallId from Claude's tools/call _meta, so results
-@@ -1586,6 +1603,12 @@ const CONTINUE_AFTER_RESUME_PROMPT =
+@@ -1753,6 +1770,12 @@ const CONTINUE_AFTER_RESUME_PROMPT =
  	"[Your session was interrupted and resumed. What precedes this ends with the tool result "
  	+ "you were waiting for. Continue the task from there.]";
  
@@ -62,7 +62,7 @@ index 54806b4..7388027 100644
  /** Drop a Claude Code query parked at a tool boundary whose conversation pi has
   *  since rewritten (/compact, tree navigation).
   *
-@@ -1694,6 +1717,24 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
+@@ -1872,6 +1895,24 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
  		activeQuery = activeQueryContexts.size > 0;
  	}
  
@@ -87,7 +87,7 @@ index 54806b4..7388027 100644
  	const isReentrantUserQuery = activeQuery && lastMsgRole === "user" && allResults.length === 0;
  	if (isReentrantUserQuery) {
  		debug(`provider: active query user-only call treated as reentrant fresh query, ctx.msgs=${context.messages.length}`);
-@@ -1731,7 +1772,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
+@@ -1912,7 +1953,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
  	// falls through to the fresh-query path, which resumes the CC session and
  	// delivers it.
  	const lastMsg = context.messages[context.messages.length - 1];
@@ -96,8 +96,8 @@ index 54806b4..7388027 100644
  	if (unparkedToolResult && options?.signal?.aborted) {
  		debug(`provider: orphaned tool result after abort, emitting end_turn`);
  		traceEvent("route", { callId: traceCallId, route: "orphan-after-abort" });
-@@ -1795,6 +1836,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
- 	}
+@@ -1955,6 +1996,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
+ 	const systemPromptText = context.systemPrompt;
  
  	queryCtx.piSessionId = options?.sessionId ?? null;
 +	queryCtx.servedToolsFingerprint = toolsFingerprint(mcpTools);
@@ -105,22 +105,22 @@ index 54806b4..7388027 100644
  	queryCtx.resetTurnState(model);
  	claimCurrentPiStream(stream, "fresh-query", queryCtx, options);
  	activeQueryContexts.add(queryCtx);
-@@ -1835,6 +1878,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
- 			promptText = CONTINUE_AFTER_REWRITE_PROMPT;
- 			debug(`provider: continuing the turn after a rewritten history, ${context.messages.length} msgs rebuilt`);
+@@ -1982,6 +2025,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
+ 			promptText = historyRewritten ? CONTINUE_AFTER_REWRITE_PROMPT : CONTINUE_AFTER_RESUME_PROMPT;
+ 			debug(`provider: ${historyRewritten ? "continuing the turn after a rewritten history" : "resuming the turn at a tool result with no parked query"}, ${context.messages.length} msgs`);
  		}
 +		if (toolsChangedUnderQuery && !promptText && !promptBlocks) {
 +			promptText = CONTINUE_AFTER_TOOLS_CHANGED_PROMPT;
 +			debug(`provider: continuing the turn under a changed tool set, ${context.messages.length} msgs`);
 +		}
- 		if (unparkedToolResult && !promptText && !promptBlocks) {
- 			promptText = CONTINUE_AFTER_RESUME_PROMPT;
- 			debug(`provider: resuming the turn at a tool result with no parked query, ${context.messages.length} msgs`);
-diff --git a/src/query-state.ts b/src/query-state.ts
-index 47526f5..c7447ab 100644
---- a/src/query-state.ts
-+++ b/src/query-state.ts
-@@ -105,6 +105,11 @@ export class QueryContext {
+ 
+ 		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
+ 		const executable = claudeExecutable || bundledClaudeExecutable();
+diff --git i/src/query-state.ts w/src/query-state.ts
+index 35916ec..0af5547 100644
+--- i/src/query-state.ts
++++ w/src/query-state.ts
+@@ -106,6 +106,11 @@ export class QueryContext {
  	 *  the way a module flag does.
  	 */
  	historyStale = false;
@@ -132,12 +132,60 @@ index 47526f5..c7447ab 100644
  
  	// Per-turn (reset together)
  	turnOutput: AssistantMessage | null = null;
-diff --git a/tests/unit-midturn-tool-changes.mjs b/tests/unit-midturn-tool-changes.mjs
+diff --git i/tests/unit-cc-rejected-tool-call.mjs w/tests/unit-cc-rejected-tool-call.mjs
+index 76cd287..59e9a57 100644
+--- i/tests/unit-cc-rejected-tool-call.mjs
++++ w/tests/unit-cc-rejected-tool-call.mjs
+@@ -23,6 +23,7 @@ const cwd = mkdtempSync(join(tmpdir(), "cc-rejected-tool-call-"));
+ const env = {};
+ const sessions = [];
+ const bodies = [];
++const offeredTools = [];
+ const warnings = [];
+ const ui = { notify: (text, level) => { if (level === "warning") warnings.push(text); } };
+ /** The tool calls of each model response to come, in order: { name, json }. A response with none, or past the end, ends the turn. */
+@@ -38,6 +39,7 @@ const server = createServer(async (request, response) => {
+ 	}
+ 	const body = JSON.parse(Buffer.concat(chunks).toString());
+ 	bodies.push(JSON.stringify(body.messages));
++	offeredTools.push(body.tools?.map((tool) => tool.name) ?? []);
+ 	const n = ++requests;
+ 	const calls = JSON.stringify(body.messages.findLast((m) => m.role === "user")).includes("again") ? [] : plan.shift() ?? [];
+ 	const event = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+@@ -127,10 +129,25 @@ function blockingHook(name, sleepSeconds) {
+ }
+ 
+ it("a call a permissions.deny rule rejects before pi gets it fails the turn", { timeout: 60_000 }, async () => {
+-	const s = session("pi-deny", { permissions: { deny: ["mcp__custom-tools__probe"] } }, [[{ name: "probe" }]]);
++	const name = "mcp__custom-tools__probe";
++	const allowed = session("pi-allow", {}, [[{ name: "probe" }]]);
++	const called = await allowed.call();
++	assert.equal(called.stopReason, "toolUse");
++	assert.ok(offeredTools.at(-1).includes(name), "the same tool is offered when not denied");
++	allowed.returnResults(called);
++	assert.equal((await allowed.call()).stopReason, "stop");
++
++	const s = session("pi-deny", { permissions: { deny: [name] } }, [[{ name: "probe" }]]);
++	const request = requests;
+ 	const message = await s.call();
+ 	assert.equal(message.stopReason, "error");
+-	assert.match(message.errorMessage, /"probe" before pi started running it.*Permission to use mcp__custom-tools__probe has been denied/);
++	assert.match(message.errorMessage, /"probe" before pi started running it/);
++	// Claude Code 2.1.347 hides denied tools and rejects the stub's call as unknown.
++	if (offeredTools[request].includes(name)) {
++		assert.match(message.errorMessage, /Permission to use mcp__custom-tools__probe has been denied/);
++	} else {
++		assert.match(message.errorMessage, /No such tool available: mcp__custom-tools__probe/);
++	}
+ 	await s.nextPrompt();
+ });
+ 
+diff --git i/tests/unit-midturn-tool-changes.mjs w/tests/unit-midturn-tool-changes.mjs
 new file mode 100644
-index 0000000..e579716
+index 0000000..443abc4
 --- /dev/null
-+++ b/tests/unit-midturn-tool-changes.mjs
-@@ -0,0 +1,266 @@
++++ w/tests/unit-midturn-tool-changes.mjs
+@@ -0,0 +1,273 @@
 +/**
 + * A tool set that changes while a query is parked at a tool boundary.
 + *
@@ -154,14 +202,14 @@ index 0000000..e579716
 +import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 +import { tmpdir } from "node:os";
 +import { join } from "node:path";
++import { getSessionPath } from "cc-session-io";
 +
 +const mod = await import("../src/index.js");
 +const trace = await import("../src/cache-trace.js");
 +const { setQuery, resetSharedSession, activeQueryContexts, discardRewrittenQuery } = mod.__test;
-+const handlers = new Map();
 +let providerConfig;
 +mod.default({
-+	on: (event, handler) => handlers.set(event, handler),
++	on: () => {},
 +	registerProvider: (_name, config) => { providerConfig = config; },
 +});
 +const streamSimple = providerConfig.streamSimple;
@@ -232,7 +280,7 @@ index 0000000..e579716
 +	setQuery(({ prompt, options }) => {
 +		const script = scripts.shift();
 +		if (!script) throw new Error("no fake script queued");
-+		const call = { label: script.label, resume: options.resume, closed: false };
++		const call = { label: script.label, resume: options.resume, systemPrompt: options.systemPrompt, closed: false };
 +		calls.push(call);
 +		let onClose;
 +		const killed = new Promise((r) => { onClose = r; });
@@ -240,8 +288,16 @@ index 0000000..e579716
 +			const server = options.mcpServers?.["custom-tools"];
 +			call.mcp = server ? await connectMcp(server) : null;
 +			call.served = call.mcp ? await call.mcp.listTools() : [];
-+			const first = (await prompt[Symbol.asyncIterator]().next()).value;
-+			call.prompt = first.message.content[0].text;
++			let first;
++			if (options.env?.CLAUDE_CODE_RESUME_INTERRUPTED_TURN === "1") {
++				const records = readFileSync(getSessionPath(options.resume, options.cwd, process.env.CLAUDE_CONFIG_DIR), "utf8").trim().split("\n").map(JSON.parse);
++				const record = records.at(-1);
++				first = { type: "user", uuid: record.uuid, message: record.message };
++			} else {
++				first = (await prompt[Symbol.asyncIterator]().next()).value;
++			}
++			const content = first.message.content;
++			call.prompt = typeof content === "string" ? content : content.map((block) => block.text ?? "").join("");
 +			const sessionId = options.sessionId ?? options.resume;
 +			for (const step of script.steps) {
 +				if (call.closed) return;
@@ -293,15 +349,13 @@ index 0000000..e579716
 +describe("tool set changed under a parked query", () => {
 +	it("tool added mid-turn: the result continues in a fresh query that serves and forwards it", async () => {
 +		const opening = [system({ content: "You are a test agent.", sections: { tools: "Tools: [a]" }, toolsAdded: [toolA] }), user("enable b, then call b")];
-+		handlers.get("before_agent_start")({ systemPrompt: "You are a test agent.\n\nTools: [a]", systemPromptOptions: {} });
 +		const parked = await parkOnA("pi-add", opening);
 +		assert.equal(parked.stopReason, "toolUse");
 +		assert.deepEqual(calls[0].served, ["a"]);
 +
 +		// a's execute registered b; pi re-renders the prompt at the next turn boundary
-+		// and appends the delta after the result. Unlike the parked route, the fresh
-+		// query resolves the prompt capture, which turn_start re-keyed to the new prompt.
-+		handlers.get("turn_start")({}, { getSystemPrompt: () => "You are a test agent.\n\nTools: [a, b]" });
++		// and appends the delta after the result. The fresh query forwards that prompt
++		// straight from the transcript without relying on prompt capture hooks.
 +		scripts.push({ label: "fresh", steps: [init(), ...toolUse("toolu_b", "b"), (killed) => killed] });
 +		const history = [...opening, parked, toolResult("toolu_a", "a"), system({ sections: { tools: "Tools: [a, b]" }, toolsAdded: [toolB] })];
 +		const reply = await streamSimple(model, { messages: history }, { sessionId: "pi-add" }).result();
@@ -311,6 +365,7 @@ index 0000000..e579716
 +		assert.notEqual(calls[0].handlerResult?.content?.[0]?.text, "a output", "the discarded query never got the result");
 +		assert.deepEqual(calls[1].served.sort(), ["a", "b"]);
 +		assert.match(calls[1].prompt, /available tools changed/);
++		assert.match(calls[1].systemPrompt.append, /Tools: \[a, b\]/);
 +		assert.match(sessionFile(calls[1].resume), /a output/, "the fresh query resumes a Claude Code session that ends with a's result");
 +		assert.equal(reply.stopReason, "toolUse");
 +		assert.deepEqual(reply.content.filter((b) => b.type === "toolCall").map((b) => b.name), ["b"], "CC's call to b reaches pi as pi's tool b");
@@ -404,11 +459,11 @@ index 0000000..e579716
 +		assert.equal(reply.stopReason, "aborted", "the fresh query honours the abort instead of reporting a finished turn");
 +	});
 +});
-diff --git a/tests/unit-query-lifecycle.mjs b/tests/unit-query-lifecycle.mjs
-index 165ea3f..68390b4 100644
---- a/tests/unit-query-lifecycle.mjs
-+++ b/tests/unit-query-lifecycle.mjs
-@@ -85,7 +85,8 @@ function fakeQuery({ options, prompt }) {
+diff --git i/tests/unit-query-lifecycle.mjs w/tests/unit-query-lifecycle.mjs
+index a0383d2..d1ab62a 100644
+--- i/tests/unit-query-lifecycle.mjs
++++ w/tests/unit-query-lifecycle.mjs
+@@ -88,7 +88,8 @@ function fakeQuery({ options, prompt }) {
  		if (!script.preInit) yield { type: "system", subtype: "init", session_id: id };
  		if (!script.preInit && input) yield { type: "user", isReplay: true, parent_tool_use_id: null, uuid: initial.uuid, session_id: id, message: initial.message };
  		if (script.tool) {
@@ -418,7 +473,7 @@ index 165ea3f..68390b4 100644
  			yield { type: "assistant", parent_tool_use_id: null, uuid: value.uuid, message: { id: "tool-api", model: model.id, content: value.message.content } };
  			await parked;
  			if (stopped) return;
-@@ -285,6 +286,41 @@ it("abort publishes memory at once but saves the pointer only after exit lands i
+@@ -288,6 +289,41 @@ it("abort publishes memory at once but saves the pointer only after exit lands i
  	assert.deepEqual(persisted(), stored(captured));
  });
  
