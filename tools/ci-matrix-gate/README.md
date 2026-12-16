@@ -54,3 +54,31 @@ real source leak. It runs outside Nix build sandboxes because it needs
 the daemon. The `determinate-nix` alias must execute the pinned client's
 `bin/nix` (as on the eval runner), not just be a differently named symlink
 to the binary.
+
+## nixos-config PR fixture
+
+Only the nixos-config PR producer opts in with
+`--nixos-config-pr-fixture`. This is not an allow-dirty switch. It requires
+`ncf` on PATH and its read-only `ci verify-pr-fixture` command. The existing
+`ncf ci fake-unlock` remains the writer in the producer and every miss job.
+The verifier derives the exact expected tree from HEAD, committed git-crypt
+attributes and the same placeholder generator. It checks both the checkout
+and the acquired stock source, including the unchanged lock and tracked
+modes. Repeated checkout proofs detect ordinary concurrent mutations.
+
+The fixture mode compares stock and Determinate metadata from `.` against
+the committed lock graph, then requires the same acquired source path and
+dirty revision from `ciMatrixGateView` in the same Determinate evaluation
+as the entries. It doesn't change the raw `.#ciMatrix` references. Missing
+support in locked common or any `swl.toml` means the original matrix runs.
+Verify actual required Forgejo contexts before landing: an all-hit PR has
+no per-entry jobs. The branch-protection API wasn't visible anonymously.
+
+To exercise the extra mode in the local integration fixture, build `.#ncf`
+from the nixos-config change using its workspace dev shell and pass its
+absolute `bin/ncf` to `integration.py --ncf`. This adds two synthetic PR
+checkouts, compares both workers' stock paths to the Determinate projection,
+and checks mixed/all-hit, IFD roots, source leaks, and fail-open cases. It
+doesn't mutate secrets or use the real nixos-config matrix. Demonstrate
+actual suppression on an override-free nixos-config PR when the helper
+is landed and pinned; a stacked PR only demonstrates full fallback.

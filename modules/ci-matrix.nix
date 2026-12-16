@@ -81,6 +81,12 @@ let
         flake.ciMatrix = lib.genAttrs config.systems (
           system: commonSelf.lib.ciMatrix { flake = self; inherit system; }
         );
+        # Acquired source and entries are projected in one evaluation for the PR fixture gate.
+        flake.ciMatrixGateView = lib.genAttrs config.systems (system: {
+          sourcePath = toString self.outPath;
+          dirtyRev = self.dirtyRev or null;
+          matrix = self.ciMatrix.${system};
+        });
         flake.ciMatrixHeavy = lib.genAttrs config.systems (
           system: commonSelf.lib.ciMatrixHeavy { flake = self; inherit system; }
         );

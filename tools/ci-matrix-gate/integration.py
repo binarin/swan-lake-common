@@ -1,5 +1,6 @@
 """Exercise the packaged gate with real clients, ci-gcroot and a local daemon."""
 
+import argparse
 import json
 import os
 import shutil
@@ -19,7 +20,7 @@ def run(*args, **kwargs):
     ).stdout.strip()
 
 
-def main(work):
+def main(work, ncf):
     for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
         if var in os.environ:
             sys.exit(f"unset {var} before running the fixture")
@@ -74,6 +75,13 @@ import json, os, sys
 args = sys.argv[1:]
 with open({str(trace)!r}, "a") as trace:
     trace.write(json.dumps([{name!r}, *args]) + "\\n")
+if os.environ.get("FIXTURE_FAIL_METADATA") and args[:2] == ["flake", "metadata"]:
+    sys.exit(22)
+if os.environ.get("FIXTURE_OVERRIDE") and {name!r} == "nix" and args[:2] == ["flake", "metadata"]:
+    args.extend(["--override-input", "common", os.environ["FIXTURE_OVERRIDE"]])
+if os.environ.get("FIXTURE_MUTATE") and {name!r} == "determinate-nix" and "eval" in args:
+    with open("entries.json", "a") as changed:
+        changed.write(" ")
 if os.environ.get("FIXTURE_FAIL_ROOT") and {name!r} == "ci-gcroot" and args[0] == "build":
     sys.exit(22)
 if os.environ.get("FIXTURE_FAIL_CLOSURE") and {name!r} == "nix-store" and "-qR" in args:
@@ -113,12 +121,13 @@ os.execv({executable!r}, [{executable!r}, *args])
             ).splitlines()
         )
 
-    def evaluate(labels, *, failure=None, commit=None, **extra_env):
+    def evaluate(labels, *, failure=None, commit=None, fixture=False, **extra_env):
         nonlocal next_id
         next_id += 1
         trace.write_text("")
+        flags = ["--nixos-config-pr-fixture"] if fixture else []
         invocation = subprocess.run(
-            [gate, commit or run("git", "rev-parse", "HEAD")],
+            [gate, *flags, commit or run("git", "rev-parse", "HEAD")],
             text=True,
             input=json.dumps(labels),
             capture_output=True,
@@ -126,9 +135,9 @@ os.execv({executable!r}, [{executable!r}, *args])
             env=dict(env, GITHUB_RUN_ID=str(next_id), **extra_env),
         )
         print(invocation.stderr, end="")
-        assert invocation.returncode == (3 if failure == "source leak" else 0), (
-            invocation
-        )
+        assert invocation.returncode == (
+            3 if failure == "source leak" else 0
+        ), invocation
         if failure:
             assert failure in invocation.stderr, invocation
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
@@ -230,13 +239,130 @@ os.execv({executable!r}, [{executable!r}, *args])
     run("git", "add", "checker-override")
     labels = select(default, meta)
     assert evaluate(labels, failure="fallback (effective_checker)")[0] == labels
+    if ncf is not None:
+        # Two independent shallow checkouts of the same commit, both warmed
+        # as clean Git flakes and then written only by ncf ci fake-unlock.
+        Path("checker-override").unlink()
+        Path(".gitattributes").write_text("*.jwe filter=git-crypt diff=git-crypt\n")
+        Path("demo.jwe").write_bytes(b"\0GITCRYPT\0harmless fixture")
+        Path("executable").write_text("synthetic executable\n")
+        Path("executable").chmod(0o755)
+        Path("link").symlink_to("executable")
+        run("git", "add", "-A")
+        changed = "package-fixture"
+        labels = select(changed, ifd)
+        seed = checkout
+        checkout, second = work / "producer", work / "normal-worker"
+        commit = run("git", "rev-parse", "HEAD")
+        locked = ["--no-update-lock-file", "--no-write-lock-file"]
+        metadata = ["flake", "metadata", "--json", *locked, "."]
+        for repo in (checkout, second):
+            run("git", "clone", "--quiet", "--depth", "1", seed.as_uri(), repo)
+            run("git", "config", "user.name", "CI Matrix Fixture", cwd=repo)
+            run(
+                "git",
+                "config",
+                "user.email",
+                "ci-matrix-fixture@example.invalid",
+                cwd=repo,
+            )
+            run("git", "config", "commit.gpgsign", "false", cwd=repo)
+            run("git", "checkout", "--quiet", "--detach", commit, cwd=repo)
+            run("nix", *metadata, cwd=repo)
+            run(ncf, "ci", "fake-unlock", cwd=repo)
+            run(ncf, "ci", "verify-pr-fixture", commit, cwd=repo)
+        os.chdir(checkout)
+        env["PATH"] = f"{ncf.parent}:{env['PATH']}"
+        misses, calls, slot = evaluate(labels, fixture=True)
+        assert misses == labels[:1]  # the fixture-dependent entry has not been built
+        assert (slot / "ci-matrix-manifest").is_dir(), calls
+        assert any(
+            p.read_text() == "true" for p in (slot / "ci-matrix-manifest").glob("ifd-*")
+        ), calls
+        (det_eval,) = [c for c in calls if c[0] == "determinate-nix" and "eval" in c]
+        manifest = json.loads(run(*det_eval, cwd=checkout))
+        for repo in (checkout, second):
+            source = json.loads(run("nix", *metadata, cwd=repo))["path"]
+            assert manifest["sourcePath"] == source, (manifest, source)
+            for label in labels:
+                name = label["name"]
+                installable = f".#ciMatrix.{SYSTEM}.{name}"
+                drv, output, path = [
+                    run(
+                        "nix",
+                        "eval",
+                        "--raw",
+                        *locked,
+                        f"{installable}.{attr}",
+                        cwd=repo,
+                    )
+                    for attr in ("drvPath", "outputName", "outPath")
+                ]
+                assert manifest["entries"][name] == {
+                    "drvPath": drv,
+                    "outputs": {output: path},
+                }
+        build(changed)
+        assert evaluate(labels, fixture=True)[0] == []
+
+        def fallback(reason="nixos_config_pr_fixture", **options):
+            assert (
+                evaluate(
+                    labels, fixture=True, failure=f"fallback ({reason})", **options
+                )[0]
+                == labels
+            )
+
+        fallback("fixture_source_metadata", FIXTURE_FAIL_METADATA="1")
+        fallback("fixture_source_metadata", FIXTURE_OVERRIDE=seed.as_uri())
+        fallback("fixture_source_mismatch", FIXTURE_MUTATE="1")
+        run("git", "restore", "entries.json")
+        placeholder = Path("demo.jwe").read_bytes()
+        for name in ("demo.jwe", "flake.lock", "entries.json"):
+            path = Path(name)
+            original = path.read_bytes()
+            path.write_bytes(b"incorrect fixture")
+            fallback()
+            path.write_bytes(original)
+        Path("demo.jwe").unlink()
+        fallback()
+        Path("demo.jwe").symlink_to("entries.json")
+        fallback()
+        Path("demo.jwe").unlink()
+        Path("demo.jwe").write_bytes(placeholder)
+        run("git", "config", "filter.git-crypt.clean", "false")
+        fallback()
+        run("git", "config", "--unset", "filter.git-crypt.clean")
+        run("git", "add", "demo.jwe")
+        fallback()
+        run("git", "restore", "--staged", "demo.jwe")
+        Path("demo.jwe").chmod(0o755)
+        fallback()
+        Path("demo.jwe").chmod(0o644)
+        Path("extra").touch()
+        fallback()
+        Path("extra").unlink()
+        Path("swl.toml").symlink_to("missing-override")
+        fallback("unsupported_swl_toml")
+        Path("swl.toml").unlink()
+        assert evaluate(labels, failure="fallback (checkout_mismatch)")[0] == labels
+        labels = select(changed, "nixos-config-leak")
+        build("nixos-config-leak")
+        assert evaluate(labels, fixture=True, failure="source leak")[0] is None
+
     print("ci-matrix-gate integration passed")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--ncf", type=Path, help="ncf from the nixos-config PR fixture change"
+    )
+    args = parser.parse_args()
+    ncf = args.ncf.resolve(strict=True) if args.ncf else None
     with tempfile.TemporaryDirectory(prefix="ci-matrix-gate-fixture-") as temporary:
         previous = Path.cwd()
         try:
-            main(Path(temporary))
+            main(Path(temporary), ncf)
         finally:
             os.chdir(previous)

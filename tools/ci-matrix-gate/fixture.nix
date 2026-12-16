@@ -38,6 +38,9 @@
         package-cold = mk "cold" { } ''
           mkdir -p "$out"
         '';
+        package-fixture = mk "fixture-bytes" { fixtureBytes = builtins.readFile ./demo.jwe; } ''
+          mkdir -p "$out"
+        '';
         package-ifd =
           if import (pkgs.writeText "matrix-gate-@nonce@-ifd" "true") then other else throw "IFD";
         package-forged = both // {
@@ -52,6 +55,11 @@
       };
     in
     {
+      ciMatrixGateView.${system} = {
+        sourcePath = toString self.outPath;
+        dirtyRev = self.dirtyRev or null;
+        matrix = self.ciMatrix.${system};
+      };
       ciMatrix.${system} = builtins.listToAttrs (
         map (name: {
           inherit name;
