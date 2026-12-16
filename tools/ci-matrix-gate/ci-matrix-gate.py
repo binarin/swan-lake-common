@@ -98,7 +98,7 @@ def label_names(labels):
     return names
 
 
-def check_checkout(commit):
+def check_head(commit):
     # Even a dangling symlink or an untracked manifest means we cannot prove
     # the stock and alternate clients have the same input overrides.
     require(not os.path.lexists("swl.toml"), "unsupported_swl_toml")
@@ -110,14 +110,69 @@ def check_checkout(commit):
         == (commit + "\n").encode(),
         reason,
     )
-    checked(reason, "git", "diff", "--quiet", "HEAD", "--")
+
+
+def check_checkout(commit):
+    check_head(commit)
+    checked("checkout_mismatch", "git", "diff", "--quiet", "HEAD", "--")
+
+
+def verify_pr_fixture(commit, source=None):
+    check_head(commit)
+    args = ["--source", source] if source else []
+    proof = checked(
+        "nixos_config_pr_fixture", "ncf", "ci", "verify-pr-fixture", commit, *args
+    )
+    require(re.fullmatch(rb"[0-9a-f]{64}\n", proof), "nixos_config_pr_fixture")
+    return proof
+
+
+def locked_source(commit, env):
+    reason = "fixture_source_metadata"
+    metadata = json_data(
+        checked(
+            reason,
+            "nix",
+            "flake",
+            "metadata",
+            *LOCKED_EVAL[1:],
+            ".",
+            env=env,
+        ),
+        reason,
+    )
+    require(isinstance(metadata, dict) and store_path(metadata.get("path")), reason)
+    source = metadata["path"]
+    require(metadata.get("dirtyRevision") == commit + "-dirty", reason)
+    # Metadata can identify a lazy source that hasn't been copied into the
+    # store yet. Compare the lock to Git; ncf checks the acquired files after eval.
+    lock = json_data(checked(reason, "git", "show", f"{commit}:flake.lock"), reason)
+    require(isinstance(lock, dict) and metadata.get("locks") == lock, reason)
+    nodes = lock.get("nodes")
+    require(isinstance(nodes, dict) and isinstance(lock.get("root"), str), reason)
+    for name, node in nodes.items():
+        if name == lock["root"]:
+            continue
+        locked = node.get("locked") if isinstance(node, dict) else None
+        require(
+            isinstance(locked, dict) and isinstance(locked.get("narHash"), str), reason
+        )
+        kind = locked.get("type")
+        if kind == "path":
+            require(store_path(locked.get("path")), reason)
+        else:
+            require(kind in ("github", "gitlab", "git", "tarball"), reason)
+            if kind in ("git", "tarball"):
+                url = locked.get("url")
+                require(isinstance(url, str) and url.startswith("https://"), reason)
+    return source, lock
 
 
 def store_env():
     return dict(os.environ, NIX_REMOTE="daemon")
 
 
-def generate_manifest(commit, projection):
+def generate_manifest(commit, projection, fixture_proof=None):
     require(
         platform.system() == "Linux" and platform.machine() == "x86_64",
         "unsupported_system",
@@ -140,22 +195,36 @@ def generate_manifest(commit, projection):
     # No swl.toml is supported yet, so this cannot bypass active CI overrides.
     wrapper = ["ci-gcroot", "nix", "--name", "ci-matrix-manifest", "--"]
     eval_cores = ["--option", "eval-cores", "4"]
-    apply = f"""matrix: {{
+    fixture = fixture_proof is not None
+    attrs = "view: let matrix = view.matrix; in" if fixture else "matrix:"
+    fixture_fields = "inherit (view) sourcePath dirtyRev;" if fixture else ""
+    apply = f"""{attrs} {{
+        {fixture_fields}
         version = {MANIFEST_VERSION};
         system = "{SYSTEM}";
         commit = "{commit}";
         entries = builtins.mapAttrs (_: ({project})) matrix;
     }}"""
+    source = None
+    stock_env = store_env()
+    if fixture:
+        source, stock_lock = locked_source(commit, stock_env)
     with tempfile.TemporaryDirectory(prefix="ci-matrix-eval-") as alias_dir:
         Path(alias_dir, "nix").symlink_to(client)
         env = store_env()
         env["PATH"] = alias_dir + os.pathsep + env["PATH"]
+        if fixture:
+            require(
+                locked_source(commit, env) == (source, stock_lock),
+                "fixture_source_mismatch",
+            )
+        attr = "ciMatrixGateView" if fixture else "ciMatrix"
         data = checked(
             "manifest_eval",
             *wrapper,
             *LOCKED_EVAL,
             *eval_cores,
-            f".#ciMatrix.{SYSTEM}",
+            f".#{attr}.{SYSTEM}",
             "--apply",
             apply,
             seconds=300,
@@ -166,7 +235,19 @@ def generate_manifest(commit, projection):
         file=sys.stderr,
     )
     require(len(data) <= 1024 * 1024, "invalid_manifest")
-    return json_data(data, "invalid_manifest")
+    manifest = json_data(data, "invalid_manifest")
+    if fixture:
+        require(
+            isinstance(manifest, dict)
+            and manifest.pop("sourcePath", None) == source
+            and manifest.pop("dirtyRev", None) == commit + "-dirty",
+            "fixture_source_mismatch",
+        )
+        require(
+            verify_pr_fixture(commit, source) == fixture_proof,
+            "nixos_config_pr_fixture",
+        )
+    return manifest
 
 
 def candidates(manifest, commit, names):
@@ -323,14 +404,23 @@ def check_hits(executable, hits):
 
 def gate(args, labels):
     names = label_names(labels)
-    check_checkout(args.commit)
-    manifest = generate_manifest(args.commit, args.projection)
-    check_checkout(args.commit)
+    if args.nixos_config_pr_fixture:
+        fixture_proof = verify_pr_fixture(args.commit)
+        manifest = generate_manifest(args.commit, args.projection, fixture_proof)
+    else:
+        check_checkout(args.commit)
+        manifest = generate_manifest(args.commit, args.projection)
+        check_checkout(args.commit)
     hits = local_candidates(candidates(manifest, args.commit, names))
     if hits:
         root_hits(hits)
         verify_checker(args.checker, args.checker_drv)
         check_hits(args.checker, hits)
+        if args.nixos_config_pr_fixture:
+            require(
+                verify_pr_fixture(args.commit) == fixture_proof,
+                "nixos_config_pr_fixture",
+            )
     print(
         f"ci-matrix-gate: skipped={len(hits)} queued={len(labels) - len(hits)}",
         file=sys.stderr,
@@ -343,6 +433,7 @@ def main():
     parser.add_argument("--projection", required=True)
     parser.add_argument("--checker", required=True)
     parser.add_argument("--checker-drv", required=True)
+    parser.add_argument("--nixos-config-pr-fixture", action="store_true")
     parser.add_argument("commit", help="expected PR head SHA")
     args = parser.parse_args()
     original = sys.stdin.read().strip()
