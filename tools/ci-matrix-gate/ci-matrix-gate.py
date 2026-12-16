@@ -124,9 +124,11 @@ def check_checkout(commit, *, stacked=False):
     checked("checkout_mismatch", "git", "diff", "--quiet", "HEAD", "--")
 
 
-def verify_pr_fixture(commit, source=None):
-    check_head(commit)
-    args = ["--source", source] if source else []
+def verify_pr_fixture(commit, source=None, *, stacked=False):
+    check_head(commit, stacked=stacked)
+    args = ["--stacked"] if stacked else []
+    if source is not None:
+        args.extend(["--source", source])
     proof = checked(
         "nixos_config_pr_fixture", "ncf", "ci", "verify-pr-fixture", commit, *args
     )
@@ -294,7 +296,7 @@ def prove_snapshot_graph(lock, committed, pins):
     require(lock != committed, "swl_snapshot_no_override")
 
 
-def snapshot_source(commit, env):
+def snapshot_source(commit, env, *, fixture=False):
     reason = "swl_snapshot_metadata"
     metadata = json_data(
         checked(reason, "nix", "flake", "metadata", *LOCKED_EVAL[1:], ".", env=env),
@@ -308,22 +310,35 @@ def snapshot_source(commit, env):
     require(
         isinstance(metadata, dict)
         and store_path(metadata.get("path"))
-        and metadata.get("revision") == commit
-        and "dirtyRevision" not in metadata
         and metadata.get("original") == locator
         and metadata.get("resolved") == locator
         and isinstance(metadata.get("locked"), dict)
-        and all(metadata["locked"].get(k) == v for k, v in locator.items())
-        and metadata["locked"].get("rev") == commit,
+        and all(metadata["locked"].get(k) == v for k, v in locator.items()),
         reason,
     )
+    locked = metadata["locked"]
+    if fixture:
+        require(
+            "revision" not in metadata
+            and "rev" not in locked
+            and metadata.get("dirtyRevision")
+            == locked.get("dirtyRev")
+            == commit + "-dirty",
+            reason,
+        )
+    else:
+        require(
+            metadata.get("revision") == locked.get("rev") == commit
+            and "dirtyRevision" not in metadata,
+            reason,
+        )
     # The stock client reports a lazy root narHash and __final marker that
     # Determinate omits. Compare the exact store path and the other Git facts.
     source = {
         "path": metadata["path"],
         "locked": {
             key: value
-            for key, value in metadata["locked"].items()
+            for key, value in locked.items()
             if key not in {"__final", "narHash"}
         },
     }
@@ -351,6 +366,11 @@ def locked_source(commit, env):
     # store yet. Compare the lock to Git; ncf checks the acquired files after eval.
     lock = json_data(checked(reason, "git", "show", f"{commit}:flake.lock"), reason)
     require(isinstance(lock, dict) and metadata.get("locks") == lock, reason)
+    check_fixture_lock(lock, reason)
+    return source, lock
+
+
+def check_fixture_lock(lock, reason):
     nodes = lock.get("nodes")
     require(isinstance(nodes, dict) and isinstance(lock.get("root"), str), reason)
     for name, node in nodes.items():
@@ -368,7 +388,6 @@ def locked_source(commit, env):
             if kind in ("git", "tarball"):
                 url = locked.get("url")
                 require(isinstance(url, str) and url.startswith("https://"), reason)
-    return source, lock
 
 
 def store_env():
@@ -411,36 +430,44 @@ def generate_manifest(commit, projection, fixture_proof=None, snapshot_pins=None
     }}"""
     source = None
     stock_env = store_env()
-    if fixture:
-        source, stock_lock = locked_source(commit, stock_env)
     if stacked:
-        stock_source, stock_lock = snapshot_source(commit, stock_env)
+        stock_source, stock_lock = snapshot_source(commit, stock_env, fixture=fixture)
         source = stock_source["path"]
         reason = "swl_snapshot_graph"
         committed_lock = json_data(committed_file(commit, "flake.lock", reason), reason)
         prove_snapshot_graph(stock_lock, committed_lock, snapshot_pins)
+        if fixture:
+            check_fixture_lock(stock_lock, reason)
         # --no-update-lock-file still permits the clients to compute an override
         # graph with --no-write-lock-file. Keep the usual flags and prove the graph.
         expected = json.dumps((stock_source, stock_lock), sort_keys=True)
+    elif fixture:
+        source, stock_lock = locked_source(commit, stock_env)
 
     with tempfile.TemporaryDirectory(prefix="ci-matrix-eval-") as alias_dir:
         Path(alias_dir, "nix").symlink_to(client)
         env = store_env()
         env["PATH"] = alias_dir + os.pathsep + env["PATH"]
-        if fixture:
+        if fixture and not stacked:
             require(
                 locked_source(commit, env) == (source, stock_lock),
                 "fixture_source_mismatch",
             )
 
         def recheck_snapshot(client_env):
-            actual = snapshot_source(commit, client_env)
+            actual = snapshot_source(commit, client_env, fixture=fixture)
             require(
                 json.dumps(actual, sort_keys=True) == expected, "swl_snapshot_parity"
             )
 
         if stacked:
             recheck_snapshot(env)
+            if fixture:
+                # Bind the acquired dirty source before trusting its projection.
+                require(
+                    verify_pr_fixture(commit, source, stacked=True) == fixture_proof,
+                    "nixos_config_pr_fixture",
+                )
         attr = "ciMatrixGateView" if bind_source else "ciMatrix"
         data = checked(
             "manifest_eval",
@@ -472,10 +499,10 @@ def generate_manifest(commit, projection, fixture_proof=None, snapshot_pins=None
         )
     if fixture:
         require(
-            verify_pr_fixture(commit, source) == fixture_proof,
+            verify_pr_fixture(commit, source, stacked=stacked) == fixture_proof,
             "nixos_config_pr_fixture",
         )
-    return manifest
+    return manifest, source
 
 
 def candidates(manifest, commit, names):
@@ -633,26 +660,32 @@ def check_hits(executable, hits):
 def gate(args, labels):
     names = label_names(labels)
     stacked = args.swl_snapshot is not None
-    if args.nixos_config_pr_fixture:
-        require(not stacked, "unsupported_snapshot_fixture")
-        fixture_proof = verify_pr_fixture(args.commit)
-        manifest = generate_manifest(args.commit, args.projection, fixture_proof)
+    fixture = args.nixos_config_pr_fixture
+    fixture_proof = None
+    if fixture:
+        fixture_proof = verify_pr_fixture(args.commit, stacked=stacked)
     else:
         check_checkout(args.commit, stacked=stacked)
-        pins = snapshot_inputs(args.commit, args.swl_snapshot) if stacked else None
-        manifest = generate_manifest(args.commit, args.projection, snapshot_pins=pins)
+    pins = snapshot_inputs(args.commit, args.swl_snapshot) if stacked else None
+    manifest, source = generate_manifest(
+        args.commit, args.projection, fixture_proof, pins
+    )
+    if not fixture:
         check_checkout(args.commit, stacked=stacked)
     hits = local_candidates(candidates(manifest, args.commit, names))
     if hits:
         root_hits(hits)
         verify_checker(args.checker, args.checker_drv)
         check_hits(args.checker, hits)
-        if args.nixos_config_pr_fixture:
+        if fixture:
             require(
-                verify_pr_fixture(args.commit) == fixture_proof,
+                verify_pr_fixture(
+                    args.commit, source if stacked else None, stacked=stacked
+                )
+                == fixture_proof,
                 "nixos_config_pr_fixture",
             )
-        if stacked:
+        elif stacked:
             check_checkout(args.commit, stacked=True)
     print(
         f"ci-matrix-gate: skipped={len(hits)} queued={len(labels) - len(hits)}",

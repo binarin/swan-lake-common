@@ -51,8 +51,8 @@ No gate call writes the lock. The Determinate evaluation projects
 `ciMatrixGateView` to confirm it used the same acquired source, and the gate
 rechecks metadata and the checkout. Missing pins, different client graphs,
 unsupported metadata, and stacks that alter any other lock record or
-edge all keep the full matrix. This opt-in does not apply to the dirty
-nixos-config fixture.
+edge all keep the full matrix. For the one supported dirty checkout, use
+both flags as described below.
 
 ## Local integration fixtures
 
@@ -103,19 +103,29 @@ attributes and the same placeholder generator. It checks both the checkout
 and the acquired stock source, including the unchanged lock and tracked
 modes. Repeated checkout proofs detect ordinary concurrent mutations.
 
-The fixture mode compares stock and Determinate metadata from `.` against
-the committed lock graph, then requires the same acquired source path and
-dirty revision from `ciMatrixGateView` in the same Determinate evaluation
-as the entries. It doesn't change the raw `.#ciMatrix` references. Missing
-support in locked common or any `swl.toml` means the original matrix runs.
+With the fixture flag alone, both clients' metadata must match the committed
+lock graph and `swl.toml` is refused. With both `--nixos-config-pr-fixture`
+and `--swl-snapshot FILE`, the verifier instead requires a regular
+`swl.toml` unchanged from HEAD and the index. The snapshot mode's same lock
+proof applies: no other locked fetch records or edges may change. The gate
+compares the two clients' dirty Git metadata and checks the acquired source
+against the exact fixture tree before and after the Determinate projection.
+In both modes, `ciMatrixGateView` binds the manifest entries to that same
+source path and dirty revision. No other changes from HEAD are accepted.
+
+The nixos-config PR adapter installs the snapshot before fake-unlock and
+passes the same snapshot to every worker, even when the gate returns the
+full matrix. A stacked worker cannot fall back to resolving live MR heads.
+The workflow boots the gate from locked common, so suppression on stacked
+PRs needs this helper landed and pinned in addition to the workflow change.
 Verify actual required Forgejo contexts before landing: an all-hit PR has
 no per-entry jobs. The branch-protection API wasn't visible anonymously.
 
 To exercise the extra mode in the local integration fixture, build `.#ncf`
-from the nixos-config change using its workspace dev shell and pass its
-absolute `bin/ncf` to `integration.py --ncf`. This adds two synthetic PR
-checkouts, compares both workers' stock paths to the Determinate projection,
-and checks mixed/all-hit, IFD roots, source leaks, and fail-open cases. It
-doesn't mutate secrets or use the real nixos-config matrix. Demonstrate
-actual suppression on an override-free nixos-config PR when the helper
-is landed and pinned; a stacked PR only demonstrates full fallback.
+from nixos-config using its workspace dev shell and pass its absolute
+`bin/ncf` to `integration.py --ncf`. This adds two synthetic PR checkouts,
+compares both workers' stock paths to the Determinate projection, and checks
+mixed/all-hit, IFD roots, source leaks, and fail-open cases. Pass both `--ncf`
+and `--swl` to also exercise the combined mode with the frozen root and
+nested inputs in separate fake-unlocked checkouts. It doesn't mutate secrets
+or use the real nixos-config matrix.
