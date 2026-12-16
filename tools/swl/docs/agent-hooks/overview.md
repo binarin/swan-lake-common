@@ -1,30 +1,32 @@
 # swl for agents
 
-swl makes a workspace per change across swan-lake, swan-lake-common,
-nixos-config and beaking-cove (zwanenzang through common): side-by-side
-checkouts whose consumers build against each other, MRs tied together
-in `swl.toml`.
-These documents come with the swl that runs; `swl <cmd> --help` has flags.
+swl gives each change side-by-side checkouts across swan-lake,
+swan-lake-common, nixos-config and beaking-cove (zwanenzang through common).
+Consumers build against each other; `swl.toml` ties MRs together. Docs
+match the running swl; `swl <cmd> --help` lists flags.
 
 ## Rules
 
-- Every change to those repos starts with `swl start` (a workspace under
-  the umbrella's `workspaces/`), or `swl start <consumer>#<MR>` to join a
-  published change. No worktrees by hand; not the `wts-*` directories.
-- The umbrella's checkouts on master (views) move only with `swl views`;
-  never `git merge` or `git pull` in them.
-- Build and deploy from the consumer's dev shell in the workspace, whose
-  `nix`, `nh` and `deploy` wrappers apply the overrides. Never edit
-  `flake.lock`, or the shared inputs in `flake.nix`, by hand.
-- Experiments (`common-next*` inputs) only through `swl experiment`; the
-  forks' `swan-lake-current*`/`swan-lake-next*` branches only through
-  `swl fork`. Never edit `common-sets.toml` by hand. Agents run these with
-  `--dry-run` only, and `swl fork set --auto` without `--apply` or forks
-  named. Every run that writes is the owner's.
-- Owner only, do not run: `swl land` (any form, `--all` too: it queues
-  changes for the owner's lander daemon), `swl bump`, `swl promote`,
-  `swl finalize`, and experiment or fork runs that write. A running
-  `land` or `bump` locks its repos; another one stops, exit 2, naming it.
+- Start every change with `swl start` (creates a workspace under the
+  umbrella's `workspaces/`), or join a published change with
+  `swl start <consumer>#<MR>`. No manual worktrees; don't use `wts-*`.
+- Move umbrella master checkouts (views) only with `swl views`, never
+  `git merge` or `git pull`.
+- Build and deploy in the workspace consumer's dev shell: `nix`, `nh`
+  and `deploy` wrappers apply overrides. Never hand-edit `flake.lock` or
+  shared inputs in `flake.nix`.
+- Don't restate configuration or put ticket history in code. Keep reasons,
+  constraints, user-facing behavior and procedures worth explaining.
+  For ordinary preferences, favor eval, builds and daily use over fixtures.
+  Keep safeguards against lockout, data loss and unauthorized access.
+- Use only `swl experiment` for `common-next*` inputs and `swl fork` for
+  forks' `swan-lake-current*`/`swan-lake-next*` branches. Never hand-edit
+  `common-sets.toml`. Agents use `--dry-run` only, and `swl fork set --auto`
+  without `--apply` or named forks. Write runs are owner-only.
+- Owner only: `swl land` (all forms, including `--all`, queue for the
+  owner's lander daemon), `swl bump`, `swl promote`, `swl finalize`, and
+  experiment or fork runs that write. `land` or `bump` locks its repos;
+  another run stops, exit 2, naming the running command.
 - Never push master or `swan-lake-current`; never merge or promote. Your
   work ends with the published MRs, which you report.
 
