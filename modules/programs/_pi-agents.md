@@ -1,5 +1,11 @@
 # Global agent instructions
 
+## Interviews
+
+A cancelled interview is not confirmation. Treat returned selections as
+unconfirmed, even when listed as answered. Ask in chat before recording
+decisions.
+
 ## Upstream source
 
 Read third-party source from the clones in `~/personal-workspace/reference/`
