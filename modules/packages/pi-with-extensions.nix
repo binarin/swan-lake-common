@@ -630,8 +630,18 @@ let
         substituteInPlace "$out/bin/pi" \
           --replace-fail 'exec "${piPatched}/libexec/pi/pi"' \
             "exec \"$out/libexec/pi/pi\""
+        # pi-web-access reads web-search.json from $XDG_CONFIG_HOME/pi/ unless
+        # PI_CODING_AGENT_DIR is set, so set it to pi's own default dir, where
+        # the home module merges web-search.json.
+        agentDirExport='export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"'
         wrapProgram "$out/bin/pi" \
+          --run "$agentDirExport" \
           --add-flags ${lib.escapeShellArg "--extension ${pi-subagents} --extension ${pi-claude-bridge} --extension ${subagentsClaudeBridge}/subagents-claude-bridge --extension ${pi-interview} --extension ${pi-web-access}"}
+
+        if ! grep -q -F "$agentDirExport" "$out/bin/pi"; then
+          echo "the pi wrapper does not set PI_CODING_AGENT_DIR" >&2
+          exit 1
+        fi
 
         binary=$out/libexec/pi/pi
 
