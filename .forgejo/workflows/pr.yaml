@@ -6,11 +6,11 @@ on:
     types: [opened, synchronize, reopened]
 jobs:
   # `nix flake check` builds only formatting and evaluation; the CI matrix
-  # (modules/ci-matrix.nix: packages, dev shells and tests) is built below,
-  # one job per entry. The heavy tests run in heavy.yaml.
+  # (modules/ci-matrix.nix: packages, dev shells and tests) queues entries
+  # not already verified by the local gate. The heavy tests run in heavy.yaml.
   flake-check:
     name: nix flake check
-    runs-on: native
+    runs-on: nix-eval
     outputs:
       entries: ${{ steps.define.outputs.entries }}
     steps:
@@ -20,24 +20,31 @@ jobs:
       - uses: ./.forgejo/actions/ci-gcroot-inputs
       - run: nix flake check
       - id: define
-        run: |
-          echo "entries=$(nix eval --json .#ciMatrixLabels.x86_64-linux)" >> "$FORGEJO_OUTPUT"
-          cat "$FORGEJO_OUTPUT"
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/pr-matrix-entries.sh "$PR_HEAD_SHA"
   nix-build:
-    # Titled by the entry's short label; the steps use its name.
+    # Titled by the entry's short label; the build steps use its name.
     name: ${{ matrix.entry.label }}
     runs-on: native
     needs: flake-check
+    if: ${{ needs.flake-check.outputs.entries != '[]' }}
     strategy:
       fail-fast: false
       matrix:
         entry: ${{ fromJSON(needs.flake-check.outputs.entries) }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Record verified SWL matrix hits
+        if: ${{ matrix.entry.gateResult == true }}
+        run: echo "All SWL matrix entries were verified on the eval runner."
+      - if: ${{ !matrix.entry.gateResult }}
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: ./.forgejo/actions/ci-gcroot-inputs
-      - uses: ./.forgejo/actions/build-matrix-entry
+      - if: ${{ !matrix.entry.gateResult }}
+        uses: ./.forgejo/actions/ci-gcroot-inputs
+      - if: ${{ !matrix.entry.gateResult }}
+        uses: ./.forgejo/actions/build-matrix-entry
         with:
           entry: ${{ matrix.entry.name }}
   # The common-workflow tools against real git repositories; their unit
