@@ -249,16 +249,14 @@ def prove_snapshot_graph(lock, committed, pins):
             name = edge if isinstance(edge, str) else resolve(tuple(edge))
         return name
 
-    active, visited = set(), set()
+    visited = set()
 
     def visit(name):
-        require(name not in active, reason)
         if name not in visited:
-            active.add(name)
+            # A resolved edge may point back to a concrete node in the graph.
+            visited.add(name)
             for edge in nodes[name].get("inputs", {}).values():
                 visit(edge if isinstance(edge, str) else resolve(tuple(edge)))
-            active.remove(name)
-            visited.add(name)
 
     require(
         isinstance(committed, dict) and isinstance(committed.get("nodes"), dict), reason

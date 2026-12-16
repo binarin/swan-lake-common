@@ -1,6 +1,7 @@
 {
   inputs.common.url = "@common@";
   inputs.stack.url = "@stack@";
+  inputs.stack.inputs.leaf.inputs.back.follows = "stack";
   inputs.nested.follows = "stack/leaf";
   outputs =
     {

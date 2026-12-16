@@ -2,8 +2,10 @@
 
 import json
 import os
+import runpy
 import shutil
 import threading
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -48,9 +50,10 @@ def exercise_snapshot(work, common, swl, base_env, run, evaluate, *, ncf=None):
     versions = {}
 
     def write_leaf(marker):
-        (leaf / "flake.nix").write_text(
-            f'{{ outputs = {{ self }}: {{ value = "{marker}"; }}; }}\n'
-        )
+        (leaf / "flake.nix").write_text(f'''{{
+          inputs.back.follows = "";
+          outputs = {{ self, ... }}: {{ value = "{marker}"; }};
+        }}\n''')
         return commit(leaf, marker)
 
     def write_stack(marker, extra_input=""):
@@ -181,6 +184,14 @@ mr = 2
     installable = f".#ciMatrix.{SYSTEM}.package-frozen"
     locked = ["--no-update-lock-file", "--no-write-lock-file"]
 
+    def leaf_inputs(graph):
+        nodes = graph["nodes"]
+        stack_node = nodes[nodes[graph["root"]]["inputs"]["stack"]]
+        return nodes[stack_node["inputs"]["leaf"]]["inputs"]
+
+    committed_lock = json.loads(lock_before)
+    assert leaf_inputs(committed_lock)["back"] == ["stack"]
+
     def wrapped(bin_dir):
         return dict(env, PATH=f"{bin_dir}:{env['PATH']}")
 
@@ -229,6 +240,24 @@ mr = 2
         "nix",
         "determinate-nix",
     }
+
+    # Put the bad path in both graphs so the equality check alone would pass.
+    frozen_lock = json.loads(
+        run("nix", "flake", "metadata", "--json", *locked, ".", env=wrapped(frozen))
+    )["locks"]
+    helper = runpy.run_path(str(HERE / "ci-matrix-gate.py"))
+    pins = helper["snapshot_inputs"](head, snapshot)
+    for back in (["stack", "leaf", "back"], ["missing"]):
+        effective, committed = deepcopy(frozen_lock), deepcopy(committed_lock)
+        for graph in (effective, committed):
+            leaf_inputs(graph)["back"] = back
+        try:
+            helper["prove_snapshot_graph"](effective, committed, pins)
+        except helper["Fallback"] as exc:
+            assert str(exc) == "swl_snapshot_graph", exc
+        else:
+            raise AssertionError(f"bad follows path accepted: {back}")
+
     assert gate(file=None, failure="fallback (unsupported_swl_toml)")[0] == labels
     if ncf is not None:
         (ifd,) = (slot / "ci-matrix-manifest").glob("ifd-*")
@@ -323,9 +352,9 @@ mr = 2
     assert gate(failure="fallback (swl_snapshot_parity)")[0] == labels
     frozen = install(snapshot, producer)
 
-    # Agreement between the clients is not enough: a transitive follows change
-    # outside the snapshot is still an in-memory relock, even with both flags.
-    write_stack("stack-follows", 'inputs.alias.follows = "leaf";')
+    # Agreement between the clients is not enough: adding a follows edge
+    # creates a new cycle, not an override of a locked fetch record.
+    write_stack("stack-follows", 'inputs.alias.follows = "";')
     stack_follows = commit(stack, "stack-follows")
     git("update-ref", "refs/pull/1/head", stack_follows, cwd=stack)
     changed = write_snapshot(
@@ -348,7 +377,7 @@ mr = 2
     ]
     assert stock == det
     stack_node = stock["nodes"][stock["nodes"][stock["root"]]["inputs"]["stack"]]
-    assert stack_node["inputs"]["alias"] == ["stack", "leaf"]
+    assert stack_node["inputs"]["alias"] == ["stack"]
     misses, calls, _ = gate(
         changed, changed_bin, failure="fallback (swl_snapshot_graph_changed)"
     )
