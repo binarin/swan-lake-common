@@ -10,6 +10,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from snapshot_integration import exercise_snapshot
+
 HERE = Path(__file__).resolve().parent
 SYSTEM = "x86_64-linux"
 
@@ -20,7 +22,7 @@ def run(*args, **kwargs):
     ).stdout.strip()
 
 
-def main(work, ncf):
+def main(work, ncf, swl):
     for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
         if var in os.environ:
             sys.exit(f"unset {var} before running the fixture")
@@ -121,11 +123,15 @@ os.execv({executable!r}, [{executable!r}, *args])
             ).splitlines()
         )
 
-    def evaluate(labels, *, failure=None, commit=None, fixture=False, **extra_env):
+    def evaluate(
+        labels, *, failure=None, commit=None, fixture=False, snapshot=None, **extra_env
+    ):
         nonlocal next_id
         next_id += 1
         trace.write_text("")
         flags = ["--nixos-config-pr-fixture"] if fixture else []
+        if snapshot is not None:
+            flags.extend(["--swl-snapshot", snapshot])
         invocation = subprocess.run(
             [gate, *flags, commit or run("git", "rev-parse", "HEAD")],
             text=True,
@@ -135,9 +141,9 @@ os.execv({executable!r}, [{executable!r}, *args])
             env=dict(env, GITHUB_RUN_ID=str(next_id), **extra_env),
         )
         print(invocation.stderr, end="")
-        assert invocation.returncode == (
-            3 if failure == "source leak" else 0
-        ), invocation
+        assert invocation.returncode == (3 if failure == "source leak" else 0), (
+            invocation
+        )
         if failure:
             assert failure in invocation.stderr, invocation
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
@@ -350,6 +356,9 @@ os.execv({executable!r}, [{executable!r}, *args])
         build("nixos-config-leak")
         assert evaluate(labels, fixture=True, failure="source leak")[0] is None
 
+    if swl is not None:
+        exercise_snapshot(work, common, swl, env, run, evaluate)
+
     print("ci-matrix-gate integration passed")
 
 
@@ -358,11 +367,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--ncf", type=Path, help="ncf from the nixos-config PR fixture change"
     )
+    parser.add_argument("--swl", type=Path, help="swl with ci snapshot support")
     args = parser.parse_args()
     ncf = args.ncf.resolve(strict=True) if args.ncf else None
+    swl = args.swl.resolve(strict=True) if args.swl else None
     with tempfile.TemporaryDirectory(prefix="ci-matrix-gate-fixture-") as temporary:
         previous = Path.cwd()
         try:
-            main(Path(temporary), ncf)
+            main(Path(temporary), ncf, swl)
         finally:
             os.chdir(previous)
