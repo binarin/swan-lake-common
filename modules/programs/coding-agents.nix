@@ -40,28 +40,13 @@
         outputPad = 0;
         markdown.codeBlockIndent = "";
         terminal.hyperlinks = true;
-
-        # Load the packaged manifest entry in the two child profiles whose
-        # strict tool allowlists require it, not in every child.
-        subagents.agentOverrides = {
-          researcher.subagentOnlyExtensions = webAccessChildExtensions;
-          evidence-auditor.subagentOnlyExtensions = webAccessChildExtensions;
-        };
       };
-      webAccessChildExtensions = [ "${pkgs.pi-web-access}/web-access/index.js" ];
 
       jsonFormat = pkgs.formats.json { };
       cfg = config.swanLake.pi.agentJsonOverrides;
 
-      # pi-web-access resolves a "!" key source by running it; the keys stay
-      # in pi's auth.json (/login). -e fails on a missing key instead of
-      # sending "null".
-      authJsonKey =
-        provider:
-        "!${lib.getExe pkgs.jq} -er .${provider}.key ${lib.escapeShellArg "${config.home.homeDirectory}/.pi/agent/auth.json"}";
-
       # pi and its extensions rewrite their JSON files (/model, changelog
-      # tracking, /curator), so a read-only Home Manager symlink would break
+      # tracking), so a read-only Home Manager symlink would break
       # them: merge the overrides into the regular file and delete the listed
       # top-level keys instead. Untouched when that changes nothing; on a jq
       # error (invalid JSON, not an object) it warns and leaves the file.
@@ -75,8 +60,18 @@
           file=$1
           overrides=$2
           delete=$3
+          # The recursive merge left old store paths in these two profiles.
+          # Remove only those entries before applying current overrides.
+          migrate=.
+          if [[ $file == */settings.json ]]; then
+            migrate='def managedWebAccess:
+              type == "string" and test("^${builtins.storeDir}/[0-9a-z]{32}-pi-web-access-0[.]48[.]0/web-access/index[.]js$");
+              (.subagents?.agentOverrides?["researcher", "evidence-auditor"]?.subagentOnlyExtensions?
+                | arrays | select(any(managedWebAccess))) |=
+                (map(select(managedWebAccess | not)) | select(length > 0))'
+          fi
           # shellcheck disable=SC2016
-          merged='def merged: (. * $overrides) | reduce $delete[] as $key (.; del(.[$key]));'
+          merged="def merged: ($migrate)"' * $overrides | reduce $delete[] as $key (.; del(.[$key]));'
 
           if [ -e "$file" ] &&
             jq -e --argjson overrides "$overrides" --argjson delete "$delete" \
@@ -146,39 +141,6 @@
         home.file.".pi/agent/AGENTS.md".source = ./_pi-agents.md;
 
         swanLake.pi.agentJsonOverrides."settings.json".overrides = piSettings;
-
-        # pi-web-access's search providers. The file stays writable for
-        # /curator; a saved provider would override searchRouting, so it is
-        # deleted. Every Pi host needs a DeepSeek key: a missing key is a
-        # configuration error, not a fallback condition.
-        swanLake.pi.agentJsonOverrides."web-search.json" = {
-          overrides = {
-            webSearch.allowedProviders = [
-              "openai"
-              "deepseek"
-              "zai"
-            ];
-            searchRouting = {
-              providers = [
-                "deepseek"
-                "openai"
-                "zai"
-              ];
-              fallbackOn = [
-                "transient"
-                "quota"
-                "network"
-                "empty"
-              ];
-            };
-            deepseekApiKey = authJsonKey "deepseek";
-            zaiApiKey = authJsonKey "zai";
-          };
-          delete = [
-            "provider"
-            "searchProvider"
-          ];
-        };
 
         home.activation.pi-agent-settings = lib.hm.dag.entryAfter [ "writeBoundary" ] (
           lib.concatStrings (

@@ -22,16 +22,7 @@ let
 
       # Keep the child boundary in Pi's structured prompt when available,
       # falling back to appending to the rendered prompt.
-      #
-      # The built-in reviewer may not run a shell, and its watchdog_diff cannot
-      # read committed ranges, so it cannot verify what it reviews. Give it the
-      # worker's tools and let its prompt use git diff/log of any range, builds,
-      # tests and repros. Patched in place, not renamed: the name "reviewer" is
-      # used across upstream's JS, prompts and skills.
-      patches = [
-        ./pi-subagents-child-boundary-section.patch
-        ./pi-subagents-reviewer-verify-tools.patch
-      ];
+      patches = [ ./pi-subagents-child-boundary-section.patch ];
 
       nodejs = nodejs_24;
       npmDepsHash = "sha256-qtYTJJ+BN715N9tzLOOPyAM5wymO0jfbVPi0HtRNkZo=";
@@ -57,6 +48,9 @@ let
 
         npm prune --omit=dev --ignore-scripts
         mkdir -p "$out"
+        # Upstream needs these directories to build, but the engine discovers
+        # bundled agents and prompts on disk even without manifest entries.
+        rm -r dist-pkg/{agents,prompts,skills}
         cp -r dist-pkg/. "$out/"
         cp -r node_modules "$out/node_modules"
 
@@ -71,7 +65,7 @@ let
         const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
         if (JSON.stringify(pkg.pi.extensions) !== JSON.stringify(['./bundle/index.js']))
           throw new Error('unexpected pi.extensions: ' + JSON.stringify(pkg.pi.extensions));
-        pkg.pi.extensions = ['./subagents/index.js'];
+        pkg.pi = { extensions: ['./subagents/index.js'] };
         fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
         JS
 
@@ -90,25 +84,22 @@ let
         const require = createRequire(process.cwd() + '/package.json');
         const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
         assert.equal(pkg.version, '${finalAttrs.version}');
-        assert.deepEqual(pkg.pi.extensions, ['./subagents/index.js']);
-        for (const paths of Object.values(pkg.pi)) {
-          for (const path of paths) assert.ok(fs.existsSync(path), path);
+        assert.deepEqual(pkg.pi, { extensions: ['./subagents/index.js'] });
+        for (const path of ['agents', 'prompts', 'skills']) {
+          assert.ok(!fs.existsSync(path), 'Bundled resource: ' + path);
         }
         for (const name of Object.keys(pkg.dependencies)) require.resolve(name);
         for (const name of Object.keys(pkg.peerDependencies)) {
           assert.ok(!fs.existsSync('node_modules/' + name), 'Bundled host peer: ' + name);
         }
-        for (const path of ['agents', 'runner-peer-loader.mjs', 'runner-peer-preload.mjs',
-          'inspector-runner.mjs', 'async-retention-discovery-worker.mjs',
+        for (const path of [...pkg.pi.extensions, 'bundle/index.js',
+          'runner-peer-loader.mjs', 'runner-peer-preload.mjs', 'inspector-runner.mjs',
+          'async-retention-discovery-worker.mjs',
           'src/runs/background/subagent-runner-bootstrap.js']) {
           assert.ok(fs.existsSync(path), path);
         }
         const { registerRequiredChildExtensions } = await import('./src/api/required-child-extensions.js');
         assert.equal(typeof registerRequiredChildExtensions, 'function');
-        const reviewerTools = fs.readFileSync('agents/reviewer.md', 'utf8').match(/^tools:(.*)$/m);
-        assert.ok(reviewerTools, 'agents/reviewer.md has no tools line');
-        const tools = reviewerTools[1].split(',').map((tool) => tool.trim());
-        for (const tool of ['bash', 'edit', 'write']) assert.ok(tools.includes(tool), 'reviewer lacks ' + tool);
         JS
 
         runHook postInstallCheck
