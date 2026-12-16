@@ -23,8 +23,36 @@ Hits require one selected output, locally valid output and derivation
 paths, confirming stock derivation metadata, and the same checker app
 as the ordinary workflow. Hit roots are opaque paths in the
 `ci-matrix-hits` slot, with substitution and builds disabled.
-`swl.toml` is not supported, and a different effective checker app is not
-assumed to use common's exit codes; both fall back to the full matrix.
+By default `swl.toml` falls back to the full matrix. A different effective
+checker app is not assumed to use common's exit codes in any mode.
+
+## Clean stacked PRs
+
+Opt in with `ci-matrix-gate --swl-snapshot FILE <expected-head-sha>`, with
+matrix labels still on stdin. The adapter must capture `swl ci snapshot`
+once for a clean tracked PR checkout with a committed `swl.toml`. Provision
+both Nix clients first, then run `swl ci env --snapshot FILE` and use the
+registered wrappers on PATH in subsequent steps. Generate the labels with
+the frozen stock wrapper. Pass the same trusted snapshot as data to every
+worker, install its wrappers before any flake work, and use the same PR
+commit and checkout mode in every job. The gate does not resolve MRs or
+install wrappers. The adapter must still run the usual checks and retain
+inputs as before.
+
+The gate checks that every snapshot tuple belongs to the manifest at HEAD,
+and that both clients agree on the **effective** `nix flake metadata --json .`
+lock graph and clean Git source. Every declared path (including nested
+paths and follows) must resolve to the exact public Forgejo repo, pull ref
+and commit in the snapshot. Only the verified pins' locked fetch records
+may differ from the committed `flake.lock`. Both clients can compute
+in-memory graph changes even with `--no-update-lock-file` when combined
+with `--no-write-lock-file`, so client agreement alone is insufficient.
+No gate call writes the lock. The Determinate evaluation projects
+`ciMatrixGateView` to confirm it used the same acquired source, and the gate
+rechecks metadata and the checkout. Missing pins, different client graphs,
+unsupported metadata, and stacks that alter any other lock record or
+edge all keep the full matrix. This opt-in does not apply to the dirty
+nixos-config fixture.
 
 ## Local integration fixtures
 
@@ -54,6 +82,15 @@ real source leak. It runs outside Nix build sandboxes because it needs
 the daemon. The `determinate-nix` alias must execute the pinned client's
 `bin/nix` (as on the eval runner), not just be a differently named symlink
 to the binary.
+
+To also exercise stacked mode, pass `--swl /absolute/path/to/bin/swl` with
+`swl ci snapshot` support. This adds a local API stub and scratch Git repos
+with public-shaped input URLs rewritten to the fixture. The test moves
+both PR refs after capture, proves both Nix clients still build the pinned
+root and nested inputs in a separate worker checkout, and checks that the
+gate roots the same output. It tests full fallback for invalid snapshots,
+missing commits, differing client graphs and a transitive follows change
+that both clients agree on but that the snapshot did not pin.
 
 ## nixos-config PR fixture
 
