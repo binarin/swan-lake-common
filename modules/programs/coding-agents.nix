@@ -139,6 +139,7 @@
 
         # Context file pi loads in every session, whatever its directory.
         home.file.".pi/agent/AGENTS.md".source = ./_pi-agents.md;
+        home.file.".pi/agent/agents/worker.md".source = ./_pi-worker.md;
 
         swanLake.pi.agentJsonOverrides."settings.json".overrides = piSettings;
 

@@ -43,7 +43,7 @@ For command syntax follow the project's instructions and
 
 ## Done quietly
 
-Start one async `delegate` subagent with the whole batch, together with the
+Start one async `worker` subagent with the whole batch, together with the
 visible report, on a cheap model picked at random each time from those this
 agent has (e.g. `aperture-anthropic/glm-5.3`,
 `aperture-completions/deepseek-v4-flash`, or a Sonnet-class model such as
@@ -98,7 +98,7 @@ Every learning gets a durable home or is dropped.
 
 ## After the answer
 
-- Approved writes go to a `delegate` subagent on a cheap model, as for the
+- Approved writes go to a `worker` subagent on a cheap model, as for the
   quiet batch (or you, without one).
   Report back only ticket ids and commit hashes. New tickets get a brief,
   a parent and relations, and are "not authorized" unless the owner said
