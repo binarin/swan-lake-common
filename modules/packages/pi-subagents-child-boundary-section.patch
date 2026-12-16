@@ -17,8 +17,8 @@
 -		const finalized = appendChildBoundary(event.systemPrompt, { fanoutChild: config.fanoutChild, structuredOutput: Boolean(config.structuredOutput) });
 +		const boundaryOptions = { fanoutChild: config.fanoutChild, structuredOutput: Boolean(config.structuredOutput) };
 +		// Add the boundary as a prompt section while Pi still renders the prompt from its
-+		// options. Providers that forward only structured prompt parts, such as
-+		// pi-claude-bridge, drop a returned prompt but forward sections.
++		// options. Providers that forward only structured prompt parts (e.g.
++		// older pi-claude-bridge) drop a returned prompt but forward sections.
 +		const options = event.systemPromptOptions;
 +		if (options?.sections && options.forceSystemPrompt === undefined) {
 +			options.sections[CHILD_BOUNDARY_SECTION] = childBoundary(boundaryOptions);

@@ -11,18 +11,17 @@ let
     }:
     buildNpmPackage (finalAttrs: {
       pname = "pi-subagents";
-      version = "0.87.0";
+      version = "0.90.0";
 
       src = fetchFromGitHub {
         owner = "nicobailon";
         repo = "pi-subagents";
-        rev = "52e68e9ef0e563d5c97b28519f9999f1b5fbbbea";
-        hash = "sha256-jjumBpE2OrUmeut7M3wZDlLjEA9mbA7Q21NepUYHU5s=";
+        rev = "f8248a7d0851df3dec8313764bd0be89d261003d";
+        hash = "sha256-I8vK89gZ2o6nTL3N0vvE2/BHJVGJMS4m/VspBlsGYvE=";
       };
 
-      # pi-subagents returns the child boundary as a replacement system prompt,
-      # which pi-claude-bridge drops. Add it as a prompt section instead, which
-      # the bridge forwards to Claude Code.
+      # Keep the child boundary in Pi's structured prompt when available,
+      # falling back to appending to the rendered prompt.
       #
       # The built-in reviewer may not run a shell, and its watchdog_diff cannot
       # read committed ranges, so it cannot verify what it reviews. Give it the
@@ -35,7 +34,7 @@ let
       ];
 
       nodejs = nodejs_24;
-      npmDepsHash = "sha256-aGw6EkTn6zIf29rx69B/6lEjHjxF6ZZCHbslXhy4ITg=";
+      npmDepsHash = "sha256-qtYTJJ+BN715N9tzLOOPyAM5wymO0jfbVPi0HtRNkZo=";
       npmRebuildFlags = [ "--ignore-scripts" ];
       npmBuildScript = "build:pkg";
 
@@ -104,6 +103,8 @@ let
           'src/runs/background/subagent-runner-bootstrap.js']) {
           assert.ok(fs.existsSync(path), path);
         }
+        const { registerRequiredChildExtensions } = await import('./src/api/required-child-extensions.js');
+        assert.equal(typeof registerRequiredChildExtensions, 'function');
         const reviewerTools = fs.readFileSync('agents/reviewer.md', 'utf8').match(/^tools:(.*)$/m);
         assert.ok(reviewerTools, 'agents/reviewer.md has no tools line');
         const tools = reviewerTools[1].split(',').map((tool) => tool.trim());

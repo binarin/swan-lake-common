@@ -10,13 +10,13 @@ let
     }:
     buildNpmPackage (finalAttrs: {
       pname = "pi-claude-bridge";
-      version = "0.11.0";
+      version = "0.13.3";
 
       src = fetchFromGitHub {
         owner = "elidickinson";
         repo = "pi-claude-bridge";
-        rev = "debda8d669d978f0deba5249e32d7f6a2a489d86";
-        hash = "sha256-94VxD3FND+fHwTlYmZvUKyp5X3BqMKoJifCawGCIZFk=";
+        rev = "a9a9b3a7a6dad7c7bb5603fa78c8484f0a2508a3";
+        hash = "sha256-PtyAv+KSbL4ruNv0q1mEo0FkwCpPeutc+ocAudcduRY=";
       };
 
       # Tools a Pi tool registers or unregisters mid-turn (registerTool,
@@ -25,18 +25,18 @@ let
       patches = [ ./pi-claude-bridge-midturn-tools.patch ];
 
       nodejs = nodejs_24;
-      npmDepsHash = "sha256-nS1KZnHHwTVV7B32tc7B7ZYssoPbKLo9GcXZr2Shot8=";
+      npmDepsHash = "sha256-CPwQO76XLihf2sSb5g1BeGKeVvBog7SrXEuNkFQNzQ0=";
       npmFlags = [ "--legacy-peer-deps" ];
       npmRebuildFlags = [ "--ignore-scripts" ];
       dontNpmBuild = true;
 
-      # The SDK's bundled native executable cannot run directly on NixOS.
-      # Keep the user-configured executable override, but provide a working
-      # Nix-packaged default without modifying mutable user settings.
+      # Use the Nix executable as the SDK's default on NixOS. The bridge
+      # still honors pathToClaudeCodeExecutable as an alternate binary, and
+      # uses its inline-resume protocol only with the default executable.
       postPatch = ''
-        substituteInPlace src/index.ts \
-          --replace-fail 'providerSettings = config.provider ?? {};' \
-            'providerSettings = { pathToClaudeCodeExecutable: "${claude-code}/bin/claude", ...config.provider };'
+        substituteInPlace src/cc-child.ts \
+          --replace-fail 'let bundledExecutable: string | null | undefined;' \
+            'let bundledExecutable: string | null | undefined = "${claude-code}/bin/claude";'
       '';
 
       # Offline SDK contract tests invoke query() directly, bypassing the
@@ -96,7 +96,8 @@ let
         for (const name of Object.keys(pkg.peerDependencies)) {
           assert.ok(!fs.existsSync('node_modules/' + name), 'Bundled host peer: ' + name);
         }
-        assert.ok(fs.readFileSync('src/index.ts', 'utf8').includes('${claude-code}/bin/claude'));
+        const { bundledClaudeExecutable } = await import('./src/cc-child.ts');
+        assert.equal(bundledClaudeExecutable(), '${claude-code}/bin/claude');
         JS
         test -x ${claude-code}/bin/claude
         runHook postInstallCheck

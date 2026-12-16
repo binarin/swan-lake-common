@@ -40,7 +40,15 @@
         outputPad = 0;
         markdown.codeBlockIndent = "";
         terminal.hyperlinks = true;
+
+        # Load the packaged manifest entry in the two child profiles whose
+        # strict tool allowlists require it, not in every child.
+        subagents.agentOverrides = {
+          researcher.subagentOnlyExtensions = webAccessChildExtensions;
+          evidence-auditor.subagentOnlyExtensions = webAccessChildExtensions;
+        };
       };
+      webAccessChildExtensions = [ "${pkgs.pi-web-access}/web-access/index.js" ];
 
       jsonFormat = pkgs.formats.json { };
       cfg = config.swanLake.pi.agentJsonOverrides;
@@ -141,8 +149,8 @@
 
         # pi-web-access's search providers. The file stays writable for
         # /curator; a saved provider would override searchRouting, so it is
-        # deleted. A missing key fails as "credential", which routing does not
-        # fall back on, so deepseek, whose key may be absent, goes last.
+        # deleted. Every Pi host needs a DeepSeek key: a missing key is a
+        # configuration error, not a fallback condition.
         swanLake.pi.agentJsonOverrides."web-search.json" = {
           overrides = {
             webSearch.allowedProviders = [
@@ -152,9 +160,9 @@
             ];
             searchRouting = {
               providers = [
+                "deepseek"
                 "openai"
                 "zai"
-                "deepseek"
               ];
               fallbackOn = [
                 "transient"
