@@ -617,10 +617,18 @@ enum ExperimentCommands {
 
 #[derive(Subcommand)]
 enum CiCommands {
-    /// Put a nix wrapper on $GITHUB_PATH that overrides the swl.toml inputs with the MRs' heads
+    /// Resolve swl.toml once for this checkout; print one compact CI snapshot JSON line
+    Snapshot {
+        /// The repo CI checked out [default: current directory]
+        dir: Option<PathBuf>,
+    },
+    /// Put CI wrappers on $GITHUB_PATH, using a snapshot or resolving the MRs' heads
     Env {
         /// The repo CI checked out [default: current directory]
         dir: Option<PathBuf>,
+        /// Use only the given CI snapshot, with no MR lookup (use - for stdin)
+        #[arg(long, value_name = "FILE|-")]
+        snapshot: Option<PathBuf>,
     },
     // In `about`, not a doc comment, so that rustdoc does not read the
     // placeholders as HTML tags.
@@ -646,9 +654,13 @@ enum CiCommands {
     Shim {
         #[arg(long, value_name = "DIR")]
         flake: PathBuf,
-        #[arg(long = "override", num_args = 2, value_names = ["INPUT", "URL"])]
+        #[arg(long = "override", num_args = 2, value_names = ["INPUT", "URL"], conflicts_with = "snapshot_json")]
         overrides: Vec<String>,
-        /// Arguments for nix
+        #[arg(long, value_enum, requires = "snapshot_json")]
+        client: Option<shim::CiClient>,
+        #[arg(long, requires = "client")]
+        snapshot_json: Option<String>,
+        /// Arguments for the Nix client
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
@@ -1632,9 +1644,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
         }
         Commands::Ci {
-            command: CiCommands::Env { dir },
+            command: CiCommands::Snapshot { dir },
+        } => return ci::run_snapshot(&workspace_dir(dir)?, &AnonApi::from_env()),
+        Commands::Ci {
+            command: CiCommands::Env { dir, snapshot },
         } => {
-            return ci::run_env(&workspace_dir(dir)?, &AnonApi::from_env(), &swl_exe()?);
+            let dir = workspace_dir(dir)?;
+            let swl = swl_exe()?;
+            return match snapshot {
+                Some(source) => ci::run_env_snapshot(&dir, &source, &swl),
+                None => ci::run_env(&dir, &AnonApi::from_env(), &swl),
+            };
         }
         Commands::Ci {
             command:
@@ -1663,9 +1683,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 CiCommands::Shim {
                     flake,
                     overrides,
+                    client,
+                    snapshot_json,
                     args,
                 },
         } => {
+            if let Some((client, json)) = client.zip(snapshot_json) {
+                return shim::run_ci_snapshot(&flake, client, &json, args);
+            }
             let pairs = overrides
                 .chunks(2)
                 .map(|p| (p[0].clone(), p[1].clone()))

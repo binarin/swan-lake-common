@@ -2117,6 +2117,70 @@ MR (a new option, a new output) would fail before the wrapper exists. `swl
 ci env` is therefore the first nix step of every job that evaluates the
 consumer. A common MR that changes swl is tested with the previous swl.
 
+### Shared PR inputs: `swl ci snapshot [DIR]` and `swl ci env --snapshot FILE|- [DIR]`
+
+Opt in when a PR producer and its workers must evaluate the same input
+revisions. Check out the **same PR commit** in each job, before running CI
+setup. The producer runs `swl ci snapshot` instead of resolving MRs in
+separate jobs. It uses the same anonymous MR lookup as `ci env` and writes
+one compact JSON line to stdout (notes and errors go to stderr):
+
+```json
+{"version":1,"checkout":"0123456789abcdef0123456789abcdef01234567","inputs":[{"path":"common","repo":"swan-lake-common","mr":24,"rev":"89abcdef0123456789abcdef0123456789abcdef"}]}
+```
+
+Inputs are in manifest path order, including nested paths such as
+`common/zwanenzang`. The JSON contains no URLs, credentials, or runner
+paths; without a manifest it still records the checkout and an empty
+`inputs` list. A producer can hand the same value to its own setup and
+publish it as a step output for its workers:
+
+```sh
+snapshot=$(swl ci snapshot) || exit $?
+printf '%s\n' "$snapshot" | swl ci env --snapshot - || exit $?
+printf 'input_snapshot=%s\n' "$snapshot" >> "$GITHUB_OUTPUT"
+```
+
+On a worker, pass the trusted producer job's output through the step's
+**environment**, not interpolated into shell code, then run:
+
+```sh
+printf '%s\n' "$CI_INPUT_SNAPSHOT" | swl ci env --snapshot -
+```
+
+`--snapshot FILE` also accepts a relative path to a downloaded file. Both
+clients use the same validated snapshot: `ci env` installs the stock `nix`
+wrapper and, if already available on PATH, a `determinate-nix` wrapper.
+Use `$GITHUB_PATH` in the later steps as with ordinary `ci env`; invoke both
+clients by name through that PATH and use `.` or `.#output` in the checkout
+for evaluations and builds whose graphs must match. Snapshot mode checks the checkout HEAD
+and exact path/repo/MR set at install time and on each wrapped evaluation
+of that flake. It does **not** query the forge API. It reconstructs the same
+MR ref URLs from the trusted forge base, with only the recorded full commit
+IDs. If a pinned object can't be fetched, Nix fails; neither wrapper retries
+with the current MR head or the original locked input.
+
+For calls targeting the checkout, the wrappers add `--no-write-lock-file`
+and refuse lock-writing commands, caller-supplied graph overrides (including
+`--override-input`, `--override-flake`, and alternate lock files), and
+`git+file:` root URL query parameters. An empty snapshot uses the
+checkout's locked inputs with the same guards. Other commands, such as
+`--version`, foreign flake calls and store-path calls, pass through. The
+wrappers are for workflow calls on the checkout, not a sandbox for arbitrary
+commands. This is the PR handoff only: to skip jobs, a gate must still verify
+the actual graph (e.g. compare the checkout and declared pins to the wrapped
+client's `nix flake metadata --json .` lock graph) and retain the normal build
+when parity is unproven. Ordinary `swl ci env` without `--snapshot` is unchanged.
+
+To reproduce a moved head locally, run
+`cargo test --manifest-path tools/swl/Cargo.toml --test landing ci_snapshot`
+with Rust, git and Nix on PATH, or run the packaged suite with
+`nix build -L .#legacyPackages.x86_64-linux.tests.swl`. The fixture snapshots
+root and nested inputs, advances both synthetic pull refs, builds the earlier
+contents with stock Nix, and checks that the Determinate wrapper passes
+identical arguments. It also checks that a pruned commit fails rather than
+building the new head. No real forge access is needed for the fixture.
+
 ### `swl ci log <repo>#<MR>|<repo>@<commit>|<repo> --run <id> [JOB] [--full]`
 
 Reads why CI failed, from anywhere (no config or workspace needed), with

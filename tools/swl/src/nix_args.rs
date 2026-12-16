@@ -20,6 +20,9 @@ pub struct InstallablesCall {
     /// Positional installables; when empty, the command uses `.` unless
     /// `default_installable` is false.
     pub installables: Vec<String>,
+    /// `nix run -- INSTALLABLE`: the first positional word after `--` when
+    /// none was given before it. Used by the snapshot policy; legacy uses `.`.
+    pub run_installable_after_separator: Option<String>,
     pub default_installable: bool,
     /// `--expr` or `--file`: installables are not flakes.
     pub not_flake: bool,
@@ -27,6 +30,8 @@ pub struct InstallablesCall {
     pub lock_writing_flags: Vec<String>,
     /// Input paths the caller already overrides with `--override-input`.
     pub given_overrides: Vec<String>,
+    /// Explicit graph selection flags which cannot be combined with a CI snapshot.
+    pub snapshot_conflicts: Vec<String>,
     pub no_write_lock_file: bool,
 }
 
@@ -37,6 +42,18 @@ const LOCK_WRITING_FLAGS: &[&str] = &[
     "--update-input",
     "--output-lock-file",
 ];
+
+fn snapshot_conflict(opt: &str) -> bool {
+    let flag = opt.split_once('=').map_or(opt, |(flag, _)| flag);
+    matches!(
+        flag,
+        "--override-input"
+            | "--override-flake"
+            | "--reference-lock-file"
+            | "--no-use-lock-file"
+            | "--inputs-from"
+    ) || LOCK_WRITING_FLAGS.contains(&flag)
+}
 
 /// Number of values an option takes, for options before or after the
 /// subcommand; unknown options are taken as flags.
@@ -164,6 +181,7 @@ pub fn classify_nix(args: &[String]) -> NixCall {
     // Find the subcommand: skip global options with their values, and words
     // that are no known subcommand (values of options not in the table).
     let mut i = 0;
+    let mut snapshot_conflicts = Vec::new();
     let found = loop {
         let Some(word) = args.get(i) else {
             return NixCall::Other;
@@ -172,6 +190,9 @@ pub fn classify_nix(args: &[String]) -> NixCall {
             return NixCall::Other;
         }
         if word.starts_with('-') {
+            if snapshot_conflict(word) {
+                snapshot_conflicts.push(word.clone());
+            }
             i += 1 + option_arity("", word);
         } else if NIX_TOP_COMMANDS.contains(&word.as_str()) {
             break installables_subcommand(args, i);
@@ -185,6 +206,7 @@ pub fn classify_nix(args: &[String]) -> NixCall {
     let insert_at = i + words;
     let mut call = InstallablesCall {
         insert_at,
+        snapshot_conflicts,
         default_installable: !matches!(subcommand, "repl" | "search"),
         ..Default::default()
     };
@@ -195,6 +217,8 @@ pub fn classify_nix(args: &[String]) -> NixCall {
         if word == "--" {
             if subcommand != "run" {
                 call.installables.extend(args[j + 1..].iter().cloned());
+            } else if call.installables.is_empty() {
+                call.run_installable_after_separator = args.get(j + 1).cloned();
             }
             break;
         }
@@ -209,6 +233,9 @@ pub fn classify_nix(args: &[String]) -> NixCall {
         }
         let arity = option_arity(subcommand, word);
         let value = |k: usize| args.get(j + k).cloned().unwrap_or_default();
+        if snapshot_conflict(word) {
+            call.snapshot_conflicts.push(word.to_string());
+        }
         match word {
             "--command" | "-c" => break,
             "--expr" | "--file" | "-f" => call.not_flake = true,
@@ -340,6 +367,13 @@ mod tests {
         let c = installables("run .#app -- --commit-lock-file");
         assert_eq!(c.installables, [".#app"]);
         assert!(c.lock_writing_flags.is_empty());
+        assert_eq!(c.run_installable_after_separator, None);
+        let c = installables("run -- /checkout#app --override-input");
+        assert_eq!(
+            c.run_installable_after_separator.as_deref(),
+            Some("/checkout#app")
+        );
+        assert!(c.installables.is_empty() && c.snapshot_conflicts.is_empty());
         // Nix parses options after the program's words too, until `--`.
         let c = installables("run .#app arg --recreate-lock-file");
         assert_eq!(c.installables, [".#app"]);

@@ -9,9 +9,10 @@ mod support;
 
 use std::{
     env, fs,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     thread,
 };
 
@@ -46,6 +47,7 @@ const CONSUMER_FLAKE: &str = r#"{
     value = builtins.readFile ./value.txt + "+" + lib.value;
     extra = extra.value;
     zw = lib.zw;
+    snapshotValue = builtins.toFile "snapshot-value" (lib.value + "+" + lib.zw);
   };
 }
 "#;
@@ -309,14 +311,19 @@ impl World {
     }
 
     /// swl with the fake fj, which it must not run, first on PATH.
-    fn swl(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    fn swl_command(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_swl"));
         let path = format!("{}:{}", self.root.join("fakebin").display(), self.base_path);
         self.env(&mut c, &path);
         for (k, v) in extra_env {
             c.env(k, v);
         }
-        c.current_dir(dir).args(args).output().unwrap()
+        c.current_dir(dir).args(args);
+        c
+    }
+
+    fn swl(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        self.swl_command(dir, args, extra_env).output().unwrap()
     }
 
     /// The MR `repo#n` as the fake forge API has it.
@@ -789,6 +796,346 @@ fn ci_env_overrides_inputs_with_the_mr_head() {
         "cannot read the MR state",
     );
     assert_eq!(fs::read_to_string(&gh_path).unwrap().lines().count(), lines);
+}
+
+/// Move the pull ref and update the anonymous API, all on the disposable forge.
+fn update_fixture_mr(w: &World, repo: &str, mr: u64, source: &Path, value: &str) -> String {
+    fs::write(source.join("value.txt"), value).unwrap();
+    w.git(source, &["commit", "-qam", value]);
+    let forge = w.forge_repo(repo);
+    w.git(&forge, &["fetch", "-q", source.to_str().unwrap(), "HEAD"]);
+    let head = w.git(source, &["rev-parse", "HEAD"]);
+    w.git(
+        &forge,
+        &["update-ref", &format!("refs/pull/{mr}/head"), &head],
+    );
+    w.api.set(repo, mr, "open", &head, None);
+    head
+}
+
+fn install_snapshot(w: &World, snapshot: &str) -> String {
+    let runner = w.root.join("runner");
+    fs::create_dir_all(&runner).unwrap();
+    let gh_path = w.root.join("github-path");
+    let mut child = w
+        .swl_command(
+            &w.consumer,
+            &["ci", "env", "--snapshot", "-"],
+            &[
+                ("GITHUB_PATH", gh_path.to_str().unwrap()),
+                ("RUNNER_TEMP", runner.to_str().unwrap()),
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(snapshot.as_bytes())
+        .unwrap();
+    stdout(&child.wait_with_output().unwrap());
+    fs::read_to_string(gh_path)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn ci_snapshot_pins_both_clients_after_mr_heads_move() {
+    let w = World::new("ci-snapshot-move");
+    let old_lib = w.published();
+    let zw = w.root.join("seed/zwanenzang");
+    let old_zw = update_fixture_mr(&w, "zwanenzang", 2, &zw, "z2");
+    let manifest = w.consumer.join("swl.toml");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&manifest)
+        .unwrap()
+        .write_all(b"\n[inputs.\"lib/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n")
+        .unwrap();
+    w.git(&w.consumer, &["commit", "-qam", "swl: nested input"]);
+    let head = w.git(&w.consumer, &["rev-parse", "HEAD"]);
+    let snapshot = stdout(&w.swl(&w.consumer, &["ci", "snapshot"], &[]));
+    assert_eq!(
+        snapshot,
+        format!(
+            r#"{{"version":1,"checkout":"{head}","inputs":[{{"path":"lib","repo":"swan-lake-common","mr":1,"rev":"{old_lib}"}},{{"path":"lib/zwanenzang","repo":"zwanenzang","mr":2,"rev":"{old_zw}"}}]}}"#
+        )
+    );
+    let new_lib = update_fixture_mr(&w, "swan-lake-common", 1, &w.common, "c3");
+    let new_zw = update_fixture_mr(&w, "zwanenzang", 2, &zw, "z3");
+    let lock_before = fs::read(w.consumer.join("flake.lock")).unwrap();
+    let fakebin = w.root.join("fakebin");
+    let real_nix = find_on_path(&w.base_path, "nix");
+    // Observe the exact arguments for each client and then let real stock
+    // Nix fetch the earlier commits. No Determinate installation is needed.
+    for client in ["nix", "determinate-nix"] {
+        let fake = fakebin.join(client);
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_FILE\"\nexec '{}' \"$@\"\n",
+                real_nix.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bin = install_snapshot(&w, &snapshot);
+    let path = format!("{bin}:{}:{}", fakebin.display(), w.base_path);
+    let run = |client: &str, args: &[&str]| {
+        let mut c = Command::new(client);
+        w.env(&mut c, &path);
+        c.env("ARGS_FILE", w.root.join(client))
+            .current_dir(&w.consumer)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for client in ["nix", "determinate-nix"] {
+        assert!(
+            fs::read_to_string(Path::new(&bin).join(client))
+                .unwrap()
+                .contains("# Generated by `swl ci env`")
+        );
+        let output = stdout(&run(
+            client,
+            &["build", "#snapshotValue", "--no-link", "--print-out-paths"],
+        ));
+        assert_eq!(
+            stdout(&w.nix(&w.consumer, &["store", "cat", &output])),
+            "c2+z2"
+        );
+    }
+    let args = fs::read_to_string(w.root.join("nix")).unwrap();
+    assert_eq!(
+        args,
+        fs::read_to_string(w.root.join("determinate-nix")).unwrap()
+    );
+    for (path, repo, mr, old) in [
+        ("lib", "swan-lake-common", 1, old_lib),
+        ("lib/zwanenzang", "zwanenzang", 2, old_zw),
+    ] {
+        assert!(args.contains(&format!(
+            "--override-input\n{path}\ngit+file://{}/binarin/{repo}?ref=refs/pull/{mr}/head&rev={old}\n",
+            w.forge.display()
+        )), "{args}");
+    }
+    assert!(
+        args.lines().any(|arg| arg == "--no-write-lock-file"),
+        "{args}"
+    );
+    assert!(
+        !args.contains(&new_lib) && !args.contains(&new_zw),
+        "{args}"
+    );
+    for client in ["nix", "determinate-nix"] {
+        for args in [
+            &[
+                "build",
+                "#snapshotValue",
+                "--override-input",
+                "lib",
+                "nixpkgs",
+            ][..],
+            &[
+                "--override-input",
+                "lib/zwanenzang",
+                "nixpkgs",
+                "build",
+                ".#snapshotValue",
+            ],
+            &[
+                "build",
+                ".#snapshotValue",
+                "--reference-lock-file",
+                "other.lock",
+            ],
+            &["build", ".#snapshotValue", "--no-use-lock-file"],
+        ] {
+            failed(
+                &run(client, args),
+                1,
+                "cannot be used with a CI input snapshot",
+            );
+        }
+        let explicit = format!(
+            "git+file://{}?rev={head}#snapshotValue",
+            w.consumer.display()
+        );
+        failed(
+            &run(client, &["build", &explicit]),
+            1,
+            "root git URL query parameters",
+        );
+        failed(&run(client, &["flake", "lock"]), 1, "swl shim: refusing");
+        assert!(!stdout(&run(client, &["--version"])).is_empty());
+        assert_eq!(
+            fs::read_to_string(w.root.join(client)).unwrap(),
+            "--version\n"
+        );
+        let foreign = format!("{}#value", w.common.display());
+        assert_eq!(stdout(&run(client, &["eval", "--raw", &foreign])), "c3");
+        assert_eq!(
+            fs::read_to_string(w.root.join(client)).unwrap(),
+            format!("eval\n--raw\n{foreign}\n")
+        );
+    }
+    assert_eq!(
+        fs::read(w.consumer.join("flake.lock")).unwrap(),
+        lock_before
+    );
+    let requests = w.api.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("GET", "/api/v1/repos/binarin/swan-lake-common/pulls/1"),
+            ("GET", "/api/v1/repos/binarin/zwanenzang/pulls/2"),
+        ]
+    );
+}
+
+#[test]
+fn ci_snapshot_rejects_bad_handoffs_and_checkout_changes() {
+    let w = World::new("ci-snapshot-invalid");
+    let pin = w.published();
+    w.api.set("swan-lake-common", 1, "open", &pin[..7], None);
+    let bad = w.swl(&w.consumer, &["ci", "snapshot"], &[]);
+    failed(&bad, 2, "not a full SHA");
+    assert!(bad.stdout.is_empty());
+    w.api.set("swan-lake-common", 1, "open", &pin, None);
+    let snapshot = stdout(&w.swl(&w.consumer, &["ci", "snapshot"], &[]));
+    let mut valid: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let entry = valid["inputs"][0].clone();
+    let gh_path = w.root.join("github-path");
+    let config = [("GITHUB_PATH", gh_path.to_str().unwrap())];
+    let env = ["ci", "env", "--snapshot", "snapshot.json"];
+    let install = || w.swl(&w.consumer, &env, &config);
+    failed(&install(), 2, "reading CI snapshot");
+    let file = w.consumer.join("snapshot.json");
+    for (bad, needle) in [
+        (String::new(), "parsing CI snapshot"),
+        (
+            snapshot.replace("\"version\":1", "\"version\":2"),
+            "unsupported CI snapshot version",
+        ),
+        (
+            snapshot.replace("\"version\":1", "\"version\":1,\"version\":1"),
+            "duplicate field",
+        ),
+        (
+            snapshot.replace("\"path\":\"lib\"", "\"path\":\"../lib\""),
+            "does not match swl.toml",
+        ),
+        (
+            snapshot.replace("\"mr\":1", "\"mr\":2"),
+            "does not match swl.toml",
+        ),
+        (
+            snapshot.replace("\"swan-lake-common\"", "\"other\""),
+            "does not match swl.toml",
+        ),
+        (
+            snapshot.replace(&pin, "01234"),
+            "invalid CI snapshot revision",
+        ),
+        (
+            snapshot.replace("\"mr\":1", "\"mr\":1,\"url\":\"arbitrary\""),
+            "unknown field",
+        ),
+    ] {
+        fs::write(&file, bad).unwrap();
+        failed(&install(), 2, needle);
+    }
+    valid["inputs"] = serde_json::json!([entry, entry]);
+    fs::write(&file, valid.to_string()).unwrap();
+    failed(&install(), 2, "duplicate CI snapshot input");
+    valid["inputs"] = serde_json::json!([]);
+    fs::write(&file, valid.to_string()).unwrap();
+    failed(&install(), 2, "missing entries from swl.toml");
+    fs::write(&file, &snapshot).unwrap();
+    fs::remove_file(w.consumer.join("swl.toml")).unwrap();
+    failed(&install(), 2, "does not match swl.toml");
+    w.git(&w.consumer, &["restore", "swl.toml"]);
+    let bin = install_snapshot(&w, &snapshot);
+    w.git(&w.consumer, &["commit", "-qm", "next", "--allow-empty"]);
+    failed(&install(), 2, "does not match HEAD");
+    let mut c = Command::new(Path::new(&bin).join("nix"));
+    w.env(&mut c, &format!("{bin}:{}", w.base_path));
+    failed(
+        &c.current_dir(&w.consumer)
+            .args(["eval", ".#value"])
+            .output()
+            .unwrap(),
+        2,
+        "does not match HEAD",
+    );
+    assert_eq!(fs::read_to_string(&gh_path).unwrap().lines().count(), 1);
+    assert_eq!(w.api.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn ci_snapshot_does_not_fall_back_when_the_pinned_commit_was_pruned() {
+    let w = World::new("ci-snapshot-missing-rev");
+    let old = w.published();
+    let snapshot = stdout(&w.swl(&w.consumer, &["ci", "snapshot"], &[]));
+    w.git(&w.common, &["switch", "-qc", "replacement", "master"]);
+    update_fixture_mr(&w, "swan-lake-common", 1, &w.common, "new-head");
+    let forge = w.forge_repo("swan-lake-common");
+    w.git(&forge, &["update-ref", "-d", "refs/heads/feature"]);
+    w.git(&forge, &["reflog", "expire", "--expire=now", "--all"]);
+    w.git(&forge, &["gc", "--prune=now"]);
+    let mut git = Command::new("git");
+    w.env(&mut git, &w.base_path);
+    assert!(
+        !git.current_dir(&forge)
+            .args(["cat-file", "-e", &old])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bin = install_snapshot(&w, &snapshot);
+    let mut c = Command::new(Path::new(&bin).join("nix"));
+    w.env(&mut c, &format!("{bin}:{}", w.base_path));
+    let out = c
+        .current_dir(&w.consumer)
+        .args(["eval", "--raw", ".#value"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains(&old), "{}", text(&out));
+    assert_eq!(w.api.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn ci_snapshot_without_manifest_uses_the_checkout_lock() {
+    let w = World::new("ci-snapshot-empty");
+    let snapshot = stdout(&w.swl(&w.consumer, &["ci", "snapshot"], &[]));
+    assert!(snapshot.ends_with(",\"inputs\":[]}"), "{snapshot}");
+    assert!(!snapshot.contains(&w.root.display().to_string()));
+    let lock_before = fs::read(w.consumer.join("flake.lock")).unwrap();
+    let bin = install_snapshot(&w, &snapshot);
+    if !env::split_paths(&w.base_path).any(|p| p.join("determinate-nix").is_file()) {
+        assert!(!Path::new(&bin).join("determinate-nix").exists());
+    }
+    assert_eq!(
+        w.eval_value(&format!("{bin}:{}", w.base_path)),
+        "consumer-2+c1"
+    );
+    assert_eq!(
+        fs::read(w.consumer.join("flake.lock")).unwrap(),
+        lock_before
+    );
+    assert!(w.api.requests.lock().unwrap().is_empty());
 }
 
 #[test]
