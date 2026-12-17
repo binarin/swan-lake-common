@@ -418,6 +418,8 @@ window-rule {
 }
 
 binds {
+  XF86AudioPlay { spawn "sonora" "toggle"; }
+
   Ctrl+Shift+Alt+Super+A { spawn "b-emacsclient" "--eval" "(b/full-frame-org-agenda)"; }
   Ctrl+Shift+Alt+Super+D { spawn "b-emacsclient" "--eval" "(b/full-frame-org-roam-dailes-capture-today)"; }
   Ctrl+Shift+Alt+Super+F { spawn "firefox"; }
