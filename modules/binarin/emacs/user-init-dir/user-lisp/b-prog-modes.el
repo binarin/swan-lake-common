@@ -331,4 +331,28 @@
 
 (add-hook 'haskell-mode-hook 'b/haskell-mode-hook)
 
+(defun b/project-ghostel (num)
+  (interactive (list (or (and (symbolp (event-basic-type last-command-event))
+                              (let ((name (symbol-name (event-basic-type last-command-event))))
+                                (and (string-match (rx bol "f" (group (1+ digit)) eol) name)
+                                     (string-to-number (match-string 1 name)))))
+                         (prefix-numeric-value current-prefix-arg))))
+  (when-let* ((proj (project-current))
+              (default-directory (project-root proj))
+              (host (string-trim (shell-command-to-string "hostname")))
+              (ghostel-buffer-name (format "prj-%s-%s-%d" host (project-name proj) num))
+              (default-directory (project-root proj)))
+    (ghostel)))
+
+
+(use-package project
+  :ensure nil
+  :defer nil
+  :bind (:map project-prefix-map
+              (("<f1>" . b/project-ghostel)
+               ("<f2>" . b/project-ghostel))))
+  :config
+  (add-to-list 'ghostel-tramp-shells '("rpc" login-shell))
+  )
+
 (provide 'b-prog-modes)
