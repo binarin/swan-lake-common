@@ -861,7 +861,11 @@ fn mr_moved(work: &Work, train: &Train) -> Result<Option<String>> {
     for leg in &train.legs {
         for r in &leg.riders {
             let which = mr_name(&leg.repo, r.mr);
-            let why = match work.reader.pr(&leg.repo, r.mr)? {
+            let info = work.reader.pr(&leg.repo, r.mr)?;
+            if let Some(why) = info.as_ref().and_then(|i| i.landing_hold(&which)) {
+                return Ok(Some(why));
+            }
+            let why = match info {
                 Some(info) if info.state == PrState::Open && info.head_sha == r.head => continue,
                 Some(info) if info.state == PrState::Open => {
                     format!("{which}'s head moved to {}", short(&info.head_sha))
@@ -1405,6 +1409,9 @@ fn board(
             }
             EntryTarget::Workspace { path } => {
                 let rows = status_rows(work, path)?;
+                if let Some(why) = status::landing_hold(&rows) {
+                    return Ok(left_out(why));
+                }
                 if let Some(why) = waits_for_publish(&rows) {
                     return Ok(left_out(format!("{}: {why}", e.name)));
                 }
@@ -1434,10 +1441,14 @@ fn board(
                 })
             }
         };
-        if let Some(dir) = workspace
-            && let Some(why) = waits_for_publish(&status_rows(work, &dir)?)
-        {
-            return Ok(left_out(why));
+        if let Some(dir) = workspace {
+            let rows = status_rows(work, &dir)?;
+            if let Some(why) = status::landing_hold(&rows) {
+                return Ok(left_out(why));
+            }
+            if let Some(why) = waits_for_publish(&rows) {
+                return Ok(left_out(why));
+            }
         }
         mrs.push((repo, number, e.name.clone()));
     }
@@ -1580,6 +1591,9 @@ fn usable(
     let Some(info) = work.reader.pr(repo, number)? else {
         return Ok(Err(format!("{which}: {}", work.reader.not_found())));
     };
+    if let Some(why) = info.landing_hold(&which) {
+        return Ok(Err(why));
+    }
     match &info.state {
         PrState::Merged { .. } => return Ok(Ok(info)),
         PrState::ClosedUnmerged => {
@@ -1824,6 +1838,27 @@ fn train_mr(work: &Work, repo: &str, base_branch: &str, body: &str) -> Result<u6
     Ok(info.number)
 }
 
+/// Check again at the push boundary, including the train MRs themselves.
+/// A partially landed train must stop as a unit: an unpushed leg may include
+/// commits from a marked rider or depend on one in an already pushed leg.
+fn train_hold(reader: &dyn PrReader, train: &Train) -> Result<Option<String>> {
+    for leg in &train.legs {
+        let mrs = leg
+            .riders
+            .iter()
+            .map(|r| r.mr)
+            .chain((leg.mr != 0).then_some(leg.mr));
+        for n in mrs {
+            if let Some(info) = reader.pr(&leg.repo, n)?
+                && let Some(why) = info.landing_hold(&mr_name(&leg.repo, n))
+            {
+                return Ok(Some(why));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// How a rider ends as its leg lands.
 enum RiderEnd {
     Landed,
@@ -1859,6 +1894,18 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
             }
             repos.bases.insert(leg.repo.clone(), now);
         }
+    }
+    if let Some(reason) = train_hold(work.reader, &train)? {
+        let state = EntryState::Stopped {
+            waits: Stopper::Anyone,
+            reason,
+        };
+        said.train(Tone::Warn, state.text());
+        line.park(&train.entries(), &train.label(), state);
+        line.train = None;
+        return Ok(true);
+    }
+    if !train.landing {
         match land_common(repos, &train, said)? {
             Ok(()) => {}
             Err(Pushed::Moved(why)) => {
@@ -2421,6 +2468,12 @@ fn land_rider(
         .reader
         .pr(repo, rider.mr)?
         .with_context(|| format!("{which}: {}", work.reader.not_found()))?;
+    if let Some(reason) = info.landing_hold(&which) {
+        return Ok(RiderEnd::Park(EntryState::Stopped {
+            waits: Stopper::Anyone,
+            reason,
+        }));
+    }
     match &info.state {
         PrState::Merged { .. } => Ok(RiderEnd::Landed),
         PrState::ClosedUnmerged => Ok(RiderEnd::Park(EntryState::Stopped {

@@ -16,7 +16,7 @@ mod support;
 
 use std::{fs, path::PathBuf, process::Output};
 
-use support::{Forge, VERSION_ATTRIBUTES, VERSION_FILE, git_in, stdout, text, version_nix};
+use support::{Forge, VERSION_ATTRIBUTES, VERSION_FILE, failed, git_in, stdout, text, version_nix};
 
 const SL: &str = "swan-lake";
 const NC: &str = "nixos-config";
@@ -317,6 +317,81 @@ impl Trains {
             .collect();
         assert!(opened.is_empty(), "{opened:?}");
     }
+}
+
+#[test]
+fn do_not_land_overrides_green_and_closed_status_and_refuses_queueing() {
+    let t = Trains::new("do-not-land-queue");
+    let head = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &head, "success");
+    t.start(1);
+    let status = || {
+        stdout(&t.f.swl_env(
+            &t.f.root,
+            &["status", "--from", "swan-lake#1"],
+            &[("SWL_FJ_KEYS", &t.keys)],
+        ))
+    };
+    assert!(status().contains("next: merge swan-lake#1"));
+    for state in ["open", "closed"] {
+        t.f.api.set_pr(SL, 1, state, "sl-1", &head, None);
+        if state == "closed" {
+            assert!(status().contains("reopen swan-lake#1, or swl publish swan-lake"));
+        }
+        t.f.api
+            .set_pr_title(SL, 1, "Temporary canary (do not land): fixture");
+        let said = status();
+        assert!(said.contains("swan-lake#1 is marked DO NOT LAND"), "{said}");
+        assert!(!said.contains("next: merge"), "{said}");
+        assert!(!said.contains("reopen"), "{said}");
+        assert!(!said.contains("swl publish"), "{said}");
+        let ls = stdout(&t.f.swl_env(&t.f.root, &["ls"], &[("SWL_FJ_KEYS", &t.keys)]));
+        assert!(ls.contains("swan-lake#1 is marked DO NOT LAND"), "{ls}");
+        failed(&t.queue(&["swan-lake#1"]), 2, "nothing was queued");
+        failed(&t.queue(&["sl-1", "--direct"]), 2, "nothing was queued");
+    }
+    assert!(t.lander_queue().is_null());
+    assert!(t.f.api.writes().is_empty());
+}
+
+#[test]
+fn do_not_land_on_a_dependency_refuses_the_whole_change() {
+    let t = Trains::new("do-not-land-dependency");
+    let shared = t.mr(COMMON, 1, "shared.txt", "shared");
+    let own = t.shared_mr(SL, 2, 1, "two.txt");
+    t.f.api.set_status(SL, &own, "success");
+    t.f.api.set_status(COMMON, &shared, "success");
+    t.f.api.set_pr_title(COMMON, 1, "WIP: Do Not Land: fixture");
+    let hold = "swan-lake-common#1 is marked DO NOT LAND";
+    failed(&t.queue(&["swan-lake#2", "--direct"]), 2, hold);
+    failed(
+        &t.queue(&["swan-lake#2", "--foreground", "--direct"]),
+        4,
+        hold,
+    );
+    let all = stdout(&t.queue(&["--all", "--dry-run"]));
+    assert!(all.contains(hold), "{all}");
+    assert!(!all.contains("changes are ready:"), "{all}");
+    assert!(t.lander_queue().is_null());
+    assert!(t.f.api.writes().is_empty());
+}
+
+#[test]
+fn do_not_land_added_while_train_is_pending_parks_it_before_pushing_master() {
+    let t = Trains::new("do-not-land-pending");
+    let master = t.rev(SL, "master");
+    let head = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &head, "success");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    assert_eq!(Trains::leg(&train, SL)["ci"], "pending");
+    t.f.api
+        .set_pr_title(SL, 1, "Temporary canary (do not land): fixture");
+    t.set_ci(&train, "success");
+    t.watch(4);
+    assert!(t.reason("swan-lake#1").contains("is marked DO NOT LAND"));
+    assert_eq!(t.rev(SL, "master"), master);
+    assert_eq!(t.f.api.pr_state(SL, 1), "open");
 }
 
 #[test]

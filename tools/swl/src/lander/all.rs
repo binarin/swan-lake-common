@@ -243,6 +243,9 @@ fn forge_reason(
     reader: &dyn PrReader,
 ) -> Result<Option<String>> {
     let which = mr.link();
+    if let Some(why) = info.landing_hold(&which) {
+        return Ok(Some(why));
+    }
     match &info.state {
         PrState::Merged { .. } => return Ok(None),
         PrState::ClosedUnmerged => {
@@ -290,6 +293,9 @@ fn status_reason(
 ) -> Result<String, String> {
     let rows = status::collect_from(config, &mr.which(), reader, fetcher)
         .map_err(|e| format!("its status cannot be read: {e:#}"))?;
+    if let Some(why) = status::landing_hold(&rows) {
+        return Err(why.to_string());
+    }
     if let Some(why) = publish_wait(&rows) {
         return Err(why);
     }
@@ -301,6 +307,9 @@ fn status_reason(
         let rows = Workspace::scan(&dir)
             .and_then(|ws| status::collect(&ws, config, reader, fetcher))
             .map_err(|e| format!("the status of its workspace {name} cannot be read: {e:#}"))?;
+        if let Some(why) = status::landing_hold(&rows) {
+            return Err(why.to_string());
+        }
         if let Some(why) = publish_wait(&rows) {
             return Err(format!("its workspace {name} {why}"));
         }

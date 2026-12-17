@@ -815,7 +815,7 @@ impl Lander<'_> {
         };
         match read {
             MrRead::Error(_) | MrRead::NotFound(_) => stop_at(row),
-            MrRead::Closed => stop(
+            MrRead::Closed { .. } => stop(
                 Waits::Anyone,
                 format!(
                     "{which} ({path}) was closed without merging: reopen it, or drop the entry"
@@ -976,7 +976,7 @@ impl Lander<'_> {
             } => return Ok(Step::Done),
             MrFacts::Read {
                 number,
-                read: MrRead::Closed,
+                read: MrRead::Closed { .. },
             } => {
                 return stop(
                     Waits::Owner,
@@ -1331,6 +1331,9 @@ impl Lander<'_> {
         info: &PrInfo,
         rebase: &str,
     ) -> Result<Step> {
+        if let Some(why) = info.landing_hold(which) {
+            return stop(Waits::Anyone, why);
+        }
         self.merge_stages
             .borrow_mut()
             .remove(&format!("{repo}#{}", info.number));
@@ -1746,6 +1749,9 @@ impl Lander<'_> {
         rebase: &str,
         base: &FetchedBase,
     ) -> Result<Step> {
+        if let Some(why) = info.landing_hold(which) {
+            return stop(Waits::Anyone, why);
+        }
         let cmd = self.rerun();
         let (src, remote, branch) = (&base.src, &base.remote, &base.branch);
         let head = &info.head_sha;
@@ -2486,6 +2492,9 @@ impl Lander<'_> {
         let mr = MrRef::new(&c.name, info.number);
         let which = mr.link();
         self.report.section_mr(&mr, &[&c.name]);
+        if let Some(why) = info.landing_hold(&which) {
+            return stop(Waits::Anyone, why).map(Some);
+        }
         if info.head_sha != remote_head {
             return stop(
                 Waits::Anyone,
@@ -2627,7 +2636,7 @@ impl Lander<'_> {
                 return Ok(true);
             }
             if let MrFacts::Read {
-                read: MrRead::Closed,
+                read: MrRead::Closed { .. },
                 ..
             } = f.mr
                 && f.obsolete
@@ -2781,7 +2790,7 @@ fn closed_as_obsolete(rows: &[Row], c: &Checkout) -> Option<u64> {
             mr:
                 MrFacts::Read {
                     number,
-                    read: MrRead::Closed,
+                    read: MrRead::Closed { .. },
                 },
             obsolete: true,
             ..
@@ -2934,6 +2943,9 @@ pub(crate) fn land(
         let _span = tracing::debug_span!("land", pass).entered();
         let ws = Workspace::scan(root)?;
         let rows = status::collect(&ws, config, reader, &Fetcher::new(true))?;
+        if let Some(why) = status::landing_hold(&rows) {
+            return Ok(ended(report, Waits::Anyone, why));
+        }
         if !opts.dry_run {
             refresh_records(&ws, config);
         }
@@ -3043,8 +3055,22 @@ pub(crate) fn land_from(
 ) -> Result<Ended> {
     let (consumer, n) = start::parse_from(from)?;
     let from_mr = MrRef::new(&consumer, n);
+    let held = |why: &str| {
+        let report = Report::new(CMD);
+        report.section_mr(&from_mr, &[]);
+        Ok(ended(&report, Waits::Anyone, why))
+    };
+    if let Some(why) = reader
+        .pr(&consumer, n)?
+        .and_then(|info| info.landing_hold(&from_mr.link()))
+    {
+        return held(&why);
+    }
     let fetcher = Fetcher::new(true);
     let rows = status::collect_from(config, from, reader, &fetcher)?;
+    if let Some(why) = status::landing_hold(&rows) {
+        return held(why);
+    }
     // Common's MR of a running experiment, the consumer MR's entry or
     // common's own: refused before a workspace is made for it.
     for row in &rows {
@@ -3618,7 +3644,7 @@ mod tests {
             details: Vec::new(),
             facts: RowFacts::Entry {
                 repo: COMMON_REPO.into(),
-                read: MrRead::Closed,
+                read: MrRead::Closed { info: open_mr(1) },
             },
         };
         let experiment = || {
