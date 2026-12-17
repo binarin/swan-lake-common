@@ -1,0 +1,39 @@
+name: Publish Nix cache
+# Separate from required checks: a cache outage must not block a deploy.
+enable-openid-connect: true
+on:
+  push:
+    branches: [master]
+  schedule:
+    - cron: '57 3 * * *'
+  workflow_dispatch: {}
+jobs:
+  inputs:
+    if: github.ref == 'refs/heads/master'
+    runs-on: native
+    outputs:
+      entries: ${{ steps.publish.outputs.entries }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: publish
+        run: nix run --no-write-lock-file .#publish-ci-cache -- inputs
+  build:
+    if: ${{ always() && needs.inputs.outputs.entries != '' }}
+    name: ${{ matrix.entry.label }}
+    runs-on: native
+    needs: inputs
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.inputs.outputs.entries) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - env:
+          ENTRY: ${{ matrix.entry.name }}
+        run: nix run --no-write-lock-file .#publish-ci-cache -- build "$ENTRY"
