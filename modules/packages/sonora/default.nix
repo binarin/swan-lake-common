@@ -26,6 +26,7 @@ in
     {
       config,
       lib,
+      options,
       pkgs,
       ...
     }:
@@ -101,19 +102,67 @@ in
           description = ''
             Keys merged into {file}`$XDG_CONFIG_HOME/sonora/settings.toml` on
             switch and on each launch, with the app's tables and key names.
-            Keys not set here keep the values the app wrote.
+            Keys not set here keep the values the app wrote. The module sets
+            some keys with `mkDefault`, which a definition here overrides.
           '';
         };
       };
 
-      config = lib.mkIf cfg.enable {
-        home.packages = [ (if cfg.settings == { } then cfg.package else wrapped) ];
+      config = lib.mkIf cfg.enable (
+        lib.mkMerge [
+          {
+            programs.sonora.settings = lib.mapAttrsRecursive (_: lib.mkDefault) {
+              general.stay_awake = false;
+              player_bar.time_left = true;
+              playback.normalisation = true;
+              lyrics.sources = [
+                "Apple Music"
+                "Jellyfin"
+                "Local"
+                "LrcLib"
+                "Plex"
+                "Spotify"
+                "Subsonic"
+                "YouTube Music"
+              ];
+              lyrics.priority = [
+                "Local"
+                "Subsonic"
+                "Jellyfin"
+                "Plex"
+                "Spotify"
+                "YouTube Music"
+                "Apple Music"
+                "LrcLib"
+                "Kugou"
+                "NetEase"
+              ];
+              # Updates come with the package, not from the app.
+              updates.check = false;
+            };
 
-        home.activation.sonoraSettings = lib.mkIf (cfg.settings != { }) (
-          lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-            run ${merge}
-          ''
-        );
-      };
+            home.packages = [ (if cfg.settings == { } then cfg.package else wrapped) ];
+
+            home.activation.sonoraSettings = lib.mkIf (cfg.settings != { }) (
+              lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+                run ${merge}
+              ''
+            );
+          }
+
+          (lib.optionalAttrs (options ? impermanence) {
+            # The settings, and the sign-ins, library state and downloads.
+            impermanence.persist-directories = [
+              ".config/sonora"
+              ".local/share/sonora"
+            ];
+            # What it fetches again: artwork, played-track cache; and its log.
+            impermanence.local-directories = [
+              ".cache/sonora"
+              ".local/state/sonora"
+            ];
+          })
+        ]
+      );
     };
 }
