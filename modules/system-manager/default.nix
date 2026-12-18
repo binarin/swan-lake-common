@@ -1,4 +1,4 @@
-{ self, ... }:
+{ self, inputs, ... }:
 let
   common = self;
 in
@@ -30,4 +30,55 @@ in
       (import ./_bubuntu.nix common)
     ];
   };
+
+  perSystem =
+    { system, lib, ... }:
+    let
+      pkgs = common.configured-pkgs.${system}.system-manager;
+      makeSystemConfig =
+        (import ../../lib/make-system-config.nix {
+          inherit lib;
+          nixos = "${inputs.nixpkgs}/nixos";
+          inherit (inputs.system-manager.inputs) userborn;
+          system-manager-src = inputs.system-manager;
+        }).makeSystemConfig;
+      systemModule = file: (file { self = common; }).flake.systemModules;
+      systemConfig = makeSystemConfig {
+        inherit pkgs;
+        modules = [
+          (systemModule (import ./_home-manager.nix common)).home-manager
+          (systemModule (import ./_compat.nix)).compat
+          {
+            services.graphical-desktop.enable = true;
+            users.users.alice = {
+              isNormalUser = true;
+              home = "/home/alice";
+            };
+            home-manager.useGlobalPkgs = true;
+            home-manager.users.alice = {
+              imports = [ common.homeModules.swayidle ];
+              home.stateVersion = "26.05";
+            };
+          }
+        ];
+      };
+      hm = systemConfig.config.home-manager.users.alice;
+    in
+    {
+      ciMatrixSystems = [ "test-system-manager-swaylock-host" ];
+
+      # swayidle's lock on a system-manager host runs the host's swaylock
+      # without the home configuration naming it.
+      tests.system-manager-swaylock-host =
+        let
+          lockScript = hm.services.swayidle.events.lock;
+        in
+        assert lib.assertMsg (
+          hm.programs.swaylock.package == pkgs.swaylock-host
+        ) "programs.swaylock.package is ${hm.programs.swaylock.package}, not swaylock-host";
+        pkgs.runCommand "system-manager-swaylock-host-check" { } ''
+          grep -qF ${pkgs.swaylock-host}/bin ${lockScript}
+          touch $out
+        '';
+    };
 }
