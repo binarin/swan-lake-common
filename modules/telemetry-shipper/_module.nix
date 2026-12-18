@@ -1,52 +1,131 @@
-# Ships the machine's journal to the fleet's ClickHouse with Vector
-# (services.vector): a journald source, a remap to the columns of the
-# `logs` table, and a ClickHouse sink over HTTP.
+# Ships the machine's journal to the fleet's ClickHouse with the
+# OpenTelemetry Collector (services.opentelemetry-collector, the contrib
+# distribution): the journald receiver and the clickhouse exporter over
+# HTTP, into the OpenTelemetry schema's logs table, which the server
+# creates (the exporter's create_schema is off).
 #
-# The sink authenticates as `user`, by default the hostname, with the
-# password in `passwordFile`. The server derives the stored `host` from
-# that user, so the rows carry no host of their own. The password reaches
-# Vector as a systemd credential (LoadCredential), read through Vector's
-# `directory` secret backend: it is in neither the Nix store nor the
-# unit's environment.
+# Journald's fields are mapped to OpenTelemetry's semantic conventions:
+# MESSAGE is the body, PRIORITY the severity, _HOSTNAME and the process's
+# fields resource attributes, the rest log attributes named journald.<FIELD>.
+# The unit, _SYSTEMD_UNIT, becomes the resource's service.name, and so the
+# table's ServiceName.
 #
-# Batches go out every `batchTimeoutSecs` at the latest, through a disk
-# buffer in Vector's state directory that blocks when full. A blocked sink
-# makes the journald source stop reading, and the journal keeps the rest,
-# so an unreachable server loses nothing that journald still has.
+# The exporter authenticates as `user`, by default the hostname, with the
+# password in `passwordFile`; the server derives the stored sender from
+# that user, so host.name is informational. The password reaches the
+# Collector as a systemd credential, which the unit copies without its
+# newline into its runtime directory for the configuration's file
+# provider: it is in neither the Nix store nor the unit's environment.
 #
-# Only the current boot is read. The journald source remembers its cursor
-# in the state directory, so a restart resumes where it stopped.
+# Batches go out every `batchTimeout` at the latest. The sending queue is
+# on disk (file_storage in the state directory), blocks when full and
+# retries for ever, and the journald receiver then retries too: an
+# unreachable server loses nothing that the queue or the journal still
+# has. The receiver keeps its journal cursor in the state directory, so a
+# restart resumes where it stopped.
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
   inherit (lib) mkOption types;
   cfg = config.swanLake.telemetryShipper;
+  format = pkgs.formats.yaml { };
 
   credential = "clickhouse-password";
-  credentialsDirectory = "/run/credentials/vector.service";
+  stateDirectory = "/var/lib/opentelemetry-collector";
+  forever = {
+    enabled = true;
+    max_elapsed_time = 0;
+  };
 
-  # Journald fields that have their own column, or that only duplicate
-  # another field or describe the journal file.
-  notInFields = [
-    "timestamp"
-    "message"
-    "host"
-    "source_type"
-    "PRIORITY"
-    "_SYSTEMD_UNIT"
-    "__REALTIME_TIMESTAMP"
-    "__MONOTONIC_TIMESTAMP"
-    "_SOURCE_REALTIME_TIMESTAMP"
-    "__SEQNUM"
-    "__SEQNUM_ID"
-  ];
+  settings = password: {
+    extensions = {
+      "file_storage/journald" = {
+        directory = "${stateDirectory}/journald";
+        create_directory = true;
+      };
+      "file_storage/queue" = {
+        directory = "${stateDirectory}/queue";
+        create_directory = true;
+      };
+    };
+
+    receivers.journald = {
+      journalctl_path = "${config.systemd.package}/bin/journalctl";
+      storage = "file_storage/journald";
+      priority = cfg.priority;
+      convert_to_semantic_conventions = true;
+      retry_on_failure = forever;
+      operators = [
+        {
+          type = "copy";
+          from = ''attributes["journald._SYSTEMD_UNIT"]'';
+          to = ''resource["service.name"]'';
+          "if" = ''attributes["journald._SYSTEMD_UNIT"] != nil'';
+        }
+      ];
+    };
+
+    exporters.clickhouse = {
+      inherit (cfg) endpoint database;
+      username = cfg.user;
+      inherit password;
+      logs_table_name = cfg.logsTable;
+      create_schema = false;
+      async_insert = true;
+      timeout = "30s";
+      retry_on_failure = forever;
+      sending_queue = {
+        enabled = true;
+        storage = "file_storage/queue";
+        sizer = "items";
+        queue_size = cfg.queueItems;
+        block_on_overflow = true;
+        batch = {
+          flush_timeout = cfg.batchTimeout;
+          min_size = 8192;
+        };
+      };
+    }
+    // lib.optionalAttrs (cfg.proxy != null) {
+      connection_params.http_proxy = cfg.proxy;
+    };
+
+    service = {
+      extensions = [
+        "file_storage/journald"
+        "file_storage/queue"
+      ];
+      pipelines.logs = {
+        receivers = [ "journald" ];
+        exporters = [ "clickhouse" ];
+      };
+      # No listener for the Collector's own metrics.
+      telemetry.metrics.level = "none";
+    };
+  };
+
+  # The credential, without the trailing newline that the file provider
+  # would keep, in the unit's own runtime directory.
+  passwordPath = "/run/opentelemetry-collector/${credential}";
+
+  configFile = format.generate "telemetry-shipper.yaml" (settings "\${file:${passwordPath}}");
+
+  # The file provider cannot read the credential at build time: the same
+  # settings with a stand-in password.
+  validated = pkgs.runCommand "telemetry-shipper-validated" { } ''
+    ${lib.getExe cfg.package} validate --config=file:${format.generate "telemetry-shipper-check.yaml" (settings "stand-in")}
+    touch $out
+  '';
 in
 {
   options.swanLake.telemetryShipper = {
-    enable = lib.mkEnableOption "shipping the journal to ClickHouse with Vector";
+    enable = lib.mkEnableOption "shipping the journal to ClickHouse with the OpenTelemetry Collector";
+
+    package = lib.mkPackageOption pkgs "opentelemetry-collector-contrib" { };
 
     endpoint = mkOption {
       type = types.strMatching "https?://.+";
@@ -88,93 +167,61 @@ in
 
     logsTable = mkOption {
       type = types.str;
-      default = "logs";
-      description = ''
-        The table of the journal's rows: ts, unit, priority, message and
-        fields (a map of the other journald fields); host is the server's.
-      '';
+      default = "otel_logs";
+      description = "The logs table, in the OpenTelemetry schema.";
     };
 
-    batchTimeoutSecs = mkOption {
+    priority = mkOption {
+      type = types.enum [
+        "emerg"
+        "alert"
+        "crit"
+        "err"
+        "warning"
+        "notice"
+        "info"
+        "debug"
+      ];
+      default = "info";
+      description = "The least important journal priority that is shipped.";
+    };
+
+    batchTimeout = mkOption {
+      type = types.str;
+      default = "5s";
+      description = "The longest a record waits in a batch before it is sent.";
+    };
+
+    queueItems = mkOption {
       type = types.ints.positive;
-      default = 5;
-      description = "The longest a row waits in a batch before it is sent.";
-    };
-
-    bufferMaxBytes = mkOption {
-      type = types.ints.between 268435488 (1024 * 1024 * 1024 * 1024);
-      default = 268435488;
+      default = 1000000;
       description = ''
-        The size of the sink's disk buffer, at least Vector's minimum of
-        268435488 bytes.
+        The size of the on-disk sending queue, in log records; when it is
+        full, the receiver waits and the journal keeps the rest.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
-    services.vector = {
+    services.opentelemetry-collector = {
       enable = true;
-      journaldAccess = true;
-      settings = {
-        secret.credentials = {
-          type = "directory";
-          path = credentialsDirectory;
-          remove_trailing_whitespace = true;
-        };
-
-        sources.journald = {
-          type = "journald";
-          current_boot_only = true;
-        };
-
-        transforms.journald_rows = {
-          type = "remap";
-          inputs = [ "journald" ];
-          source = ''
-            fields = filter(.) -> |key, _value| {
-              !includes(${builtins.toJSON notInFields}, key)
-            }
-            row = {}
-            row.ts = .timestamp
-            row.unit = to_string(._SYSTEMD_UNIT) ?? ""
-            row.priority = to_int(.PRIORITY) ?? 6
-            row.message = to_string(.message) ?? encode_json(.message)
-            row.fields = map_values(fields) -> |value| {
-              to_string(value) ?? encode_json(value)
-            }
-            . = row
-          '';
-        };
-
-        sinks.clickhouse_logs = {
-          type = "clickhouse";
-          inputs = [ "journald_rows" ];
-          inherit (cfg) endpoint database;
-          table = cfg.logsTable;
-          auth = {
-            strategy = "basic";
-            inherit (cfg) user;
-            password = "SECRET[credentials.${credential}]";
-          };
-          date_time_best_effort = true;
-          compression = "gzip";
-          batch.timeout_secs = cfg.batchTimeoutSecs;
-          buffer = {
-            type = "disk";
-            max_size = cfg.bufferMaxBytes;
-            when_full = "block";
-          };
-        }
-        // lib.optionalAttrs (cfg.proxy != null) {
-          proxy = {
-            enabled = true;
-            http = cfg.proxy;
-            https = cfg.proxy;
-          };
-        };
-      };
+      inherit (cfg) package;
+      inherit configFile;
+      validateConfigFile = false;
     };
 
-    systemd.services.vector.serviceConfig.LoadCredential = [ "${credential}:${cfg.passwordFile}" ];
+    system.checks = [ validated ];
+
+    systemd.services.opentelemetry-collector.serviceConfig = {
+      LoadCredential = [ "${credential}:${cfg.passwordFile}" ];
+      RuntimeDirectory = "opentelemetry-collector";
+      RuntimeDirectoryMode = "0700";
+      UMask = "0077";
+      ExecStartPre = [
+        (pkgs.writeShellScript "telemetry-shipper-password" ''
+          ${pkgs.coreutils}/bin/tr -d '\n' <"$CREDENTIALS_DIRECTORY/${credential}" >${passwordPath}
+        '')
+      ];
+    };
   };
 }

@@ -1,6 +1,7 @@
-# Evaluation checks of the shipper's unit and Vector settings. Building the
-# unit runs `vector validate` on the settings, the VRL remap included. The
-# shipping itself is swan-lake's telemetry VM test, against its ClickHouse.
+# Evaluation checks of the shipper's unit and the Collector's
+# configuration. Building the test runs `otelcol validate` on it, with a
+# stand-in password. The shipping itself is swan-lake's telemetry VM test,
+# against its ClickHouse.
 {
   pkgs,
   inputs,
@@ -37,58 +38,30 @@ let
   direct = nixos { };
   proxied = nixos { swanLake.telemetryShipper.proxy = "http://127.0.0.1:1055"; };
 
-  sink = cfg: cfg.services.vector.settings.sinks.clickhouse_logs;
-  service = cfg: cfg.systemd.services.vector;
+  service = cfg: cfg.systemd.services.opentelemetry-collector;
 
   cases = {
-    sink = {
+    unit = {
       actual = {
-        inherit (sink direct)
-          endpoint
-          database
-          table
-          auth
-          batch
-          buffer
-          ;
-        proxy = (sink direct) ? proxy;
         credential = (service direct).serviceConfig.LoadCredential;
-        secretDirectory = direct.services.vector.settings.secret.credentials.path;
+        runtimeDirectory = (service direct).serviceConfig.RuntimeDirectoryMode;
+        package = direct.services.opentelemetry-collector.package.pname;
+        validatedAtBuild = !direct.services.opentelemetry-collector.validateConfigFile;
         journal = (service direct).serviceConfig.SupplementaryGroups;
       };
       expected = {
-        endpoint = "http://telemetry.example.org:8123";
-        database = "telemetry";
-        table = "logs";
-        auth = {
-          strategy = "basic";
-          user = "shipper";
-          password = "SECRET[credentials.clickhouse-password]";
-        };
-        batch.timeout_secs = 5;
-        buffer = {
-          type = "disk";
-          max_size = 268435488;
-          when_full = "block";
-        };
-        proxy = false;
         credential = [ "clickhouse-password:/run/secrets/telemetry-password" ];
-        secretDirectory = "/run/credentials/vector.service";
-        journal = "systemd-journal";
-      };
-    };
-
-    proxied = {
-      actual = (sink proxied).proxy;
-      expected = {
-        enabled = true;
-        http = "http://127.0.0.1:1055";
-        https = "http://127.0.0.1:1055";
+        runtimeDirectory = "0700";
+        package = "otelcol-contrib";
+        validatedAtBuild = true;
+        journal = [ "systemd-journal" ];
       };
     };
 
     disabled-is-inert = {
-      actual = (nixos { swanLake.telemetryShipper.enable = lib.mkForce false; }).services.vector.enable;
+      actual =
+        (nixos { swanLake.telemetryShipper.enable = lib.mkForce false; })
+        .services.opentelemetry-collector.enable;
       expected = false;
     };
   };
@@ -107,16 +80,41 @@ in
       {
         passAsFile = [ "report" ];
         inherit report;
-        units = map (cfg: cfg.systemd.units."vector.service".unit) [
-          direct
-          proxied
-        ];
+        checks = direct.system.checks ++ proxied.system.checks;
+        direct = direct.services.opentelemetry-collector.configFile;
+        proxied = proxied.services.opentelemetry-collector.configFile;
+        password = "\${file:/run/opentelemetry-collector/clickhouse-password}";
+        nativeBuildInputs = [ pkgs.yq-go ];
       }
       ''
         if [ -s "$reportPath" ]; then
           cat "$reportPath"
           exit 1
         fi
+        expect() {
+          local got
+          got=$(yq -r "$2" "$1")
+          if [ "$got" != "$3" ]; then
+            echo "FAIL $1 $2: expected $3, got $got" >&2
+            exit 1
+          fi
+        }
+        e=.exporters.clickhouse
+        expect "$direct" "$e.endpoint" http://telemetry.example.org:8123
+        expect "$direct" "$e.username" shipper
+        expect "$direct" "$e.password" "$password"
+        expect "$direct" "$e.database" telemetry
+        expect "$direct" "$e.logs_table_name" otel_logs
+        expect "$direct" "$e.create_schema" false
+        expect "$direct" "$e.sending_queue.storage" file_storage/queue
+        expect "$direct" "$e.sending_queue.block_on_overflow" true
+        expect "$direct" "$e.sending_queue.batch.flush_timeout" 5s
+        expect "$direct" "$e.retry_on_failure.max_elapsed_time" 0
+        expect "$direct" "$e.connection_params.http_proxy" null
+        expect "$proxied" "$e.connection_params.http_proxy" http://127.0.0.1:1055
+        expect "$direct" .receivers.journald.storage file_storage/journald
+        expect "$direct" .receivers.journald.convert_to_semantic_conventions true
+        expect "$direct" '.service.pipelines.logs.receivers | join(",")' journald
         echo "${toString (builtins.length (builtins.attrNames cases))} telemetry-shipper cases passed" > $out
       '';
 }
