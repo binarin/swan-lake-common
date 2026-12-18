@@ -1385,11 +1385,15 @@ fn a_leg_parked_as_the_train_lands_leaves_the_mrs_of_landed_legs_marked_merged()
     assert_eq!(t.rev(COMMON, "master"), common_head);
     assert_eq!(t.f.api.pr_state(COMMON, 1), "merged");
     assert_eq!(t.f.api.pr_state(NC, 2), "open");
-    // So is common's train MR; nixos-config's stays open, for the next
-    // train.
-    let train_mr = |repo: &str| Trains::leg(&train, repo)["mr"].as_u64().unwrap();
-    assert_eq!(t.f.api.pr_state(COMMON, train_mr(COMMON)), "merged");
-    assert_eq!(t.f.api.pr_state(NC, train_mr(NC)), "open");
+    // Common's leg, current with master, had its MR's own CI and no train
+    // MR; nixos-config's train MR stays open, for the next train.
+    let common = Trains::leg(&train, COMMON);
+    assert_eq!(
+        (&common["rider_ci"], &common["mr"]),
+        (&true.into(), &0.into())
+    );
+    let train_mr = Trains::leg(&train, NC)["mr"].as_u64().unwrap();
+    assert_eq!(t.f.api.pr_state(NC, train_mr), "open");
     assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
     assert_eq!(t.state("nixos-config#2").as_deref(), Some("stopped"));
     assert_eq!(
