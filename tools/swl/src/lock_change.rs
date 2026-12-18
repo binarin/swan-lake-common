@@ -1,7 +1,6 @@
 //! Checking that relocking some root inputs changed only their part of a
-//! `flake.lock`. Generalises finalize-common's `validate_conversion`
-//! (`tools/common-workflow/workflow.py`) to several inputs. Works on the
-//! lock JSON as written, so that no field is lost.
+//! `flake.lock`. Works on the lock JSON as written, so that no field is
+//! lost.
 
 use std::collections::BTreeSet;
 

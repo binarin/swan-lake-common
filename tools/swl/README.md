@@ -2038,7 +2038,7 @@ Exit status 1 with one line per problem.
     open or merged (anonymous API).
 - On master:
   - there is no `swl.toml`;
-  - the common pin policy, ported from `check-common-pin`: `common` is
+  - the common pin policy: `common` is
     exactly `github:binarin/swan-lake-common/swan-lake-current` in
     `flake.nix` and canonical in the lock (full rev, SHA256 NAR hash, no extra
     source options); every `common-next` or `common-next-<label>` input is a
@@ -2248,7 +2248,7 @@ On the consumer's MR branch, after shared MRs have merged:
 3. Only root inputs with a satisfied entry are relocked. The new lock may
    differ from the old one only below those inputs: other nodes and root
    edges, other inputs' graphs (shared nodes included) and new nodes are
-   checked, as finalize-common did, and the result must pass the pin policy.
+   checked, and the result must pass the pin policy.
 4. One commit on the current branch, of `flake.lock` and `swl.toml` only
    (satisfied entries removed, the file deleted when empty):
    `swl: land swan-lake-common#24 (common)`, with the old and new revs in the
