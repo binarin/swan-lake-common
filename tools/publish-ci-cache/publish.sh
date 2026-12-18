@@ -37,6 +37,19 @@ push_roots() {
         echo 'No valid store root set to publish' >&2
         exit 1
     fi
+    if (( git_crypt_files > 0 )); then
+        publish-ci-cache-audit closure < "$work/paths" > "$work/publishable"
+        mv "$work/publishable" "$work/paths"
+        if [[ ! -s "$work/paths" ]]; then
+            echo 'Nothing to publish: every root holds git-crypt ciphertext'
+            exit 0
+        fi
+    fi
+    if [[ -n "$dry_run" ]]; then
+        printf 'Dry run on %s, nothing pushed. Would publish these roots and their closures:\n' "$GITHUB_REF"
+        cat "$work/paths"
+        exit 0
+    fi
     get_token
     printf 'Publishing these roots and their closures:\n'
     cat "$work/paths"
@@ -57,7 +70,22 @@ if [[ "$mode" == probe ]]; then
     [[ "$status" == 401 || "$status" == 403 ]]
     exit
 fi
-[[ "${GITHUB_REF:?}" == refs/heads/master ]]
+# Off master, inputs and build are a dry run: they stop before the push and
+# never ask for a token.
+dry_run=
+[[ "${GITHUB_REF:?}" == refs/heads/master ]] || dry_run=1
+# A repository with git-crypt files publishes from a locked checkout, with
+# its own nix cache directory: the flake's source is then this tree, never
+# an unlocked one of the same commit that another job cached by its rev.
+# Before a push, publish-ci-cache-audit refuses a closure with this
+# repository's tree and leaves out roots with git-crypt ciphertext.
+git_crypt_files=$(publish-ci-cache-audit count)
+if (( git_crypt_files > 0 )); then
+    export NIX_CACHE_HOME="$work/nix-cache"
+    publish-ci-cache-audit checkout
+    # archive copies the source to the store; metadata may only name its path.
+    publish-ci-cache-audit source "$(nix flake archive --no-write-lock-file --json | jq -er .path)"
+fi
 case "$mode" in
     inputs)
         trace inputs
