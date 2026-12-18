@@ -36,7 +36,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    follow::{Flags, Item, State, Target, display::TableRow, plan},
+    follow::{
+        Flags, Item, State, Target,
+        display::{TableRow, duration_text},
+        plan,
+    },
     mr_ref::MrRef,
     status::Waits,
     style::Tone,
@@ -672,7 +676,9 @@ impl Queue {
     /// master); then the train that runs, but for a train of one queued
     /// MR, whose row says how the train stands. Each MR that an entry's
     /// `swl.toml` names and that is no entry of its own follows that entry,
-    /// as it stands.
+    /// as it stands. A parked entry that was parked before `since` (any,
+    /// without `since`) says how long ago, so that its reason is not read
+    /// as the outcome of the run being watched.
     pub(crate) fn rows(&self, now: u64, since: Option<u64>) -> Vec<TableRow> {
         let mut out: Vec<TableRow> = Vec::new();
         let shown: Vec<&Finished> = match since {
@@ -747,7 +753,14 @@ impl Queue {
                     },
                     _ => ("queued", Tone::Plain, e.flags_text()),
                 },
-                (_, state) => state.stage(),
+                (_, state) => {
+                    let (stage, tone, message) = state.stage();
+                    let before = |&at: &u64| !state.live() && since.is_none_or(|s| at < s);
+                    match e.settled_at.filter(before) {
+                        Some(at) => (stage, tone, parked_ago(now, at, &message)),
+                        None => (stage, tone, message),
+                    }
+                }
             };
             let elapsed = e
                 .began_at
@@ -804,6 +817,15 @@ fn brought_in<'a>(
             }
         })
         .collect()
+}
+
+/// `parked 1h02m ago: <message>`, for an entry parked at `at`.
+fn parked_ago(now: u64, at: u64, message: &str) -> String {
+    let ago = duration_text(Duration::from_secs(now.saturating_sub(at)));
+    match message.is_empty() {
+        true => format!("parked {ago} ago"),
+        false => format!("parked {ago} ago: {message}"),
+    }
 }
 
 /// The bump entry's name.
@@ -1015,6 +1037,36 @@ mod tests {
         assert_eq!(rows[0].name, "nixos-config#2");
         assert_eq!(rows[0].stage, "dropped");
         assert_eq!(rows[1].stage, "queued");
+    }
+
+    #[test]
+    fn an_entry_parked_before_the_watch_says_how_long_ago() {
+        let mut q = Queue::default();
+        q.enqueue(&[mr("swan-lake#1", &[]), mr("swan-lake#2", &[])], 1);
+        stop(&mut q, "swan-lake#1");
+        stop(&mut q, "swan-lake#2");
+        q.entries[1].settled_at = Some(4000);
+        let messages = |since| -> Vec<String> {
+            q.rows(7209, since)
+                .into_iter()
+                .map(|r| format!("{} {}", r.name, r.message))
+                .collect()
+        };
+        // Parked by the run being watched: its reason alone.
+        assert_eq!(
+            messages(Some(3000)),
+            [
+                "swan-lake#1 parked 2h00m ago: merge it",
+                "swan-lake#2 merge it"
+            ]
+        );
+        assert_eq!(
+            messages(None),
+            [
+                "swan-lake#1 parked 2h00m ago: merge it",
+                "swan-lake#2 parked 53m29s ago: merge it"
+            ]
+        );
     }
 
     #[test]

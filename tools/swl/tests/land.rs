@@ -5353,14 +5353,25 @@ fn lander_parks_a_stop_until_it_is_queued_again_and_notifies_it() {
         ls.contains("swan-lake#2         stopped (anyone)  "),
         "{ls}"
     );
+    assert!(ls.contains(" ago: swan-lake-common#1 is a draft"), "{ls}");
     // Parked: the lander does not run it again by itself, and a watch of
-    // the queue ends at once, with the stop's exit status.
+    // the queue ends at once, with the stop's exit status; the stop is from
+    // before the watch, which says how long ago.
     let left_out = || t.lander_log().matches("left out of the train").count();
     let before = left_out();
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(left_out(), before);
     let out = t.queue(&["--watch"]);
     assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    let watched = String::from_utf8_lossy(&out.stdout);
+    let row = watched
+        .lines()
+        .find(|l| l.contains("swan-lake#2") && l.contains("is a draft"))
+        .unwrap_or_default();
+    assert!(
+        row.contains("  parked ") && row.contains("s ago: swan-lake-common#1 is a draft"),
+        "{watched}"
+    );
     // Dropping what is not queued fails; queued again, it lands.
     failed(
         &t.queue(&["--drop", "swan-lake#9"]),
