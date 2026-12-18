@@ -2698,10 +2698,10 @@ executable) makes the lander restart: it lets the run in flight end,
 writes the queue and exits, and the client starts its own swl as the next
 lander, which waits for the old one's lock.
 
-`queue.json` names its format (`"format": 1`; a file without one is of
+`queue.json` names its format (`"format": 2`; a file without one is of
 the running swl's). A swl that finds a newer format than its own reads
 nothing and changes nothing: `swl land` (also `--drop` and `--watch`)
-fails with `the lander queue is from a newer swl (format 2): update swl`,
+fails with `the lander queue is from a newer swl (format 3): update swl`,
 without saying hello to the lander (which would restart it as the older
 swl), and `swl ls` says so in place of the queue. A lander that finds it
 leaves it be, without work, until the newer swl's hello restarts it.
@@ -2747,7 +2747,10 @@ with`, `in train`, or parked) and what it waits on; the running train's
 row (`train 3`, its repos, what it waits for and its MRs) with a sub-row
 per leg (named by its MR, `<repo>#<n>`, a link, by `swl-train/<repo>`
 until the MR is opened, or by its repo when it has nothing to test; its
-CI, its MRs and its relock); then the bump when one is due. An entry that
+CI, its MRs and its relock; by its MR with `its own CI` when that MR's CI
+is the leg's); a train of one MR has no rows of its own, the MR's row
+(`in train`, `train 3: CI pending in swan-lake#12`) stands for it; then
+the bump when one is due. An entry that
 boards, queued while a train runs, says `queued: for the train after
 train 3`.
 `swl land --watch` shows it live (with the lines of the log under it on a
@@ -2883,7 +2886,15 @@ MR's CI (the `pull_request` workflows, `swl check` among them, which
 accepts the relock on a train's leg: see [`swl check`](#swl-check-dir---event-mrmaster---base-rev---head-ref-branch))
 is the leg's gate. A leg whose head has master's tree (no MR aboard,
 nothing to relock) has nothing to test: no branch, no MR, no CI round, and
-it counts as green; but common's branch is pushed to its head whenever a
+it counts as green. A leg whose head has the tree of its one MR's head
+(that MR current with master, nothing to relock: the `--no-ff` merge
+changes no file) was tested by the MR's own CI: no branch, no MR, no CI
+round of its own; the combined status of the MR's head is the leg's, the
+train waits for it while it is pending (`CI pending in swan-lake#12`),
+and red parks the train as a red leg does (`train CI red in
+swan-lake#12`). An MR behind master, or with others in its leg, gets the
+train's CI run: its merge is a tree no CI has tested. Common's branch is
+pushed to its head whenever a
 consumer relocks to it. The consumers' legs relock to a rev that their
 declared source (common's GitHub mirror) must have: their closing commits
 are made, and their legs pushed, once each declared source has common's

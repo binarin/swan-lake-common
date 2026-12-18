@@ -53,7 +53,7 @@ const FINISHED_KEPT: usize = 50;
 /// queue that this swl writes would not read right in a swl of the format
 /// before (a new kind of state, a field whose meaning changes), so that
 /// such a swl says to update instead of misreading it.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 /// The queue file is from a newer swl, of format `format`, which this one
 /// cannot read.
@@ -647,7 +647,8 @@ impl Queue {
     /// queue at `since` or later (one that landed with the time from its
     /// queueing to its landing), and the trains that landed since then
     /// (with the time from their first build to the push of their last
-    /// master).
+    /// master); then the train that runs, but for a train of one queued
+    /// MR, whose row says how the train stands.
     pub(crate) fn rows(&self, now: u64, since: Option<u64>) -> Vec<TableRow> {
         let mut out: Vec<TableRow> = Vec::new();
         if let Some(since) = since {
@@ -726,7 +727,9 @@ impl Queue {
                 sub: false,
             });
         }
-        if let Some(t) = &self.train {
+        if let Some(t) = &self.train
+            && !self.entries.iter().any(|e| t.only_mr_of(&e.name))
+        {
             out.extend(t.rows(now));
         }
         out

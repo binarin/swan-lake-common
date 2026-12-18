@@ -16,9 +16,12 @@
 //! train <repo>`, opened when missing, its body listing the leg; that MR's
 //! CI is the leg's. A leg whose head has its base's tree (no MR aboard,
 //! nothing to relock) has nothing to test: no branch, no MR, no CI, and
-//! counts as green. When a consumer's closing commit relocks common to a
-//! head that the declared source (common's GitHub mirror) does not have
-//! yet, the consumers' legs wait for it.
+//! counts as green. A leg whose head has the tree of its lone MR's head
+//! (one current with its base, nothing to relock) was tested by that MR's
+//! own CI: no branch, no MR, its CI is the MR's ([`Leg::rider_ci`]).
+//! When a consumer's closing commit relocks common to a head that the
+//! declared source (common's GitHub mirror) does not have yet, the
+//! consumers' legs wait for it.
 //!
 //! A change boards whole or not at all ([`changes`]): an entry with the
 //! common MRs its `swl.toml` names (as its MR's head has it now,
@@ -210,10 +213,14 @@ pub(crate) struct Leg {
     #[serde(default)]
     pub(crate) drops_manifest: bool,
     /// Its MR, whose CI is the leg's; 0 until it is opened, and for a leg
-    /// with nothing to test.
+    /// with nothing to test or with [`Leg::rider_ci`].
     #[serde(default)]
     pub(crate) mr: u64,
     pub(crate) ci: LegCi,
+    /// Its head has its lone rider's tree: the rider's own CI, at the
+    /// rider's head, is the leg's, which has no branch or MR of its own.
+    #[serde(default)]
+    pub(crate) rider_ci: bool,
     /// Its base branch was pushed to its head.
     #[serde(default)]
     pub(crate) landed: bool,
@@ -257,6 +264,30 @@ impl Leg {
         self.relock.is_some() || self.drops_manifest
     }
 
+    /// Whether its CI runs on its own branch and MR, which are pushed and
+    /// opened when it is built.
+    fn train_ci(&self) -> bool {
+        self.ci == LegCi::Pending && !self.rider_ci
+    }
+
+    /// The commit whose CI is the leg's: its lone rider's head with
+    /// [`Leg::rider_ci`], else its own head.
+    fn ci_rev(&self) -> &str {
+        match (self.rider_ci, self.riders.as_slice()) {
+            (true, [r]) => &r.head,
+            _ => &self.head,
+        }
+    }
+
+    /// What its CI is named by: its lone rider with [`Leg::rider_ci`],
+    /// `swan-lake#1`, else its repo.
+    fn ci_name(&self) -> String {
+        match (self.rider_ci, self.riders.as_slice()) {
+            (true, [r]) => mr_name(&self.repo, r.mr),
+            _ => self.repo.clone(),
+        }
+    }
+
     /// Its MRs, `swan-lake#1, swan-lake#2`.
     fn names(&self) -> Vec<String> {
         self.riders
@@ -280,7 +311,8 @@ impl Leg {
 
     /// Its sub-row in `swl ls` and `--watch`, under the train's: named by
     /// its MR, a link ([`MrRef::link`]), by its [`branch`] until the MR is
-    /// opened, or by its repo when it has nothing to test.
+    /// opened, by its repo when it has nothing to test, or by its lone
+    /// rider with [`Leg::rider_ci`].
     fn row(&self) -> TableRow {
         let (stage, tone) = match (self.landed, self.ci) {
             (true, _) => ("landed", Tone::Good),
@@ -291,10 +323,17 @@ impl Leg {
         };
         let name = match (self.mr, self.ci) {
             (_, LegCi::NothingToTest) => self.repo.clone(),
+            (0, _) if self.rider_ci => match self.riders.as_slice() {
+                [r] => MrRef::new(&self.repo, r.mr).link(),
+                _ => self.repo.clone(),
+            },
             (0, _) => branch(&self.repo),
             (n, _) => MrRef::new(&self.repo, n).link(),
         };
         let mut said = self.names();
+        if self.rider_ci {
+            said.push("its own CI".to_string());
+        }
         if let Some(rev) = &self.relock {
             said.push(format!("relock to {}", short(rev)));
         }
@@ -337,6 +376,13 @@ impl Train {
     /// The leg of `repo`.
     fn leg(&self, repo: &str) -> Option<&Leg> {
         self.legs.iter().find(|l| l.repo == repo)
+    }
+
+    /// Whether it carries one MR only, of the entry `name`: that entry's
+    /// row in `swl ls` and `--watch` stands for the train too.
+    pub(crate) fn only_mr_of(&self, name: &str) -> bool {
+        let mut riders = self.legs.iter().flat_map(|l| &l.riders);
+        matches!((riders.next(), riders.next()), (Some(r), None) if r.entry == name)
     }
 
     /// Its rows in `swl ls` and `--watch`, at `now`: its own, then a
@@ -822,10 +868,10 @@ fn step(work: &Work, line: &mut Line, said: &mut Said) -> Result<bool> {
     let mut pending = Vec::new();
     let mut legs = train.legs.clone();
     for leg in legs.iter_mut().filter(|l| l.ci == LegCi::Pending) {
-        match work.reader.commit_status(&leg.repo, &leg.head)? {
+        match work.reader.commit_status(&leg.repo, leg.ci_rev())? {
             Some(CiState::Green) => leg.ci = LegCi::Green,
-            Some(CiState::Failing(s)) => red.push((leg.repo.clone(), s)),
-            _ => pending.push(leg.repo.clone()),
+            Some(CiState::Failing(s)) => red.push((leg.ci_name(), s)),
+            _ => pending.push(leg.ci_name()),
         }
     }
     if !red.is_empty() {
@@ -1174,6 +1220,7 @@ fn legs(
             drops_manifest: has_manifest(&base.src, &merged),
             mr: 0,
             ci: LegCi::Unbuilt,
+            rider_ci: false,
             landed: false,
             mr_done: false,
         };
@@ -1183,10 +1230,11 @@ fn legs(
                 leg.head = b.head.clone();
                 leg.mr = b.mr;
                 leg.ci = b.ci;
+                leg.rider_ci = b.rider_ci;
             }
             None if !leg.closes() => {
                 leg.head = merged;
-                leg.ci = tested(&base.src, &leg)?;
+                tested(&base.src, &mut leg)?;
             }
             None => {}
         }
@@ -1206,14 +1254,21 @@ fn has_manifest(src: &Path, rev: &str) -> bool {
     git_ok(src, &["cat-file", "-e", &format!("{rev}:{MANIFEST_FILE}")]).is_some()
 }
 
-/// Whether `leg`'s head needs CI: [`LegCi::Pending`], or
-/// [`LegCi::NothingToTest`] when it has its base's tree.
-fn tested(src: &Path, leg: &Leg) -> Result<LegCi> {
+/// Sets whether `leg`'s head needs CI: [`LegCi::NothingToTest`] when it
+/// has its base's tree; else [`LegCi::Pending`], with [`Leg::rider_ci`]
+/// when it has its lone rider's tree, which that rider's own CI tests.
+fn tested(src: &Path, leg: &mut Leg) -> Result<()> {
     let tree = |rev: &str| git(src, &["rev-parse", &format!("{rev}^{{tree}}")]);
-    Ok(match tree(&leg.head)? == tree(&leg.base)? {
+    let head = tree(&leg.head)?;
+    leg.rider_ci = false;
+    leg.ci = match head == tree(&leg.base)? {
         true => LegCi::NothingToTest,
         false => LegCi::Pending,
-    })
+    };
+    if let (LegCi::Pending, [r]) = (leg.ci, leg.riders.as_slice()) {
+        leg.rider_ci = tree(&r.head)? == head;
+    }
+    Ok(())
 }
 
 /// Makes `leg`'s closing commit on its merges, in a scratch worktree of
@@ -1245,7 +1300,7 @@ fn close(work: &Work, repos: &Repos, train: &Train, leg: &mut Leg) -> Result<()>
     }
     if said.is_empty() {
         leg.head = leg.merged.clone();
-        leg.ci = tested(src, leg)?;
+        tested(src, leg)?;
         return Ok(());
     }
     let subject = format!("swl: {}: {}", train.label(), said.join("; "));
@@ -1270,13 +1325,14 @@ fn close(work: &Work, repos: &Repos, train: &Train, leg: &mut Leg) -> Result<()>
         ],
     )?;
     leg.head = git(dir, &["rev-parse", "HEAD"])?;
-    leg.ci = tested(src, leg)?;
+    tested(src, leg)?;
     Ok(())
 }
 
 /// Finishes the train's legs: common's pushed first, as [`branch`], which
 /// carries common's head (to its mirror too) also when it has nothing to
-/// test, once a consumer's closing commit relocks to it; each consumer's
+/// test or its CI is its MR's own, once a consumer's closing commit
+/// relocks to it; each consumer's
 /// closing commit made once the declared sources (common's mirror) have
 /// that head; then each leg that needs CI pushed, its MR found or opened
 /// and its body set. Waits (for nobody) while a mirror lacks the head.
@@ -1288,14 +1344,14 @@ fn finish(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Resul
         .iter()
         .position(|l| l.repo == COMMON_REPO)
         .context("the train has no leg of common")?;
-    if train.legs[common].ci == LegCi::Pending && train.legs[common].mr == 0 {
+    if train.legs[common].train_ci() && train.legs[common].mr == 0 {
         pushed.push(push_leg(work, repos, &mut train, common)?);
     }
     let unbuilt: Vec<usize> = (0..train.legs.len())
         .filter(|&i| train.legs[i].ci == LegCi::Unbuilt)
         .collect();
     if unbuilt.iter().any(|&i| train.legs[i].relock.is_some()) {
-        if train.legs[common].ci != LegCi::Pending {
+        if !train.legs[common].train_ci() {
             let base = repos.base(COMMON_REPO)?;
             let refspec = format!("+{}:refs/heads/{}", train.common_head, branch(COMMON_REPO));
             git(&base.src, &["push", "--quiet", &base.remote, &refspec])
@@ -1317,15 +1373,15 @@ fn finish(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Resul
         train.legs[i] = leg;
     }
     for i in 0..train.legs.len() {
-        if train.legs[i].ci == LegCi::Pending && train.legs[i].mr == 0 {
+        if train.legs[i].train_ci() && train.legs[i].mr == 0 {
             pushed.push(push_leg(work, repos, &mut train, i)?);
         }
     }
-    let testing: Vec<&str> = train
+    let testing: Vec<String> = train
         .legs
         .iter()
         .filter(|l| l.ci == LegCi::Pending)
-        .map(|l| l.repo.as_str())
+        .map(Leg::ci_name)
         .collect();
     train.message = match testing.is_empty() {
         true => "nothing to test".to_string(),
@@ -1348,6 +1404,18 @@ fn finish(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Resul
     }
     if !quiet.is_empty() {
         text.push_str(&format!("; nothing to test in {}", quiet.join(", ")));
+    }
+    let own: Vec<String> = train
+        .legs
+        .iter()
+        .filter(|l| l.rider_ci)
+        .map(Leg::ci_name)
+        .collect();
+    if !own.is_empty() {
+        text.push_str(&format!(
+            "; no train CI for {}, its own CI tested that tree",
+            own.join(", ")
+        ));
     }
     said.train(Tone::Plain, text);
     line.train = Some(train);
@@ -2121,7 +2189,7 @@ fn land_leg(
         return roll_forward(work, repos, train, leg, base, said);
     }
     match leg.ci {
-        LegCi::Pending => match work.reader.commit_status(&leg.repo, &leg.head)? {
+        LegCi::Pending => match work.reader.commit_status(&leg.repo, leg.ci_rev())? {
             Some(CiState::Green) => leg.ci = LegCi::Green,
             Some(CiState::Failing(s)) => {
                 return Ok(LegEnd::Park(format!(
@@ -2219,9 +2287,9 @@ fn roll_forward(
         close(work, repos, train, leg)?;
     } else {
         leg.head = head;
-        leg.ci = tested(&base.src, leg)?;
+        tested(&base.src, leg)?;
     }
-    if leg.ci == LegCi::Pending {
+    if leg.train_ci() {
         let refspec = format!("+{}:refs/heads/{}", leg.head, branch(&leg.repo));
         git(&base.src, &["push", "--quiet", &base.remote, &refspec])
             .with_context(|| format!("pushing {}", branch(&leg.repo)))?;
@@ -2699,9 +2767,78 @@ mod tests {
             drops_manifest: false,
             mr,
             ci,
+            rider_ci: false,
             landed: false,
             mr_done: false,
         }
+    }
+
+    #[test]
+    fn a_leg_with_its_lone_riders_tree_takes_the_riders_own_ci() {
+        let tmp = TempDir::new("swl-train-tested").unwrap();
+        let (dir, base, a, b) = repo(&tmp, ("one", "a\n"), ("two", "b\n"));
+        let merged = |onto: &str, head: &str| {
+            let tree = merge_tree(&dir, onto, head).unwrap().unwrap();
+            commit_tree(&dir, &tree, onto, head, &["Merge x#1: t"]).unwrap()
+        };
+        let built = |on: &str, head: String, riders: Vec<Rider>| {
+            let mut l = leg("x", LegCi::Unbuilt, 0);
+            (l.base, l.head, l.riders) = (on.to_string(), head, riders);
+            tested(&dir, &mut l).unwrap();
+            l
+        };
+
+        // Current with master: the merge has a's tree, a's CI is the leg's.
+        let current = built(&base, merged(&base, &a), vec![rider(1, &a)]);
+        assert_eq!((current.ci, current.rider_ci), (LegCi::Pending, true));
+        assert!(!current.train_ci());
+        assert_eq!(
+            (current.ci_rev(), current.ci_name()),
+            (a.as_str(), "x#1".into())
+        );
+        assert!(
+            anstream::adapter::strip_str(&current.row().message)
+                .to_string()
+                .ends_with("its own CI")
+        );
+
+        // Behind master (b): the merged tree is untested.
+        let behind = built(&b, merged(&b, &a), vec![rider(1, &a)]);
+        assert_eq!((behind.ci, behind.rider_ci), (LegCi::Pending, false));
+        assert!(behind.train_ci());
+        assert_eq!(
+            (behind.ci_rev(), behind.ci_name()),
+            (behind.head.as_str(), "x".into())
+        );
+
+        // Two riders: the train's CI, also when the last has the tree.
+        let first = merged(&base, &a);
+        let two = built(&base, merged(&first, &b), vec![rider(1, &a), rider(2, &b)]);
+        assert!(two.train_ci());
+
+        // Master's tree: nothing to test.
+        let none = built(&base, base.clone(), vec![]);
+        assert_eq!((none.ci, none.rider_ci), (LegCi::NothingToTest, false));
+    }
+
+    #[test]
+    fn a_train_of_one_mr_is_shown_by_its_entrys_row() {
+        let train = Train {
+            number: 4,
+            changes: vec![vec!["x#1".into()]],
+            legs: vec![leg("x", LegCi::Pending, 0)],
+            common_head: String::new(),
+            builds: 1,
+            landing: false,
+            message: String::new(),
+            began_at: 0,
+            pushed_at: None,
+        };
+        assert!(train.only_mr_of("x#1"));
+        assert!(!train.only_mr_of("x#2"));
+        let mut two = train.clone();
+        two.legs.push(leg("y", LegCi::Pending, 0));
+        assert!(!two.only_mr_of("x#1"));
     }
 
     #[test]
