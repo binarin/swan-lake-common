@@ -13,7 +13,9 @@
 //! train ([`train::boards`]) land through it instead ([`Trains`]), which
 //! takes up the queue, looks and writes back beside the follow engine.
 //! The two never run at once: while a train runs, the follow engine's
-//! entries wait; while one of those has not settled, no train forms.
+//! entries wait, but one queued with `--direct` or `--force` cancels a train
+//! that has not begun landing ([`Trains::give_way`]); while one of those
+//! has not settled, no train forms.
 //!
 //! [`LanderDriver`] is the follow engine's driver: `swl land`'s
 //! ([`LandDriver`]), which before a run locks the repos of the entry
@@ -117,6 +119,7 @@ impl<'a> Engine<'a> {
     /// have, or has at another generation, but those that board the train,
     /// which the trains take up; the engine's entries no longer live in the
     /// queue (or boarding) leave it; and the engine's order is the queue's.
+    /// The trains give way to an entry queued with `--direct` or `--force`.
     pub(crate) fn take_up(&mut self, q: &mut Queue, now: u64) {
         if q.bump.is_some() && !q.entries.iter().any(|e| e.state.live() && !e.is_bump()) {
             let forced = EntryTarget::Bump {
@@ -174,6 +177,7 @@ impl<'a> Engine<'a> {
         let order: Vec<&str> = live.iter().map(|e| e.name.as_str()).collect();
         self.follow.order_by(&order);
         if let Some(trains) = &mut self.trains {
+            trains.give_way(q);
             trains.take_up(q);
         }
     }

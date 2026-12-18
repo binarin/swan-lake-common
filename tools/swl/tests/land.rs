@@ -5423,7 +5423,7 @@ fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
             && t.lander_log()
                 .contains(&format!("started: swl (unknown) at {}", copy.display()))
     });
-    // With --direct, it leaves the train and lands at once on its own.
+    // With --direct, it cancels its train and lands at once on its own.
     let out = t.f.swl_exe_env(
         &copy,
         &t.f.root,
@@ -5438,9 +5438,8 @@ fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
         t.lander_log()
     );
     assert!(
-        t.lander_log().contains(
-            "SL-0020-land left the queue or lands on its own now: train 1 is built again"
-        ),
+        t.lander_log()
+            .contains("train 1 is cancelled for SL-0020-land, which lands on its own first\n"),
         "{}",
         t.lander_log()
     );

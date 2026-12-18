@@ -7,8 +7,10 @@
 //! without `WIP:`, unpublished, conflicting, a shared change whole) and
 //! red trains are parked and notified; a train is built again when a
 //! master moves under it, and a leg whose push meets a moved master rolls
-//! forward; `--watch` ends with how long the train and each MR took; two
-//! bumps of swl's version merge with swl's driver into one past both;
+//! forward; an MR queued with `--direct` cancels a train that has not
+//! begun landing, and the next one forms on it; `--watch` ends with how
+//! long the train and each MR took; two bumps of swl's version merge with
+//! swl's driver into one past both;
 //! `swl land --all` takes what is ready and says why the rest is left out,
 //! and the lander moves the views after a train lands.
 
@@ -1413,6 +1415,49 @@ fn a_consumer_mr_queued_with_direct_lands_on_its_own_without_a_train() {
     assert_eq!(t.f.api.pr_state(SL, 1), "merged");
     assert_eq!(t.branch_head(SL), None);
     assert!(!t.log().contains("swl-train/"), "{}", t.log());
+}
+
+#[test]
+fn an_mr_queued_with_direct_cancels_the_running_train_lands_and_the_next_train_forms_on_it() {
+    let t = Trains::new("train-direct-cancels");
+    let master = t.rev(SL, "master");
+    let one = t.mr(SL, 1, "one.txt", "one");
+    let two = t.mr(SL, 2, "two.txt", "two");
+    t.f.api.set_status(SL, &two, "success");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let first = t.wait_for_train(&["swan-lake#1"]);
+    assert_eq!(first["number"], 1);
+    let mr = Trains::leg(&first, SL)["mr"].as_u64().unwrap();
+    stdout(&t.queue(&["swan-lake#2", "--direct"]));
+    t.wait_until("#2 landed", || t.rev(SL, "master") == two);
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    assert_eq!(train["number"], 2, "{train}");
+    let head = Trains::head(&train, SL);
+    assert_eq!(t.rev(SL, &format!("{head}^1")), two);
+    assert_eq!(t.rev(SL, &format!("{head}^2")), one);
+    assert_eq!(
+        Trains::leg(&train, SL)["mr"].as_u64(),
+        Some(mr),
+        "the next train reuses the open train MR"
+    );
+    let log = t.log();
+    assert!(
+        log.contains(
+            "swl land: train 1 is cancelled for swan-lake#2, which lands on its own first; \
+             queued again: swan-lake#1"
+        ),
+        "{log}"
+    );
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(SL, "master"), head);
+    assert_eq!(
+        t.first_parents(SL, &format!("{master}..master")),
+        ["Merge swan-lake#1: change 1", "swan-lake: two"]
+    );
+    for n in [1, 2] {
+        assert_eq!(t.f.api.pr_state(SL, n), "merged");
+    }
 }
 
 #[test]
