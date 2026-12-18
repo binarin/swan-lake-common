@@ -1519,6 +1519,134 @@ fn a_train_mr_the_forge_marked_merged_already_is_left_as_it_is() {
 }
 
 #[test]
+fn a_train_mr_the_forge_does_not_find_in_master_yet_is_marked_merged_at_a_later_look() {
+    let t = Trains::new("train-mr-lagging");
+    t.mr(SL, 1, "one.txt", "one");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    let head = Trains::head(&train, SL);
+    let mr = Trains::leg(&train, SL)["mr"].as_u64().unwrap();
+    t.f.api.lag_manual_merge(SL, mr, 2);
+    t.set_ci(&train, "success");
+    t.wait_until("the landed train", || t.train().is_null());
+    assert_eq!(t.rev(SL, "master"), head);
+    let pr = t.pr(SL, mr);
+    assert_eq!(
+        (&pr["merged"], &pr["merge_commit_sha"]),
+        (&true.into(), &head.clone().into())
+    );
+    // Asked three times, neither commented on nor closed.
+    let train_mr = format!("/api/v1/repos/binarin/{SL}/pulls/{mr}");
+    let writes = t.f.api.writes();
+    let marks = writes
+        .iter()
+        .filter(|w| w.starts_with(&format!("POST {train_mr}/merge ")))
+        .count();
+    assert_eq!(marks, 3, "{writes:?}");
+    let issue = format!("/api/v1/repos/binarin/{SL}/issues/{mr}/");
+    assert!(
+        !writes.iter().any(|w| w.contains(&issue)
+            || (w.starts_with(&format!("PATCH {train_mr} ")) && w.contains("\"state\""))),
+        "{writes:?}"
+    );
+    assert!(
+        t.log().contains(&format!(
+            "swl land: swan-lake#{mr}, the train MR, is merged at {}",
+            short(&head)
+        )),
+        "{}",
+        t.log()
+    );
+}
+
+#[test]
+fn a_train_mr_whose_head_did_not_land_after_a_roll_forward_is_closed_not_marked_merged() {
+    let t = Trains::new("train-mr-rolled");
+    t.mr(COMMON, 1, "common.txt", "common 1");
+    t.mr(SL, 2, "two.txt", "two");
+    // Once common's master is pushed, swan-lake's master gets a commit
+    // with the tree of its leg: rolled forward onto it, the leg has
+    // nothing to test, and its train MR's head is left behind.
+    let sl_forge = t.forge(SL).display().to_string();
+    let done = t.f.root.join("moved-swan-lake");
+    t.f.hook(
+        COMMON,
+        "post-update",
+        &format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *\" refs/heads/master \"*) ;; *) exit 0;; esac\n\
+             [ -e {done} ] && exit 0\n\
+             touch {done}\n\
+             unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH\n\
+             export GIT_DIR={sl_forge}\n\
+             tree=$(git rev-parse refs/heads/swl-train/swan-lake^{{tree}})\n\
+             c=$(git commit-tree \"$tree\" -p master -m 'pushed meanwhile')\n\
+             git update-ref refs/heads/master \"$c\"\n",
+            done = done.display()
+        ),
+    );
+    stdout(&t.queue(&["swan-lake-common#1", "swan-lake#2"]));
+    let train = t.wait_for_train(&["swan-lake-common#1", "swan-lake#2"]);
+    let old = Trains::head(&train, SL);
+    let mr = Trains::leg(&train, SL)["mr"].as_u64().unwrap();
+    t.set_ci(&train, "success");
+    t.wait_until("the landed train", || t.train().is_null());
+    assert_eq!(
+        t.first_parents(SL, "-2"),
+        ["Merge swan-lake#2: change 2", "pushed meanwhile"]
+    );
+    assert_eq!(t.f.api.pr_state(SL, 2), "merged");
+    assert_eq!(t.branch_head(SL).as_deref(), Some(old.as_str()));
+    assert!(
+        git_in(
+            &t.forge(SL),
+            &["merge-base", "--is-ancestor", &old, "master"]
+        )
+        .is_none()
+    );
+    // Its train MR is closed, with a comment that says its head did not
+    // land; it is not marked merged.
+    let pr = t.pr(SL, mr);
+    assert_eq!(
+        (&pr["state"], &pr["merged"]),
+        (&"closed".into(), &false.into())
+    );
+    let train_mr = format!("/api/v1/repos/binarin/{SL}/pulls/{mr}");
+    let comment = format!("POST /api/v1/repos/binarin/{SL}/issues/{mr}/comments ");
+    let writes = t.f.api.writes();
+    assert!(
+        !writes
+            .iter()
+            .any(|w| w.starts_with(&format!("POST {train_mr}/merge "))),
+        "{writes:?}"
+    );
+    let comments: Vec<&String> = writes.iter().filter(|w| w.starts_with(&comment)).collect();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    let master = t.rev(SL, "master");
+    assert!(
+        comments[0].contains(&format!(
+            "Closed by `swl land`: train 1 rolled swan-lake's leg forward onto `master`, which \
+             had moved, and landed it at {master}; this branch's head {old} did not land."
+        )),
+        "{comments:?}"
+    );
+    assert!(
+        !comments[0].contains("landed this branch's head"),
+        "{comments:?}"
+    );
+    assert!(
+        t.log().contains(&format!(
+            "swl land: swan-lake#{mr}, the train MR: train 1 landed its leg at {}, without its \
+             head {}; closed, not marked merged",
+            short(&master),
+            short(&old)
+        )),
+        "{}",
+        t.log()
+    );
+}
+
+#[test]
 fn two_mrs_that_each_bump_swls_version_merge_in_the_train_into_one_bump_past_both() {
     let t = Trains::new("train-version");
     t.f.commit_file_on_forge(

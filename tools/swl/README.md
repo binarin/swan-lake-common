@@ -2952,7 +2952,9 @@ next train force-pushes it); one the forge marked merged already is
 left so; when the forge refuses (manual merges off), it is closed with a
 comment that says why, since the leg landed either way; while the forge
 does not find the head in master yet (HTTP 409), it is marked at the next
-look. The next train opens a new train MR. An MR whose head moved after the
+look. One whose head the landed leg does not have (rolled forward to
+nothing to test, so nothing was pushed to its branch) is closed with a
+comment that says its head did not land, never marked merged. The next train opens a new train MR. An MR whose head moved after the
 push is queued again: its new commits ride the next train. Each master's
 `--first-parent` log is then the log of the trains' merges and closing
 commits, and no consumer is behind `swan-lake-current`. A look that fails
