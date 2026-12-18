@@ -26,9 +26,11 @@
 # service.name is the source, hostmetrics or node_exporter. Monotonic
 # cumulative sums become deltas (cumulative_to_delta), so an increase over
 # a window is the sum of its values; the first point after every start of
-# the Collector is the baseline and is not sent. Of node_systemd_unit_state, only the
-# state="failed" series are kept: node_exporter has a series for each of
-# a unit's five states.
+# the Collector is the baseline and is not sent. Of
+# node_systemd_unit_state, only the points of units failed at the time
+# are kept (state="failed" with the value 1): node_exporter has a series
+# for each of a unit's five states, 0 but for the current one, so no
+# failed units means no rows.
 #
 # Batches go out every `batchTimeout` at the latest. The sending queue is
 # on disk (file_storage in the state directory), blocks when full and
@@ -83,7 +85,7 @@ let
       "filter/systemd_unit_state" = {
         error_mode = "ignore";
         metric_conditions = [
-          ''metric.name == "node_systemd_unit_state" and datapoint.attributes["state"] != "failed"''
+          ''metric.name == "node_systemd_unit_state" and (datapoint.attributes["state"] != "failed" or datapoint.value_double != 1.0)''
         ];
       };
       cumulative_to_delta = { };
