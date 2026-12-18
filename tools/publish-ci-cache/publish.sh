@@ -1,7 +1,9 @@
 # ci-gcroot and niks3 are native runner tools. The private root directory
 # isolates this job's own paths from other runs and from heavy jobs.
 export CI_GCROOT_EVAL_CACHE=off
-export NIKS3_SERVER_URL=https://niks3-cache.lynx-lizard.ts.net
+# Also the tokens' audience: swan-lake's lib/niks3-cache.nix has the same URL.
+# The name resolves on the home LAN only, where the runners are.
+export NIKS3_SERVER_URL=https://niks3-cache.swan-lake-internal.binarin.info
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export CI_GCROOT_DIR="$work/roots"
