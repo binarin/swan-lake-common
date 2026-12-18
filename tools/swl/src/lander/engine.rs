@@ -248,7 +248,7 @@ impl<'a> Engine<'a> {
                     };
                     let e = q.entries.remove(i);
                     let queued_at = landed_now.then_some(e.queued_at);
-                    q.finish(&name, outcome, &message, queued_at, now);
+                    q.finish_landed(&e, outcome, &message, queued_at, now);
                     events.push(Event::Left {
                         name: name.clone(),
                         outcome: outcome.to_string(),

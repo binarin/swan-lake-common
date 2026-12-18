@@ -893,6 +893,13 @@ fn a_shared_change_whose_common_mr_is_a_wip_draft_boards_whole_loses_the_prefix_
         ),
         "{log}"
     );
+    // The common MR has a row of its own, as its consumer MR stands.
+    let ls = squeezed(&stdout(&t.f.swl(&t.f.root, &["ls", "--local"])));
+    assert!(
+        ls.iter().any(|r| r.starts_with("swan-lake-common#1 in train ")
+            && r.ends_with(" with swan-lake#2 (its swl.toml)")),
+        "{ls:?}"
+    );
     // Watched from before its CI is green: it lands whole, and the watch
     // ends saying how long the train and the MR took.
     let watched = std::thread::scope(|s| {
@@ -923,6 +930,13 @@ fn a_shared_change_whose_common_mr_is_a_wip_draft_boards_whole_loses_the_prefix_
     let mr = row(&["swan-lake#2", "landed"]);
     assert!(is_duration(mr[2]), "{watched}");
     assert_eq!(mr[3..].join(" "), "from queued to landed", "{watched}");
+    let common = row(&["swan-lake-common#1", "landed"]);
+    assert_eq!(common[2], mr[2], "{watched}");
+    assert_eq!(
+        common[3..].join(" "),
+        "with swan-lake#2 (its swl.toml); from queued to landed",
+        "{watched}"
+    );
     let train_row = row(&["train", "1", "landed"]);
     assert!(is_duration(train_row[3]), "{watched}");
     assert_eq!(
