@@ -99,6 +99,68 @@ impl Bump {
         out
     }
 
+    /// Runs swl with `args` in the root, with the login, until it says that
+    /// both consumers' bump MRs wait for CI; then turns their CI green and
+    /// waits for the run to end. Its output, and its stdout as it came.
+    ///
+    /// Their CI turns green only once the run has said so: between
+    /// scheduling a merge and saying that it waits, swl reads the MR's CI
+    /// again, and on green merges it at once instead.
+    fn follow_until_the_bump_mrs_wait(&self, args: &[&str]) -> (Output, String) {
+        let mut child = self.f.swl_spawn(
+            &self.f.root,
+            args,
+            &[
+                ("SWL_FJ_KEYS", self.keys.as_str()),
+                ("SWL_ALLOW_FILE_URLS", "1"),
+            ],
+        );
+        // Its stdout as it comes, read on a thread.
+        let stdout_so_far = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let reader = {
+            let stdout_so_far = stdout_so_far.clone();
+            let mut pipe = std::io::BufReader::new(child.stdout.take().unwrap());
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                while std::io::BufRead::read_line(&mut pipe, &mut line).unwrap() > 0 {
+                    stdout_so_far.lock().unwrap().push_str(&line);
+                    line.clear();
+                }
+            })
+        };
+        let waits = |log: &str| {
+            CONSUMERS.iter().all(|c| {
+                log.lines().any(|l| {
+                    l.contains(&format!(" {c}#")) && l.contains(" waits for CI, then it merges")
+                })
+            })
+        };
+        // Past the run's own --timeout, which ends a slow run first: this
+        // only stops a hung one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(130);
+        while !waits(&stdout_so_far.lock().unwrap()) {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "swl ended early:\n{}",
+                stdout_so_far.lock().unwrap()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no bump MRs waiting in time:\n{}",
+                stdout_so_far.lock().unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for c in CONSUMERS {
+            let tip = self.rev(c, BRANCH);
+            self.f.api.set_status(c, &tip, "success");
+        }
+        let out = child.wait_with_output().unwrap();
+        reader.join().unwrap();
+        let log = stdout_so_far.lock().unwrap().clone();
+        (out, log)
+    }
+
     fn rev(&self, repo: &str, refname: &str) -> String {
         self.f
             .git(&self.f.forge_repo(repo), &["rev-parse", refname])
@@ -2494,59 +2556,17 @@ fn bump_keeps_an_experiments_input_that_master_left_behind() {
 fn bump_follow_waits_for_the_bump_mrs_ci_in_process() {
     let t = Bump::new("bump-follow");
     t.f.commit_on_forge("zwanenzang", "master", "z2");
-    let mut child = t.f.swl_spawn(
-        &t.f.root,
-        &["bump", "--follow", "--interval", "1", "--timeout", "120"],
-        &[
-            ("SWL_FJ_KEYS", t.keys.as_str()),
-            ("SWL_ALLOW_FILE_URLS", "1"),
-        ],
-    );
-    // Its stdout as it comes, read on a thread.
-    let stdout_so_far = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let reader = {
-        let stdout_so_far = stdout_so_far.clone();
-        let mut pipe = std::io::BufReader::new(child.stdout.take().unwrap());
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            while std::io::BufRead::read_line(&mut pipe, &mut line).unwrap() > 0 {
-                stdout_so_far.lock().unwrap().push_str(&line);
-                line.clear();
-            }
-        })
-    };
     // Common is bumped and promoted; the bump MRs wait for CI, and the
-    // run with them. Their CI turns green only once the run has said so:
-    // between scheduling a merge and saying that it waits, swl reads the
-    // MR's CI again, and on green merges it at once instead.
-    let waits = CONSUMERS.map(|c| format!("{c}#1 waits for CI, then it merges"));
-    // Past swl's own --timeout, which ends a slow run first: this only
-    // stops a hung one.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(130);
-    while !waits
-        .iter()
-        .all(|w| stdout_so_far.lock().unwrap().contains(w.as_str()))
-    {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "swl bump ended early:\n{}",
-            stdout_so_far.lock().unwrap()
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no bump MRs waiting in time:\n{}",
-            stdout_so_far.lock().unwrap()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    // run with them, until it is green.
+    let (out, log) = t.follow_until_the_bump_mrs_wait(&[
+        "bump",
+        "--follow",
+        "--interval",
+        "1",
+        "--timeout",
+        "120",
+    ]);
     let bumped = t.rev(COMMON, "master");
-    for c in CONSUMERS {
-        let tip = t.rev(c, BRANCH);
-        t.f.api.set_status(c, &tip, "success");
-    }
-    let out = child.wait_with_output().unwrap();
-    reader.join().unwrap();
-    let log = stdout_so_far.lock().unwrap().clone();
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(
         log.starts_with("swl bump: following bump for up to 2m00s, looking every 1s\n"),
@@ -2633,26 +2653,18 @@ fn a_bump_relocked_on_master_but_not_promoted_is_shown_and_finished_by_a_followe
     );
     t.f.api
         .set_pr("swan-lake", 9, "merged", "sl-0009-x", &head, Some(&head));
-    let out = t.f.swl_env(
-        &t.f.root,
-        &[
-            "land",
-            "--foreground",
-            "swan-lake#9",
-            "--follow",
-            "--timeout",
-            "5",
-            "--interval",
-            "1",
-        ],
-        &env,
-    );
-    let log = out_text(&out);
-    assert!(
-        log.contains(&format!("swl land: {line}\n")),
-        "{log}{}",
-        text(&out)
-    );
+    let (out, log) = t.follow_until_the_bump_mrs_wait(&[
+        "land",
+        "--foreground",
+        "swan-lake#9",
+        "--follow",
+        "--timeout",
+        "120",
+        "--interval",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
+    assert!(log.contains(&format!("swl land: {line}\n")), "{log}");
     assert!(!log.contains("no consumer is behind"), "{log}");
     assert!(log.contains("├─ promoted current to "), "{log}");
     assert_eq!(t.rev(COMMON, "current"), bumped, "{log}{}", text(&out));
@@ -2702,8 +2714,11 @@ fn a_commit_on_masters_not_swl_bumps_is_shown_for_swl_promote_and_not_bumped_by_
             "--foreground",
             "swan-lake#9",
             "--follow",
+            // It ends once it finds nothing to bump; the deadline only
+            // stops a hung run, and a short one can come on a loaded
+            // machine before the bump has begun.
             "--timeout",
-            "5",
+            "120",
             "--interval",
             "1",
         ],
