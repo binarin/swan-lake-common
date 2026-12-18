@@ -58,9 +58,7 @@ mr = 7
   train, a branch `swl-train/<repo>` and draft MR `swl: train <repo>`
   per repo (master plus a merge of each MR; consumers relocked to
   common's train head, `swl.toml` dropped) with one CI round; once all
-  are green, each master lands at its train head. A leg whose one MR is
-  current with master, with nothing to relock, runs no train CI: the
-  MR's own CI is its gate. A shared change boards
+  are green, each master lands at its train head. A shared change boards
   whole or not at all; queuing is the go-ahead for its `WIP:` drafts,
   which the lander marks ready
   as they board (title without the prefix); a draft without `WIP:`
