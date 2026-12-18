@@ -43,6 +43,7 @@ let
     self.overlays.shitty-shit-google-chrome
     self.overlays.wprintidle-c
     self.overlays.foot-no-strip-file-url
+    self.overlays.telegram-desktop-tray-remap
     self.overlays.niri-patched
   ];
 

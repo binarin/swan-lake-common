@@ -1,0 +1,34 @@
+--- a/Telegram/SourceFiles/tray.cpp
++++ b/Telegram/SourceFiles/tray.cpp
+@@ -14,6 +14,9 @@
+ #include "platform/platform_notifications_manager.h"
+ #include "platform/platform_specific.h"
+ #include "lang/lang_keys.h"
++#include "base/platform/base_platform_info.h"
++#include "window/window_controller.h"
++#include "mainwindow.h"
+ 
+ #include <QtWidgets/QApplication>
+ 
+@@ -71,6 +74,21 @@
+ 				< QApplication::doubleClickInterval());
+ 		if (!skipTrayClick) {
+ 			_activeForTrayIconAction = Core::App().isActiveForTrayMenu();
++			// Wayland gives no way to move a mapped window to the current
++			// workspace, and a compositor may refuse to focus it without an
++			// activation token, which the tray host does not pass. Qt Wayland
++			// destroys the xdg_toplevel on hide and creates a new one on
++			// show, and the compositor maps a new toplevel on the focused
++			// workspace, so remap a visible but inactive window. The
++			// maximized state survives through handleVisibleChanged().
++			if (!_activeForTrayIconAction && Platform::IsWayland()) {
++				if (const auto window = Core::App().activeWindow()) {
++					const auto widget = window->widget();
++					if (widget->isVisible()) {
++						widget->hide();
++					}
++				}
++			}
+ 			_minimizeMenuItemClicks.fire({});
+ 			_lastTrayClickTime = crl::now();
+ 		}
