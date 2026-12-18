@@ -41,7 +41,10 @@
 //! queued meanwhile), and a leg that comes out as it was (its base, MRs
 //! and relock unchanged) keeps its head and its CI; so a consumer's master
 //! that moved rebuilds that leg alone, common's every consumer's too (their
-//! relock moved). Red, in any leg: a train of one change parks it for
+//! relock moved). A leg's head that a rebuild or a roll forward (below)
+//! replaces has its train MR's unfinished CI runs cancelled, of the
+//! workflows the config lists for its repo, as a landed MR's are; a failure
+//! is a warning. Red, in any leg: a train of one change parks it for
 //! anyone; of several, parks them all for the owner, in one notification
 //! naming the red repos.
 //!
@@ -1202,6 +1205,7 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
                     t.label()
                 ),
             );
+            cancel_old_heads(work, t, None, said);
         }
         line.train = None;
         return Ok(true);
@@ -1226,6 +1230,9 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
         .map(|l| l.head.clone())
         .context("the train has no leg of common")?;
     line.formed = line.formed.max(number);
+    if let Some(t) = &before {
+        cancel_old_heads(work, t, Some(&train), said);
+    }
     for leg in &train.legs {
         for r in &leg.riders {
             let new = before
@@ -1345,6 +1352,74 @@ fn legs(
         out.push(leg);
     }
     Ok(out)
+}
+
+/// Cancels the unfinished CI runs of each leg of `before` that `after`,
+/// the train built again (none when it ended), does not keep at its head
+/// ([`cancel_leg_runs`]). A leg kept as it was keeps its CI.
+fn cancel_old_heads(work: &Work, before: &Train, after: Option<&Train>, said: &mut Said) {
+    for old in &before.legs {
+        let kept = after
+            .and_then(|t| t.leg(&old.repo))
+            .is_some_and(|l| l.head == old.head);
+        if !kept {
+            cancel_leg_runs(work, before, old, said);
+        }
+    }
+}
+
+/// Cancels the unfinished runs of `leg`'s train MR at its head, of the
+/// workflows the config lists for its repo ([`Config::cancel_after_merge`]),
+/// as `swl land` cancels a landed MR's: nothing for a leg never pushed or
+/// a repo without such workflows. A failure is a warning in the log.
+fn cancel_leg_runs(work: &Work, train: &Train, leg: &Leg, said: &mut Said) {
+    let workflows = work.config.cancel_after_merge(&leg.repo);
+    if leg.mr == 0 || leg.head.is_empty() || leg.landed || workflows.is_empty() {
+        return;
+    }
+    let which = format!(
+        "{} at {}",
+        MrRef::new(&leg.repo, leg.mr).link(),
+        short(&leg.head)
+    );
+    for workflow in workflows {
+        let runs = match work.reader.mr_runs(&leg.repo, leg.mr, &leg.head, workflow) {
+            Ok(runs) => runs,
+            Err(e) => {
+                said.train(
+                    Tone::Warn,
+                    format!(
+                        "{}: the CI runs of {workflow} of {which} are not cancelled: they \
+                         cannot be listed: {e:#}",
+                        train.label()
+                    ),
+                );
+                continue;
+            }
+        };
+        for run in runs.iter().filter(|r| !r.finished()) {
+            match work.writer.cancel_run(&leg.repo, run.id) {
+                Ok(()) => said.train(
+                    Tone::Plain,
+                    format!(
+                        "{}: CI run {} ({}) of {which} is cancelled",
+                        train.label(),
+                        run.id,
+                        run.workflow
+                    ),
+                ),
+                Err(e) => said.train(
+                    Tone::Warn,
+                    format!(
+                        "{}: CI run {} ({}) of {which} is not cancelled: {e:#}",
+                        train.label(),
+                        run.id,
+                        run.workflow
+                    ),
+                ),
+            }
+        }
+    }
 }
 
 /// Whether the commit `rev` has a `swl.toml`.
@@ -2355,6 +2430,7 @@ fn roll_forward(
     base: &FetchedBase,
     said: &mut Said,
 ) -> Result<LegEnd> {
+    let old = leg.clone();
     let mut head = base.tip.clone();
     for r in &leg.riders {
         if bump::is_ancestor(&base.src, &r.head, &head) {
@@ -2393,6 +2469,9 @@ fn roll_forward(
             .with_context(|| format!("pushing {}", branch(&leg.repo)))?;
         let body = mr_body(train, leg, &base.branch);
         leg.mr = train_mr(work, &leg.repo, &base.branch, &body)?;
+    }
+    if leg.head != old.head {
+        cancel_leg_runs(work, train, &old, said);
     }
     said.train(
         Tone::Plain,

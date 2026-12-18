@@ -49,7 +49,8 @@ pub struct RepoConfig {
     /// A read-only checkout on `master` that `swl views` fast-forwards.
     pub view: Option<PathBuf>,
     /// Workflow file names (`fork-pr.yaml`) whose unfinished runs of an MR
-    /// `swl land` and `swl bump` cancel once the MR has landed.
+    /// `swl land` and `swl bump` cancel once the MR has landed, and the
+    /// merge train once its train MR's head is replaced.
     #[serde(default)]
     pub cancel_after_merge: Vec<String>,
     /// The git URL that `swl ws clone` clones a missing source from, as the

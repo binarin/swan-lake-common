@@ -6,9 +6,10 @@
 //! is marked ready as it boards; what is left out of a train (red, a draft
 //! without `WIP:`, unpublished, conflicting, a shared change whole) and
 //! red trains are parked and notified; a train is built again when a
-//! master moves under it, and a leg whose push meets a moved master rolls
-//! forward; an MR queued with `--direct` cancels a train that has not
-//! begun landing, and the next one forms on it; `--watch` ends with how
+//! master moves under it, the old head's CI runs cancelled, and a leg
+//! whose push meets a moved master rolls forward; an MR queued with
+//! `--direct` cancels a train that has not begun landing, and the next one
+//! forms on it; `--watch` ends with how
 //! long the train and each MR took; two bumps of swl's version merge with
 //! swl's driver into one past both;
 //! `swl land --all` takes what is ready and says why the rest is left out,
@@ -18,7 +19,9 @@ mod support;
 
 use std::{fs, path::PathBuf, process::Output};
 
-use support::{Forge, VERSION_ATTRIBUTES, VERSION_FILE, failed, git_in, stdout, text, version_nix};
+use support::{
+    Forge, VERSION_ATTRIBUTES, VERSION_FILE, failed, git_in, mr_run, stdout, text, version_nix,
+};
 
 const SL: &str = "swan-lake";
 const NC: &str = "nixos-config";
@@ -1288,6 +1291,75 @@ fn a_consumers_master_moved_rebuilds_its_leg_alone_and_commons_every_leg_nothing
 }
 
 #[test]
+fn a_rebuilt_leg_has_its_old_heads_runs_cancelled_a_kept_one_keeps_them_a_refusal_warns() {
+    let t = Trains::with_nixos_config("train-cancel-old");
+    t.f.set_cancel_after_merge(SL, &["fork-pr.yaml"]);
+    t.f.set_cancel_after_merge(NC, &["fork-pr.yaml"]);
+    t.mr(SL, 1, "one.txt", "one");
+    t.mr(NC, 1, "one.txt", "nc one");
+    t.behind(SL);
+    t.behind(NC);
+    stdout(&t.queue(&["swan-lake#1", "nixos-config#1"]));
+    let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
+    let (sl, nc) = (Trains::head(&train, SL), Trains::head(&train, NC));
+    let mr = |repo: &str| Trains::leg(&t.train(), repo)["mr"].as_u64().unwrap();
+    let (sl_mr, nc_mr) = (mr(SL), mr(NC));
+    assert!(sl_mr != 0 && nc_mr != 0, "each leg has a train MR");
+    t.f.api
+        .add_run(SL, mr_run(31, "fork-pr.yaml", "running", sl_mr, &sl));
+    t.f.api
+        .add_run(NC, mr_run(32, "fork-pr.yaml", "running", nc_mr, &nc));
+    // Another workflow's run and a finished one: left as they are.
+    t.f.api
+        .add_run(NC, mr_run(33, "check.yaml", "running", nc_mr, &nc));
+    t.f.api
+        .add_run(NC, mr_run(34, "fork-pr.yaml", "success", nc_mr, &nc));
+    // nixos-config's master moves: its old head's run is cancelled;
+    // swan-lake's leg, kept, keeps its run.
+    let moved = t.f.commit_on_forge(NC, "master", "nc pushed");
+    t.wait_until("nixos-config's leg rebuilt", || {
+        Trains::leg(&t.train(), NC)["base"] == moved.as_str()
+    });
+    let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
+    let nc_again = Trains::head(&train, NC);
+    assert_ne!(nc_again, nc);
+    assert_eq!(Trains::head(&train, SL), sl);
+    assert_eq!(t.f.api.run_status(NC, 32), "cancelled");
+    assert_eq!(t.f.api.run_status(NC, 33), "running");
+    assert_eq!(t.f.api.run_status(SL, 31), "running");
+    let log = t.log();
+    assert!(
+        log.contains(&format!(
+            "train 1: CI run 32 (fork-pr.yaml) of nixos-config#{nc_mr} at {} is cancelled",
+            short(&nc)
+        )),
+        "{log}"
+    );
+    // A refused cancel is a warning: the train goes on and lands.
+    t.f.api.refuse_cancel(NC, true);
+    t.f.api
+        .add_run(NC, mr_run(35, "fork-pr.yaml", "running", nc_mr, &nc_again));
+    let moved = t.f.commit_on_forge(NC, "master", "nc pushed again");
+    t.wait_until("nixos-config's leg rebuilt again", || {
+        Trains::leg(&t.train(), NC)["base"] == moved.as_str()
+    });
+    let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
+    assert_eq!(t.f.api.run_status(NC, 35), "running");
+    let log = t.log();
+    assert!(
+        log.contains(&format!(
+            "train 1: CI run 35 (fork-pr.yaml) of nixos-config#{nc_mr} at {} is not cancelled: ",
+            short(&nc_again)
+        )),
+        "{log}"
+    );
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(NC, "master"), Trains::head(&train, NC));
+    assert_eq!(t.f.api.run_status(SL, 31), "running");
+}
+
+#[test]
 fn a_consumer_push_that_meets_a_moved_master_rolls_forward_after_common_landed() {
     let t = Trains::with_nixos_config("train-roll-forward");
     t.mr(COMMON, 1, "common.txt", "common 1");
@@ -1313,9 +1385,14 @@ fn a_consumer_push_that_meets_a_moved_master_rolls_forward_after_common_landed()
             done = done.display()
         ),
     );
+    t.f.set_cancel_after_merge(NC, &["fork-pr.yaml"]);
     stdout(&t.queue(&["swan-lake#2", "nixos-config#1"]));
     let train = t.wait_for_train(&["swan-lake#2", "nixos-config#1"]);
     let common_head = train["common_head"].as_str().unwrap().to_string();
+    let nc_mr = Trains::leg(&train, NC)["mr"].as_u64().unwrap();
+    let nc_head = Trains::head(&train, NC);
+    t.f.api
+        .add_run(NC, mr_run(41, "fork-pr.yaml", "running", nc_mr, &nc_head));
     t.set_ci(&train, "success");
     // Common and swan-lake land; nixos-config's leg is rolled forward onto
     // its moved master, its CI to run again.
@@ -1333,6 +1410,8 @@ fn a_consumer_push_that_meets_a_moved_master_rolls_forward_after_common_landed()
     });
     assert_eq!(t.f.api.pr_state(NC, 1), "open");
     assert_eq!(t.state("nixos-config#1").as_deref(), Some("in-train"));
+    // The replaced head's run is cancelled.
+    assert_eq!(t.f.api.run_status(NC, 41), "cancelled");
     let rolled = t.train();
     let head = Trains::head(&rolled, NC);
     assert_eq!(t.branch_head(NC).as_deref(), Some(head.as_str()));
