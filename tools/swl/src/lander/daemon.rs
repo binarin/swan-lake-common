@@ -1,15 +1,16 @@
 //! The lander process, `swl lander-daemon`, which `swl land` starts. It
-//! takes the daemon lock (waiting for a lander that restarts to end its
-//! run; a lander of the same swl that runs already leaves it be), listens
-//! on the socket, and runs the engine on its main thread: take up the
-//! queue, look, write back, then wait for the next `--interval` or a
-//! client's hello. It logs each entry's lines, updates the views after a
+//! needs fj's login, takes the daemon lock (waiting for a lander that
+//! restarts to end its run; a lander of the same swl that runs already
+//! leaves it be), listens on the socket, and runs the engine on its main
+//! thread: take up the queue, look, write back, then wait for the next
+//! `--interval` or a client's hello. It logs each entry's lines, updates the views after a
 //! look that landed something ([`update_views`]), notifies when an entry is
 //! parked and when the queue drains, lets go of the repos' locks then, and
 //! exits after [`IDLE`] without work, when a client runs another swl, or
 //! when its directory is gone. A queue that a newer swl wrote
 //! ([`queue::NewerQueue`]) it leaves be, without work, until that swl's
-//! hello restarts it.
+//! hello restarts it. One that gives up before it listens records why
+//! ([`StartFailed`]).
 
 use std::{
     collections::BTreeSet,
@@ -41,6 +42,7 @@ use super::{
     notify::notify,
     paths::Paths,
     queue,
+    start_failed::StartFailed,
     train::Trains,
 };
 
@@ -78,6 +80,16 @@ pub(crate) fn run(config: &Config, log_file: Option<&Path>) -> Result<ExitCode> 
     };
     let log = Log::open(&log_path)?;
     let mine = super::version();
+    // Without fj's login the lander could push and merge nothing: it gives
+    // up before it waits for the lock, so that its starter hears why.
+    let writer = match forge::FjWriter::from_env() {
+        Ok(w) => w,
+        Err(e) => {
+            record_start_failed(&paths, &log, &mine, &e);
+            log.line(None, &format!("error: {e:#}; exits"));
+            return Ok(ExitCode::from(2));
+        }
+    };
     let mut lock = paths.open_daemon_lock()?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -107,13 +119,20 @@ pub(crate) fn run(config: &Config, log_file: Option<&Path>) -> Result<ExitCode> 
             paths.umbrella.display()
         ),
     );
-    let ended = listen(&paths, &mine, &log).and_then(|(wake, restart)| {
-        let why = serve(config, &paths, &log, &wake, &restart);
-        if let Ok(socket) = paths.socket() {
-            let _ = std::fs::remove_file(socket);
+    StartFailed::clear(&paths);
+    let ended = match listen(&paths, &mine, &log) {
+        Ok((wake, restart)) => {
+            let why = serve(config, &paths, &log, &writer, &wake, &restart);
+            if let Ok(socket) = paths.socket() {
+                let _ = std::fs::remove_file(socket);
+            }
+            why
         }
-        why
-    });
+        Err(e) => {
+            record_start_failed(&paths, &log, &mine, &e);
+            Err(e)
+        }
+    };
     let code = match &ended {
         Ok(why) => {
             log.line(None, &format!("exits: {why}"));
@@ -127,6 +146,19 @@ pub(crate) fn run(config: &Config, log_file: Option<&Path>) -> Result<ExitCode> 
     let _ = queue::update(&paths, |q| q.running = None);
     let _ = lock.unlock();
     Ok(code)
+}
+
+/// Records why this lander, of the swl `mine`, did not start: `e`.
+fn record_start_failed(paths: &Paths, log: &Log, mine: &str, e: &anyhow::Error) {
+    let failed = StartFailed {
+        version: mine.to_string(),
+        pid: std::process::id(),
+        at: log::now_secs(),
+        error: format!("{e:#}"),
+    };
+    if let Err(w) = failed.write(paths) {
+        log.line(None, &format!("warning: {w:#}"));
+    }
 }
 
 /// Listens on the socket, on a thread of its own: each hello wakes the
@@ -193,6 +225,7 @@ fn serve(
     config: &Config,
     paths: &Paths,
     log: &Log,
+    writer: &forge::FjWriter,
     woken: &mpsc::Receiver<()>,
     restart: &AtomicBool,
 ) -> Result<String> {
@@ -201,7 +234,6 @@ fn serve(
     let interval = seconds(INTERVAL_ENV, INTERVAL);
     let idle = seconds(IDLE_ENV, IDLE);
     let reader = forge::ForgeReader::from_env();
-    let writer = forge::FjWriter::from_env()?;
     let history = ancestry::RemoteHistory::from_env();
     let swl = crate::swl_exe()?;
     let opts = land::Options {
@@ -217,7 +249,7 @@ fn serve(
         config,
         &paths.umbrella,
         &reader,
-        &writer,
+        writer,
         &history,
         &swl,
         follow::inner_options(&opts),
@@ -244,7 +276,7 @@ fn serve(
         config,
         &paths.umbrella,
         &reader,
-        &writer,
+        writer,
         trains_lock,
         restart,
         log.sink(),

@@ -5604,6 +5604,54 @@ fn lander_refuses_what_is_for_foreground_and_queues_nothing_without_a_login() {
 }
 
 #[test]
+fn a_lander_that_cannot_start_is_reported_and_not_started_again_at_once() {
+    let t = Change::new("lander-start-failed");
+    stdout(&t.queue(&["SL-0020-land"]));
+    t.wait_until("a lander", || t.f.lander_pid().is_some());
+    t.f.kill_lander();
+    let logs = || {
+        fs::read_dir(t.f.root.join(".swl-lander/log"))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(logs(), 1);
+    // The queue has work and no lander runs: ls, without fj's login,
+    // starts one, which gives up at once; ls says why.
+    let reason = "swl writes to the forge with fj's login, and there is none for ";
+    let out = t.f.swl(&t.f.root, &["ls", "--local"]);
+    let warning = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        warning.contains("the lander's queue has work, but the lander did not start: ")
+            && warning.contains(reason),
+        "{warning}"
+    );
+    let ls = stdout(&out);
+    assert!(
+        ls.contains("\n  the lander did not start at ") && ls.contains(reason),
+        "{ls}"
+    );
+    assert_eq!(logs(), 2);
+    // The next command starts none, and says why.
+    let out = t.f.swl(&t.f.root, &["ls", "--local"]);
+    let warning = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        warning.contains("the lander's queue has work, but the lander did not start at ")
+            && warning.contains(reason)
+            && warning.contains("swl tries again from "),
+        "{warning}"
+    );
+    assert_eq!(logs(), 2);
+    assert_eq!(t.f.lander_pid(), None);
+    // swl land with fj's login starts one at once, which forgets the
+    // failed start.
+    let said = stdout(&t.queue(&["SL-0020-land"]));
+    assert!(said.contains("swl land: started the lander; "), "{said}");
+    assert!(!t.f.root.join(".swl-lander/start-failed").exists());
+    let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
+    assert!(!ls.contains("did not start"), "{ls}");
+}
+
+#[test]
 fn lander_queue_of_a_newer_swl_says_to_update_and_is_left_as_it_is() {
     let t = Change::new("lander-newer-queue");
     // A queue that a newer swl wrote, in a format this one does not know.
