@@ -2759,12 +2759,12 @@ entry, its lanes, stage (`queued`, `running`, `waits: nobody`, `lands
 with`, `in train`, or parked) and what it waits on, a parked one with
 when it was parked (`stopped (anyone)  parked 1h02m ago: <reason>`);
 the running train's row (`train 3`, its repos, what it waits for and
-its MRs) with a sub-row per leg (named by its MR, `<repo>#<n>`, a link, by `swl-train/<repo>`
-until the MR is opened, or by its repo when it has nothing to test; its
-CI, its MRs and its relock; by its MR with `its own CI` when that MR's CI
-is the leg's); a train of one MR has no rows of its own, the MR's row
-(`in train`, `train 3: CI pending in swan-lake#12`) stands for it; then
-the bump when one is due. An entry that
+its MRs) with a sub-row per leg (named by its MR, `<repo>#<n>`, a
+link, by `swl-train/<repo>` until the MR is opened, or by its repo when
+it has nothing to test; its CI, its MRs and its relock; by its MR with
+`its own CI` when that MR's CI is the leg's); a train of one MR has no
+rows of its own, the MR's row (`in train`, `train 3: CI pending in
+swan-lake#12`) stands for it; then the bump when one is due. An entry that
 boards, queued while a train runs, says `queued: for the train after
 train 3`. Each MR that an entry's `swl.toml` names and that is not queued
 itself has a row of its own right after that entry, a link, in its state:
