@@ -331,6 +331,9 @@
 
 (add-hook 'haskell-mode-hook 'b/haskell-mode-hook)
 
+(declare-function ghostel "ghostel" (&optional arg))
+(defvar ghostel-buffer-name)
+
 (defun b/project-ghostel (num)
   (interactive (list (or (and (symbolp (event-basic-type last-command-event))
                               (let ((name (symbol-name (event-basic-type last-command-event))))
@@ -350,8 +353,6 @@
   :defer nil
   :bind (:map project-prefix-map
               ("<f1>" . b/project-ghostel)
-              ("<f2>" . b/project-ghostel))
-  :config
-  (add-to-list 'ghostel-tramp-shells '("rpc" login-shell)))
+              ("<f2>" . b/project-ghostel)))
 
 (provide 'b-prog-modes)

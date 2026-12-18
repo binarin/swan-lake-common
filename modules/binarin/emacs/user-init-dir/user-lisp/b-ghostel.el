@@ -18,6 +18,7 @@
          ("m" . ghostel-project)
          ("M" . ghostel-project-list-buffers))
   :config
+  (add-to-list 'ghostel-tramp-shells '("rpc" login-shell))
   (add-to-list 'project-switch-commands '(ghostel-project "Ghostel") t)
   (add-to-list 'project-switch-commands '(ghostel-project-list-buffers "Ghostel buffers") t)
   (add-to-list 'ghostel-eval-cmds '("magit-status-setup-buffer" magit-status-setup-buffer)))
