@@ -2,16 +2,18 @@
 //! a table with a row per item (its stage, what it waits on, how long it
 //! has taken), under a line with a spinner and what the run does now
 //! (`landing swan-lake#12: fetching swan-lake`, `next look in 7s`), with
-//! the last lines of the runs under it, on a screen
-//! cleared at the start and redrawn from its top each time, so that the
-//! table stays where it is and the lines scroll under it; plain ANSI
-//! cursor moves (no terminal library). Elsewhere: the lines of the runs as
-//! they come. At the end, both: every line, then the table as the
-//! summary, which stays.
+//! the last lines of the runs under it, in the terminal's alternate screen,
+//! redrawn from its top each time, so that the table stays where it is
+//! and the lines scroll under it, and what the terminal showed before is
+//! still there after it; plain ANSI cursor moves (no terminal library).
+//! Elsewhere: the lines of the runs as they come. At the end, both: every
+//! line, then the table as the summary, which stays (live: back on the
+//! normal screen).
 
 use std::{
     io::Write,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -73,9 +75,10 @@ enum Out {
     Sink(Sink),
     #[cfg(test)]
     Captured(Vec<String>),
-    /// The bytes written, as a terminal gets them.
+    /// The bytes written, as a terminal gets them; shared, so that a test
+    /// sees also what a display writes as it is dropped.
     #[cfg(test)]
-    Terminal(String),
+    Terminal(std::sync::Arc<std::sync::Mutex<String>>),
 }
 
 /// A [`LineSink`], as [`Out`] holds it.
@@ -96,8 +99,9 @@ pub(crate) struct Display {
     out: Out,
     /// Every line of the runs so far.
     log: Vec<String>,
-    /// Whether the screen was cleared for the first frame.
-    cleared: bool,
+    /// Whether the frames are drawn in the alternate screen, entered at the
+    /// first one.
+    alternate: bool,
     /// Asks the terminal's rows and columns; each frame does, so that a
     /// frame after a resize fits the terminal as it is now.
     measure: fn() -> Option<(usize, usize)>,
@@ -118,7 +122,7 @@ impl Display {
             live,
             out: Out::Stdout,
             log: Vec::new(),
-            cleared: false,
+            alternate: false,
             measure: terminal_size,
             begun: false,
             made: Instant::now(),
@@ -133,7 +137,7 @@ impl Display {
             live: false,
             out: Out::Sink(Sink(sink)),
             log: Vec::new(),
-            cleared: false,
+            alternate: false,
             measure: terminal_size,
             begun: true,
             made: Instant::now(),
@@ -154,7 +158,7 @@ impl Display {
             live: false,
             out: Out::Captured(Vec::new()),
             log: Vec::new(),
-            cleared: false,
+            alternate: false,
             measure: terminal_size,
             begun: false,
             made: Instant::now(),
@@ -171,29 +175,36 @@ impl Display {
     /// [`Display::captured_live`], of `cmd`.
     #[cfg(test)]
     pub(crate) fn captured_live_for(cmd: &'static str) -> Self {
-        Self {
-            live: true,
-            ..Self::captured_for(cmd)
-        }
+        let mut display = Self::captured_for(cmd);
+        display.live = true;
+        display
     }
 
     /// A live display that keeps the bytes it writes, on a terminal whose
     /// size `measure` says, for tests.
     #[cfg(test)]
     fn on_terminal(measure: fn() -> Option<(usize, usize)>) -> Self {
-        Self {
-            out: Out::Terminal(String::new()),
-            measure,
-            ..Self::captured_live()
-        }
+        let mut display = Self::captured_live();
+        display.out = Out::Terminal(Default::default());
+        display.measure = measure;
+        display
     }
 
     /// The bytes written since the last call, of [`Display::on_terminal`].
     #[cfg(test)]
     fn written(&mut self) -> String {
         match &mut self.out {
-            Out::Terminal(text) => std::mem::take(text),
+            Out::Terminal(text) => std::mem::take(&mut *text.lock().unwrap()),
             _ => String::new(),
+        }
+    }
+
+    /// What [`Display::on_terminal`] writes to, kept past the display.
+    #[cfg(test)]
+    fn terminal(&self) -> std::sync::Arc<std::sync::Mutex<String>> {
+        match &self.out {
+            Out::Terminal(text) => text.clone(),
+            _ => panic!("not on a terminal"),
         }
     }
 
@@ -222,6 +233,7 @@ impl Display {
             Out::Captured(lines) => lines.push(anstream::adapter::strip_str(line).to_string()),
             #[cfg(test)]
             Out::Terminal(text) => {
+                let mut text = text.lock().unwrap();
                 text.push_str(line);
                 text.push('\n');
             }
@@ -412,38 +424,34 @@ impl Display {
     }
 
     /// Draws `frame` at the top of the screen, over the one drawn last,
-    /// and clears what is below it; the screen is cleared first the first
-    /// time. From the top rather than back over the last frame, so that the
-    /// table stays put also after something else wrote to the terminal.
-    /// Without the terminal's line wrap while drawing, so that a line wider
-    /// than [`fit`] reckons (wide characters) is cut there rather than
-    /// taking two lines.
+    /// and clears what is below it; the first time, in the alternate
+    /// screen, which the terminal clears as it enters it. From the top
+    /// rather than back over the last frame, so that the table stays put
+    /// also after something else wrote to the terminal. Without the
+    /// terminal's line wrap while drawing, so that a line wider than [`fit`]
+    /// reckons (wide characters) is cut there rather than taking two lines.
     fn draw(&mut self, frame: &[String]) {
+        if !self.alternate && matches!(self.out, Out::Stdout) {
+            leave_alternate_on_signal();
+        }
         let text = self.drawing(frame);
-        match &mut self.out {
-            Out::Stdout => {
-                let mut stdout = std::io::stdout();
-                let _ = stdout.write_all(text.as_bytes());
-                let _ = stdout.flush();
-            }
-            Out::Sink(_) => {}
-            #[cfg(test)]
-            Out::Captured(lines) => lines.extend(
+        #[cfg(test)]
+        if let Out::Captured(lines) = &mut self.out {
+            lines.extend(
                 frame
                     .iter()
                     .map(|l| anstream::adapter::strip_str(l).to_string()),
-            ),
-            #[cfg(test)]
-            Out::Terminal(written) => written.push_str(&text),
+            );
         }
+        self.write_raw(&text);
     }
 
     /// The bytes that [`Display::draw`] writes.
     fn drawing(&mut self, frame: &[String]) -> String {
         let mut text = String::new();
-        if !self.cleared {
-            self.cleared = true;
-            text.push_str("\x1b[2J");
+        if !self.alternate {
+            self.alternate = true;
+            text.push_str(ENTER_ALTERNATE);
         }
         text.push_str("\x1b[?7l\x1b[H");
         for l in frame {
@@ -454,7 +462,34 @@ impl Display {
         text
     }
 
-    /// The end, `took` after the start: live, the screen is cleared for
+    /// Back to the normal screen, if a frame was drawn in the alternate one.
+    fn leave_alternate(&mut self) {
+        if self.alternate {
+            self.alternate = false;
+            self.write_raw(LEAVE_ALTERNATE);
+            if matches!(self.out, Out::Stdout) {
+                IN_ALTERNATE.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// `text` as it is, to a terminal; nothing elsewhere.
+    fn write_raw(&mut self, text: &str) {
+        match &mut self.out {
+            Out::Stdout => {
+                let mut stdout = std::io::stdout();
+                let _ = stdout.write_all(text.as_bytes());
+                let _ = stdout.flush();
+            }
+            Out::Sink(_) => {}
+            #[cfg(test)]
+            Out::Captured(_) => {}
+            #[cfg(test)]
+            Out::Terminal(written) => written.lock().unwrap().push_str(text),
+        }
+    }
+
+    /// The end, `took` after the start: live, back on the normal screen,
     /// every line of the runs; then the table as the summary.
     pub(crate) fn finish(&mut self, rows: &[TableRow], took: Duration) {
         let counts = match landed(rows) {
@@ -465,11 +500,11 @@ impl Display {
         self.finish_with(&header, &table_lines(rows, None, true));
     }
 
-    /// The end: live, the screen is cleared for every line of the runs;
+    /// The end: live, back on the normal screen, every line of the runs;
     /// then `<cmd>: <header>` and `body`, the summary.
     pub(crate) fn finish_with(&mut self, header: &str, body: &[String]) {
         if self.live {
-            self.draw(&[]);
+            self.leave_alternate();
             let log = std::mem::take(&mut self.log);
             log.iter().for_each(|l| self.emit(l));
         }
@@ -486,6 +521,66 @@ impl Display {
     /// would wrap and scroll its lines, leaving copies above the next frame.
     fn terminal_size(&self) -> (usize, usize) {
         (self.measure)().unwrap_or((24, 80))
+    }
+}
+
+/// A run that ends with an error leaves no terminal in the alternate screen.
+impl Drop for Display {
+    fn drop(&mut self) {
+        self.leave_alternate();
+    }
+}
+
+/// Enters the alternate screen, saving the cursor; the terminal clears it.
+const ENTER_ALTERNATE: &str = "\x1b[?1049h";
+
+/// Back to the normal screen and its cursor, line wrap on: a signal may
+/// come while a frame is drawn without it.
+const LEAVE_ALTERNATE: &str = "\x1b[?1049l\x1b[?7h";
+
+/// Whether a live display on stdout is in the alternate screen, for
+/// [`on_signal`].
+static IN_ALTERNATE: AtomicBool = AtomicBool::new(false);
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+    fn raise(signum: i32) -> i32;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+}
+
+/// Marks stdout as in the alternate screen and, once per process, makes
+/// SIGINT (Ctrl-C) and SIGTERM leave it before they end the process as
+/// they would have; a signal the process ignores stays ignored.
+fn leave_alternate_on_signal() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    IN_ALTERNATE.store(true, Ordering::SeqCst);
+    INSTALLED.call_once(|| {
+        for sig in [SIGINT, SIGTERM] {
+            let handler = on_signal as extern "C" fn(i32) as usize;
+            // SAFETY: on_signal does only async-signal-safe things: an
+            // atomic load, write(2), signal(2) and raise(3).
+            if unsafe { signal(sig, handler) } == SIG_IGN {
+                unsafe { signal(sig, SIG_IGN) };
+            }
+        }
+    });
+}
+
+extern "C" fn on_signal(sig: i32) {
+    if IN_ALTERNATE.load(Ordering::SeqCst) {
+        // SAFETY: a static string; a failed write leaves nothing to do.
+        unsafe { write(1, LEAVE_ALTERNATE.as_ptr().cast(), LEAVE_ALTERNATE.len()) };
+    }
+    // SAFETY: back to the default action, which the raised signal then
+    // takes once this handler returns.
+    unsafe {
+        signal(sig, SIG_DFL);
+        raise(sig);
     }
 }
 
@@ -913,17 +1008,52 @@ mod tests {
     }
 
     #[test]
-    fn each_frame_is_drawn_from_the_top_of_a_screen_cleared_once() {
+    fn each_frame_is_drawn_from_the_top_of_the_alternate_screen_entered_once() {
         let mut d = Display::captured();
         let frame = ["header".to_string(), "  a#1  queued".to_string()];
         assert_eq!(
             d.drawing(&frame),
-            "\x1b[2J\x1b[?7l\x1b[Hheader\x1b[K\n  a#1  queued\x1b[K\n\x1b[J\x1b[?7h"
+            "\x1b[?1049h\x1b[?7l\x1b[Hheader\x1b[K\n  a#1  queued\x1b[K\n\x1b[J\x1b[?7h"
         );
         assert_eq!(
             d.drawing(&frame[..1]),
             "\x1b[?7l\x1b[Hheader\x1b[K\n\x1b[J\x1b[?7h"
         );
+    }
+
+    #[test]
+    fn the_summary_comes_on_the_normal_screen_after_the_frames() {
+        let mut d = Display::on_terminal(|| Some((12, 80)));
+        let rows = [row("a#1", "queued", "", None)];
+        let (left, every) = (Duration::from_secs(60), Duration::from_secs(10));
+        d.log(&["swl land: a#1".into()]);
+        d.table(&rows, left, every, "landing a#1");
+        assert!(d.written().starts_with(ENTER_ALTERNATE));
+        d.finish(&[row("a#1", "landed", "", Some(70))], left);
+        let written = d.written();
+        let summary = written
+            .strip_prefix(LEAVE_ALTERNATE)
+            .unwrap_or_else(|| panic!("{written:?}"));
+        assert!(!summary.contains("\x1b[?1049"), "{summary:?}");
+        assert!(summary.starts_with("swl land: a#1\n"), "{summary:?}");
+        let terminal = d.terminal();
+        drop(d);
+        assert_eq!(*terminal.lock().unwrap(), "", "left once");
+    }
+
+    #[test]
+    fn a_live_display_dropped_before_its_end_leaves_the_alternate_screen() {
+        let mut d = Display::on_terminal(|| Some((12, 80)));
+        let terminal = d.terminal();
+        d.screen("header", &[], "waiting");
+        assert!(d.written().starts_with(ENTER_ALTERNATE));
+        drop(d);
+        assert_eq!(*terminal.lock().unwrap(), LEAVE_ALTERNATE);
+
+        let d = Display::on_terminal(|| Some((12, 80)));
+        let terminal = d.terminal();
+        drop(d);
+        assert_eq!(*terminal.lock().unwrap(), "", "no frame, nothing to leave");
     }
 
     #[test]
