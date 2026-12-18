@@ -1,4 +1,4 @@
-{ inputs, ... }:
+{ inputs, self, ... }:
 let
   module = {
     key = "swan-lake-common.modules.nixos.telemetry-shipper";
@@ -14,6 +14,9 @@ in
     { pkgs, ... }:
     {
       ciMatrixSystems = [ "test-telemetry-shipper" ];
-      tests = import ./_tests.nix { inherit pkgs inputs module; };
+      tests = import ./_tests.nix {
+        inherit pkgs inputs module;
+        monitored = self.nixosModules.monitored;
+      };
     };
 }
