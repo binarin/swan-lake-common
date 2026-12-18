@@ -349,10 +349,9 @@
   :ensure nil
   :defer nil
   :bind (:map project-prefix-map
-              (("<f1>" . b/project-ghostel)
-               ("<f2>" . b/project-ghostel))))
+              ("<f1>" . b/project-ghostel)
+              ("<f2>" . b/project-ghostel))
   :config
-  (add-to-list 'ghostel-tramp-shells '("rpc" login-shell))
-  )
+  (add-to-list 'ghostel-tramp-shells '("rpc" login-shell)))
 
 (provide 'b-prog-modes)
