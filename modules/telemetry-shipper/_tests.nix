@@ -1,11 +1,13 @@
-# Evaluation checks of the shipper's unit and the Collector's
-# configuration. Building the test runs `otelcol validate` on it, with a
-# stand-in password. The shipping itself is swan-lake's telemetry VM test,
+# Evaluation checks of the shipper's units and the Collector's
+# configuration, and of its refusal to run beside monitored's metrics.
+# Building the test runs `otelcol validate` on it, with a stand-in
+# password. The shipping itself is swan-lake's telemetry VM test,
 # against its ClickHouse.
 {
   pkgs,
   inputs,
   module,
+  monitored,
 }:
 let
   inherit (pkgs) lib;
@@ -37,6 +39,18 @@ let
 
   direct = nixos { };
   proxied = nixos { swanLake.telemetryShipper.proxy = "http://127.0.0.1:1055"; };
+  logsOnly = nixos { swanLake.telemetryShipper.metrics.enable = false; };
+  withMonitored =
+    exportMetrics:
+    nixos {
+      imports = [ monitored ];
+      swanLake.exportMetrics = {
+        enable = exportMetrics;
+        remoteWriteUrl = "http://192.0.2.1:8428/api/v1/write";
+      };
+    };
+  failedAssertions = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
+  nodeExporter = cfg: cfg.systemd.services.prometheus-node-exporter;
 
   service = cfg: cfg.systemd.services.opentelemetry-collector;
 
@@ -56,6 +70,49 @@ let
         validatedAtBuild = true;
         journal = [ "systemd-journal" ];
       };
+    };
+
+    # On loopback only, with the default collectors off, and the D-Bus
+    # socket that the systemd collector needs allowed by the sandbox.
+    node-exporter =
+      let
+        unit = nodeExporter direct;
+      in
+      {
+        actual = {
+          loopback = lib.hasInfix "--web.listen-address 127.0.0.1:9100" unit.serviceConfig.ExecStart;
+          noDefaults = lib.hasInfix "--collector.disable-defaults" unit.serviceConfig.ExecStart;
+          dbus = lib.elem "AF_UNIX" unit.serviceConfig.RestrictAddressFamilies;
+        };
+        expected = {
+          loopback = true;
+          noDefaults = true;
+          dbus = true;
+        };
+      };
+
+    logs-only = {
+      actual = logsOnly.services.prometheus.exporters.node.enable;
+      expected = false;
+    };
+
+    # monitored imported but off: the shipper's node_exporter alone.
+    monitored-off = {
+      actual = {
+        assertions = failedAssertions (withMonitored false);
+        nodeExporter = (withMonitored false).services.prometheus.exporters.node.enable;
+      };
+      expected = {
+        assertions = [ ];
+        nodeExporter = true;
+      };
+    };
+
+    monitored-on-conflicts = {
+      actual = failedAssertions (withMonitored true);
+      expected = [
+        "swanLake.telemetryShipper.metrics and swanLake.exportMetrics cannot both be enabled"
+      ];
     };
 
     disabled-is-inert = {
@@ -80,9 +137,10 @@ in
       {
         passAsFile = [ "report" ];
         inherit report;
-        checks = direct.system.checks ++ proxied.system.checks;
+        checks = direct.system.checks ++ proxied.system.checks ++ logsOnly.system.checks;
         direct = direct.services.opentelemetry-collector.configFile;
         proxied = proxied.services.opentelemetry-collector.configFile;
+        logsOnly = logsOnly.services.opentelemetry-collector.configFile;
         password = "\${file:/run/opentelemetry-collector/clickhouse-password}";
         nativeBuildInputs = [ pkgs.yq-go ];
       }
@@ -115,6 +173,21 @@ in
         expect "$direct" .receivers.journald.storage file_storage/journald
         expect "$direct" .receivers.journald.convert_to_semantic_conventions true
         expect "$direct" '.service.pipelines.logs.receivers | join(",")' journald
+        expect "$direct" "$e.metrics_tables.sum.name" otel_metrics_sum
+        expect "$direct" "$e.metrics_tables.exponential_histogram.name" otel_metrics_exponential_histogram
+        h=.receivers.host_metrics
+        expect "$direct" "$h.collection_interval" 10s
+        expect "$direct" "$h.scrapers | keys | sort | join(\",\")" cpu,disk,filesystem,hardware,load,memory,network,paging,processes,system
+        expect "$direct" "$h.scrapers.memory.metrics[\"system.linux.memory.available\"].enabled" true
+        expect "$direct" "$h.scrapers.filesystem.metrics[\"system.filesystem.utilization\"].enabled" true
+        expect "$direct" "$h.scrapers.cpu.metrics[\"system.cpu.utilization\"].enabled" true
+        expect "$direct" '.receivers.prometheus.config.scrape_configs[0].static_configs[0].targets[0]' 127.0.0.1:9100
+        expect "$direct" '.processors["transform/hostmetrics"].metric_statements[0]' 'set(resource.attributes["service.name"], "hostmetrics")'
+        expect "$direct" '.processors["transform/node_exporter"].metric_statements[0]' 'set(resource.attributes["service.name"], "node_exporter")'
+        expect "$direct" '.service.pipelines["metrics/hostmetrics"].processors | join(",")' transform/hostmetrics,cumulative_to_delta
+        expect "$direct" '.service.pipelines["metrics/node_exporter"].processors | join(",")' filter/systemd_unit_state,transform/node_exporter,cumulative_to_delta
+        expect "$logsOnly" '.service.pipelines | keys | join(",")' logs
+        expect "$logsOnly" '.receivers | keys | join(",")' journald
         echo "${toString (builtins.length (builtins.attrNames cases))} telemetry-shipper cases passed" > $out
       '';
 }

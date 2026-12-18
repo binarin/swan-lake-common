@@ -37,8 +37,9 @@
           cfg = config.swanLake.exportMetrics;
         in
         {
-          services.prometheus.exporters.node = {
-            enable = cfg.enable;
+          # Only when enabled: telemetry-shipper runs a node_exporter of its own.
+          services.prometheus.exporters.node = lib.mkIf cfg.enable {
+            enable = true;
             port = 9100;
             extraFlags = [
               "--collector.filesystem.fs-types-exclude='^(tmpfs|proc|sysfs|ramfs)'"

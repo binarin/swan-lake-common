@@ -1,8 +1,9 @@
-# Ships the machine's journal to the fleet's ClickHouse with the
-# OpenTelemetry Collector (services.opentelemetry-collector, the contrib
-# distribution): the journald receiver and the clickhouse exporter over
-# HTTP, into the OpenTelemetry schema's logs table, which the server
-# creates (the exporter's create_schema is off).
+# Ships the machine's journal and metrics to the fleet's ClickHouse with
+# the OpenTelemetry Collector (services.opentelemetry-collector, the contrib
+# distribution): the journald, hostmetrics and prometheus receivers and the
+# clickhouse exporter over HTTP, into the OpenTelemetry schema's logs and
+# metrics tables, which the server creates (the exporter's create_schema is
+# off).
 #
 # Journald's fields are mapped to OpenTelemetry's semantic conventions:
 # MESSAGE is the body, PRIORITY the severity, _HOSTNAME and the process's
@@ -16,6 +17,20 @@
 # Collector as a systemd credential, which the unit copies without its
 # newline into its runtime directory for the configuration's file
 # provider: it is in neither the Nix store nor the unit's environment.
+#
+# Metrics (`metrics.enable`) are scraped every `metrics.interval`: the
+# hostmetrics receiver for the kernel's counters, and a node_exporter on
+# loopback, owned by this module, for what hostmetrics lacks (pressure
+# stall information, mdraid, btrfs, systemd units, and textfile metrics
+# from scripts), through the prometheus receiver. The resource's
+# service.name is the source, hostmetrics or node_exporter. Monotonic
+# cumulative sums become deltas (cumulative_to_delta), so an increase over
+# a window is the sum of its values; the first point after every start of
+# the Collector is the baseline and is not sent. Of
+# node_systemd_unit_state, only the points of units failed at the time
+# are kept (state="failed" with the value 1): node_exporter has a series
+# for each of a unit's five states, 0 but for the current one, so no
+# failed units means no rows.
 #
 # Batches go out every `batchTimeout` at the latest. The sending queue is
 # on disk (file_storage in the state directory), blocks when full and
@@ -35,6 +50,17 @@ let
   format = pkgs.formats.yaml { };
 
   credential = "clickhouse-password";
+  # monitored's textfile directory and group, so that its producers write
+  # into it unchanged.
+  textfileDirectory = "/var/lib/prometheus-node-exporter-text-files";
+  textfileGroup = "node-exporter-textfile";
+  nodeExporter = config.services.prometheus.exporters.node;
+  setResource = service: {
+    metric_statements = [
+      ''set(resource.attributes["service.name"], "${service}")''
+      ''set(resource.attributes["host.name"], "${config.networking.hostName}")''
+    ];
+  };
   stateDirectory = "/var/lib/opentelemetry-collector";
   forever = {
     enabled = true;
@@ -53,20 +79,74 @@ let
       };
     };
 
-    receivers.journald = {
-      journalctl_path = "${config.systemd.package}/bin/journalctl";
-      storage = "file_storage/journald";
-      priority = cfg.priority;
-      convert_to_semantic_conventions = true;
-      retry_on_failure = forever;
-      operators = [
-        {
-          type = "copy";
-          from = ''attributes["journald._SYSTEMD_UNIT"]'';
-          to = ''resource["service.name"]'';
-          "if" = ''attributes["journald._SYSTEMD_UNIT"] != nil'';
-        }
-      ];
+    processors = lib.optionalAttrs cfg.metrics.enable {
+      "transform/hostmetrics" = setResource "hostmetrics";
+      "transform/node_exporter" = setResource "node_exporter";
+      "filter/systemd_unit_state" = {
+        error_mode = "ignore";
+        metric_conditions = [
+          ''metric.name == "node_systemd_unit_state" and (datapoint.attributes["state"] != "failed" or datapoint.value_double != 1.0)''
+        ];
+      };
+      cumulative_to_delta = { };
+    };
+
+    receivers = {
+      journald = {
+        journalctl_path = "${config.systemd.package}/bin/journalctl";
+        storage = "file_storage/journald";
+        priority = cfg.priority;
+        convert_to_semantic_conventions = true;
+        retry_on_failure = forever;
+        operators = [
+          {
+            type = "copy";
+            from = ''attributes["journald._SYSTEMD_UNIT"]'';
+            to = ''resource["service.name"]'';
+            "if" = ''attributes["journald._SYSTEMD_UNIT"] != nil'';
+          }
+        ];
+      };
+    }
+    // lib.optionalAttrs cfg.metrics.enable {
+      host_metrics = {
+        collection_interval = cfg.metrics.interval;
+        scrapers = {
+          cpu.metrics."system.cpu.utilization".enabled = true;
+          load = { };
+          memory.metrics = {
+            "system.memory.utilization".enabled = true;
+            "system.linux.memory.available".enabled = true;
+          };
+          paging = { };
+          disk = { };
+          # Virtual file systems, tmpfs among them, are left out by default;
+          # the store is a read-only view of the file system under it.
+          filesystem = {
+            exclude_mount_points = {
+              mount_points = [ "/nix/store" ];
+              match_type = "strict";
+            };
+            metrics."system.filesystem.utilization".enabled = true;
+          };
+          network = { };
+          processes = { };
+          system = { };
+          hardware = { };
+        };
+      };
+
+      prometheus = {
+        config.scrape_configs = [
+          {
+            job_name = "node_exporter";
+            scrape_interval = cfg.metrics.interval;
+            static_configs = [
+              { targets = [ "${nodeExporter.listenAddress}:${toString nodeExporter.port}" ]; }
+            ];
+          }
+        ];
+      };
     };
 
     exporters.clickhouse = {
@@ -74,6 +154,18 @@ let
       username = cfg.user;
       inherit password;
       logs_table_name = cfg.logsTable;
+      metrics_tables =
+        lib.genAttrs
+          [
+            "gauge"
+            "sum"
+            "histogram"
+            "exponential_histogram"
+            "summary"
+          ]
+          (type: {
+            name = "otel_metrics_${type}";
+          });
       create_schema = false;
       async_insert = true;
       timeout = "30s";
@@ -99,9 +191,30 @@ let
         "file_storage/journald"
         "file_storage/queue"
       ];
-      pipelines.logs = {
-        receivers = [ "journald" ];
-        exporters = [ "clickhouse" ];
+      pipelines = {
+        logs = {
+          receivers = [ "journald" ];
+          exporters = [ "clickhouse" ];
+        };
+      }
+      // lib.optionalAttrs cfg.metrics.enable {
+        "metrics/hostmetrics" = {
+          receivers = [ "host_metrics" ];
+          processors = [
+            "transform/hostmetrics"
+            "cumulative_to_delta"
+          ];
+          exporters = [ "clickhouse" ];
+        };
+        "metrics/node_exporter" = {
+          receivers = [ "prometheus" ];
+          processors = [
+            "filter/systemd_unit_state"
+            "transform/node_exporter"
+            "cumulative_to_delta"
+          ];
+          exporters = [ "clickhouse" ];
+        };
       };
       # No listener for the Collector's own metrics.
       telemetry.metrics.level = "none";
@@ -123,7 +236,7 @@ let
 in
 {
   options.swanLake.telemetryShipper = {
-    enable = lib.mkEnableOption "shipping the journal to ClickHouse with the OpenTelemetry Collector";
+    enable = lib.mkEnableOption "shipping the journal and metrics to ClickHouse with the OpenTelemetry Collector";
 
     package = lib.mkPackageOption pkgs "opentelemetry-collector-contrib" { };
 
@@ -162,7 +275,7 @@ in
     database = mkOption {
       type = types.str;
       default = "telemetry";
-      description = "The database of the logs table.";
+      description = "The database of the logs and metrics tables.";
     };
 
     logsTable = mkOption {
@@ -196,13 +309,41 @@ in
       type = types.ints.positive;
       default = 1000000;
       description = ''
-        The size of the on-disk sending queue, in log records; when it is
-        full, the receiver waits and the journal keeps the rest.
+        The size of each signal's on-disk sending queue, in log records
+        or metric data points. When the logs' is full, the receiver waits
+        and the journal keeps the rest; when the metrics' is, the scrapes
+        wait and are lost.
       '';
+    };
+
+    metrics = {
+      enable = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether to ship the host's metrics too, from hostmetrics and a
+          node_exporter of this module's own on loopback. It replaces
+          swanLake.exportMetrics, which cannot be on with it.
+        '';
+      };
+
+      interval = mkOption {
+        type = types.str;
+        default = "10s";
+        description = "How often the metrics are scraped.";
+      };
     };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        # Both would run the one node_exporter on :9100, with other collectors.
+        assertion = !(cfg.metrics.enable && config.swanLake.exportMetrics.enable or false);
+        message = "swanLake.telemetryShipper.metrics and swanLake.exportMetrics cannot both be enabled";
+      }
+    ];
+
     services.opentelemetry-collector = {
       enable = true;
       inherit (cfg) package;
@@ -222,6 +363,40 @@ in
           ${pkgs.coreutils}/bin/tr -d '\n' <"$CREDENTIALS_DIRECTORY/${credential}" >${passwordPath}
         '')
       ];
+    };
+
+    services.prometheus.exporters.node = lib.mkIf cfg.metrics.enable {
+      enable = true;
+      listenAddress = "127.0.0.1";
+      port = 9100;
+      # Only what hostmetrics lacks. The module's sandbox allows the D-Bus
+      # socket only for collectors listed here, so systemd must be.
+      enabledCollectors = [
+        "pressure"
+        "mdadm"
+        "btrfs"
+        "systemd"
+        "textfile"
+      ];
+      extraFlags = [
+        "--collector.disable-defaults"
+        "--web.disable-exporter-metrics"
+        "--collector.textfile.directory=${textfileDirectory}"
+      ];
+    };
+
+    users.groups = lib.mkIf cfg.metrics.enable { ${textfileGroup} = { }; };
+
+    # As monitored's: a producer writes its own `<name>.prom` there
+    # atomically (a temporary file in the directory, then a rename), with
+    # the group as a supplementary group; setgid, so that every file is
+    # readable under it.
+    systemd.tmpfiles.settings.node-exporter-textfile = lib.mkIf cfg.metrics.enable {
+      ${textfileDirectory}.d = {
+        mode = "2775";
+        user = "root";
+        group = textfileGroup;
+      };
     };
   };
 }
