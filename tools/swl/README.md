@@ -2682,8 +2682,13 @@ its own) by `swl land` when none answers on its socket, and by any other
 swl command (but the shims, `hook`, `agent-hooks` and CI's) that finds
 work in its queue and none running, so that a crash or a reboot loses
 nothing; no service manager is involved. It exits after 10 minutes
-without work. It needs fj's login, which `swl land` checks before it
-queues anything, and `$XDG_RUNTIME_DIR`, which holds its socket,
+without work. It runs with its starter's environment, but for what
+belongs to a workspace or a dev shell: `PATH` loses every `.swl/bin`
+and every directory inside the configured `workspaces`, and
+`DIRENV_DIR`, `DIRENV_FILE`, `DIRENV_DIFF`, `DIRENV_WATCHES`,
+`IN_NIX_SHELL` and `SWAN_LAKE_OVERRIDES` are dropped. It needs fj's
+login, which `swl land` checks before it queues anything, and
+`$XDG_RUNTIME_DIR`, which holds its socket,
 `swl-lander-<hash of the umbrella's path>.sock`.
 
 Its files are in `<umbrella>/.swl-lander/`: `queue.json`, the queue, which
