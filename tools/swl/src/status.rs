@@ -2532,6 +2532,61 @@ fn finish_landed_entry(rows: &mut [Row], which: &str, consumers: &[&str]) {
     }
 }
 
+/// Marks a shared checkout's row landed when its MR is promoted, waiting
+/// only for `swl land`, and every consumer's base already locks a rev that
+/// has its HEAD: the change landed, while the workspace's consumer checkout
+/// may still lock the rev from before. Run after the consumer rows, which
+/// wait for the row as it was.
+fn finish_landed_in_bases(ctx: &Ctx, ws: &Workspace, hops: &[Hop], row: &mut Row) {
+    let RowFacts::Shared(facts) = &row.facts else {
+        return;
+    };
+    if row.verdict.stage != Stage::Promoted || !row.verdict.landable || facts.dirty {
+        return;
+    }
+    let Some(c) = ws.checkouts.iter().find(|c| c.name == row.name) else {
+        return;
+    };
+    let Some(head) = git_ok(&c.dir, &["rev-parse", "HEAD"]) else {
+        return;
+    };
+    let mut lines = Vec::new();
+    for h in hops
+        .iter()
+        .filter(|h| h.checkout == c.name && h.target_is_consumer)
+    {
+        let Some(target) = ws.checkouts.iter().find(|t| t.name == h.target) else {
+            return;
+        };
+        let base = ctx.config.base_for(&h.target);
+        let Some(locked) = base_locked_rev(&target.dir, base, &h.input_path) else {
+            return;
+        };
+        if ancestor(&c.dir, &head, &locked) != Ok(true) {
+            return;
+        }
+        lines.push(format!(
+            "landed in {}: {base} locks {} at {}",
+            h.target,
+            h.input_path,
+            short(&locked)
+        ));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    row.verdict = verdict(Stage::Landed, "-", Waits::Nobody);
+    row.details.extend(lines);
+}
+
+/// The rev that the `flake.lock` of `base` (`origin/master`) in the
+/// checkout `dir` locks at `input_path`, as last fetched.
+fn base_locked_rev(dir: &Path, base: &str, input_path: &str) -> Option<String> {
+    let text = git_ok(dir, &["show", &format!("{base}:flake.lock")])?;
+    let path: Vec<String> = input_path.split('/').map(str::to_string).collect();
+    Lock::parse(&text).ok()?.locked_rev(&path)
+}
+
 /// A row for a manifest entry without a checkout: the MR alone.
 fn mr_row(
     ctx: &Ctx,
@@ -2800,6 +2855,9 @@ pub fn collect(
     for c in ws.checkouts.iter().filter(|c| c.is_consumer()) {
         let row = consumer_row(&ctx, &hops, ws, &rows, c);
         rows.push(row);
+    }
+    for r in rows.iter_mut() {
+        finish_landed_in_bases(&ctx, ws, &hops, r);
     }
     let mut named: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (consumer, m) in &manifests {

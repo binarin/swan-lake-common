@@ -45,7 +45,10 @@ The stages, from least to most advanced:
   does); then `landed`.
 - `experiment (<input> of <consumer>, ...)`: common's MR of a running
   experiment (`swl agent-hooks show-document experiment`).
-- `landed`: done; the workspace can go (`swl ws remove`).
+- `landed`: done; the workspace can go (`swl ws remove`). A promoted
+  shared checkout is landed once each consumer's base (`origin/master`)
+  locks a rev that has its HEAD, even if the workspace's consumer
+  checkout still locks an older one.
 
 Also: `no MR needed` (a shared checkout at what the consumers lock),
 `no change` (a consumer branch with nothing new), `not a change (detached
