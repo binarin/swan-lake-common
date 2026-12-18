@@ -896,8 +896,9 @@ fn a_shared_change_whose_common_mr_is_a_wip_draft_boards_whole_loses_the_prefix_
     // The common MR has a row of its own, as its consumer MR stands.
     let ls = squeezed(&stdout(&t.f.swl(&t.f.root, &["ls", "--local"])));
     assert!(
-        ls.iter().any(|r| r.starts_with("swan-lake-common#1 in train ")
-            && r.ends_with(" with swan-lake#2 (its swl.toml)")),
+        ls.iter()
+            .any(|r| r.starts_with("swan-lake-common#1 in train ")
+                && r.ends_with(" with swan-lake#2 (its swl.toml)")),
         "{ls:?}"
     );
     // Watched from before its CI is green: it lands whole, and the watch

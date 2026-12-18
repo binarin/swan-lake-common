@@ -1105,7 +1105,10 @@ mod tests {
         q.enqueue(
             &[
                 mr("swan-lake-common#5", &[]),
-                mr("swan-lake#10", &["swan-lake-common#5", "swan-lake-common#6"]),
+                mr(
+                    "swan-lake#10",
+                    &["swan-lake-common#5", "swan-lake-common#6"],
+                ),
                 mr("nixos-config#11", &["swan-lake-common#6"]),
             ],
             100,
