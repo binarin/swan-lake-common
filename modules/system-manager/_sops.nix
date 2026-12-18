@@ -294,6 +294,28 @@ common:
             description = "Whether to generate the age key.";
           };
 
+          sshKeyFile = lib.mkOption {
+            type = lib.types.nullOr pathNotInStore;
+            default = null;
+            example = "/etc/ssh/ssh_host_ed25519_key";
+            description = ''
+              Path to ssh key file that will be used by age for sops decryption.
+
+              Unlike {option}`config.sops.age.sshKeyPaths`, this option makes use of
+              the native ssh key support in age and requires no conversion.
+            '';
+          };
+
+          sshKeyCmd = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = ''
+              Command that outputs a (non-password protected) ssh private key that will be used by age for sops decryption.
+
+              Uses native ssh key support in age and requires no conversion.
+            '';
+          };
+
           sshKeyPaths = lib.mkOption {
             type = lib.types.listOf lib.types.path;
             default =
@@ -337,8 +359,10 @@ common:
               cfg.gnupg.home != null
               || cfg.gnupg.sshKeyPaths != [ ]
               || cfg.age.keyFile != null
+              || cfg.age.sshKeyFile != null
+              || cfg.age.sshKeyCmd != null
               || cfg.age.sshKeyPaths != [ ];
-            message = "No key source configured for sops. Set sops.age.keyFile or sops.age.sshKeyPaths.";
+            message = "No key source configured for sops. Set sops.age.keyFile, sops.age.sshKeyFile, sops.age.sshKeyCmd or sops.age.sshKeyPaths.";
           }
         ];
 
