@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     follow::{Flags, Item, State, Target, display::TableRow, plan},
+    mr_ref::MrRef,
     status::Waits,
     style::Tone,
 };
@@ -220,6 +221,10 @@ pub(crate) struct Finished {
     /// one that landed before, or did not land.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) queued_at: Option<u64>,
+    /// The MRs, `repo#N`, that its `swl.toml` entries named, for one that
+    /// the lander landed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) manifest: BTreeSet<String>,
 }
 
 /// A train that landed. Times in seconds since the epoch.
@@ -616,9 +621,26 @@ impl Queue {
             message: message.to_string(),
             at: now,
             queued_at,
+            manifest: BTreeSet::new(),
         });
         let over = self.finished.len().saturating_sub(FINISHED_KEPT);
         self.finished.drain(..over);
+    }
+
+    /// Records that the entry `e` landed at `now`, as [`Queue::finish`]
+    /// does, with the MRs its `swl.toml` named.
+    pub(crate) fn finish_landed(
+        &mut self,
+        e: &Entry,
+        outcome: &str,
+        message: &str,
+        queued_at: Option<u64>,
+        now: u64,
+    ) {
+        self.finish(&e.name, outcome, message, queued_at, now);
+        if let Some(f) = self.finished.last_mut() {
+            f.manifest = e.manifest.clone();
+        }
     }
 
     /// Records that the train `landed` landed.
@@ -648,11 +670,22 @@ impl Queue {
     /// queueing to its landing), and the trains that landed since then
     /// (with the time from their first build to the push of their last
     /// master); then the train that runs, but for a train of one queued
-    /// MR, whose row says how the train stands.
+    /// MR, whose row says how the train stands. Each MR that an entry's
+    /// `swl.toml` names and that is no entry of its own follows that entry,
+    /// as it stands.
     pub(crate) fn rows(&self, now: u64, since: Option<u64>) -> Vec<TableRow> {
         let mut out: Vec<TableRow> = Vec::new();
+        let shown: Vec<&Finished> = match since {
+            Some(since) => self.finished.iter().filter(|f| f.at >= since).collect(),
+            None => Vec::new(),
+        };
+        let mut own_rows: BTreeSet<&str> = shown.iter().map(|f| f.name.as_str()).collect();
+        for e in &self.entries {
+            own_rows.insert(&e.name);
+            own_rows.extend(e.own.as_deref());
+        }
         if let Some(since) = since {
-            for f in self.finished.iter().filter(|f| f.at >= since) {
+            for f in &shown {
                 let tone = match f.outcome.as_str() {
                     "dropped" => Tone::Plain,
                     _ => Tone::Good,
@@ -673,6 +706,12 @@ impl Queue {
                     change: f.name != BUMP,
                     sub: false,
                 });
+                let by = out[out.len() - 1].clone();
+                let why = match queued_at {
+                    Some(_) => "; from queued to landed",
+                    None => "",
+                };
+                out.extend(brought_in(&by, why, &f.manifest, &mut own_rows));
             }
             for t in self.landed_trains.iter().filter(|t| t.at >= since) {
                 out.push(TableRow {
@@ -726,6 +765,8 @@ impl Queue {
                 change: !e.is_bump(),
                 sub: false,
             });
+            let by = out[out.len() - 1].clone();
+            out.extend(brought_in(&by, "", &e.manifest, &mut own_rows));
         }
         if let Some(t) = &self.train
             && !self.entries.iter().any(|e| t.only_mr_of(&e.name))
@@ -734,6 +775,35 @@ impl Queue {
         }
         out
     }
+}
+
+/// The rows of the MRs of `manifest`, named by the `swl.toml` of the
+/// entry whose row is `by`, that have no row of their own yet (not in
+/// `own_rows`, which takes them): each at the left edge, linked, as `by`
+/// stands, saying why it is aboard, then `more`.
+fn brought_in<'a>(
+    by: &TableRow,
+    more: &str,
+    manifest: &'a BTreeSet<String>,
+    own_rows: &mut BTreeSet<&'a str>,
+) -> Vec<TableRow> {
+    manifest
+        .iter()
+        .filter(|mr| own_rows.insert(mr.as_str()))
+        .map(|mr| {
+            let shown = match crate::start::parse_from(mr) {
+                Ok((repo, n)) => MrRef::new(repo, n).link(),
+                Err(_) => mr.clone(),
+            };
+            TableRow {
+                name: shown,
+                message: format!("with {} (its swl.toml){more}", by.name),
+                change: false,
+                sub: true,
+                ..by.clone()
+            }
+        })
+        .collect()
 }
 
 /// The bump entry's name.
@@ -1019,6 +1089,70 @@ mod tests {
         q.drop_entry("swan-lake#10", 300);
         assert_eq!(q.entries[0].state, EntryState::Queued);
         assert_eq!(q.entries[0].lands_with, None);
+    }
+
+    #[test]
+    fn an_mr_that_a_swl_toml_names_has_a_row_after_its_entry_unless_it_is_an_entry() {
+        let said = |rows: Vec<TableRow>| -> Vec<(String, String, String)> {
+            rows.into_iter()
+                .map(|r| (r.name, r.stage, r.message))
+                .collect()
+        };
+        let row = |name: &str, stage: &str, message: &str| {
+            (name.to_string(), stage.to_string(), message.to_string())
+        };
+        let mut q = Queue::default();
+        q.enqueue(
+            &[
+                mr("swan-lake-common#5", &[]),
+                mr(
+                    "swan-lake#10",
+                    &["swan-lake-common#5", "swan-lake-common#6"],
+                ),
+                mr("nixos-config#11", &["swan-lake-common#6"]),
+            ],
+            100,
+        );
+        q.entries[1].state = EntryState::InTrain {
+            message: "train 1: CI pending".into(),
+        };
+        q.entries[1].began_at = Some(110);
+        let rows = q.rows(130, None);
+        assert_eq!(rows[2].elapsed, Some(Duration::from_secs(20)));
+        assert!(rows[2].sub && !rows[2].change);
+        assert_eq!(
+            said(rows),
+            [
+                row("swan-lake-common#5", "lands with", "swan-lake#10"),
+                row("swan-lake#10", "in train", "train 1: CI pending"),
+                row(
+                    "swan-lake-common#6",
+                    "in train",
+                    "with swan-lake#10 (its swl.toml)"
+                ),
+                row("nixos-config#11", "queued", ""),
+            ]
+        );
+        // Landed: in the summary with its entry's time from queued.
+        let e = q.entries.remove(1);
+        q.finish_landed(&e, "landed", "", Some(e.queued_at), 200);
+        q.entries.remove(0);
+        q.finish("swan-lake-common#5", "landed", "", Some(100), 200);
+        let rows = q.rows(200, Some(150));
+        assert_eq!(rows[1].elapsed, Some(Duration::from_secs(100)));
+        assert_eq!(
+            said(rows),
+            [
+                row("swan-lake#10", "landed", "from queued to landed"),
+                row(
+                    "swan-lake-common#6",
+                    "landed",
+                    "with swan-lake#10 (its swl.toml); from queued to landed"
+                ),
+                row("swan-lake-common#5", "landed", "from queued to landed"),
+                row("nixos-config#11", "queued", ""),
+            ]
+        );
     }
 
     #[test]

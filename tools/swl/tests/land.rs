@@ -5252,7 +5252,13 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
         .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
         .collect();
     assert!(rows[0].starts_with("SL-0020-land swan-lake "), "{ls}");
-    assert!(rows[1].starts_with("nixos-config#3 nixos-config "), "{ls}");
+    // The common MR that its swl.toml names, right after it.
+    assert!(
+        rows[1].starts_with("swan-lake-common#1 swan-lake in"),
+        "{ls}"
+    );
+    assert!(ls.contains(" with SL-0020-land (its swl.toml)\n"), "{ls}");
+    assert!(rows[2].starts_with("nixos-config#3 nixos-config "), "{ls}");
     assert!(ls.contains("for the train after train 1"), "{ls}");
     // Queued again while live: nothing changes.
     let said = stdout(&t.queue(&["nixos-config#3"]));
@@ -5343,7 +5349,10 @@ fn lander_parks_a_stop_until_it_is_queued_again_and_notifies_it() {
         )
     });
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
-    assert!(ls.contains("swan-lake#2  stopped (anyone)  "), "{ls}");
+    assert!(
+        ls.contains("swan-lake#2         stopped (anyone)  "),
+        "{ls}"
+    );
     // Parked: the lander does not run it again by itself, and a watch of
     // the queue ends at once, with the stop's exit status.
     let left_out = || t.lander_log().matches("left out of the train").count();

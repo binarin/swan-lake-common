@@ -2765,7 +2765,10 @@ is the leg's); a train of one MR has no rows of its own, the MR's row
 (`in train`, `train 3: CI pending in swan-lake#12`) stands for it; then
 the bump when one is due. An entry that
 boards, queued while a train runs, says `queued: for the train after
-train 3`.
+train 3`. Each MR that an entry's `swl.toml` names and that is not queued
+itself has a row of its own right after that entry, a link, in its state:
+`swan-lake-common#211  in train  with nixos-config#572 (its swl.toml)`;
+in the summary below, with the entry's time from its queueing.
 `swl land --watch` shows it live (with the lines of the log under it on a
 terminal, the lines as they come elsewhere) until the queue has no work,
 then the table as the summary, the entries that left it since the watch

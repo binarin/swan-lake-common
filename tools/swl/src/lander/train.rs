@@ -712,7 +712,7 @@ impl<'a> Trains<'a> {
                     let e = q.entries.remove(i);
                     // Landed by the train; with a message, merged before.
                     let queued_at = message.is_empty().then_some(e.queued_at);
-                    q.finish(&name, "landed", &message, queued_at, now);
+                    q.finish_landed(&e, "landed", &message, queued_at, now);
                     events.push(Event::Left {
                         name,
                         outcome: "landed".to_string(),
