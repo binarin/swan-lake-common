@@ -2756,14 +2756,15 @@ stop; it lets go of them once the queue drains.
 
 `swl ls` (also `--local`) lists the queue after the workspaces: a row per
 entry, its lanes, stage (`queued`, `running`, `waits: nobody`, `lands
-with`, `in train`, or parked) and what it waits on; the running train's
-row (`train 3`, its repos, what it waits for and its MRs) with a sub-row
-per leg (named by its MR, `<repo>#<n>`, a link, by `swl-train/<repo>`
-until the MR is opened, or by its repo when it has nothing to test; its
-CI, its MRs and its relock; by its MR with `its own CI` when that MR's CI
-is the leg's); a train of one MR has no rows of its own, the MR's row
-(`in train`, `train 3: CI pending in swan-lake#12`) stands for it; then
-the bump when one is due. An entry that
+with`, `in train`, or parked) and what it waits on, a parked one with
+when it was parked (`stopped (anyone)  parked 1h02m ago: <reason>`);
+the running train's row (`train 3`, its repos, what it waits for and
+its MRs) with a sub-row per leg (named by its MR, `<repo>#<n>`, a
+link, by `swl-train/<repo>` until the MR is opened, or by its repo when
+it has nothing to test; its CI, its MRs and its relock; by its MR with
+`its own CI` when that MR's CI is the leg's); a train of one MR has no
+rows of its own, the MR's row (`in train`, `train 3: CI pending in
+swan-lake#12`) stands for it; then the bump when one is due. An entry that
 boards, queued while a train runs, says `queued: for the train after
 train 3`. Each MR that an entry's `swl.toml` names and that is not queued
 itself has a row of its own right after that entry, a link, in its state:
@@ -2779,7 +2780,9 @@ build (a train built again counts from its first) to the push of its last
 master, `train 3  landed  9m40s  from its first build to the push of
 master, landing <its MRs>` (the log says it too: `train 3 landed: common
 at <rev>, 9m40s from …`, `landed with train 3, 14m01s after it was
-queued`). `swl land X --watch` queues first. Ctrl-C ends the watch,
+queued`). An entry parked before the watch began says so as in `swl ls`
+(`parked 1h02m ago: <reason>`), one parked since then its reason alone.
+`swl land X --watch` queues first. Ctrl-C ends the watch,
 not the landings. Its exit status is as `--foreground`'s (below) for the
 entries it queued, else for every entry. `swl land --log` prints the
 newest log, `swl land --log X` the lines about X in every log.
