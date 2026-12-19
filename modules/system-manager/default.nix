@@ -80,5 +80,21 @@ in
           grep -qF ${pkgs.swaylock-host}/bin ${lockScript}
           touch $out
         '';
+
+      tests.uwsm-user-units =
+        pkgs.runCommand "uwsm-user-units"
+          {
+            expected = builtins.concatStringsSep "\n" (import ./_uwsm-user-units.nix) + "\n";
+            passAsFile = [ "expected" ];
+          }
+          ''
+            LC_ALL=C ls -1 ${pkgs.uwsm}/lib/systemd/user | LC_ALL=C sort > actual
+            LC_ALL=C sort "$expectedPath" > expected
+            if ! diff -u expected actual; then
+              echo "modules/system-manager/_uwsm-user-units.nix differs from ${pkgs.uwsm.name}'s lib/systemd/user (- list, + package)" >&2
+              exit 1
+            fi
+            touch $out
+          '';
     };
 }

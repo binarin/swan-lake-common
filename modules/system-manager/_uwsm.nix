@@ -10,14 +10,14 @@
       cfg = config.programs.uwsm;
       uwsmPkg = cfg.package;
 
-      uwsmUserUnits = builtins.readDir "${uwsmPkg}/lib/systemd/user";
-
-      userUnitEtcEntries = lib.mapAttrs' (
-        name: _:
-        lib.nameValuePair "systemd/user/${name}" {
-          source = "${uwsmPkg}/lib/systemd/user/${name}";
-        }
-      ) uwsmUserUnits;
+      userUnitEtcEntries = lib.listToAttrs (
+        map (
+          name:
+          lib.nameValuePair "systemd/user/${name}" {
+            source = "${uwsmPkg}/lib/systemd/user/${name}";
+          }
+        ) (import ./_uwsm-user-units.nix)
+      );
 
       userPresetEtcEntries = {
         "systemd/user-preset/80-fumon.preset" = {
