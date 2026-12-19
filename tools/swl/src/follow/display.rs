@@ -73,13 +73,19 @@ pub(crate) trait LineSink: Send {
 enum Out {
     Stdout,
     Sink(Sink),
+    /// Shared, so that a test can read the frames while another thread
+    /// draws them.
     #[cfg(test)]
-    Captured(Vec<String>),
+    Captured(Captured),
     /// The bytes written, as a terminal gets them; shared, so that a test
     /// sees also what a display writes as it is dropped.
     #[cfg(test)]
     Terminal(std::sync::Arc<std::sync::Mutex<String>>),
 }
+
+/// The lines a captured display keeps.
+#[cfg(test)]
+pub(crate) type Captured = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// A [`LineSink`], as [`Out`] holds it.
 struct Sink(Box<dyn LineSink>);
@@ -156,7 +162,7 @@ impl Display {
         Self {
             cmd,
             live: false,
-            out: Out::Captured(Vec::new()),
+            out: Out::Captured(Captured::default()),
             log: Vec::new(),
             alternate: false,
             measure: terminal_size,
@@ -212,8 +218,17 @@ impl Display {
     #[cfg(test)]
     pub(crate) fn lines(&self) -> Vec<String> {
         match &self.out {
-            Out::Captured(lines) => lines.clone(),
+            Out::Captured(lines) => lines.lock().unwrap().clone(),
             Out::Stdout | Out::Sink(_) | Out::Terminal(_) => Vec::new(),
+        }
+    }
+
+    /// The lines of a captured display, read as they come, for tests.
+    #[cfg(test)]
+    pub(crate) fn lines_as_they_come(&self) -> Captured {
+        match &self.out {
+            Out::Captured(lines) => lines.clone(),
+            Out::Stdout | Out::Sink(_) | Out::Terminal(_) => panic!("not captured"),
         }
     }
 
@@ -230,7 +245,10 @@ impl Display {
             }
             Out::Sink(sink) => sink.0.line(item, line),
             #[cfg(test)]
-            Out::Captured(lines) => lines.push(anstream::adapter::strip_str(line).to_string()),
+            Out::Captured(lines) => lines
+                .lock()
+                .unwrap()
+                .push(anstream::adapter::strip_str(line).to_string()),
             #[cfg(test)]
             Out::Terminal(text) => {
                 let mut text = text.lock().unwrap();
@@ -437,7 +455,7 @@ impl Display {
         let text = self.drawing(frame);
         #[cfg(test)]
         if let Out::Captured(lines) = &mut self.out {
-            lines.extend(
+            lines.lock().unwrap().extend(
                 frame
                     .iter()
                     .map(|l| anstream::adapter::strip_str(l).to_string()),

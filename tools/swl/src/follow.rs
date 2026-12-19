@@ -1507,8 +1507,8 @@ mod tests {
         changes: BTreeMap<String, usize>,
         /// The look before which the current directory is gone.
         cwd_gone_at: Option<usize>,
-        /// How long each run takes, a git fetch running meanwhile.
-        run_takes: Option<Duration>,
+        /// Each run lasts until this holds, a git fetch running meanwhile.
+        run_until: Option<Box<dyn Fn() -> bool>>,
         looks: usize,
         /// The errors of runs that are a [`LastingRefusal`].
         lasting: BTreeSet<String>,
@@ -1537,14 +1537,19 @@ mod tests {
     impl Driver for Script {
         fn land(&mut self, item: &Item) -> (Result<Ended>, Option<bump::View>, Vec<String>) {
             self.ran.push(item.name.clone());
-            if let Some(d) = self.run_takes {
+            if let Some(until) = &self.run_until {
                 let fetch =
                     crate::logging::Running::start(std::process::Command::new("git").args([
                         "-C",
                         "/s/swan-lake.git",
                         "fetch",
                     ]));
-                thread::sleep(d);
+                // Only stops a hung test: the redraws come from another
+                // thread, which a loaded machine may run late.
+                let backstop = Instant::now() + Duration::from_secs(60);
+                while !until() && Instant::now() < backstop {
+                    thread::sleep(display::TICK);
+                }
                 drop(fetch);
             }
             let runs = self.runs.get_mut(&item.name).expect("scripted");
@@ -2278,8 +2283,22 @@ mod tests {
 
     #[test]
     fn on_a_terminal_a_long_run_shows_what_it_does_and_a_wait_when_it_looks_next() {
+        let fetching = " landing a#1: fetching swan-lake";
+        let spinners = move |lines: &[String]| -> BTreeSet<char> {
+            lines
+                .iter()
+                .filter(|l| l.ends_with(fetching))
+                .filter_map(|l| l.chars().next())
+                .collect()
+        };
+        let mut display = Display::captured_live();
+        // The run lasts until the spinner has turned while it fetched, not
+        // a set time: on a loaded machine the redraws come late, and the
+        // list of running commands, shared with other tests, may name
+        // theirs meanwhile.
+        let drawn = display.lines_as_they_come();
         let mut script = Script {
-            run_takes: Some(display::TICK * 6),
+            run_until: Some(Box::new(move || spinners(&drawn.lock().unwrap()).len() > 1)),
             ..Script::default()
         }
         .with("a#1", vec![nobody("CI"), nobody("CI"), Ok(Ended::Done)])
@@ -2287,7 +2306,6 @@ mod tests {
         let mut clock = FakeClock {
             now: Instant::now(),
         };
-        let mut display = Display::captured_live();
         let opts = Options {
             timeout: Some(Duration::from_secs(60)),
             interval: Duration::from_secs(2),
@@ -2309,18 +2327,13 @@ mod tests {
         };
         assert!(status(" starting"), "{lines:?}");
         // Redrawn while the run takes, with the command it runs.
-        assert!(status(" landing a#1: fetching swan-lake"), "{lines:?}");
+        assert!(status(fetching), "{lines:?}");
         // Between looks, when the next comes.
         assert!(
             status(" next look in 2s") && status(" next look in 1s"),
             "{lines:?}"
         );
-        let spinners: BTreeSet<char> = lines
-            .iter()
-            .filter(|l| l.ends_with(" landing a#1: fetching swan-lake"))
-            .filter_map(|l| l.chars().next())
-            .collect();
-        assert!(spinners.len() > 1, "the spinner turns: {lines:?}");
+        assert!(spinners(&lines).len() > 1, "the spinner turns: {lines:?}");
     }
 
     #[test]
