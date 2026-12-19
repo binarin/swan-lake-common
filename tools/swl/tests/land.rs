@@ -5369,6 +5369,60 @@ fn lander_parks_a_stop_until_it_is_queued_again_and_notifies_it() {
 }
 
 #[test]
+fn lander_started_from_a_workspace_dev_shell_has_neither_its_wrappers_nor_its_markers() {
+    let t = Change::new("lander-clean-env");
+    t.ready_for_the_train();
+    let wrappers = t.ws.join(".swl/bin");
+    let fakebin = t.f.root.join("fakebin");
+    let path = format!(
+        "{}:{}:{}",
+        wrappers.display(),
+        fakebin.display(),
+        t.f.base_path
+    );
+    let consumer = t.consumer.display().to_string();
+    stdout(&t.f.swl_env(
+        &t.consumer,
+        &["land"],
+        &[
+            ("SWL_FJ_KEYS", &t.keys),
+            ("PATH", &path),
+            ("DIRENV_DIR", &format!("-{consumer}")),
+            ("DIRENV_FILE", &format!("{consumer}/.envrc")),
+            ("IN_NIX_SHELL", "impure"),
+            ("SWAN_LAKE_OVERRIDES", "lib←swan-lake-common@lib"),
+        ],
+    ));
+    t.wait_until("the lander", || t.f.lander_pid().is_some());
+    let pid = t.f.lander_pid().unwrap();
+    let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
+    let vars: Vec<String> = environ
+        .split(|&b| b == 0)
+        .map(|v| String::from_utf8_lossy(v).into_owned())
+        .collect();
+    let lander_path = vars.iter().find_map(|v| v.strip_prefix("PATH=")).unwrap();
+    assert_eq!(
+        lander_path,
+        format!("{}:{}", fakebin.display(), t.f.base_path)
+    );
+    for var in [
+        "DIRENV_DIR=",
+        "DIRENV_FILE=",
+        "IN_NIX_SHELL=",
+        "SWAN_LAKE_OVERRIDES=",
+    ] {
+        assert!(!vars.iter().any(|v| v.starts_with(var)), "{vars:?}");
+    }
+    assert!(
+        vars.iter().any(|v| v.starts_with("SWL_FJ_KEYS=")),
+        "{vars:?}"
+    );
+    t.wait_until("SL-0020-land in its train", || {
+        t.entry_state("SL-0020-land").as_deref() == Some("in-train")
+    });
+}
+
+#[test]
 fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
     let t = Change::new("lander-restart");
     t.mirror_at_once();

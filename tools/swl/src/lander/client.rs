@@ -5,6 +5,7 @@
 //! lander's log. And [`ensure_running`], which any swl command runs.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
     os::unix::{net::UnixStream, process::CommandExt},
@@ -23,7 +24,7 @@ use crate::{
     mr_ref::MrRef,
     start, status,
     style::{self, Tone},
-    workspace::Workspace,
+    workspace::{WRAPPER_DIR, Workspace},
     workspace_link, workspace_location,
     ws_add::Fetcher,
 };
@@ -424,8 +425,34 @@ fn new_session() -> std::io::Result<()> {
     }
 }
 
+/// What a dev shell, direnv or a workspace's `.envrc.local` set, which the
+/// lander must not pass on to what it runs.
+const STARTER_ONLY_VARS: &[&str] = &[
+    "DIRENV_DIR",
+    "DIRENV_FILE",
+    "DIRENV_DIFF",
+    "DIRENV_WATCHES",
+    "IN_NIX_SHELL",
+    "SWAN_LAKE_OVERRIDES",
+];
+
+/// `path` (a `PATH`) without the directories of a workspace: its wrappers
+/// would apply that workspace's overrides to every nix the lander runs,
+/// and the workspace may be removed while the lander lives on.
+fn lander_path(path: &OsStr, workspaces: &Path) -> OsString {
+    let real = workspaces.canonicalize().ok();
+    let kept = std::env::split_paths(path).filter(|dir| {
+        !(dir.ends_with(WRAPPER_DIR)
+            || dir.starts_with(workspaces)
+            || real.as_deref().is_some_and(|r| dir.starts_with(r)))
+    });
+    std::env::join_paths(kept).unwrap_or_else(|_| path.to_os_string())
+}
+
 /// Starts this swl as the lander of `paths`, detached: in a session of its
-/// own, in the umbrella, its stdout and stderr in a new log.
+/// own, in the umbrella, its stdout and stderr in a new log. Its
+/// environment is its starter's without what belongs to a workspace or a
+/// dev shell ([`lander_path`], [`STARTER_ONLY_VARS`]).
 pub(crate) fn start(config: &Config, paths: &Paths) -> Result<()> {
     paths.make_dir()?;
     let log_path = log::new_file(&paths.logs(), now_secs());
@@ -444,6 +471,12 @@ pub(crate) fn start(config: &Config, paths: &Paths) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file);
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", lander_path(&path, &config.workspaces()?));
+    }
+    for var in STARTER_ONLY_VARS {
+        cmd.env_remove(var);
+    }
     // SAFETY: the hook only calls setsid ([`new_session`]).
     unsafe {
         cmd.pre_exec(new_session);
@@ -471,6 +504,27 @@ pub(crate) fn ensure_running(config: &Config) {
             "swl",
             Tone::Warn,
             format!("the lander's queue has work, but the lander did not start: {e:#}"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lander_path_drops_wrapper_dirs_and_whatever_lies_in_a_workspace() {
+        let path = OsStr::new(
+            "/ws/SL-1-x/.swl/bin:/nix/store/abc-git/bin:/elsewhere/SL-2/.swl/bin:\
+             /ws/SL-3-y/swan-lake/bin:/usr/bin:/wsx/bin",
+        );
+        assert_eq!(
+            lander_path(path, Path::new("/ws")),
+            OsString::from("/nix/store/abc-git/bin:/usr/bin:/wsx/bin")
+        );
+        assert_eq!(
+            lander_path(OsStr::new("/usr/bin"), Path::new("/ws")),
+            OsString::from("/usr/bin")
         );
     }
 }
