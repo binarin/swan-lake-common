@@ -79,6 +79,13 @@ impl Trains {
         head
     }
 
+    /// `repo`'s master moves past its MRs so far: the train's merge of one
+    /// of them is a tree that no CI has tested, which the train's CI runs on.
+    fn behind(&self, repo: &str) -> String {
+        let past = format!("master moved past {}", self.rev(repo, "master"));
+        self.f.commit_on_forge(repo, "master", &past)
+    }
+
     /// The forge has `repo`'s MR `n` open, from `branch` at `head`.
     fn open(&self, repo: &str, n: u64, branch: &str, head: &str) {
         let pull = format!("refs/pull/{n}/head");
@@ -257,6 +264,7 @@ impl Trains {
             let legs = train["legs"].as_array().cloned().unwrap_or_default();
             names == aboard
                 && legs.iter().all(|l| match l["ci"].as_str() {
+                    Some("pending") if l["rider_ci"] == true => true,
                     Some("pending") => {
                         self.branch_head(l["repo"].as_str().unwrap()).as_deref()
                             == l["head"].as_str()
@@ -271,14 +279,17 @@ impl Trains {
         self.train()
     }
 
-    /// Sets the CI of each leg of `train` that needs one to `state`.
+    /// Sets the CI of each leg of `train` that needs one to `state`: its
+    /// head's, or its lone MR's own with `rider_ci`.
     fn set_ci(&self, train: &serde_json::Value, state: &str) {
         for leg in train["legs"].as_array().unwrap() {
             if leg["ci"] == "pending" {
                 let repo = leg["repo"].as_str().unwrap();
-                self.f
-                    .api
-                    .set_status(repo, leg["head"].as_str().unwrap(), state);
+                let rev = match leg["rider_ci"] == true {
+                    true => &leg["riders"][0]["head"],
+                    false => &leg["head"],
+                };
+                self.f.api.set_status(repo, rev.as_str().unwrap(), state);
             }
         }
     }
@@ -381,8 +392,8 @@ fn do_not_land_on_a_dependency_refuses_the_whole_change() {
 #[test]
 fn do_not_land_added_while_train_is_pending_parks_it_before_pushing_master() {
     let t = Trains::new("do-not-land-pending");
-    let master = t.rev(SL, "master");
     let head = t.mr(SL, 1, "one.txt", "one");
+    let master = t.behind(SL);
     t.f.api.set_status(SL, &head, "success");
     stdout(&t.queue(&["swan-lake#1"]));
     let train = t.wait_for_train(&["swan-lake#1"]);
@@ -509,6 +520,132 @@ fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
         "{}",
         t.f.notifications()
     );
+}
+
+/// The lander's queue in `swl ls --local`, a row per line, its spaces
+/// squeezed.
+fn queue_rows(t: &Trains) -> Vec<String> {
+    let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
+    ls.split_once("the lander's queue:\n")
+        .unwrap_or_else(|| panic!("no queue in {ls}"))
+        .1
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn a_lone_current_mr_lands_on_its_own_ci_with_no_train_ci_run_shown_as_one_row() {
+    let t = Trains::with_nixos_config("train-own-ci");
+    let master = t.rev(SL, "master");
+    let one = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &one, "pending");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    // Its merge has its tree: its own CI is the leg's, no branch or MR.
+    let leg = Trains::leg(&train, SL);
+    assert_eq!(
+        (&leg["ci"], &leg["rider_ci"], &leg["mr"]),
+        (&"pending".into(), &true.into(), &0.into()),
+        "{train}"
+    );
+    let head = Trains::head(&train, SL);
+    // While its own CI is pending, the train waits for it.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(t.state("swan-lake#1").as_deref(), Some("in-train"));
+    assert_eq!(t.train()["message"], "CI pending in swan-lake#1");
+    assert_eq!(t.rev(SL, "master"), master);
+    // swl ls: the MR's row alone, which says how the train stands.
+    let rows = queue_rows(&t);
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("swan-lake#1 ")
+                && r.contains("train 1: CI pending in swan-lake#1")),
+        "{rows:?}"
+    );
+    assert!(!rows.iter().any(|r| r.starts_with("train 1")), "{rows:?}");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        !rows.iter().any(|r| r.contains("nothing to test")),
+        "{rows:?}"
+    );
+    // Its own CI green: it lands, as the merge on master.
+    t.f.api.set_status(SL, &one, "success");
+    t.watch(0);
+    assert_eq!(t.rev(SL, "master"), head);
+    assert_eq!(t.rev(SL, "master^1"), master);
+    assert_eq!(t.rev(SL, "master^2"), one);
+    assert_eq!(
+        t.rev(SL, "master^{tree}"),
+        t.rev(SL, &format!("{one}^{{tree}}"))
+    );
+    assert_eq!(t.f.api.pr_state(SL, 1), "merged");
+    // No train CI ran: no train branch, no train MR.
+    for repo in [SL, NC, COMMON] {
+        assert_eq!(t.branch_head(repo), None, "{repo}");
+    }
+    let opened: Vec<String> =
+        t.f.api
+            .writes()
+            .into_iter()
+            .filter(|w| w.starts_with("POST ") && w.contains("/pulls {"))
+            .collect();
+    assert!(opened.is_empty(), "{opened:?}");
+    let log = t.log();
+    assert!(
+        log.contains("no train CI for swan-lake#1, its own CI tested that tree"),
+        "{log}"
+    );
+    t.no_bump();
+}
+
+#[test]
+fn a_lone_current_mr_whose_own_ci_goes_red_in_the_train_is_parked_for_anyone() {
+    let t = Trains::new("train-own-ci-red");
+    let one = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &one, "pending");
+    let master = t.rev(SL, "master");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    assert_eq!(Trains::leg(&train, SL)["rider_ci"], true, "{train}");
+    t.f.api.set_status(SL, &one, "failure");
+    t.wait_until("swan-lake#1 parked", || {
+        t.state("swan-lake#1").as_deref() == Some("stopped")
+    });
+    assert_eq!(t.entry("swan-lake#1").unwrap()["state"]["waits"], "anyone");
+    assert_eq!(
+        t.reason("swan-lake#1"),
+        "train CI red in swan-lake#1 (failure); fix it, then swl land it again"
+    );
+    assert!(t.train().is_null());
+    assert_eq!(t.rev(SL, "master"), master);
+    assert_eq!(t.branch_head(SL), None);
+}
+
+#[test]
+fn a_lone_mr_behind_master_gets_a_train_ci_run_whatever_its_own_ci() {
+    let t = Trains::new("train-behind");
+    let one = t.mr(SL, 1, "one.txt", "one");
+    t.f.api.set_status(SL, &one, "success");
+    let master = t.behind(SL);
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    let leg = Trains::leg(&train, SL);
+    let head = Trains::head(&train, SL);
+    assert_eq!(
+        (&leg["ci"], &leg["rider_ci"]),
+        (&"pending".into(), &false.into()),
+        "{train}"
+    );
+    assert_ne!(leg["mr"], 0, "{train}");
+    assert_eq!(t.branch_head(SL).as_deref(), Some(head.as_str()));
+    // Its own green CI does not land the untested merge.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(t.rev(SL, "master"), master);
+    assert_eq!(t.train()["message"], "CI pending in swan-lake");
+    t.set_ci(&train, "success");
+    t.watch(0);
+    assert_eq!(t.rev(SL, "master"), head);
 }
 
 #[test]
@@ -853,6 +990,7 @@ fn a_train_leaves_out_red_drafts_and_unpublished_mrs_but_takes_one_whose_ci_is_p
     t.f.git(&ws.join(SL), &["commit", "-qam", "unpublished"]);
     let pending = t.mr(SL, 4, "four.txt", "four");
     t.f.api.set_status(SL, &pending, "pending");
+    t.behind(SL);
     stdout(&t.queue(&["swan-lake#1", "swan-lake#2", "swan-lake#3", "swan-lake#4"]));
     let train = t.wait_for_train(&["swan-lake#4"]);
     for n in 1..=3 {
@@ -902,6 +1040,7 @@ fn a_red_train_parks_one_change_for_anyone_and_several_for_the_owner_in_one_noti
     t.mr(SL, 1, "one.txt", "one");
     t.mr(SL, 2, "two.txt", "two");
     t.mr(SL, 3, "three.txt", "three");
+    t.behind(SL);
     stdout(&t.queue(&["swan-lake#1"]));
     let train = t.wait_for_train(&["swan-lake#1"]);
     let mr = Trains::leg(&train, SL)["mr"].clone();
@@ -1011,6 +1150,7 @@ fn a_train_is_built_again_on_master_moved_under_it_with_what_was_queued_meanwhil
     let t = Trains::new("train-moved");
     t.mr(SL, 1, "one.txt", "one");
     let two = t.mr(SL, 2, "two.txt", "two");
+    t.behind(SL);
     stdout(&t.queue(&["swan-lake#1"]));
     let first = Trains::head(&t.wait_for_train(&["swan-lake#1"]), SL);
     // Queued meanwhile, it waits for the next train.
@@ -1064,6 +1204,8 @@ fn a_consumers_master_moved_rebuilds_its_leg_alone_and_commons_every_leg_nothing
     let t = Trains::with_nixos_config("train-moved-legs");
     t.mr(SL, 1, "one.txt", "one");
     t.mr(NC, 1, "one.txt", "nc one");
+    t.behind(SL);
+    t.behind(NC);
     stdout(&t.queue(&["swan-lake#1", "nixos-config#1"]));
     let train = t.wait_for_train(&["swan-lake#1", "nixos-config#1"]);
     let (sl, nc) = (Trains::head(&train, SL), Trains::head(&train, NC));
@@ -1245,11 +1387,15 @@ fn a_leg_parked_as_the_train_lands_leaves_the_mrs_of_landed_legs_marked_merged()
     assert_eq!(t.rev(COMMON, "master"), common_head);
     assert_eq!(t.f.api.pr_state(COMMON, 1), "merged");
     assert_eq!(t.f.api.pr_state(NC, 2), "open");
-    // So is common's train MR; nixos-config's stays open, for the next
-    // train.
-    let train_mr = |repo: &str| Trains::leg(&train, repo)["mr"].as_u64().unwrap();
-    assert_eq!(t.f.api.pr_state(COMMON, train_mr(COMMON)), "merged");
-    assert_eq!(t.f.api.pr_state(NC, train_mr(NC)), "open");
+    // Common's leg, current with master, had its MR's own CI and no train
+    // MR; nixos-config's train MR stays open, for the next train.
+    let common = Trains::leg(&train, COMMON);
+    assert_eq!(
+        (&common["rider_ci"], &common["mr"]),
+        (&true.into(), &0.into())
+    );
+    let train_mr = Trains::leg(&train, NC)["mr"].as_u64().unwrap();
+    assert_eq!(t.f.api.pr_state(NC, train_mr), "open");
     assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
     assert_eq!(t.state("nixos-config#2").as_deref(), Some("stopped"));
     assert_eq!(
@@ -1464,6 +1610,7 @@ fn an_mr_queued_with_direct_cancels_the_running_train_lands_and_the_next_train_f
 fn a_train_mr_the_forge_refuses_to_mark_merged_is_closed_and_the_next_train_opens_a_new_one() {
     let t = Trains::new("train-mr-refused");
     t.mr(SL, 1, "one.txt", "one");
+    t.behind(SL);
     stdout(&t.queue(&["swan-lake#1"]));
     let train = t.wait_for_train(&["swan-lake#1"]);
     let head = Trains::head(&train, SL);
@@ -1503,6 +1650,7 @@ fn a_train_mr_the_forge_refuses_to_mark_merged_is_closed_and_the_next_train_open
     // The next train opens a new draft MR, which is marked merged.
     t.f.api.refuse_manual_merge(SL, false);
     t.mr(SL, 10, "ten.txt", "ten");
+    t.behind(SL);
     stdout(&t.queue(&["swan-lake#10"]));
     let train = t.wait_for_train(&["swan-lake#10"]);
     let next = Trains::leg(&train, SL)["mr"].as_u64().unwrap();
@@ -1523,6 +1671,7 @@ fn a_train_mr_the_forge_refuses_to_mark_merged_is_closed_and_the_next_train_open
 fn a_train_mr_the_forge_marked_merged_already_is_left_as_it_is() {
     let t = Trains::new("train-mr-merged");
     t.mr(SL, 1, "one.txt", "one");
+    t.behind(SL);
     stdout(&t.queue(&["swan-lake#1"]));
     let train = t.wait_for_train(&["swan-lake#1"]);
     let head = Trains::head(&train, SL);

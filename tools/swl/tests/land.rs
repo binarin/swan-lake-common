@@ -5130,6 +5130,7 @@ impl Change {
                     .any(|c| c.as_array().is_some_and(|c| c.iter().any(|n| n == name)))
             }) && !legs.is_empty()
                 && legs.iter().all(|l| match l["ci"].as_str() {
+                    Some("pending") if l["rider_ci"] == true => true,
                     Some("pending") => {
                         let repo = l["repo"].as_str().unwrap();
                         let branch = format!("swl-train/{repo}");
@@ -5144,7 +5145,12 @@ impl Change {
         let train = self.train();
         for leg in train["legs"].as_array().unwrap() {
             if leg["ci"] == "pending" {
-                let (repo, head) = (leg["repo"].as_str().unwrap(), leg["head"].as_str().unwrap());
+                // A leg with `rider_ci` takes its lone MR's own CI.
+                let head = match leg["rider_ci"] == true {
+                    true => &leg["riders"][0]["head"],
+                    false => &leg["head"],
+                };
+                let (repo, head) = (leg["repo"].as_str().unwrap(), head.as_str().unwrap());
                 self.f.api.set_status(repo, head, "success");
             }
         }
