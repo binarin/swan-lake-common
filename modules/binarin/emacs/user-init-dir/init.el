@@ -27,7 +27,8 @@
 ;; collection is a visible pause; the cap bounds heap growth while busy.
 (use-package gcmh
   :ensure nil
-  :config
+  :commands (gcmh-mode)
+  :init
   (setopt gcmh-high-cons-threshold (* 256 1024 1024)
           gcmh-idle-delay 15)
   (gcmh-mode 1))
