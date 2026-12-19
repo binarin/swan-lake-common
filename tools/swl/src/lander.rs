@@ -7,7 +7,8 @@
 //! queue and how each entry stands ([`queue`]), changed under the lock of
 //! `queue.lock` by `swl land` and the lander alike; `daemon.lock`, locked
 //! by the running lander, which names its pid; `log/`, a log per lander
-//! lifetime ([`log`]).
+//! lifetime ([`log`]); `start-failed`, why the last lander did not start
+//! ([`start_failed`]).
 //!
 //! The socket, `$XDG_RUNTIME_DIR/swl-lander-<hash of the umbrella>.sock`,
 //! carries one exchange per connection, a line of JSON each way: the
@@ -34,6 +35,7 @@ pub(crate) mod log;
 pub(crate) mod notify;
 pub(crate) mod paths;
 pub(crate) mod queue;
+pub(crate) mod start_failed;
 pub(crate) mod train;
 pub(crate) mod watch;
 
@@ -60,8 +62,8 @@ pub(crate) enum Reply {
 }
 
 /// What `swl ls` shows of the lander's queue: a heading, a row per entry,
-/// the train's rows, and the bump when one is due; nothing for an empty
-/// queue.
+/// the train's rows, the bump when one is due, and why the lander did not
+/// start when none runs; nothing for an empty queue.
 pub(crate) fn ls_lines(config: &Config, colour: bool) -> Vec<String> {
     let Ok(paths) = paths::Paths::of(config) else {
         return Vec::new();
@@ -77,6 +79,11 @@ pub(crate) fn ls_lines(config: &Config, colour: bool) -> Vec<String> {
     out.extend(table_lines(&q.rows(log::now_secs(), None), None, colour));
     if q.bump.is_some() {
         out.push("  then swl bump (--bump)".to_string());
+    }
+    if let Some(failed) = start_failed::StartFailed::read(&paths)
+        && !paths.lander_runs()
+    {
+        out.push(format!("  {}", failed.text()));
     }
     out
 }

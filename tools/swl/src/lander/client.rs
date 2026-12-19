@@ -11,7 +11,7 @@ use std::{
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -33,11 +33,17 @@ use super::{
     Hello, Reply, all,
     log::{self, now_secs},
     paths::Paths,
-    queue, watch,
+    queue,
+    start_failed::{BACKOFF_SECS, StartFailed},
+    watch,
 };
 
 /// How long the lander may take to answer a hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a starter waits to hear that the lander started. One that
+/// waits for a restarting lander's lock is still not heard of then.
+const START_WAIT: Duration = Duration::from_secs(2);
 
 const CMD: &str = "swl land";
 
@@ -452,7 +458,9 @@ fn lander_path(path: &OsStr, workspaces: &Path) -> OsString {
 /// Starts this swl as the lander of `paths`, detached: in a session of its
 /// own, in the umbrella, its stdout and stderr in a new log. Its
 /// environment is its starter's without what belongs to a workspace or a
-/// dev shell ([`lander_path`], [`STARTER_ONLY_VARS`]).
+/// dev shell ([`lander_path`], [`STARTER_ONLY_VARS`]). Waits up to
+/// [`START_WAIT`] for it to answer a hello, or to end: one that ends
+/// without another lander of this swl running is an error, saying why.
 pub(crate) fn start(config: &Config, paths: &Paths) -> Result<()> {
     paths.make_dir()?;
     let log_path = log::new_file(&paths.logs(), now_secs());
@@ -481,14 +489,43 @@ pub(crate) fn start(config: &Config, paths: &Paths) -> Result<()> {
     unsafe {
         cmd.pre_exec(new_session);
     }
-    cmd.spawn().context("starting the lander")?;
+    let mut child = cmd.spawn().context("starting the lander")?;
+    let mine = super::version();
+    let deadline = Instant::now() + START_WAIT;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let why = StartFailed::read(paths)
+                .filter(|f| f.pid == child.id())
+                .map(|f| f.error)
+                .or_else(|| last_line(&log_path))
+                .unwrap_or_else(|| format!("it exited with {status}"));
+            bail!(
+                "the lander did not start: {why} (its log: {})",
+                log_path.display()
+            );
+        }
+        if matches!(hello(paths, &mine), Ok(Reply::Woken)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     Ok(())
+}
+
+/// The last line of the file at `path`, if any.
+fn last_line(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().last().map(str::to_string)
 }
 
 /// Starts the lander when its queue has work and none runs: what every swl
 /// command but the lander's own (and the shims) does first, so that a
 /// crash or a reboot loses nothing. Quiet, but for a lander that would not
-/// start.
+/// start: for [`BACKOFF_SECS`] after a failed start of this swl it says
+/// why and starts none.
 pub(crate) fn ensure_running(config: &Config) {
     let Ok(paths) = Paths::of(config) else {
         return;
@@ -499,11 +536,26 @@ pub(crate) fn ensure_running(config: &Config) {
     if !queue::read(&paths).is_ok_and(|q| q.has_work()) {
         return;
     }
+    let now = now_secs();
+    if let Some(failed) = StartFailed::read(&paths).filter(|f| f.holds_back(&super::version(), now))
+    {
+        style::tell(
+            "swl",
+            Tone::Warn,
+            format!(
+                "the lander's queue has work, but {}; swl tries again from {}, swl land of a \
+                 change at once",
+                failed.text(),
+                log::timestamp(failed.at + BACKOFF_SECS)
+            ),
+        );
+        return;
+    }
     if let Err(e) = start(config, &paths) {
         style::tell(
             "swl",
             Tone::Warn,
-            format!("the lander's queue has work, but the lander did not start: {e:#}"),
+            format!("the lander's queue has work, but {e:#}"),
         );
     }
 }

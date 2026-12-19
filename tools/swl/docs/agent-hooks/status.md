@@ -48,7 +48,7 @@ The stages, from least to most advanced:
 - `landed`: done; the workspace can go (`swl ws remove`). A promoted
   shared checkout is landed once each consumer's base (`origin/master`)
   locks a rev that has its HEAD, even if the workspace's consumer
-  checkout still locks an older one.
+  locks an older one.
 
 Also: `no MR needed` (a shared checkout at what the consumers lock),
 `no change` (a consumer branch with nothing new), `not a change (detached
@@ -77,7 +77,9 @@ All work in progress, from anywhere:
   (none for train MRs);
 - the owner's lander queue (`swl land`): each change's stage, such as
   `in train` or `stopped (owner)`. Any swl command may start the
-  lander; that is fine.
+  lander; that is fine. One that cannot start (no fj login, say)
+  warns why, also under the queue; swl retries it in ten minutes,
+  `swl land` at once.
 
 It fetches every source and asks the forge, workspaces read side by side;
 `--no-fetch` reads local workspaces and refs only. An unreachable forge
