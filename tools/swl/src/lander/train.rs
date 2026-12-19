@@ -2473,8 +2473,11 @@ fn mark_riders(
 /// does, which deletes the branch: [`branch`] stays, for the next train.
 /// One merged already (the forge may detect it on its own) is done; one
 /// whose marking the forge refuses is closed, with a comment that says
-/// why: the leg landed either way. Whether it is done: not while the forge
-/// does not find the head in the base yet.
+/// why: the leg landed either way. One whose head the leg's head does not
+/// have, as when [`roll_forward`] found nothing to test and pushed nothing,
+/// is closed with a comment saying so, never marked merged: the forge
+/// would mark it at any commit its base has. Whether it is done: not while
+/// the forge does not find the head in the base yet.
 fn mark_train_mr(
     work: &Work,
     train: &Train,
@@ -2484,21 +2487,49 @@ fn mark_train_mr(
 ) -> Result<bool> {
     let (repo, number) = (leg.repo.as_str(), leg.mr);
     let which = mr_name(repo, number);
-    let state = || -> Result<PrState> {
-        Ok(work
-            .reader
+    let pr = || -> Result<PrInfo> {
+        work.reader
             .pr(repo, number)?
-            .with_context(|| format!("{which}: {}", work.reader.not_found()))?
-            .state)
+            .with_context(|| format!("{which}: {}", work.reader.not_found()))
     };
+    let state = || -> Result<PrState> { Ok(pr()?.state) };
     let merged = format!("{which}, the train MR, is merged");
-    match state()? {
+    let info = pr()?;
+    match info.state {
         PrState::Merged { .. } => {
             said.train(Tone::Good, merged);
             return Ok(true);
         }
         PrState::ClosedUnmerged => return Ok(true),
         PrState::Open => {}
+    }
+    let mr_head = info.head_sha;
+    if !mr_head.is_empty()
+        && mr_head != leg.head
+        && !bump::is_ancestor(&base.src, &mr_head, &leg.head)
+    {
+        let body = format!(
+            "Closed by `swl land`: {} rolled {repo}'s leg forward onto `{}`, which had moved, \
+             and landed it at {}; this branch's head {mr_head} did not land.",
+            train.label(),
+            base.branch,
+            leg.head
+        );
+        let why = format!(
+            "{} landed its leg at {}, without its head {}",
+            train.label(),
+            short(&leg.head),
+            short(&mr_head)
+        );
+        return close_train_mr(
+            work,
+            repo,
+            number,
+            &body,
+            &why,
+            "closed, not marked merged",
+            said,
+        );
     }
     let (why, conflict) = match work.writer.mark_merged(repo, number, &leg.head)? {
         MarkOutcome::Marked => {
@@ -2540,21 +2571,35 @@ fn mark_train_mr(
         leg.head,
         base.branch
     );
-    work.writer.comment(repo, number, &body)?;
+    let why = format!("marking it merged was refused ({why})");
+    let closed = format!("closed, as {} landed its head", train.label());
+    close_train_mr(work, repo, number, &body, &why, &closed, said)
+}
+
+/// Closes the train MR `number` of `repo`, which is not to be marked
+/// merged (`why`), with the comment `body`. Done either way: one the forge
+/// does not let close is left open, for the next train.
+fn close_train_mr(
+    work: &Work,
+    repo: &str,
+    number: u64,
+    body: &str,
+    why: &str,
+    closed: &str,
+    said: &mut Said,
+) -> Result<bool> {
+    let which = mr_name(repo, number);
+    work.writer.comment(repo, number, body)?;
     match work.writer.close_pr(repo, number)? {
         CloseOutcome::Closed => said.train(
             Tone::Warn,
-            format!(
-                "{which}, the train MR: marking it merged was refused ({why}); closed, as {} \
-                 landed its head",
-                train.label()
-            ),
+            format!("{which}, the train MR: {why}; {closed}"),
         ),
         CloseOutcome::Refused(closing) => said.train(
             Tone::Warn,
             format!(
-                "{which}, the train MR: marking it merged was refused ({why}), and closing it \
-                 too ({closing}); left open, for the next train"
+                "{which}, the train MR: {why}, and closing it was refused too ({closing}); left \
+                 open, for the next train"
             ),
         ),
     }

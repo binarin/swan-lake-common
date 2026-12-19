@@ -163,6 +163,9 @@ pub struct FakeApi {
     /// The repos whose settings do not allow marking an MR merged by hand,
     /// with [`FakeApi::refuse_manual_merge`].
     pub no_manual_merge: Arc<Mutex<BTreeSet<String>>>,
+    /// The MRs (API paths) whose next markings answer 409, and how many of
+    /// them, with [`FakeApi::lag_manual_merge`].
+    pub lagging_manual_merge: Arc<Mutex<BTreeMap<String, usize>>>,
     /// The Actions runs of each repo, as the API lists them.
     pub runs: Arc<Mutex<BTreeMap<String, Vec<serde_json::Value>>>>,
     /// The repos whose runs the user may not cancel, with
@@ -946,7 +949,18 @@ impl FakeApi {
             .clone()
             .expect("the forge is set");
         let dir = forge.join("binarin").join(repo);
-        if commit.len() != 40
+        let lagging = {
+            let mut lagging = self.lagging_manual_merge.lock().unwrap();
+            match lagging.get_mut(pr_path) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if lagging
+            || commit.len() != 40
             || git_in(&dir, &["merge-base", "--is-ancestor", commit, "master"]).is_none()
         {
             return ("409 Conflict".into(), "{}".into());
@@ -960,6 +974,16 @@ impl FakeApi {
             .insert(pr_path.to_string(), v.to_string());
         self.scheduled.lock().unwrap().remove(pr_path);
         ("200 OK".into(), String::new())
+    }
+
+    /// The next `times` markings of `repo`'s MR `n` merged by hand answer
+    /// 409, as Forgejo does while it does not find the commit in master yet.
+    pub fn lag_manual_merge(&self, repo: &str, n: u64, times: usize) {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
+        self.lagging_manual_merge
+            .lock()
+            .unwrap()
+            .insert(path, times);
     }
 
     /// Marking an MR of `repo` merged by hand is refused (405), as with
