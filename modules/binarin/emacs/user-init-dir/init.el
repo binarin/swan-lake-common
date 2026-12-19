@@ -23,6 +23,15 @@
   (when (file-directory-p extra-lisp-dir)
     (add-to-list 'load-path extra-lisp-dir t)))
 
+;; Collect garbage when idle rather than between keystrokes, where a
+;; collection is a visible pause; the cap bounds heap growth while busy.
+(use-package gcmh
+  :ensure nil
+  :config
+  (setopt gcmh-high-cons-threshold (* 256 1024 1024)
+          gcmh-idle-delay 15)
+  (gcmh-mode 1))
+
 (global-unset-key (kbd "C-z"))
 (global-unset-key (kbd "C-x C-z"))
 

@@ -57,6 +57,7 @@ let
       corfu
       devicetree-ts-mode
       direnv
+      gcmh
       eat
       embark
       embark-consult

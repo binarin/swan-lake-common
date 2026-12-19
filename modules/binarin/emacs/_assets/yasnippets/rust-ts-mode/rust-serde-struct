@@ -1,0 +1,8 @@
+# -*- mode: snippet -*-
+# name: rust-serde-struct
+# key: sds
+# --
+#[dervive(Serialize, Deserialize)]
+pub struct $1 {
+    $0
+}

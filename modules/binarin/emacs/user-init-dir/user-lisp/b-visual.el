@@ -27,6 +27,28 @@
 (column-number-mode 1)
 
 
+(defvar-local b/mode-line-remote--cache nil
+  "Cons of the `default-directory' last checked and whether it is remote.")
+
+(defun b/mode-line-remote-indicator ()
+  "Return \"@\" when `default-directory' is remote, \"-\" otherwise.
+Like %@ in `mode-line-remote', but calls `file-remote-p' only when
+`default-directory' changes: through TRAMP that call is costly, and
+the mode line is redrawn on nearly every cursor movement."
+  (let ((dir default-directory))
+    (unless (and b/mode-line-remote--cache
+                 (equal (car b/mode-line-remote--cache) dir))
+      (setq b/mode-line-remote--cache
+            (cons dir (and (stringp dir) (file-remote-p dir) t))))
+    (if (cdr b/mode-line-remote--cache) "@" "-")))
+
+(defvar b/mode-line-remote
+  `(:propertize (:eval (b/mode-line-remote-indicator))
+                mouse-face mode-line-highlight
+                help-echo ,(get-text-property 0 'help-echo (car mode-line-remote)))
+  "`mode-line-remote' with the remote check cached per buffer.")
+(put 'b/mode-line-remote 'risky-local-variable t)
+
 (setq mode-line-right-align-edge 'right-fringe)
 (setq-default mode-line-format
               '("%e"
@@ -34,7 +56,7 @@
                 mode-line-mule-info
                 mode-line-client
                 mode-line-modified
-                mode-line-remote
+                b/mode-line-remote
                 mode-line-window-dedicated
                 mode-line-frame-identification
                 mode-line-buffer-identification

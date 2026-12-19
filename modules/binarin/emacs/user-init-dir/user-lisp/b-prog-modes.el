@@ -28,7 +28,10 @@
   (indent-tabs-mode -1)
   (setf fill-column 120))
 
-(fset 'perl-mode 'cperl-mode)
+;; Not fset: these modes list the mode they replace as a parent, and an
+;; alias makes each its own ancestor (yasnippet then offers snippets twice).
+(add-to-list 'major-mode-remap-alist '(perl-mode . cperl-mode))
+(add-to-list 'major-mode-remap-alist '(rust-mode . rust-ts-mode))
 
 (use-package cperl-mode
   :ensure nil
@@ -149,9 +152,7 @@
 (use-package rust-ts-mode
   :ensure nil
   :mode ("\\.rs\\'". rust-ts-mode)
-  :hook (rust-ts-mode . b/rust-mode-hook)
-  :config
-  (fset 'rust-mode 'rust-ts-mode))
+  :hook (rust-ts-mode . b/rust-mode-hook))
 
 
 (cl-defstruct b/flake-subproject
