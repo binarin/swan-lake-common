@@ -1647,7 +1647,8 @@ config with `forks` (an unknown field).
 
 `cancel_after_merge` is optional: the file names of workflows (as in
 `.forgejo/workflows/`) whose runs of an MR that has landed, not finished,
-`swl land` and `swl bump` cancel (see [Landing](#landing)). For workflows
+`swl land` and `swl bump` cancel (see [Landing](#landing)), as the merge
+train cancels those of a train head it replaces. For workflows
 that no check requires and that the base's own run makes redundant, such as
 nixos-config's `fork-pr.yaml`. Without it, or empty, nothing is cancelled
 and the forge is not asked about the repo's runs. An swl whose `--version`
@@ -2946,7 +2947,11 @@ out as it was (its master, MRs and relock unchanged) keeps its head and
 its CI result: common's master moved, every leg is built again and every
 CI runs again (the consumers relock to the new head); only a consumer's
 master moved, that leg alone, unless what was queued meanwhile boards
-other legs too.
+other legs too. A leg's head that is not kept (also when the train ends,
+none of its changes boarding any more, and when a leg rolls forward,
+below) has its train MR's unfinished runs at that head cancelled, of the
+workflows `cancel_after_merge` lists for its repo; a failure is a warning
+in the lander's log, and the train goes on.
 
 Red, in any leg: a train of one change parks it, `stopped (anyone): train
 CI red in <repo> (…)`; of several, parks them all, `stopped (owner):
