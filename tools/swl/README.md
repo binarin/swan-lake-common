@@ -3029,7 +3029,9 @@ fails)`, the fix in its message. `--interval` is at least 1 s when following (0 
 (removed by another run), every change not done fails with the same
 error as at the start (`error: the current directory is gone …`, exit 2).
 
-On a terminal it clears the screen and shows a table at its top, redrawn
+On a terminal it switches to the terminal's alternate screen, so that
+what the terminal showed before is still there after it, and shows a
+table at its top, redrawn
 there each time (so that it stays put, with the runs' lines scrolling
 under it), a row per change: its
 stage (`queued`, `running`, `waits: nobody`, `waits: owner`, `waits:
@@ -3057,8 +3059,9 @@ it prints `following <change> for up to <timeout>, looking every
 differ from the run before (a wait is said once, not at each look), and a
 line for each change that fails a run, is skipped or times out
 (`<change>: skipped: …`, `<change>: timed out: …`). At the end both print
-every line (on a terminal, on the screen cleared again), then `after <time>:` and the final table, which stays as the
-summary. A change whose run finds nothing to land (no consumer has a
+every line (on a terminal, back on the normal screen), then `after <time>:`
+and the final table, which stays as the summary. Ctrl-C or SIGTERM leaves
+the alternate screen too, without the summary. A change whose run finds nothing to land (no consumer has a
 merged MR) is `nothing to land`, not counted as landed.
 
 Several arguments, `swl land --foreground A B C`, each anything `land` takes (a
