@@ -90,7 +90,7 @@ swl ci log swan-lake#12 [JOB] [--full]    # CI's runs and jobs at the MR's head,
 swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander's merge train: a leg per repo, one CI round each, merge commits on master, consumers relocked, common promoted, no bump MRs; returns at once
 swl land swan-lake#12 nixos-config#20     # a shared change (swan-lake#12 names swan-lake-common#5) and an unrelated MR: one train
-swl land --direct [--force] swan-lake#12  # on its own: merges, promotes, finalizes, the owner pushing each MR to its base, first in its lane; --force implies --direct
+swl land --direct [--force] swan-lake#12  # on its own: merges, promotes, finalizes, the owner pushing each MR to its base, first in its lane; --force implies --direct; cancels a running train not yet landing
 swl land [swan-lake#12] --watch           # the lander's queue live, until it has no work; Ctrl-C ends the watch only
 swl land --all [--dry-run|--yes] [--watch]  # every change that is ready (open MRs that wait only on the owner or CI, with what their swl.toml names): listed with what is left out and why, queued after y/N
 swl land --drop swan-lake#12              # out of the lander's queue
@@ -2712,7 +2712,14 @@ entries (queued with `--direct` or `--force`, or whose `swl.toml` names
 `common/zwanenzang`), one plan, with no deadline, never while a train
 runs: they wait for the running train to end, and no train forms while
 one of them has not settled (`swl ls` says `queued: waits for <entry>` of
-a change for the train meanwhile). Among them, an entry queued while others land joins the end
+a change for the train meanwhile). An entry queued with `--direct` or
+`--force` does not wait for a train that has not begun landing: that train
+is cancelled (the log says `train 3 is cancelled for <entry>, which lands
+on its own first; queued again: <its entries>`), the entry lands, and the
+next train forms on the master it leaves, reusing the open train MRs. A
+train that has begun landing (common's master pushed) goes on, and the
+entry waits for it (`<entry> waits for train 3, which has begun
+landing`). Among them, an entry queued while others land joins the end
 of its lanes at once (the order rules stay: within what is queued
 together, common first, then the changes that land an MR of common, then
 the rest; a landing of common holds the later lanes until it is promoted;

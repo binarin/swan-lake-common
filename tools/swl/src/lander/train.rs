@@ -65,6 +65,11 @@
 //! entries. Only one of them runs at a time ([`super::engine`]): the
 //! entries that land on their own wait while a train runs, and no train
 //! forms while one of those runs.
+//!
+//! An entry queued with `--direct` or `--force` does not wait: a train that
+//! has not begun landing is cancelled for it ([`give_way`]), its entries
+//! queued again, and the next train forms on the master that entry leaves.
+//! A landing train goes on; that entry waits for it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -422,6 +427,8 @@ struct Line {
     stale: Option<String>,
     /// Failed looks in a row, and the last error.
     failing: Option<(u32, String)>,
+    /// The entries said to wait for a landing train, with its number.
+    waits_for_landing: BTreeSet<(u64, String)>,
     /// The repos' locks, held by another run: what was said of it.
     blocked: Option<String>,
     /// What the looks did to entries, by name.
@@ -497,9 +504,39 @@ impl<'a> Trains<'a> {
         self.line.train.is_some()
     }
 
+    /// Gives way to a live entry of `q` queued with `--direct` or
+    /// `--force` ([`give_way`]), and says so.
+    pub(crate) fn give_way(&mut self, q: &mut Queue) {
+        let line = &mut self.line;
+        let text = match give_way(q) {
+            GiveWay::Nothing => return,
+            GiveWay::Cancelled {
+                train,
+                by,
+                requeued,
+            } => {
+                line.stale = None;
+                line.failing = None;
+                let text = format!("{train} is cancelled for {by}, which lands on its own first");
+                match requeued.is_empty() {
+                    true => text,
+                    false => format!("{text}; queued again: {}", requeued.join(", ")),
+                }
+            }
+            GiveWay::Waits { train, number, by } => {
+                if !line.waits_for_landing.insert((number, by.clone())) {
+                    return;
+                }
+                format!("{by} waits for {train}, which has begun landing")
+            }
+        };
+        self.sink
+            .line(Some(TAG), &style::line("swl land", Tone::Plain, text));
+    }
+
     /// Takes up the queue `q`: its train, and the live entries that board.
-    /// A train whose entry left the queue (dropped, or queued again with
-    /// `--direct`) is built again.
+    /// A train whose entry left the queue (dropped) or no longer boards is
+    /// built again.
     pub(crate) fn take_up(&mut self, q: &Queue) {
         let line = &mut self.line;
         line.formed = line.formed.max(q.trains_formed);
@@ -680,6 +717,67 @@ impl<'a> Trains<'a> {
             }
         }
         events
+    }
+}
+
+/// What [`give_way`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum GiveWay {
+    /// No live entry lands on its own at once, or no train runs.
+    Nothing,
+    /// The train `train` was cancelled for the entry `by`; its other
+    /// entries `requeued` are queued again.
+    Cancelled {
+        train: String,
+        by: String,
+        requeued: Vec<String>,
+    },
+    /// The train `train`, number `number`, lands already: `by` waits.
+    Waits {
+        train: String,
+        number: u64,
+        by: String,
+    },
+}
+
+/// Cancels the train of `q` for its first live entry queued with
+/// `--direct` or `--force`, unless the train has begun landing (common's
+/// master is pushed, so it must finish). Its train MRs stay open; the next
+/// train's legs reuse them.
+fn give_way(q: &mut Queue) -> GiveWay {
+    let Some(by) = q
+        .entries
+        .iter()
+        .find(|e| e.state.live() && (e.direct || e.force))
+        .map(|e| e.name.clone())
+    else {
+        return GiveWay::Nothing;
+    };
+    let Some(t) = q.train.take_if(|t| !t.landing) else {
+        return match &q.train {
+            Some(t) => GiveWay::Waits {
+                train: t.label(),
+                number: t.number,
+                by,
+            },
+            None => GiveWay::Nothing,
+        };
+    };
+    let mut requeued = Vec::new();
+    for name in t.entries() {
+        if let Some(e) = q.entries.iter_mut().find(|e| e.name == name)
+            && e.state.live()
+        {
+            requeue(e);
+            if name != by {
+                requeued.push(name);
+            }
+        }
+    }
+    GiveWay::Cancelled {
+        train: t.label(),
+        by,
+        requeued,
     }
 }
 
@@ -2640,6 +2738,71 @@ mod tests {
                 vec!["swan-lake#3".into()],
             ]
         );
+    }
+
+    #[test]
+    fn a_direct_entry_cancels_a_train_not_yet_landing_and_waits_for_a_landing_one() {
+        let train = |landing| Train {
+            number: 3,
+            changes: vec![vec!["swan-lake#1".into()], vec!["swan-lake#2".into()]],
+            legs: Vec::new(),
+            common_head: String::new(),
+            builds: 1,
+            landing,
+            message: "CI pending".into(),
+            began_at: 1,
+            pushed_at: None,
+        };
+        let in_train = EntryState::InTrain {
+            message: "train 3: CI pending".into(),
+        };
+        let mut riders = vec![mr("swan-lake#1", &[]), mr("swan-lake#2", &[])];
+        for e in &mut riders {
+            e.state = in_train.clone();
+            e.began_at = Some(1);
+        }
+        let mut q = queue(riders.clone());
+        q.train = Some(train(false));
+        assert_eq!(give_way(&mut q), GiveWay::Nothing, "none queued --direct");
+        assert!(q.train.is_some());
+
+        let mut direct = mr("nixos-config#4", &[]);
+        direct.direct = true;
+        q.entries.push(direct.clone());
+        let mut landing = q.clone();
+        landing.train = Some(train(true));
+        assert_eq!(
+            give_way(&mut landing),
+            GiveWay::Waits {
+                train: "train 3".into(),
+                number: 3,
+                by: "nixos-config#4".into()
+            }
+        );
+        assert_eq!(landing.train, Some(train(true)));
+        assert!(landing.entries.iter().take(2).all(|e| e.state == in_train));
+
+        assert_eq!(
+            give_way(&mut q),
+            GiveWay::Cancelled {
+                train: "train 3".into(),
+                by: "nixos-config#4".into(),
+                requeued: vec!["swan-lake#1".into(), "swan-lake#2".into()]
+            }
+        );
+        assert_eq!(q.train, None);
+        for e in q.entries.iter().take(2) {
+            assert_eq!((&e.state, e.began_at), (&EntryState::Queued, None));
+            assert!(boards(&q, e), "{} boards the next train", e.name);
+        }
+
+        // A --force entry that is parked does not cancel anything.
+        let mut forced = mr("swan-lake#5", &[]);
+        forced.force = true;
+        forced.state = EntryState::Failed { error: "x".into() };
+        let mut q = queue(vec![riders[0].clone(), forced]);
+        q.train = Some(train(false));
+        assert_eq!(give_way(&mut q), GiveWay::Nothing);
     }
 
     /// A repo with `base` and two branches off it that change `file` in
