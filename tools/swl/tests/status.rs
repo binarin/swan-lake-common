@@ -1955,3 +1955,87 @@ fn status_reads_the_promoted_common_from_the_change_s_consumers_alone() {
     );
     assert!(!text.contains("nixos-config"), "{text}");
 }
+
+#[test]
+fn a_promoted_shared_checkout_whose_consumer_base_locks_it_is_landed() {
+    let f = Forge::new("status-landed-base");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0010-x", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let ws = work.join("SL-0010-x");
+    let t = Change {
+        consumer: ws.join("swan-lake"),
+        common: ws.join("swan-lake-common@lib"),
+        ws,
+        f,
+        keys,
+    };
+    let (common, consumer) = ("swan-lake-common@lib", "swan-lake");
+    let c2 = t.commit(&t.common, "c2");
+    t.push(&t.common);
+    fs::write(
+        t.consumer.join("swl.toml"),
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+    )
+    .unwrap();
+    t.f.git(&t.consumer, &["add", "swl.toml"]);
+    t.f.git(&t.consumer, &["commit", "-qm", "swl: manifest"]);
+    t.push(&t.consumer);
+    // Common's MR merged and promoted.
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    t.f.git(&forge_common, &["update-ref", "refs/pull/1/head", &c2]);
+    t.f.git(&forge_common, &["update-ref", "refs/heads/master", &c2]);
+    t.f.git(&forge_common, &["update-ref", "refs/heads/current", &c2]);
+    t.f.api.set_pr(
+        "swan-lake-common",
+        1,
+        "merged",
+        "refs/pull/1/head",
+        &c2,
+        Some(&c2),
+    );
+    let out = t.status(true);
+    assert_row(&out, common, "promoted", "swl land", "owner");
+
+    // Landed by a merge train: the consumer's master has the manifest
+    // commit, then relocks lib to c2 and drops swl.toml, and the consumer's
+    // branch is gone. The workspace's consumer checkout still locks lib from
+    // before, so the consumer row is no change, not landed.
+    let seed = t.f.clone_elsewhere("swan-lake", "landing-seed");
+    t.f.git(&seed, &["merge", "-q", "--ff-only", "origin/sl-0010-x"]);
+    t.f.git(&seed, &["rm", "-q", "swl.toml"]);
+    stdout(&t.f.nix(&seed, &["flake", "update", "lib"]));
+    t.f.git(
+        &seed,
+        &["commit", "-qam", "swl: land swan-lake-common#1 (lib)"],
+    );
+    t.f.git(
+        &seed,
+        &["push", "-q", "origin", "HEAD:master", ":sl-0010-x"],
+    );
+    fs::remove_dir_all(&seed).unwrap();
+    let out = t.status(true);
+    assert_row(&out, common, "landed", "-", "nobody");
+    assert!(
+        out.contains(&format!(
+            "  landed in swan-lake: origin/master locks lib at {}\n",
+            &c2[..12]
+        )),
+        "{out}"
+    );
+    assert_row(
+        &out,
+        consumer,
+        "no change (HEAD is in origin/master)",
+        "-",
+        "nobody",
+    );
+    assert!(
+        out.contains("swan-lake: lib locked "),
+        "the checkout's own lock is still shown: {out}"
+    );
+}
