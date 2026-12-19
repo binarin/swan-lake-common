@@ -1,5 +1,4 @@
-//! The common pin policy for master, ported from `check-common-pin`
-//! (`tools/common-workflow/workflow.py`): `common` is strictly the canonical
+//! The common pin policy for master: `common` is strictly the canonical
 //! promoted `swan-lake-current`; each experiment input `common-next` or
 //! `common-next-<label>` may be at any ref or rev of swan-lake-common, and is
 //! reported as based on the locked `common` or not. With

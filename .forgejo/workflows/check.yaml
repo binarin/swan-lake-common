@@ -41,17 +41,6 @@ jobs:
       - uses: ./.forgejo/actions/build-matrix-entry
         with:
           entry: ${{ matrix.entry.name }}
-  # The common-workflow tools against real git repositories; their unit
-  # tests run in the common-workflow package build.
-  workflow-tools:
-    name: common-workflow
-    runs-on: native
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-      - uses: ./.forgejo/actions/ci-gcroot-inputs
-      - run: nix develop -c python3 tools/common-workflow/integration.py
   no-tailnet-inputs:
     name: no tailnet inputs
     runs-on: native
