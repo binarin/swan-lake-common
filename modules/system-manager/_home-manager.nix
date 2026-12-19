@@ -47,6 +47,12 @@ common:
               };
 
               nix.package = lib.mkDefault pkgs.nix;
+
+              # Only the host's own swaylock authenticates through the host's
+              # PAM stack (swaylock-host in modules/nixpkgs.nix).
+              programs.swaylock.package = lib.mkIf (pkgs ? swaylock-host) (
+                lib.mkDefault pkgs.swaylock-host
+              );
             };
           })
         ];
