@@ -18,7 +18,28 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - uses: ./.forgejo/actions/ci-gcroot-inputs
-      - run: nix flake check
+      - name: Flake check (Determinate Nix, 4 eval threads)
+        shell: bash
+        run: |
+          if ! client=$(type -P determinate-nix); then
+            echo 'Flake check requires the runner-provided determinate-nix on PATH' >&2
+            exit 1
+          fi
+          version=$("$client" --version)
+          if [[ "$version" != *' (Determinate Nix '* ]]; then
+            echo "Expected Determinate Nix, got: $version" >&2
+            exit 1
+          fi
+          echo "Flake check client: $version"
+
+          tmp=$(mktemp -d "${RUNNER_TEMP:?}/flake-check.XXXXXX")
+          trap 'rm -rf -- "$tmp"' EXIT
+          # Alias the runner client only for the check and its IFD rooting.
+          # The daemon and the rest of the job stay stock.
+          [[ "$client" = /* ]] || client="$PWD/$client"
+          ln -s -- "$client" "$tmp/nix"
+          time PATH="$tmp:$PATH" NIX_REMOTE=daemon ci-gcroot \
+            nix --name flake-check -- flake check --option eval-cores 4 --no-write-lock-file
       - id: define
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
