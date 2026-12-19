@@ -1,13 +1,29 @@
-{ self, inputs, ... }:
+{
+  self,
+  inputs,
+  lib,
+  ...
+}:
 let
   common = self;
+
+  # Bound to common's system-manager and nixpkgs. The caller passes pkgs,
+  # normally common's configured-pkgs.<system>.system-manager, which carries
+  # nixgl's overlay.
+  makeSystemConfig =
+    (import ../../lib/make-system-config.nix {
+      inherit lib;
+      nixos = "${inputs.nixpkgs}/nixos";
+      inherit (inputs.system-manager.inputs) userborn;
+      system-manager-src = inputs.system-manager;
+    }).makeSystemConfig;
 in
 {
   # The system-manager stack for non-NixOS hosts, as a flake-parts module for
   # consumers: it declares the flake outputs `systemModules` and
   # `systemConfigs` and defines the system modules (the `bentos` and `bubuntu`
   # baselines and their parts) in the consumer's flake, as `self.systemModules.*`
-  # there. Build a configuration with lib/make-system-config.nix.
+  # there. Build a configuration with common's `lib.makeSystemConfig`.
   #
   # Everything, system-manager included, comes from common itself (`common`
   # below is common's flake `self`).
@@ -31,17 +47,12 @@ in
     ];
   };
 
+  flake.lib.makeSystemConfig = makeSystemConfig;
+
   perSystem =
     { system, lib, ... }:
     let
       pkgs = common.configured-pkgs.${system}.system-manager;
-      makeSystemConfig =
-        (import ../../lib/make-system-config.nix {
-          inherit lib;
-          nixos = "${inputs.nixpkgs}/nixos";
-          inherit (inputs.system-manager.inputs) userborn;
-          system-manager-src = inputs.system-manager;
-        }).makeSystemConfig;
       systemModule = file: (file { self = common; }).flake.systemModules;
       systemConfig = makeSystemConfig {
         inherit pkgs;
