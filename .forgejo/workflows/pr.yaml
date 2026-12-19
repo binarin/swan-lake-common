@@ -38,8 +38,9 @@ jobs:
           # The daemon and the rest of the job stay stock.
           [[ "$client" = /* ]] || client="$PWD/$client"
           ln -s -- "$client" "$tmp/nix"
-          time PATH="$tmp:$PATH" NIX_REMOTE=daemon ci-gcroot \
-            nix --name flake-check -- flake check --option eval-cores 4 --no-write-lock-file
+          check=(flake check --option eval-cores 4 --no-write-lock-file)
+          echo "Flake check: nix ${check[*]}"
+          time PATH="$tmp:$PATH" NIX_REMOTE=daemon ci-gcroot nix --name flake-check -- "${check[@]}"
       - id: define
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
