@@ -62,6 +62,10 @@ let
         package = direct.services.opentelemetry-collector.package.pname;
         validatedAtBuild = !direct.services.opentelemetry-collector.validateConfigFile;
         journal = (service direct).serviceConfig.SupplementaryGroups;
+        user = (service direct).serviceConfig.User;
+        dynamicUser = (service direct).serviceConfig.DynamicUser;
+        systemUser = direct.users.users.opentelemetry-collector.isSystemUser;
+        mounts = (service direct).unitConfig.RequiresMountsFor;
       };
       expected = {
         credential = [ "clickhouse-password:/run/secrets/telemetry-password" ];
@@ -69,6 +73,10 @@ let
         package = "otelcol-contrib";
         validatedAtBuild = true;
         journal = [ "systemd-journal" ];
+        user = "opentelemetry-collector";
+        dynamicUser = false;
+        systemUser = true;
+        mounts = [ "/var/lib/opentelemetry-collector" ];
       };
     };
 
@@ -167,6 +175,11 @@ in
         expect "$direct" "$e.sending_queue.storage" file_storage/queue
         expect "$direct" "$e.sending_queue.block_on_overflow" true
         expect "$direct" "$e.sending_queue.batch.flush_timeout" 5s
+        expect "$direct" "$e.sending_queue.sizer" bytes
+        expect "$direct" "$e.sending_queue.queue_size" 1073741824
+        expect "$direct" "$e.sending_queue.batch.sizer" items
+        expect "$direct" '.extensions["file_storage/queue"].compaction.on_rebound' true
+        expect "$direct" '.extensions["file_storage/queue"].compaction.directory' /var/lib/opentelemetry-collector/queue-compaction
         expect "$direct" "$e.retry_on_failure.max_elapsed_time" 0
         expect "$direct" "$e.connection_params.http_proxy" null
         expect "$proxied" "$e.connection_params.http_proxy" http://127.0.0.1:1055
