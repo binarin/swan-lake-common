@@ -6,6 +6,20 @@ on:
     branches: [master]
   workflow_dispatch: {}
 jobs:
+  # The swl gate, as the consumers run it: on an MR, flake.lock changes only
+  # as swl changes it and swl.toml is valid; on master, there is no swl.toml.
+  # Common locks no common to take swl from, so this checkout's swl runs it.
+  swl-check:
+    name: swl check
+    runs-on: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          # swl check compares flake.lock with the MR's merge base.
+          fetch-depth: 0
+      - uses: ./.forgejo/actions/ci-gcroot-inputs
+      - run: nix run --no-write-lock-file .#swl -- check
   # `nix flake check` builds only formatting and evaluation; the CI matrix
   # (modules/ci-matrix.nix: packages, dev shells and tests) is built below,
   # one job per entry. The heavy tests run in heavy.yaml.
