@@ -1566,8 +1566,9 @@ fn a_consumer_mr_queued_with_direct_lands_on_its_own_without_a_train() {
 #[test]
 fn an_mr_queued_with_direct_cancels_the_running_train_lands_and_the_next_train_forms_on_it() {
     let t = Trains::new("train-direct-cancels");
-    let master = t.rev(SL, "master");
     let one = t.mr(SL, 1, "one.txt", "one");
+    t.behind(SL);
+    let master = t.rev(SL, "master");
     let two = t.mr(SL, 2, "two.txt", "two");
     t.f.api.set_status(SL, &two, "success");
     stdout(&t.queue(&["swan-lake#1"]));
@@ -1716,6 +1717,7 @@ fn a_train_mr_the_forge_marked_merged_already_is_left_as_it_is() {
 fn a_train_mr_the_forge_does_not_find_in_master_yet_is_marked_merged_at_a_later_look() {
     let t = Trains::new("train-mr-lagging");
     t.mr(SL, 1, "one.txt", "one");
+    t.behind(SL);
     stdout(&t.queue(&["swan-lake#1"]));
     let train = t.wait_for_train(&["swan-lake#1"]);
     let head = Trains::head(&train, SL);
