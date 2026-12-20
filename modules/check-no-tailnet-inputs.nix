@@ -1,7 +1,7 @@
 # Every input in flake.lock must be fetchable without the tailnet, because
 # consumers shared with people outside it lock common's nested inputs too. CI
 # runs `nix run .#check-no-tailnet-inputs -- flake.lock`
-# (.forgejo/workflows/check.yaml and pr.yaml, job no-tailnet-inputs).
+# (.forgejo/workflows/pr.yaml, job no-tailnet-inputs).
 { ... }:
 {
   perSystem =
