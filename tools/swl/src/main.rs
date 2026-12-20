@@ -279,7 +279,7 @@ enum Commands {
         #[arg(
             long,
             help_heading = "Landing in-process",
-            help = "Land in-process instead of queueing (tests, debugging)",
+            help = "Land in-process instead of queueing",
             long_help = "Land in-process instead of queueing; stops where the lander holds the repos."
         )]
         foreground: bool,
@@ -301,7 +301,7 @@ enum Commands {
             long,
             value_name = "SECONDS",
             help_heading = "Landing in-process",
-            help = "With --foreground: how long to wait [default: 300]",
+            help = "With --foreground: seconds to wait [default: 300; 3600 with --follow]",
             long_help = "With --foreground: seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]."
         )]
         timeout: Option<u64>,
@@ -523,7 +523,7 @@ Examples:
   swl land --log swan-lake#12
 
 Exit status:
-  0  landed, nothing to land, or queued (and for a dry run)
+  0  landed, queued, nothing to land, or a dry run
   2  error, also when another land or bump holds a repo
   3  the next step waits for the owner
   4  the next step waits for anyone
