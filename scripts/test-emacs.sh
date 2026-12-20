@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s globstar # ** in globs
 
 if [[ ! -v IN_TEST_SHELL ]]; then
-    exec nix develop .#emacs-test --ignore-env --command "$0" "$@"
+    exec nix develop .#emacs-test --ignore-env --keep TMPDIR --command "$0" "$@"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
