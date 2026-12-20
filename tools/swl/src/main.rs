@@ -40,6 +40,7 @@ mod remote_hosts;
 mod report;
 mod run_lock;
 mod shim;
+mod stacked;
 mod start;
 mod status;
 mod status_tree;

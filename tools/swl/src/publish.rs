@@ -191,6 +191,34 @@ pub(crate) fn refuse_merged(
     )
 }
 
+/// Refuses a branch whose open MR merges into another branch than the base
+/// ([`crate::stacked`]): swl lands only MRs into the base, and a second MR
+/// into the base would carry the parent's commits too.
+fn refuse_stacked(c: &Checkout, repo: &str, b: &Branch, reader: &dyn PrReader) -> Result<()> {
+    let Some(s) = crate::stacked::of_branch(reader, repo, &b.base_branch, &b.name)
+        .with_context(|| format!("{}: cannot look up the open MRs of {}", c.name, b.name))?
+    else {
+        return Ok(());
+    };
+    let mr = s.mr();
+    let parent = match s.parent {
+        Some(n) => format!("{}, the MR of {}", MrRef::new(repo, n).mention(), s.onto),
+        None => s.onto.clone(),
+    };
+    bail!(
+        "{}: {}, the MR of {}, merges into {}, not {}: it is stacked onto {parent}, and swl \
+         neither publishes nor lands stacked MRs, nor opens a second MR for {}; {}, then rerun \
+         swl publish",
+        c.name,
+        mr.mention(),
+        b.name,
+        s.onto,
+        b.base_branch,
+        b.name,
+        s.next()
+    )
+}
+
 /// Refuses to push a running experiment's branch whose HEAD lacks the rev
 /// that `input` locks: the branch would lose it, and the mirror with it.
 /// The rev, when not known here, is fetched with the branch.
@@ -458,6 +486,7 @@ pub fn run(
         }
         let branch = publishable(checkout, base)?;
         refuse_merged(checkout, repo, &branch, reader)?;
+        refuse_stacked(checkout, repo, &branch, reader)?;
         if let Some(w) = behind_warning(&branch.name, &checkout.dir, base) {
             report.section(&checkout.name);
             report.warn(format!("warning: {w}"));
@@ -487,6 +516,7 @@ pub fn run(
     fetch_base(target, config.base_for(consumer))?;
     let consumer_branch = publishable(target, config.base_for(consumer))?;
     refuse_merged(target, consumer, &consumer_branch, reader)?;
+    refuse_stacked(target, consumer, &consumer_branch, reader)?;
     if let Some(e) = crate::check::lock_change(&target.dir, config.base_for(consumer))? {
         bail!("{consumer}: {e}");
     }

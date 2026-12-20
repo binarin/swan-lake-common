@@ -109,7 +109,11 @@ fn rank(stage: &Stage) -> u8 {
         Stage::Local => 1,
         Stage::NeedsPublish | Stage::ForcePushed { .. } => 2,
         Stage::Pushed => 3,
-        Stage::MrOpen { .. } | Stage::Obsolete(_) | Stage::Experiment(_) | Stage::DoNotLand => 4,
+        Stage::MrOpen { .. }
+        | Stage::Obsolete(_)
+        | Stage::Experiment(_)
+        | Stage::DoNotLand
+        | Stage::Stacked(_) => 4,
         Stage::Ci(_) => 5,
         Stage::Merged => 6,
         Stage::Promoted => 7,

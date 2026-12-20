@@ -8,7 +8,8 @@
 //! `landed`; aside, an open consumer MR whose change is in its base already
 //! is `obsolete`, and common's MR of a running experiment (its branch locked
 //! as `common-next…` by a consumer's base, [`RunningExperiments`]) is
-//! `experiment`, which `swl experiment promote` lands. Facts that cannot be
+//! `experiment`, which `swl experiment promote` lands, and an open MR into
+//! another branch than the base is `stacked` ([`crate::stacked`]). Facts that cannot be
 //! read make a row `unknown (<reason>)`, never an error. After the rows, the
 //! change's consumers whose base locks common behind its promotion branch
 //! ([`behind_promoted`]).
@@ -39,6 +40,7 @@ use crate::{
     mr_ref::MrRef,
     nix::Nix,
     pin_policy::is_next_name,
+    stacked::{self, Stacked},
     start::{parse_from, parse_ls_remote, source_remote},
     style::{self, Tone},
     tempdir::TempDir,
@@ -103,6 +105,9 @@ pub enum Stage {
     ForcePushed {
         behind: bool,
     },
+    /// Its open MR merges into the named branch, not the base
+    /// ([`crate::stacked`]): swl neither publishes nor lands it.
+    Stacked(String),
     Unknown(String),
 }
 
@@ -141,6 +146,7 @@ impl fmt::Display for Stage {
             Stage::ForcePushed { behind: false } => {
                 f.write_str("MR force-pushed elsewhere; superseded")
             }
+            Stage::Stacked(onto) => write!(f, "MR stacked onto {onto}"),
             Stage::Unknown(why) => write!(f, "unknown ({why})"),
         }
     }
@@ -369,6 +375,14 @@ pub struct SharedFacts {
     pub base_lock_moved: bool,
     /// Detached: the workspace's branch, to switch to.
     pub workspace_branch: Option<WorkspaceBranch>,
+    /// Its open MR, the entry's or its branch's, merges into another
+    /// branch than the base.
+    pub stacked: Option<Stacked>,
+}
+
+/// A stacked MR's verdict: the person who stacked it unstacks it.
+fn stacked_verdict(s: &Stacked) -> Verdict {
+    verdict(Stage::Stacked(s.onto.clone()), s.next(), Waits::Anyone)
 }
 
 /// The workspace's branch ([`Workspace::branch`]) as the source of a
@@ -714,6 +728,11 @@ pub fn shared_verdict(f: &SharedFacts) -> Verdict {
         "{}/{branch}",
         f.base.split_once('/').map_or("origin", |(r, _)| r)
     );
+    if let Some(s) = &f.stacked
+        && matches!(f.remote, RemoteBranch::Same | RemoteBranch::Behind)
+    {
+        return stacked_verdict(s);
+    }
     match f.remote {
         RemoteBranch::Missing => return publish(consumer).with_stage(Stage::Local),
         RemoteBranch::Behind => return publish(consumer),
@@ -826,6 +845,8 @@ pub struct ConsumerFacts {
     pub branch_mr_error: Option<String>,
     /// Common as the consumer, its MR merged: its promotion.
     pub promotion: Option<Box<ConsumerPromotion>>,
+    /// Its open MR merges into another branch than the base.
+    pub stacked: Option<Stacked>,
 }
 
 impl ConsumerFacts {
@@ -953,6 +974,11 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
                 ..
             }
         );
+    if let Some(s) = &f.stacked
+        && matches!(f.remote, RemoteBranch::Same | RemoteBranch::Behind)
+    {
+        return stacked_verdict(s);
+    }
     match f.remote {
         RemoteBranch::Missing if at_base_only => {
             return at_base(Stage::NoChange(format!("HEAD is in {}", f.base)));
@@ -1596,6 +1622,44 @@ impl Ctx<'_> {
         }
     }
 
+    /// The row's open MR `mr` as stacked, when it merges into another
+    /// branch than `base_branch`; without an MR, the open MR of the pushed
+    /// `branch` into another branch, from the forge's list of open MRs (not
+    /// with `--no-fetch`; a list that cannot be read is a detail line). A
+    /// stacked MR is a detail line.
+    fn stacked(
+        &self,
+        repo: &str,
+        base_branch: &str,
+        mr: &MrFacts,
+        branch: Option<&str>,
+        details: &mut Vec<String>,
+    ) -> Option<Stacked> {
+        let found = match (mr, branch) {
+            (
+                MrFacts::Read {
+                    read: MrRead::Open { info, .. },
+                    ..
+                },
+                _,
+            ) => stacked::of_open(self.reader, repo, base_branch, info),
+            (MrFacts::None, Some(b)) if self.fetcher.enabled() => {
+                match stacked::of_branch(self.reader, repo, base_branch, b) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        details.push(format!("open MRs of {b}: unknown ({e:#})"));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(s) = &found {
+            details.push(format!("{}{}", s.detail(), s.mr().line_end()));
+        }
+        found
+    }
+
     /// The MR of a consumer branch at `head`: the highest-numbered pull ref
     /// at that head, read with `ls-remote` (works for private repos).
     fn consumer_mr(&self, dir: &Path, remote: &str, repo: &str, head: &str) -> MrFacts {
@@ -1902,6 +1966,13 @@ fn shared_row(
             }
             many => MrFacts::Conflict(many.to_vec()),
         };
+        // Only a pushed branch not in the base, nor in what the consumers
+        // lock, needs an MR of its own.
+        let unlanded_branch = branch
+            .as_deref()
+            .filter(|_| remote_head.is_some() && !head_in_base && !in_locked);
+        let base_branch = base.split_once('/').map_or(base.as_str(), |(_, b)| b);
+        let stacked = ctx.stacked(repo, base_branch, &mr, unlanded_branch, &mut details);
         // Its MR's head branch, else the checkout's branch: a running
         // experiment's branch has no swl.toml entry (`swl publish` writes
         // none): the consumers lock the branch itself. `on_experiment`: the
@@ -2009,6 +2080,7 @@ fn shared_row(
             missing_entry,
             mr,
             base_lock_moved: behind_base.is_some_and(|b| b.lock_moved),
+            stacked,
         };
         let verdict = if let Some(hold) = held {
             hold
@@ -2223,6 +2295,8 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             MrFacts::NotLookedUp(why) => details.push(format!("MR: {why}")),
             _ => {}
         }
+        // Its pull ref finds the MR whatever its base: no lookup by branch.
+        let stacked = ctx.stacked(&c.name, base_branch, &mr, None, &mut details);
         let dirty = is_dirty(&c.dir)?;
         let mut workspace_mr = None;
         let mut merged_branch_mr = None;
@@ -2451,6 +2525,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             merged_branch_mr,
             branch_mr_error,
             promotion: None,
+            stacked,
         };
         ctx.read_consumer_promotion(&c.dir, &mut facts, &mut details);
         let verdict = consumer_experiment_verdict(ctx, &facts, &mut details)?;
@@ -2609,13 +2684,24 @@ fn mr_row(
     let mr = MrRef::new(&entry.repo, entry.mr);
     let mut details = vec![format!("{consumer}: {path}"), describe_mr(&mr, &read)];
     let mut verdict = mr_verdict(&mr.link(), &read, consumer);
+    if verdict.stage != Stage::DoNotLand {
+        let base = ctx.config.base_for(&entry.repo);
+        let base_branch = base.split_once('/').map_or(base, |(_, b)| b);
+        let own = MrFacts::Read {
+            number: entry.mr,
+            read: read.clone(),
+        };
+        if let Some(s) = ctx.stacked(&entry.repo, base_branch, &own, None, &mut details) {
+            verdict = stacked_verdict(&s);
+        }
+    }
     // An open MR's head, when the source has it, against the base.
     if verdict.stage != Stage::DoNotLand
         && let (Some(dir), MrRead::Open { info, .. }) = (&dir, &read)
         && let Some(b) = behind(dir, &info.head_sha, ctx.config.base_for(&entry.repo))
     {
         details.push(b.describe(ctx.config.base_for(&entry.repo)));
-        if b.lock_moved {
+        if b.lock_moved && !matches!(verdict.stage, Stage::Stacked(_)) {
             verdict = refresh_first(verdict);
         }
     }
@@ -3034,6 +3120,12 @@ pub fn collect_from(
     if obsolete {
         details.push(obsolete_detail(&mr.link(), &base));
     }
+    let base_branch = base.split_once('/').map_or(base.as_str(), |(_, b)| b);
+    let own = MrFacts::Read {
+        number: n,
+        read: read.clone(),
+    };
+    let stacked = ctx.stacked(&consumer, base_branch, &own, None, &mut details);
     let row = (|| -> Result<(Verdict, ConsumerFacts)> {
         let landing_pushed = landing_at(&source, &head, &base)?;
         let mut facts = ConsumerFacts {
@@ -3062,6 +3154,7 @@ pub fn collect_from(
             merged_branch_mr: None,
             branch_mr_error: None,
             promotion: None,
+            stacked,
         };
         ctx.read_consumer_promotion(&source, &mut facts, &mut details);
         let verdict = consumer_experiment_verdict(&ctx, &facts, &mut details)?;
@@ -3144,6 +3237,7 @@ mod tests {
             mr: MrFacts::None,
             base_lock_moved: false,
             workspace_branch: None,
+            stacked: None,
         }
     }
 
@@ -3214,6 +3308,53 @@ mod tests {
                 "its MR was force-pushed elsewhere: git -C swan-lake-common@lib rebase --onto \
                  origin/sl-1-x 0123456789ab sl-1-x, then swl publish swan-lake"
                     .into(),
+                Waits::Anyone
+            )
+        );
+    }
+
+    #[test]
+    fn a_stacked_mr_is_to_land_its_parent_then_retarget_unless_local_work_comes_first() {
+        let stacked = Some(Stacked {
+            repo: "swan-lake-common".into(),
+            number: 2,
+            onto: "sl-1-a".into(),
+            base: "master".into(),
+            parent: Some(1),
+        });
+        let want = (
+            "MR stacked onto sl-1-a".to_string(),
+            "land swan-lake-common#1 first, then retarget swan-lake-common#2 to master".into(),
+            Waits::Anyone,
+        );
+        for remote in [RemoteBranch::Same, RemoteBranch::Behind] {
+            let f = SharedFacts {
+                mr: open(false, Some(CiState::Green)),
+                stacked: stacked.clone(),
+                remote,
+                ..shared()
+            };
+            assert_eq!(sv(f), want);
+        }
+        let f = SharedFacts {
+            remote: RemoteBranch::Missing,
+            stacked: stacked.clone(),
+            ..shared()
+        };
+        assert_eq!(sv(f).0, "local");
+        let f = ConsumerFacts {
+            mr: open(false, Some(CiState::Green)),
+            stacked: stacked.map(|s| Stacked {
+                repo: "swan-lake".into(),
+                ..s
+            }),
+            ..consumer()
+        };
+        assert_eq!(
+            cv(f),
+            (
+                want.0,
+                "land swan-lake#1 first, then retarget swan-lake#2 to master".into(),
                 Waits::Anyone
             )
         );
@@ -3415,6 +3556,7 @@ mod tests {
             merged_branch_mr: None,
             branch_mr_error: None,
             promotion: None,
+            stacked: None,
         }
     }
 
