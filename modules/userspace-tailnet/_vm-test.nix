@@ -7,16 +7,18 @@
 # loopback services and proxy, restarting or stopping it leaves the kernel
 # instance's interface, rules and routes alone, and its node stays logged
 # in with tags set in Headscale beyond its definition's.
-{ pkgs, module }:
+{
+  pkgs,
+  module,
+  testCA,
+}:
 let
   controlURL = "https://control";
 
-  tls = pkgs.runCommand "userspace-tailnet-vm-test-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
-    mkdir $out
-    openssl req -x509 -newkey rsa:2048 -sha256 -days 36500 -nodes \
-      -keyout $out/key.pem -out $out/cert.pem \
-      -subj '/CN=control' -addext 'subjectAltName=DNS:control'
-  '';
+  tls = testCA.issue {
+    inherit pkgs;
+    name = "control";
+  };
 
   policy = pkgs.writeText "userspace-tailnet-vm-test-policy.json" (
     builtins.toJSON {
@@ -41,7 +43,7 @@ let
       enable = true;
       extraDaemonFlags = [ "--no-logs-no-support" ];
     };
-    security.pki.certificateFiles = [ "${tls}/cert.pem" ];
+    security.pki.certificateFiles = [ testCA.cert ];
     documentation.enable = false;
     system.stateVersion = "26.05";
   };
@@ -59,7 +61,7 @@ pkgs.testers.runNixOSTest {
         port = 443;
         settings = {
           server_url = controlURL;
-          tls_cert_path = "${tls}/cert.pem";
+          tls_cert_path = "${tls}/fullchain.pem";
           tls_key_path = "${tls}/key.pem";
           grpc_listen_addr = "127.0.0.1:50443";
           metrics_listen_addr = "127.0.0.1:9090";
