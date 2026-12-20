@@ -87,10 +87,10 @@ in
       description = ''
         The node's tags. They come from its one-time key, made with them:
         Headscale refuses tags that a node advertises when it enrols with a
-        key. Empty: an untagged node of the key's user. When the running
-        node's tags differ, the autoconnect service logs it out and fails,
-        and says so; the node is then off the tailnet until it enrols
-        again with a key for these tags.
+        key. Empty: an untagged node of the key's user. Once enrolled, the
+        node's tags are Headscale's, which may differ from these, such as a
+        temporary extra tag: the autoconnect service only notes the
+        difference in its log.
       '';
     };
 
@@ -217,9 +217,9 @@ in
 
     # Enrols a logged-out node with the key. Keeps a logged-in node's
     # shields up, also for one enrolled before they were part of the
-    # enrolment. Logs out a running node whose tags are not `tags`. Leaves a
-    # logged-in node alone otherwise (one starting, waiting for approval,
-    # or stopped by `tailscale-NAME down`).
+    # enrolment. Otherwise leaves a logged-in node alone, whatever its tags
+    # (one running, starting, waiting for approval, or stopped by
+    # `tailscale-NAME down`).
     systemd.services."${unit}-autoconnect" = {
       description = "Enrol the userspace Tailscale instance ${cfg.name}";
       after = [ "${unit}.service" ];
@@ -251,12 +251,10 @@ in
             Running)
               "$tailscale" set --shields-up
               tags=$("$tailscale" status --json --peers=false | jq -c '.Self.Tags // [] | sort')
-              if [ "$tags" != "$expected_tags" ]; then
-                echo "The node's tags are $tags, not $expected_tags: logging it out; enrol it again with a key for those" >&2
-                "$tailscale" logout
-                exit 1
-              fi
               echo "State: $state, tags $tags"
+              if [ "$tags" != "$expected_tags" ]; then
+                echo "The node's tags in Headscale are $tags; swanLake.userspaceTailnet.tags are $expected_tags"
+              fi
               exit 0
               ;;
             Starting | Stopped | NeedsMachineAuth)
