@@ -1201,6 +1201,22 @@ while the consumer's own step waits for CI or the owner: the same MRs that
 behind its base keeps its step (`swl land`, `merge <repo>#N`): `land`
 rebases it anyway.
 
+An open MR whose CI fails only in builds it did not change failed on its
+base's account: the failure is fixed, or being fixed, there. `swl status`
+(not `--follow`, `ls` or `land`) tells it apart: when every failing job
+of the MR head is a CI matrix entry (the status context names it, as
+`t:swl (map[label:t:swl name:test-swl])`), it evaluates each entry's
+`ciMatrix.x86_64-linux.<entry>.drvPath` at the MR head (with the inputs
+CI overrides by its `swl.toml`, the MRs' heads) and at its merge base
+with the base, one nix process each, saying so on stderr. When every
+one is the same derivation, the step is `CI failing in <entry>, same
+build as at its base (not this MR): swl refresh` (anyone) instead of
+`fix it, then swl publish <consumer>` (or `fix CI` for a pushed landing),
+and the MR's detail line says `built as at its merge base`. Any other
+failing job (`swl check`, `nix flake check`), a derivation that differs,
+or one that does not evaluate keeps the fix step. The answers are kept
+for the run only.
+
 The next steps are `swl publish <consumer>` (anyone), `mark <repo>#N ready`
 (anyone), wait for CI (nobody), `merge <repo>#N` (owner),
 `promote <branch>` (owner), `swl experiment promote` (owner) for a running

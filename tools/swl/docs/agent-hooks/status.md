@@ -27,8 +27,7 @@ Who a row waits for:
 The stages, from least to most advanced:
 - `local`: the branch is not on the remote; next `swl publish`. Also a
   detached checkout with changes: the next step names the `git -C
-  <checkout> switch …` onto the workspace's branch, saying whether the
-  remote has it or which checkout does.
+  <checkout> switch …` onto the workspace's branch.
 - `needs publish`: unpushed commits, no `swl.toml` entry yet, or the MR
   closed; or the branch diverged from or is behind its remote one: merge
   or rebase onto it, then publish.
@@ -37,7 +36,8 @@ The stages, from least to most advanced:
   (`swl start <consumer>#<MR>` does it too).
 - `pushed`: pushed, no MR yet or it cannot be read.
 - `MR open`, `MR open (draft)`, then `CI pending`, `CI failing`,
-  `CI green`: CI failing is yours to fix (`swl ci log <repo>#<MR>`).
+  `CI green`: CI failing is yours to fix (`swl ci log <repo>#<MR>`);
+  next `swl refresh` when its failing builds are its base's.
 - `merged`, `promoted`: the shared MR merged, then reached the declared
   branch (`swan-lake-current` for common).
 - `landing pushed`: the consumer's lock commit is pushed; the owner's.

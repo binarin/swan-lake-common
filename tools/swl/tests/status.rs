@@ -687,6 +687,148 @@ fn status_follows_a_change_from_local_to_landed() {
     assert!(!t.f.authed_requests("swan-lake").is_empty());
 }
 
+/// A consumer whose CI matrix has `test-value`, built from its value.txt,
+/// and `test-fixed`, the same build at every commit.
+const MATRIX_FLAKE: &str = r#"{
+  inputs.lib.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  outputs = { self, lib, ... }: {
+    value = builtins.readFile ./value.txt + "+" + lib.value;
+    ciMatrix.x86_64-linux = let
+      build = name: script: derivation {
+        inherit name;
+        system = "x86_64-linux";
+        builder = "/bin/sh";
+        args = [ "-c" script ];
+      };
+    in {
+      test-value = build "value" (builtins.readFile ./value.txt);
+      test-fixed = build "fixed" "exit 1";
+    };
+  };
+}
+"#;
+
+/// The status context of the matrix job of `entry`, labelled `t:<label>`,
+/// as Forgejo names it.
+fn matrix_context(label: &str, entry: &str) -> String {
+    format!("Beaking Cove MR checks / t:{label} (map[label:t:{label} name:{entry}]) (pull_request)")
+}
+
+#[test]
+fn status_says_when_failing_ci_builds_what_the_base_builds() {
+    let f = Forge::new("status-inherited");
+    f.add_consumer_with("beaking-cove", MATRIX_FLAKE);
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0020-x", "beaking-cove"]));
+    let consumer = work.join("SL-0020-x/beaking-cove");
+    fs::write(consumer.join("value.txt"), "beaking-cove-2").unwrap();
+    f.git(&consumer, &["commit", "-qam", "change the value"]);
+    f.git(&consumer, &["push", "-q", "origin", "sl-0020-x"]);
+    let head = f.git(&consumer, &["rev-parse", "HEAD"]);
+    f.git(
+        &f.forge_repo("beaking-cove"),
+        &["update-ref", "refs/pull/4/head", &head],
+    );
+    f.api
+        .set_pr("beaking-cove", 4, "open", "sl-0020-x", &head, None);
+    let ws = work.join("SL-0020-x").display().to_string();
+    let status = || {
+        let out = f.swl(&f.root, &["status", "--workspace", &ws]);
+        (
+            stdout(&out),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let check = "Beaking Cove MR checks / swl check (pull_request)";
+    let fixed = matrix_context("fixed", "test-fixed");
+    let value = matrix_context("value", "test-value");
+
+    // The failing entry builds the same derivation as at the merge base:
+    // the base's failure.
+    f.api.set_statuses(
+        "beaking-cove",
+        &head,
+        &[(check, "success"), (&fixed, "failure"), (&value, "success")],
+    );
+    let (out, err) = status();
+    assert_row(
+        &out,
+        "beaking-cove",
+        "CI failing (failure)",
+        "CI failing in test-fixed, same build as at its base (not this MR): swl refresh",
+        "anyone",
+    );
+    assert!(
+        out.contains("CI failing (failure) in test-fixed, built as at its merge base"),
+        "{out}"
+    );
+    assert!(
+        err.contains("CI failing in test-fixed: comparing its build at "),
+        "{err}"
+    );
+
+    // The MR changed the failing entry's build: its own failure.
+    f.api.set_statuses(
+        "beaking-cove",
+        &head,
+        &[(check, "success"), (&fixed, "success"), (&value, "failure")],
+    );
+    assert_row(
+        &status().0,
+        "beaking-cove",
+        "CI failing (failure)",
+        "fix it, then swl publish beaking-cove",
+        "anyone",
+    );
+
+    // A failing job that is no matrix entry is the MR's too.
+    f.api.set_statuses(
+        "beaking-cove",
+        &head,
+        &[(check, "failure"), (&fixed, "failure"), (&value, "success")],
+    );
+    let (out, err) = status();
+    assert_row(
+        &out,
+        "beaking-cove",
+        "CI failing (failure)",
+        "fix it, then swl publish beaking-cove",
+        "anyone",
+    );
+    assert!(!err.contains("comparing its build"), "{err}");
+
+    // An entry that does not evaluate leaves it the MR's.
+    let missing = matrix_context("gone", "test-gone");
+    f.api.set_statuses(
+        "beaking-cove",
+        &head,
+        &[(check, "success"), (&missing, "failure")],
+    );
+    assert_row(
+        &status().0,
+        "beaking-cove",
+        "CI failing (failure)",
+        "fix it, then swl publish beaking-cove",
+        "anyone",
+    );
+
+    // `--from` compares in the consumer's source.
+    f.api.set_statuses(
+        "beaking-cove",
+        &head,
+        &[(check, "success"), (&fixed, "failure"), (&value, "success")],
+    );
+    let out = stdout(&f.swl(&f.root, &["status", "--from", "beaking-cove#4"]));
+    assert_row(
+        &out,
+        "beaking-cove",
+        "CI failing (failure)",
+        "CI failing in test-fixed, same build as at its base (not this MR): swl refresh",
+        "anyone",
+    );
+}
+
 #[test]
 fn status_rows_are_unknown_when_the_forge_is_unreachable() {
     let f = Forge::new("status-offline");

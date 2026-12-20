@@ -312,6 +312,10 @@ pub enum MrRead {
     Open {
         info: PrInfo,
         ci: Result<Option<CiState>, String>,
+        /// Failing CI whose every failing job is a matrix entry that builds
+        /// what its merge base builds ([`crate::inherited_failure`]): those
+        /// entries. Only `swl status` reads it.
+        inherited: Option<Vec<String>>,
     },
     /// Merged; the promotion is read for shared repos only.
     Merged {
@@ -336,6 +340,9 @@ impl MrRead {
 }
 
 /// The MR a row follows.
+// A few per run, matched by reference everywhere: boxing the read would only
+// add indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MrFacts {
     /// No swl.toml entry (shared) or pull ref (consumer) names one.
@@ -508,6 +515,7 @@ fn open_verdict(
     which: &str,
     info: &PrInfo,
     ci: &Result<Option<CiState>, String>,
+    inherited: Option<&[String]>,
     consumer: &str,
 ) -> Verdict {
     if info.draft {
@@ -525,7 +533,10 @@ fn open_verdict(
         ),
         Ok(Some(CiState::Failing(s))) => verdict(
             Stage::Ci(CiState::Failing(s.clone())),
-            format!("fix it, then swl publish {consumer}"),
+            match inherited {
+                Some(entries) => inherited_step(entries),
+                None => format!("fix it, then swl publish {consumer}"),
+            },
             Waits::Anyone,
         ),
         Ok(Some(state)) => verdict(
@@ -535,6 +546,15 @@ fn open_verdict(
         ),
         Ok(None) | Err(_) => verdict(Stage::MrOpen { draft: false }, "wait for CI", Waits::Nobody),
     }
+}
+
+/// The step for failing CI that its base has too: the rebase onto the base
+/// that fixed it, or will.
+fn inherited_step(entries: &[String]) -> String {
+    format!(
+        "CI failing in {}, same build as at its base (not this MR): swl refresh",
+        entries.join(", ")
+    )
 }
 
 /// Common as a consumer whose MR merged: landed once promoted and in the
@@ -658,7 +678,11 @@ fn mr_verdict(which: &str, read: &MrRead, consumer: &str) -> Verdict {
             format!("check {which} on the forge"),
             Waits::Anyone,
         ),
-        MrRead::Open { info, ci } => open_verdict(which, info, ci, consumer),
+        MrRead::Open {
+            info,
+            ci,
+            inherited,
+        } => open_verdict(which, info, ci, inherited.as_deref(), consumer),
         MrRead::Merged {
             promotion: Some(p), ..
         } => merged_verdict(p),
@@ -1072,12 +1096,14 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
                 Waits::Anyone,
             )),
             MrFacts::Read {
-                read: MrRead::Open { ci, .. },
+                read: MrRead::Open { ci, inherited, .. },
                 ..
             } => match ci {
                 Ok(Some(CiState::Failing(_))) => verdict(
                     Stage::LandingPushed { ci_failing: true },
-                    "fix CI",
+                    inherited
+                        .as_deref()
+                        .map_or("fix CI".to_string(), inherited_step),
                     Waits::Anyone,
                 ),
                 _ => verdict(
@@ -1128,7 +1154,11 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             );
         }
         MrFacts::Read { number, read } => match read {
-            MrRead::Open { info, ci } => open_verdict(&which(number), info, ci, c),
+            MrRead::Open {
+                info,
+                ci,
+                inherited,
+            } => open_verdict(&which(number), info, ci, inherited.as_deref(), c),
             MrRead::Closed { .. } => {
                 return verdict(
                     Stage::NeedsPublish,
@@ -1314,6 +1344,10 @@ struct Ctx<'a> {
     nix: OnceCell<Result<Nix, String>>,
     /// Read for the first MR of common.
     experiments: OnceCell<Result<RunningExperiments, String>>,
+    /// Whether an open MR's failing CI is compared with its merge base's
+    /// builds ([`crate::inherited_failure`]): nix evaluations, which only
+    /// `swl status` waits for.
+    inherited_failures: bool,
 }
 
 fn rev(dir: &Path, refname: &str) -> Option<String> {
@@ -1536,8 +1570,15 @@ impl Ctx<'_> {
 
     /// The MR `repo#n` from the forge, with CI or promotion as its state
     /// needs. For a shared repo, `promote` is a repo with the forge's refs
-    /// and the input's declaration, read only for a merged MR.
-    fn read_mr(&self, repo: &str, n: u64, promote: Option<PromotionSource>) -> MrRead {
+    /// and the input's declaration, read only for a merged MR. `local` is a
+    /// repo of `repo` with its base, where failing CI's builds are compared.
+    fn read_mr(
+        &self,
+        repo: &str,
+        n: u64,
+        promote: Option<PromotionSource>,
+        local: Option<&Path>,
+    ) -> MrRead {
         let info = match self.reader.pr(repo, n) {
             Err(e) => return MrRead::Error(format!("{e:#}")),
             Ok(None) => return MrRead::NotFound(self.reader.not_found().to_string()),
@@ -1549,7 +1590,26 @@ impl Ctx<'_> {
                     .reader
                     .commit_status(repo, &info.head_sha)
                     .map_err(|e| format!("{e:#}"));
-                MrRead::Open { info, ci }
+                let inherited = match (&ci, local) {
+                    (Ok(Some(CiState::Failing(_))), Some(dir)) if self.inherited_failures => {
+                        self.nix().ok().and_then(|nix| {
+                            crate::inherited_failure::inherited(
+                                nix,
+                                self.reader,
+                                dir,
+                                self.config.base_for(repo),
+                                &MrRef::new(repo, n),
+                                &info.head_sha,
+                            )
+                        })
+                    }
+                    _ => None,
+                };
+                MrRead::Open {
+                    info,
+                    ci,
+                    inherited,
+                }
             }
             PrState::Merged { merge_commit } => {
                 let promotion = promote.map(|(dir, declared)| match dir {
@@ -1684,7 +1744,7 @@ impl Ctx<'_> {
             None => MrFacts::None,
             Some(n) => MrFacts::Read {
                 number: n,
-                read: self.read_mr(repo, n, None),
+                read: self.read_mr(repo, n, None, Some(dir)),
             },
         }
     }
@@ -1702,11 +1762,21 @@ pub(crate) fn mr_state(mr: &MrRef, read: &MrRead) -> String {
     match read {
         MrRead::Error(e) => format!("{which}: unknown ({e})"),
         MrRead::NotFound(why) => format!("{which}: unknown ({why})"),
-        MrRead::Open { info, ci } => {
+        MrRead::Open {
+            info,
+            ci,
+            inherited,
+        } => {
             let ci = match ci {
                 Ok(Some(CiState::None)) => "no CI status yet".to_string(),
                 Ok(Some(CiState::Pending)) => "CI pending".into(),
-                Ok(Some(CiState::Failing(s))) => format!("CI failing ({s})"),
+                Ok(Some(CiState::Failing(s))) => match inherited {
+                    Some(entries) => format!(
+                        "CI failing ({s}) in {}, built as at its merge base",
+                        entries.join(", ")
+                    ),
+                    None => format!("CI failing ({s})"),
+                },
                 Ok(Some(CiState::Green)) => "CI green".into(),
                 Ok(None) => "CI unknown (no status readable)".into(),
                 Err(e) => format!("CI unknown ({e})"),
@@ -1960,7 +2030,7 @@ fn shared_row(
                         h.input_path
                     )),
                 };
-                let read = ctx.read_mr(repo, *n, Some((Some(&c.dir), &declared)));
+                let read = ctx.read_mr(repo, *n, Some((Some(&c.dir), &declared)), Some(&c.dir));
                 details.push(describe_mr(&MrRef::new(repo, *n), &read));
                 MrFacts::Read { number: *n, read }
             }
@@ -2680,7 +2750,12 @@ fn mr_row(
         row.under = vec![(consumer.to_string(), path.to_string())];
         return row;
     }
-    let read = ctx.read_mr(&entry.repo, entry.mr, Some((dir.as_deref(), declared)));
+    let read = ctx.read_mr(
+        &entry.repo,
+        entry.mr,
+        Some((dir.as_deref(), declared)),
+        dir.as_deref(),
+    );
     let mr = MrRef::new(&entry.repo, entry.mr);
     let mut details = vec![format!("{consumer}: {path}"), describe_mr(&mr, &read)];
     let mut verdict = mr_verdict(&mr.link(), &read, consumer);
@@ -2741,7 +2816,7 @@ pub fn run(
     reader: &dyn PrReader,
     fetcher: &Fetcher,
 ) -> Result<()> {
-    let rows = collect_named(ws, config, reader, fetcher)?;
+    let rows = collect_named(ws, config, reader, fetcher, true)?;
     crate::status_tree::print(&rows);
     if let Some(why) = holds_no_change(ws, &rows) {
         let _ = writeln!(anstream::stdout(), "\n{why}");
@@ -2759,7 +2834,7 @@ pub fn look(
     reader: &dyn PrReader,
     fetcher: &Fetcher,
 ) -> Result<(Vec<Row>, Vec<String>)> {
-    let rows = collect_named(ws, config, reader, fetcher)?;
+    let rows = collect_named(ws, config, reader, fetcher, false)?;
     let mut lines = crate::status_tree::lines(&rows);
     if let Some(why) = holds_no_change(ws, &rows) {
         lines.push(String::new());
@@ -2777,8 +2852,9 @@ fn collect_named(
     config: &Config,
     reader: &dyn PrReader,
     fetcher: &Fetcher,
+    inherited_failures: bool,
 ) -> Result<Vec<Row>> {
-    let mut rows = collect(ws, config, reader, fetcher)?;
+    let mut rows = collect_rows(ws, config, reader, fetcher, inherited_failures)?;
     for m in crate::env::warn_misnamed(ws, config, "swl") {
         if let Some(row) = rows.iter_mut().find(|r| r.name == m.row()) {
             row.details.push(m.text());
@@ -2896,6 +2972,18 @@ pub fn collect(
     reader: &dyn PrReader,
     fetcher: &Fetcher,
 ) -> Result<Vec<Row>> {
+    collect_rows(ws, config, reader, fetcher, false)
+}
+
+/// [`collect`], comparing failing CI's builds with the merge base's when
+/// `inherited_failures`.
+fn collect_rows(
+    ws: &Workspace,
+    config: &Config,
+    reader: &dyn PrReader,
+    fetcher: &Fetcher,
+    inherited_failures: bool,
+) -> Result<Vec<Row>> {
     let ctx = Ctx {
         config,
         ws_branch: ws.branch(config),
@@ -2903,6 +2991,7 @@ pub fn collect(
         fetcher,
         nix: OnceCell::new(),
         experiments: OnceCell::new(),
+        inherited_failures,
     };
     let hops = hops(ws, config)?;
     let mut manifests = BTreeMap::new();
@@ -2970,7 +3059,7 @@ pub fn run_from(
     reader: &dyn PrReader,
     fetcher: &Fetcher,
 ) -> Result<()> {
-    crate::status_tree::print(&collect_from(config, from, reader, fetcher)?);
+    crate::status_tree::print(&collect_from_rows(config, from, reader, fetcher, true)?);
     let (consumer, _) = parse_from(from)?;
     print_lines(&behind_promoted_lines(
         config,
@@ -3002,6 +3091,18 @@ pub fn collect_from(
     reader: &dyn PrReader,
     fetcher: &Fetcher,
 ) -> Result<Vec<Row>> {
+    collect_from_rows(config, from, reader, fetcher, false)
+}
+
+/// [`collect_from`], comparing failing CI's builds with the merge base's
+/// when `inherited_failures`.
+fn collect_from_rows(
+    config: &Config,
+    from: &str,
+    reader: &dyn PrReader,
+    fetcher: &Fetcher,
+    inherited_failures: bool,
+) -> Result<Vec<Row>> {
     let ctx = Ctx {
         config,
         ws_branch: None,
@@ -3009,6 +3110,7 @@ pub fn collect_from(
         fetcher,
         nix: OnceCell::new(),
         experiments: OnceCell::new(),
+        inherited_failures,
     };
     let (consumer, n) = parse_from(from)?;
     let mr = MrRef::new(&consumer, n);
@@ -3102,7 +3204,7 @@ pub fn collect_from(
         ),
         entry_lines(&manifest),
     ];
-    let read = ctx.read_mr(&consumer, n, None);
+    let read = ctx.read_mr(&consumer, n, None, Some(&source));
     details.push(describe_mr(&mr, &read));
     let head_in_base = ancestor(&source, &head, &base) == Ok(true);
     let behind_base = (!head_in_base)
@@ -3249,6 +3351,7 @@ mod tests {
         read(MrRead::Open {
             info: pr(draft),
             ci: Ok(ci),
+            inherited: None,
         })
     }
 

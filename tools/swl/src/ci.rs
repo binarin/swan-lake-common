@@ -152,6 +152,15 @@ fn resolve(
     }
 }
 
+/// The `--override-input` arguments CI builds a checkout with `manifest`
+/// by: each entry's MR head; every entry's failure otherwise.
+pub fn manifest_overrides(
+    manifest: &Manifest,
+    api: &dyn PrReader,
+) -> Result<OverrideArgs, Vec<String>> {
+    resolve(manifest, api).map(|(inputs, _)| override_args(&inputs))
+}
+
 pub fn run_snapshot(dir: &Path, api: &dyn PrReader) -> Result<ExitCode> {
     let root = checkout_root(dir)?;
     let checkout = checkout_head(&root)?;

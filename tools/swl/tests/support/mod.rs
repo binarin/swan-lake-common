@@ -1254,6 +1254,28 @@ impl FakeApi {
             body.to_string(),
         );
     }
+
+    /// The commit statuses of `sha`, `(context, state)` each, the combined
+    /// one `failure` if any fails, else `success`.
+    pub fn set_statuses(&self, repo: &str, sha: &str, statuses: &[(&str, &str)]) {
+        let combined = match statuses.iter().all(|(_, s)| *s == "success") {
+            true => "success",
+            false => "failure",
+        };
+        let body = serde_json::json!({
+            "state": combined,
+            "sha": sha,
+            "total_count": statuses.len(),
+            "statuses": statuses
+                .iter()
+                .map(|(context, state)| serde_json::json!({ "status": state, "context": context }))
+                .collect::<Vec<_>>(),
+        });
+        self.responses.lock().unwrap().insert(
+            format!("/api/v1/repos/binarin/{repo}/commits/{sha}/status"),
+            body.to_string(),
+        );
+    }
 }
 
 pub fn find_on_path(path: &str, name: &str) -> PathBuf {
