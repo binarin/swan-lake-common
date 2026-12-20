@@ -37,7 +37,13 @@
 # retries for ever, and the journald receiver then retries too: an
 # unreachable server loses nothing that the queue or the journal still
 # has. The receiver keeps its journal cursor in the state directory, so a
-# restart resumes where it stopped.
+# restart resumes where it stopped. Each signal's queue holds up to
+# `queueBytes` of serialized records, which arrive with the time they
+# were made, however late; its file shrinks again once the queue has
+# drained (rebound compaction). The Collector runs as its own system user,
+# so that a machine can mount a file system of its own at the state
+# directory, `stateDirectory`, to keep the queue across reboots or off a
+# small root.
 {
   config,
   lib,
@@ -62,6 +68,7 @@ let
     ];
   };
   stateDirectory = "/var/lib/opentelemetry-collector";
+  user = "opentelemetry-collector";
   forever = {
     enabled = true;
     max_elapsed_time = 0;
@@ -76,6 +83,14 @@ let
       "file_storage/queue" = {
         directory = "${stateDirectory}/queue";
         create_directory = true;
+        # The database keeps the space it grew to; compacted once a queue
+        # that grew past 100 MiB has drained below 10 MiB, and at start.
+        compaction = {
+          directory = "${stateDirectory}/queue-compaction";
+          on_start = true;
+          on_rebound = true;
+          cleanup_on_start = true;
+        };
       };
     };
 
@@ -173,10 +188,11 @@ let
       sending_queue = {
         enabled = true;
         storage = "file_storage/queue";
-        sizer = "items";
-        queue_size = cfg.queueItems;
+        sizer = "bytes";
+        queue_size = cfg.queueBytes;
         block_on_overflow = true;
         batch = {
+          sizer = "items";
           flush_timeout = cfg.batchTimeout;
           min_size = 8192;
         };
@@ -305,14 +321,26 @@ in
       description = "The longest a record waits in a batch before it is sent.";
     };
 
-    queueItems = mkOption {
+    queueBytes = mkOption {
       type = types.ints.positive;
-      default = 1000000;
+      default = 1024 * 1024 * 1024;
+      defaultText = lib.literalExpression "1024 * 1024 * 1024";
       description = ''
-        The size of each signal's on-disk sending queue, in log records
-        or metric data points. When the logs' is full, the receiver waits
-        and the journal keeps the rest; when the metrics' is, the scrapes
-        wait and are lost.
+        The size of each signal's on-disk sending queue, in bytes of
+        serialized log records or metric data points; the file on disk
+        can take more. When the logs' is full, the receiver waits and the
+        journal keeps the rest; when the metrics' is, the scrapes wait
+        and are lost.
+      '';
+    };
+
+    stateDirectory = mkOption {
+      type = types.str;
+      readOnly = true;
+      default = stateDirectory;
+      description = ''
+        The Collector's state: the sending queues and the journal cursor.
+        A file system mounted there is the unit's (RequiresMountsFor).
       '';
     };
 
@@ -353,7 +381,23 @@ in
 
     system.checks = [ validated ];
 
+    users.users.${user} = {
+      isSystemUser = true;
+      group = user;
+    };
+    users.groups = {
+      ${user} = { };
+    }
+    // lib.optionalAttrs cfg.metrics.enable { ${textfileGroup} = { }; };
+
+    systemd.services.opentelemetry-collector.unitConfig.RequiresMountsFor = [ stateDirectory ];
     systemd.services.opentelemetry-collector.serviceConfig = {
+      # A static user, so that a file system mounted at the state directory
+      # needs no /var/lib/private around it. systemd moves the dynamic
+      # user's directory there on the first start.
+      DynamicUser = lib.mkForce false;
+      User = user;
+      Group = user;
       LoadCredential = [ "${credential}:${cfg.passwordFile}" ];
       RuntimeDirectory = "opentelemetry-collector";
       RuntimeDirectoryMode = "0700";
@@ -384,8 +428,6 @@ in
         "--collector.textfile.directory=${textfileDirectory}"
       ];
     };
-
-    users.groups = lib.mkIf cfg.metrics.enable { ${textfileGroup} = { }; };
 
     # As monitored's: a producer writes its own `<name>.prom` there
     # atomically (a temporary file in the directory, then a rename), with
