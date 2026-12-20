@@ -17,6 +17,7 @@ mod fork;
 mod git;
 mod github;
 mod hook;
+mod inherited_failure;
 mod land;
 mod lander;
 mod lock;
