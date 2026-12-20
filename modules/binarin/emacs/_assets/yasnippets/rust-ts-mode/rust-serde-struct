@@ -2,7 +2,7 @@
 # name: rust-serde-struct
 # key: sds
 # --
-#[dervive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct $1 {
     $0
 }

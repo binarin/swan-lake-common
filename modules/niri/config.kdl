@@ -419,7 +419,6 @@ window-rule {
 
 binds {
   XF86AudioPlay { spawn "sonora" "toggle"; }
-  // Dictation: starts a recording, or stops it and types the text.
   F21 hotkey-overlay-title="Dictate: voxtype" { spawn "voxtype" "record" "toggle"; }
 
   Ctrl+Shift+Alt+Super+A { spawn "b-emacsclient" "--eval" "(b/full-frame-org-agenda)"; }
