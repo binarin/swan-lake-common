@@ -13,7 +13,7 @@ let
 
   tls = pkgs.runCommand "userspace-tailnet-vm-test-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
     mkdir $out
-    openssl req -x509 -newkey rsa:2048 -sha256 -days 365 -nodes \
+    openssl req -x509 -newkey rsa:2048 -sha256 -days 36500 -nodes \
       -keyout $out/key.pem -out $out/cert.pem \
       -subj '/CN=control' -addext 'subjectAltName=DNS:control'
   '';

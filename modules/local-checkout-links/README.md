@@ -106,11 +106,11 @@ import-tree excludes from automatic flake-module discovery.
 
 The tests (`tests.<name>`, CI matrix entries) hold runtime and module contract
 checks, including real pinned trash, alias ownership and fallback validation
-regressions. The full machine test is a heavy test, built nightly; run it
-explicitly on a capable builder:
+regressions. The full machine test is not in CI, since no CI builder has
+`uid-range`; run it explicitly on a capable builder:
 
 ```sh
-nix build .#legacyPackages.x86_64-linux.heavy.local-checkout-links-activation
+nix build .#legacyPackages.x86_64-linux.local-checkout-links-activation
 ```
 
 It uses pinned NixOS systemd-nspawn **containers**, an unprivileged user and
