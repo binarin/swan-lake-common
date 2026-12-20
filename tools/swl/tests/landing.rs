@@ -625,7 +625,8 @@ fn publish_finds_and_opens_its_mrs_beside_an_open_mr_it_cannot_read() {
     }
     assert_eq!(w.creates(), 2, "{:?}", w.api.writes());
 
-    // An open MR of the branch into another base is not its MR.
+    // An open MR of the branch into another base is its MR, stacked: no
+    // second MR into master.
     w.git(&w.consumer, &["switch", "-qc", "feat2"]);
     let mut other_base = w.mr("swan-lake", 2);
     other_base["number"] = 3.into();
@@ -635,16 +636,17 @@ fn publish_finds_and_opens_its_mrs_beside_an_open_mr_it_cannot_read() {
         "/api/v1/repos/binarin/swan-lake/pulls/3".into(),
         other_base.to_string(),
     );
-    let log = stdout(&w.swl(&w.root, &publish, &[]));
-    assert!(
-        log.lines().any(|l| l
-            == format!(
-                "└─ opened MR {}: consumer: use c2",
-                w.mention("swan-lake", 4)
-            )),
-        "{log}"
+    failed(
+        &w.swl(&w.root, &publish, &[]),
+        2,
+        &format!(
+            "swan-lake: {}, the MR of feat2, merges into release, not master: it is stacked \
+             onto release, and swl neither publishes nor lands stacked MRs, nor opens a second \
+             MR for feat2; retarget swan-lake#3 to master, then rerun swl publish",
+            w.mention("swan-lake", 3)
+        ),
     );
-    assert_eq!(w.mr("swan-lake", 4)["base"]["ref"], "master");
+    assert_eq!(w.creates(), 2, "{:?}", w.api.writes());
 }
 
 #[test]

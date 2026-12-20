@@ -43,6 +43,7 @@ The stages, from least to most advanced:
 - `landing pushed`: the consumer's lock commit is pushed; the owner's.
 - `obsolete: its change is in <base>`: close it (or `swl land`
   does); then `landed`.
+- `MR stacked onto <branch>`: report it.
 - `experiment (<input> of <consumer>, ...)`: common's MR of a running
   experiment (`swl agent-hooks show-document experiment`).
 - `landed`: done; the workspace can go (`swl ws remove`). A promoted
@@ -77,14 +78,14 @@ All work in progress, from anywhere:
   (none for train MRs);
 - the owner's lander queue (`swl land`): each change's stage, such as
   `in train` or `stopped (owner)`. Any swl command may start the
-  lander; that is fine. One that cannot start (no fj login, say)
+  lander. One that cannot start (no fj login, say)
   warns why, also under the queue; swl retries it in ten minutes,
   `swl land` at once.
 
-It fetches every source and asks the forge, workspaces read side by side;
+It fetches every source and asks the forge;
 `--no-fetch` reads local workspaces and refs only. An unreachable forge
 makes its rows `unknown`, all lines still printed, and a last stderr line
-says to try `swl ls --no-fetch`. Exit 0, also with `unknown` lines.
+suggests `--no-fetch`. Exit 0, also with `unknown` lines.
 
 `swl ls --local` (`-l`) is quickest: local git only (no forge, fetch or
 stage). A line per workspace: each checkout's repo and branch (or

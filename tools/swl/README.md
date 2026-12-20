@@ -1044,6 +1044,7 @@ The stages, in order:
 | `promoted` | the merge commit is in the declared branch on the forge (`swan-lake-current` for common; an input without a ref is promoted when merged) | common, landed as below and promoted, but not in a declared source yet: wait for it, nobody |
 | `landing pushed`, `landing pushed, CI failing` | | the MR is open, and its branch has no pending `swl.toml` entries, had some (its commits since the merge base touch `swl.toml`), and changes `flake.lock` |
 | `obsolete: its change is in <base>` | | the MR is open, and its change is in its base already (below): close it, for anyone (`swl land` closes it) |
+| `MR stacked onto <branch>` | its open MR (the `swl.toml` entry's; without one, its pushed branch's, found by its head in the forge's list of open MRs whatever its base) merges into `<branch>`, not the base (below) | likewise, its MR by pull ref |
 | `experiment (<input> of <consumer>, …)` | common's MR, open or merged, of a running experiment, or its checkout on such a branch (below) | likewise, common's own MR as the consumer |
 | `landed` | merged, and every consumer that names it in `swl.toml` has landed | the MR is merged, or closed with its change in its base (as `swl land` closes an obsolete one), or both the local and the remote branch heads are in the base, or the branch is gone on the remote (a merge deletes it) and HEAD, in the base, is the head of the branch's merged MR or has its merge commit (or, for a branch that came from the remote at HEAD, of a merged MR by its pull ref: a reused branch name, as `swl bump`'s, whose later MR the forge's lookup by branch finds); common as a consumer, its MR merged, also promoted and in the declared sources |
 
@@ -1059,6 +1060,20 @@ which `start --from` and `land --from` do themselves; with some, it is
 `needs publish`, next `its MR was force-pushed elsewhere: git -C <checkout>
 rebase --onto <remote>/<branch> <recorded> <branch>, then swl publish
 <consumer>`. `status` and `ls` read the record and never write it.
+
+An open MR into another branch than its repo's base, as one stacked by hand
+onto another MR's branch, is `MR stacked onto <branch>` (waits: anyone),
+also an entry's row of `--from`, with a detail line `<repo>#B merges into
+<branch>, not master: stacked onto <repo>#A, the MR of <branch>` naming the
+open MR whose head is that branch (or `stacked onto <branch>, which no open
+MR has as its head`). swl supports no stacked MRs: `publish` stops at one
+and `land` leaves it out. The next step is by hand: `land <repo>#A first,
+then retarget <repo>#B to master` (without an open parent, `retarget
+<repo>#B to master`). Unpushed or diverged work comes first, as for any
+row. A shared checkout without an entry asks for the open MRs of its
+pushed branch only when its HEAD is in neither the base nor the rev its
+consumers lock, and not with `--no-fetch`; a list that cannot be read is a
+detail line, `open MRs of <branch>: unknown (…)`.
 
 A shared checkout without an MR whose HEAD is in the rev each consumer
 locks, or already in its base, is `no MR needed`; a consumer on a topic
@@ -1897,7 +1912,19 @@ commit not known here, is a warning). Also refused: a detached HEAD,
 the base branch itself (publish from a topic branch), a consumer branch that
 changes `flake.lock`, uncommitted changes to tracked files, and a branch on
 `origin` that HEAD does not contain (publish never force-pushes; fetch and rebase or merge). So a
-manifest never names unpushed commits. Rerunning finds the existing MRs,
+manifest never names unpushed commits. Also refused, shared and consumer
+branches alike: a branch without an open MR into the base whose open MR,
+found by its head branch in the forge's list of open MRs whatever its base
+(not a fork's), merges into another branch, as an MR stacked by hand onto
+another MR's branch does. swl supports no stacked MRs: it opens no second MR
+for that head (one into the base would carry the parent's commits too) and
+stops, `<checkout>: <repo>#B, the MR of <branch>, merges into <parent
+branch>, not master: it is stacked onto <repo>#A, the MR of <parent
+branch>, and swl neither publishes nor lands stacked MRs, nor opens a second
+MR for <branch>; land <repo>#A first, then retarget <repo>#B to master, then
+rerun swl publish` (without an open MR of the parent branch, `stacked onto
+<parent branch>` and `retarget <repo>#B to master`). The retarget is by
+hand, on the forge, once the parent landed. Rerunning finds the existing MRs,
 leaves a current manifest alone and pushes only new commits. Entries are
 added or updated, never removed by `publish`.
 
@@ -4136,7 +4163,14 @@ not deployed: moving them back is the owner's.
 - nh's lock-flag refusal applies to any flake, not only to workspace ones.
 - Not verified: `nh os switch/boot/test` activation, `--build-host`,
   `--target-host`, and deploy-rs `--remote-build`.
-- `publish` opens MRs against the base branch only (no stacked MRs).
+- No stacked MRs: `publish` opens MRs against the base branch only, and
+  stops at a branch whose open MR merges into another branch (see `swl
+  publish` under [Manifest and landing](#manifest-and-landing));
+  `status` shows such an MR as `MR stacked onto <branch>`; the landing
+  leaves it out. swl never retargets an MR: retarget it by hand once its
+  parent landed. `ws prune` and the `status` lookups of a branch gone on
+  the remote ask for its MR into the base only: a branch whose MR merged
+  into another branch is kept, as not landed.
 - `finalize`'s history fetch is cheap for swan-lake-common, but would fetch
   the whole commit history of a large fork such as nixpkgs.
 - `ls` reads the workspaces one after another, each as `status` does, so

@@ -24,6 +24,7 @@ consumer branch that changes `flake.lock`, and a remote branch that HEAD
 does not contain: it never force-pushes, so fetch and rebase or merge
 first. It refuses a branch whose MR merged without these commits (they
 predate a rebase): put new work on a new branch, in a new workspace. It
+refuses a branch whose open MR merges into another branch (stacked). It
 needs fj's login (`swl agent-hooks show-document forge`) and refuses
 without one, before pushing.
 

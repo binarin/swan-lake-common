@@ -2039,3 +2039,144 @@ fn a_promoted_shared_checkout_whose_consumer_base_locks_it_is_landed() {
         "the checkout's own lock is still shown: {out}"
     );
 }
+
+#[test]
+fn a_stacked_mr_is_found_by_its_head_publish_stops_at_it_and_status_shows_its_base() {
+    let f = Forge::new("status-stacked");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0011-x", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let ws = work.join("SL-0011-x");
+    let t = Change {
+        consumer: ws.join("swan-lake"),
+        common: ws.join("swan-lake-common@lib"),
+        ws,
+        f,
+        keys,
+    };
+    let (common, consumer) = ("swan-lake-common@lib", "swan-lake");
+    let ws_arg = t.ws.display().to_string();
+    let swl = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["--workspace", &ws_arg]);
+        t.f.swl_env(&t.f.root, &all, &[("SWL_FJ_KEYS", &t.keys)])
+    };
+    let forge_common = t.f.forge_repo("swan-lake-common");
+    // MR 1 of the parent branch into master; MR 2 of the workspace's branch,
+    // made by hand, stacked onto it.
+    let parent =
+        t.f.commit_on_forge("swan-lake-common", "sl-0011-parent", "p");
+    t.f.git(&forge_common, &["update-ref", "refs/pull/1/head", &parent]);
+    t.f.api.set_pr(
+        "swan-lake-common",
+        1,
+        "open",
+        "sl-0011-parent",
+        &parent,
+        None,
+    );
+    let c2 = t.commit(&t.common, "c2");
+    t.f.git(&t.common, &["push", "-q", "origin", "sl-0011-x"]);
+    t.f.git(&forge_common, &["update-ref", "refs/pull/2/head", &c2]);
+    t.f.api
+        .set_pr("swan-lake-common", 2, "draft", "sl-0011-x", &c2, None);
+    t.f.api.set_pr_base("swan-lake-common", 2, "sl-0011-parent");
+    t.commit(&t.consumer, "consumer-2");
+
+    // publish finds MR 2 by its head and stops before it pushes anything:
+    // no second MR into master, which would carry the parent's commits.
+    support::failed(
+        &swl(&["publish", "swan-lake"]),
+        2,
+        &format!(
+            "swan-lake-common@lib: {}, the MR of sl-0011-x, merges into sl-0011-parent, not \
+             master: it is stacked onto {}, the MR of sl-0011-parent, and swl neither publishes \
+             nor lands stacked MRs, nor opens a second MR for sl-0011-x; land \
+             swan-lake-common#1 first, then retarget swan-lake-common#2 to master, then rerun \
+             swl publish",
+            mention("swan-lake-common", 2),
+            mention("swan-lake-common", 1)
+        ),
+    );
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert!(!t.consumer.join("swl.toml").exists());
+    assert!(
+        support::git_in(
+            &t.f.forge_repo("swan-lake"),
+            &["rev-parse", "--verify", "--quiet", "sl-0011-x"]
+        )
+        .is_none()
+    );
+
+    // status names its base, and the parent to land first.
+    let stacked = "MR stacked onto sl-0011-parent";
+    let unstack = "land swan-lake-common#1 first, then retarget swan-lake-common#2 to master";
+    let out = t.status(true);
+    assert_row(&out, common, stacked, unstack, "anyone");
+    assert_eq!(
+        detail(&out, "swan-lake-common#2 merges"),
+        format!(
+            "swan-lake-common#2 merges into sl-0011-parent, not master: stacked onto \
+             swan-lake-common#1, the MR of sl-0011-parent  {}",
+            mr_url("swan-lake-common", 2)
+        )
+    );
+
+    // Retargeted to master: publish uses MR 2 as before and opens only the
+    // consumer's MR.
+    t.f.api.set_pr_base("swan-lake-common", 2, "master");
+    let log = stdout(&swl(&["publish", "swan-lake"]));
+    assert!(
+        log.contains(&format!(
+            "MR {} is open for sl-0011-x",
+            mention("swan-lake-common", 2)
+        )),
+        "{log}"
+    );
+    let creates: Vec<String> =
+        t.f.api
+            .writes()
+            .into_iter()
+            .filter(|w| w.starts_with("POST "))
+            .collect();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(
+        creates[0].starts_with("POST /api/v1/repos/binarin/swan-lake/pulls "),
+        "{creates:?}"
+    );
+    let out = t.status(true);
+    assert_row(
+        &out,
+        common,
+        "MR open (draft)",
+        "mark swan-lake-common#2 ready",
+        "anyone",
+    );
+    assert!(!out.contains("MR stacked onto"), "{out}");
+
+    // Stacked again after publish: the swl.toml entry's MR shows its base
+    // too; a consumer MR into another branch, without an open MR of that
+    // branch, is to retarget.
+    t.f.api.set_pr_base("swan-lake-common", 2, "sl-0011-parent");
+    t.f.api.set_pr_base("swan-lake", 1, "sl-0011-gone");
+    let out = t.status(true);
+    assert_row(&out, common, stacked, unstack, "anyone");
+    assert_row(
+        &out,
+        consumer,
+        "MR stacked onto sl-0011-gone",
+        "retarget swan-lake#1 to master",
+        "anyone",
+    );
+    assert!(
+        out.contains(
+            "swan-lake#1 merges into sl-0011-gone, not master: stacked onto sl-0011-gone, which \
+             no open MR has as its head"
+        ),
+        "{out}"
+    );
+}
