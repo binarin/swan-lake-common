@@ -25,6 +25,7 @@
 
 ;; Collect garbage when idle rather than between keystrokes, where a
 ;; collection is a visible pause; the cap bounds heap growth while busy.
+(declare-function gcmh-mode "gcmh")
 (use-package gcmh
   :ensure nil
   :commands (gcmh-mode)
