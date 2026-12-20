@@ -153,6 +153,193 @@ nil: only the host named \"murmur\".")
   "Work org file, relative to `b/murmur-home-path'.
 The \"bl\" and \"bls\" capture templates file into it; nil: no such templates.")
 
+;;; Voice corpus: voxtype's recordings and whisper's raw text, which
+;;; voice-corpus-proxy (swan-lake) keeps as raw/ID.wav and raw/ID.json in
+;;; `b/voice-corpus-directory', with `latest' linking to the newest JSON.
+;;; Only the latest transcription can be flagged.  A flagged entry in
+;;; review.org goes TODO -> DONE once its corrected block is right, or CNCL
+;;; when the recording is unusable; the export takes DONE entries only.
+
+(defvar b/voice-corpus-directory "~/.local/share/voice-corpus"
+  "The voice corpus voice-corpus-proxy writes.
+Without its `latest' the flag commands do nothing, so the niri binds that
+call them are harmless on machines without a corpus.")
+
+(defun b/voice-corpus-file (name)
+  (expand-file-name name b/voice-corpus-directory))
+
+(defun b/voice-corpus-review-file ()
+  "The corpus's review.org, created with its header when missing."
+  (let ((file (b/voice-corpus-file "review.org")))
+    (unless (file-exists-p file)
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file
+        ;; The configuration folds blocks on visit; here the blocks are the
+        ;; content.
+        (insert "#+TITLE: Voice corpus review\n#+STARTUP: showblocks\n\n")))
+    file))
+
+(defun b/voice-corpus-read-json (file)
+  (with-temp-buffer
+    (insert-file-contents file)
+    (json-parse-buffer :object-type 'plist :null-object nil)))
+
+(defun b/voice-corpus-latest ()
+  "The latest transcription's metadata as a plist, or nil without one."
+  (let ((latest (b/voice-corpus-file "latest")))
+    (when (file-exists-p latest)
+      (b/voice-corpus-read-json latest))))
+
+(defun b/voice-corpus-flagged-p (id)
+  (let ((file (b/voice-corpus-file "review.org")))
+    (and (file-exists-p file)
+         (with-current-buffer (find-file-noselect file)
+           (org-with-wide-buffer
+            (org-find-property "VOICE_ID" id))))))
+
+;; Whisper's text goes in by `b/voice-corpus-capture-fill', not through the
+;; template: org-capture would expand %-escapes in it.
+(defun b/voice-corpus-capture-template ()
+  (let ((id (plist-get (or (b/voice-corpus-latest)
+                           (user-error "No voice corpus transcription to flag"))
+                       :id)))
+    (b/strip-indentation (format "
+        * TODO
+        :PROPERTIES:
+        :VOICE_ID: %s
+        :END:
+        [[file:raw/%s.wav][%s.wav]] [[file:raw/%s.json][%s.json]]
+
+        #+begin_original
+        #+end_original
+
+        #+begin_corrected
+        #+end_corrected
+      " id id id id id))))
+
+(defun b/voice-corpus-capture-fill ()
+  "Fill the captured entry from its raw JSON; leave point in the corrected block."
+  (goto-char (point-min))
+  (let* ((id (org-entry-get nil "VOICE_ID"))
+         (meta (b/voice-corpus-read-json (b/voice-corpus-file (format "raw/%s.json" id))))
+         (text (string-trim (or (plist-get meta :text) "")))
+         (block (if (string-empty-p text) "" (concat (org-escape-code-in-string text) "\n")))
+         (summary (string-trim (replace-regexp-in-string "[ \t\n]+" " " text))))
+    (org-edit-headline (if (string-empty-p summary)
+                           id
+                         (truncate-string-to-width summary 60 nil nil "…")))
+    (re-search-forward "^#\\+end_original$")
+    (goto-char (match-beginning 0))
+    (insert block)
+    (re-search-forward "^#\\+end_corrected$")
+    (goto-char (match-beginning 0))
+    (save-excursion (insert block))))
+
+(defun b/voice-corpus-notify (body)
+  (message "Voice corpus: %s" body)
+  (ignore-errors (notifications-notify :title "Voice corpus" :body body)))
+
+;;;###autoload
+(defun b/voice-corpus-flag ()
+  "File the latest transcription in review.org, without showing it."
+  (interactive)
+  (when-let* ((meta (b/voice-corpus-latest))
+              (id (plist-get meta :id)))
+    (if (b/voice-corpus-flagged-p id)
+        (b/voice-corpus-notify (format "%s is flagged already" id))
+      (save-window-excursion
+        (org-capture nil "vf"))
+      (b/voice-corpus-notify (format "flagged %s" id)))))
+
+;;;###autoload
+(defun b/voice-corpus-flag-edit (&optional frame)
+  "Capture the latest transcription with point in its corrected block.
+With FRAME, in a capture frame of its own (for a key bind outside Emacs)."
+  (interactive)
+  (when-let* ((meta (b/voice-corpus-latest))
+              (id (plist-get meta :id)))
+    (cond
+     ((b/voice-corpus-flagged-p id)
+      (b/voice-corpus-notify (format "%s is flagged already" id)))
+     (frame (b/full-frame-org-capture "ve"))
+     (t (org-capture nil "ve")))))
+
+(defun b/voice-corpus-corrected-text ()
+  "The corrected block of the entry at point, whitespace collapsed, or nil."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((end (org-entry-end-position))
+          (case-fold-search t))
+      (when (re-search-forward "^[ \t]*#\\+begin_corrected[ \t]*\n" end t)
+        (let ((beg (point)))
+          (when (re-search-forward "^[ \t]*#\\+end_corrected[ \t]*$" end t)
+            (let ((text (string-trim
+                         (replace-regexp-in-string
+                          "[ \t\n]+" " "
+                          (org-unescape-code-in-string
+                           (buffer-substring-no-properties beg (match-beginning 0)))))))
+              (unless (string-empty-p text) text))))))))
+
+;;;###autoload
+(defun b/voice-corpus-export (directory)
+  "Write review.org's DONE entries to DIRECTORY as an audiofolder dataset.
+DIRECTORY gets metadata.jsonl (file_name, transcription) and the wavs
+beside it.  What was there before is replaced, and DIRECTORY must hold
+nothing but such an export.  Returns the number of entries written."
+  (interactive
+   (list (read-directory-name "Export the voice corpus to: "
+                              (file-name-as-directory b/voice-corpus-directory)
+                              nil nil "dataset")))
+  (let ((directory (file-name-as-directory (expand-file-name directory)))
+        rows skipped)
+    (with-current-buffer (find-file-noselect (b/voice-corpus-review-file))
+      (org-with-wide-buffer
+       (org-map-entries
+        (lambda ()
+          (let* ((id (org-entry-get nil "VOICE_ID"))
+                 (wav (and id (b/voice-corpus-file (format "raw/%s.wav" id))))
+                 (text (b/voice-corpus-corrected-text)))
+            (cond
+             ((not id) (push (format "%s: no VOICE_ID" (org-get-heading t t t t)) skipped))
+             ((not (file-exists-p wav)) (push (format "%s: no %s" id wav) skipped))
+             ((not text) (push (format "%s: empty corrected block" id) skipped))
+             (t (push (list id wav text) rows)))))
+        "TODO=\"DONE\"" 'file)))
+    (when (file-exists-p directory)
+      (let ((foreign (cl-remove-if
+                      (lambda (f) (or (equal f "metadata.jsonl") (string-suffix-p ".wav" f)))
+                      (directory-files directory nil directory-files-no-dot-files-regexp))))
+        (when foreign
+          (user-error "%s holds more than an export: %s" directory (string-join foreign ", ")))
+        (dolist (f (directory-files directory t directory-files-no-dot-files-regexp))
+          (delete-file f))))
+    (make-directory directory t)
+    (let ((coding-system-for-write 'utf-8-unix))
+      (with-temp-file (expand-file-name "metadata.jsonl" directory)
+        (pcase-dolist (`(,id ,wav ,text) (reverse rows))
+          (let ((name (concat id ".wav")))
+            (copy-file wav (expand-file-name name directory) t)
+            (insert (json-serialize `((file_name . ,name) (transcription . ,text))) "\n")))))
+    (message "Voice corpus: exported %d to %s%s" (length rows) directory
+             (if skipped
+                 (format "; skipped %d: %s" (length skipped) (string-join (nreverse skipped) "; "))
+               ""))
+    (length rows)))
+
+(defvar b/org-audio-process nil)
+
+(defun b/org-play-audio-file (file &optional _link)
+  "Play FILE in the background, stopping what the last link started.
+pw-play where PipeWire is, else the desktop's default application."
+  (when (process-live-p b/org-audio-process)
+    (delete-process b/org-audio-process))
+  (setf b/org-audio-process
+        (start-process "org-audio" nil
+                       (if (executable-find "pw-play") "pw-play" "xdg-open")
+                       (expand-file-name file))))
+
+(add-to-list 'org-file-apps '("\\.wav\\'" . b/org-play-audio-file))
+
 (defvar b/murmur-home-path (if (and b/murmur-asset-tag-regexp
                                     (string-match-p b/murmur-asset-tag-regexp (system-name)))
                                (expand-file-name "~")
@@ -286,6 +473,16 @@ The \"bl\" and \"bls\" capture templates file into it; nil: no such templates.")
 	     (notifications-notify :title "Link captured"
 				   :body (caar org-stored-links))))
 	 :after-finalize b/org-capture-fold-after)))
+        ("v" "Voice corpus: flag the latest transcription")
+        ("vf" "Flag it for correction" entry (file b/voice-corpus-review-file)
+         (function b/voice-corpus-capture-template)
+         :hook b/voice-corpus-capture-fill
+         :empty-lines-before 1
+         :immediate-finish t)
+        ("ve" "Flag and correct it now" entry (file b/voice-corpus-review-file)
+         (function b/voice-corpus-capture-template)
+         :hook b/voice-corpus-capture-fill
+         :empty-lines-before 1)
         ("P" "Capture clipboard contents" entry (file "~/org/refile.org")
          ,(b/strip-indentation "
            * %i

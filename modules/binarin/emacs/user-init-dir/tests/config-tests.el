@@ -657,6 +657,133 @@ never does."
     (should (equal '(file+headline "/rpc:murmur:~/org/work.org" "Refile")
                    (nth 3 (assoc "bls" org-capture-templates))))))
 
+(defvar b/voice-corpus-directory)
+(declare-function b/voice-corpus-flag "b-org")
+(declare-function b/voice-corpus-flag-edit "b-org")
+(declare-function b/voice-corpus-export "b-org")
+
+(defun b/test-voice-corpus-add (corpus id text)
+  "Store a transcription in CORPUS as voice-corpus-proxy does."
+  (let ((raw (expand-file-name "raw" corpus)))
+    (make-directory raw t)
+    (with-temp-file (expand-file-name (concat id ".wav") raw)
+      (set-buffer-multibyte nil)
+      (insert "RIFF fake wav " id))
+    (let ((coding-system-for-write 'utf-8-unix))
+      (with-temp-file (expand-file-name (concat id ".json") raw)
+        (insert (json-serialize `((id . ,id) (text . ,text) (model . "m"))))))
+    (let ((latest (expand-file-name "latest" corpus)))
+      (when (file-symlink-p latest) (delete-file latest))
+      (make-symbolic-link (concat "raw/" id ".json") latest))))
+
+(defmacro b/with-test-voice-corpus (corpus &rest body)
+  "Run BODY with `b/voice-corpus-directory' a fresh directory, bound to CORPUS."
+  (declare (indent 1))
+  `(let* ((,corpus (make-temp-file "voice-corpus-ert-" t))
+          (b/voice-corpus-directory ,corpus))
+     (require 'b-org)
+     (unwind-protect
+         (cl-letf (((symbol-function 'notifications-notify) #'ignore))
+           ,@body)
+       (dolist (buffer (buffer-list))
+         (when (string-prefix-p (file-name-as-directory ,corpus)
+                                (or (buffer-file-name (or (buffer-base-buffer buffer) buffer)) ""))
+           (with-current-buffer buffer (set-buffer-modified-p nil))
+           (kill-buffer buffer)))
+       (delete-directory ,corpus t))))
+
+(defun b/test-file-string (file)
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8))
+      (insert-file-contents file))
+    (buffer-string)))
+
+(ert-deftest b-org-test-voice-corpus-without-corpus-does-nothing ()
+  (b/with-test-voice-corpus corpus
+    (should-not (b/voice-corpus-flag))
+    (should-not (b/voice-corpus-flag-edit))
+    (should-not (file-exists-p (expand-file-name "review.org" corpus)))))
+
+(ert-deftest b-org-test-voice-corpus-quick-flag ()
+  "The quick flag files the latest transcription, verbatim, without a capture buffer."
+  (b/with-test-voice-corpus corpus
+    (b/test-voice-corpus-add corpus "20261220T101010-001" "older")
+    (b/test-voice-corpus-add corpus "20261220T101112-345"
+                             " Hello wörld, 100% %t %(error \"x\") %?\n* not a heading\n")
+    (b/voice-corpus-flag)
+    (should-not (cl-some (lambda (b) (string-prefix-p "CAPTURE-" (buffer-name b))) (buffer-list)))
+    (let ((review (b/test-file-string (expand-file-name "review.org" corpus))))
+      (should (string-match-p "^#\\+STARTUP: showblocks$" review))
+      (should-not (string-match-p "20261220T101010-001" review))
+      (should (string-search
+               (concat "* TODO Hello wörld, 100% %t %(error \"x\") %? * not a heading\n"
+                       ":PROPERTIES:\n:VOICE_ID: 20261220T101112-345\n:END:\n"
+                       "[[file:raw/20261220T101112-345.wav][20261220T101112-345.wav]] "
+                       "[[file:raw/20261220T101112-345.json][20261220T101112-345.json]]\n\n"
+                       "#+begin_original\nHello wörld, 100% %t %(error \"x\") %?\n,* not a heading\n#+end_original\n\n"
+                       "#+begin_corrected\nHello wörld, 100% %t %(error \"x\") %?\n,* not a heading\n#+end_corrected\n")
+               review))
+      ;; The relative links resolve against review.org.
+      (with-current-buffer (find-file-noselect (expand-file-name "review.org" corpus))
+        (goto-char (point-min))
+        (re-search-forward org-link-any-re)
+        (should (file-exists-p (expand-file-name (org-element-property :path (org-element-context)))))))
+    ;; Flagging the same transcription again adds nothing.
+    (b/voice-corpus-flag)
+    (should (= 1 (with-temp-buffer
+                   (insert-file-contents (expand-file-name "review.org" corpus))
+                   (count-matches ":VOICE_ID:" (point-min) (point-max)))))))
+
+(ert-deftest b-org-test-voice-corpus-edit-flag-point-in-corrected ()
+  (b/with-test-voice-corpus corpus
+    (b/test-voice-corpus-add corpus "20261220T111111-111" "Swan Lake is a foam lab.")
+    (b/voice-corpus-flag-edit)
+    (should (string-prefix-p "CAPTURE-" (buffer-name)))
+    (should (looking-at-p "Swan Lake is a foam lab.\n#\\+end_corrected"))
+    (delete-char (length "Swan Lake is a foam lab."))
+    (insert "Swan Lake is a home lab.")
+    (org-capture-finalize)
+    (let ((review (b/test-file-string (expand-file-name "review.org" corpus))))
+      (should (string-search "#+begin_original\nSwan Lake is a foam lab.\n#+end_original" review))
+      (should (string-search "#+begin_corrected\nSwan Lake is a home lab.\n#+end_corrected" review)))))
+
+(ert-deftest b-org-test-voice-corpus-export ()
+  "DONE entries are exported with their corrected text; TODO and CNCL are not."
+  (b/with-test-voice-corpus corpus
+    (dolist (spec '(("20261220T120000-001" "one" "DONE" "First,\n  corrected  line.")
+                    ("20261220T120000-002" "two" "CNCL" nil)
+                    ("20261220T120000-003" "three" nil nil)
+                    ("20261220T120000-004" "föur" "DONE" nil)))
+      (pcase-let ((`(,id ,text ,state ,corrected) spec))
+        (b/test-voice-corpus-add corpus id text)
+        (b/voice-corpus-flag)
+        (with-current-buffer (find-file-noselect (expand-file-name "review.org" corpus))
+          (goto-char (org-find-property "VOICE_ID" id))
+          (when corrected
+            (re-search-forward "^#\\+begin_corrected\n")
+            (delete-region (point) (line-end-position))
+            (insert corrected))
+          (when state
+            (let ((org-inhibit-logging t))
+              (org-back-to-heading)
+              (cl-letf (((symbol-function 'org-add-log-note) #'ignore))
+                (org-todo state)))))))
+    (let ((dataset (expand-file-name "dataset" corpus)))
+      (make-directory dataset)
+      (with-temp-file (expand-file-name "stale.wav" dataset) (insert "old"))
+      (should (= 2 (b/voice-corpus-export dataset)))
+      (should (equal (b/test-file-string (expand-file-name "metadata.jsonl" dataset))
+                     (concat "{\"file_name\":\"20261220T120000-001.wav\",\"transcription\":\"First, corrected line.\"}\n"
+                             "{\"file_name\":\"20261220T120000-004.wav\",\"transcription\":\"föur\"}\n")))
+      (should (equal (directory-files dataset nil directory-files-no-dot-files-regexp)
+                     '("20261220T120000-001.wav" "20261220T120000-004.wav" "metadata.jsonl")))
+      (should (equal "RIFF fake wav 20261220T120000-001"
+                     (b/test-file-string (expand-file-name "20261220T120000-001.wav" dataset))))
+      ;; A directory with anything else in it is not overwritten.
+      (with-temp-file (expand-file-name "notes.txt" dataset) (insert "mine"))
+      (should-error (b/voice-corpus-export dataset) :type 'user-error)
+      (should (file-exists-p (expand-file-name "notes.txt" dataset))))))
+
 (defvar b/ripgrep-main-target)
 (defvar b/ripgrep-main-ignore-paths)
 (declare-function b/ripgrep-main "b-ripgrep")
