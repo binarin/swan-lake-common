@@ -1,6 +1,6 @@
 name: Swan Lake Common MR checks
-# Merge request runs; master and dispatch run the same jobs in check.yaml
-# (checks.ci-workflow-job-ids keeps their job ids equal).
+# Merge request runs. On master, cache.yaml runs the flake check and builds
+# the matrix.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
