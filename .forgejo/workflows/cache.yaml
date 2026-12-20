@@ -1,5 +1,7 @@
 name: Publish Nix cache
-# Separate from required checks: a cache outage must not block a deploy.
+# Master's CI: builds the non-heavy ci-gcroot set and publishes it through
+# swan-lake's niks3-cache into the public cache (swan-lake's
+# docs/nix-cache.md).
 enable-openid-connect: true
 on:
   push:
