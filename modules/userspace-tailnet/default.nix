@@ -21,6 +21,9 @@ in
 
       # A heavy test (modules/ci-matrix.nix); run it with
       # `nix build -L .#legacyPackages.x86_64-linux.heavy.userspace-tailnet-vm-test`.
-      heavy.userspace-tailnet-vm-test = import ./_vm-test.nix { inherit pkgs module; };
+      heavy.userspace-tailnet-vm-test = import ./_vm-test.nix {
+        inherit pkgs module;
+        inherit (inputs.self.lib) testCA;
+      };
     };
 }
