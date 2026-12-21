@@ -97,11 +97,13 @@ let
           loopback = lib.hasInfix "--web.listen-address 127.0.0.1:9100" unit.serviceConfig.ExecStart;
           noDefaults = lib.hasInfix "--collector.disable-defaults" unit.serviceConfig.ExecStart;
           dbus = lib.elem "AF_UNIX" unit.serviceConfig.RestrictAddressFamilies;
+          hwmon = lib.hasInfix "--collector.hwmon " unit.serviceConfig.ExecStart;
         };
         expected = {
           loopback = true;
           noDefaults = true;
           dbus = true;
+          hwmon = true;
         };
       };
 
@@ -198,7 +200,8 @@ in
         expect "$direct" "$e.metrics_tables.exponential_histogram.name" otel_metrics_exponential_histogram
         h=.receivers.host_metrics
         expect "$direct" "$h.collection_interval" 10s
-        expect "$direct" "$h.scrapers | keys | sort | join(\",\")" cpu,disk,filesystem,hardware,load,memory,network,paging,processes,system
+        expect "$direct" "$h.scrapers.hardware" null
+        expect "$direct" "$h.scrapers | keys | sort | join(\",\")" cpu,disk,filesystem,load,memory,network,paging,processes,system
         expect "$direct" "$h.scrapers.memory.metrics[\"system.linux.memory.available\"].enabled" true
         expect "$direct" "$h.scrapers.filesystem.metrics[\"system.filesystem.utilization\"].enabled" true
         expect "$direct" "$h.scrapers.cpu.metrics[\"system.cpu.utilization\"].enabled" true
@@ -206,7 +209,8 @@ in
         expect "$direct" '.processors["transform/hostmetrics"].metric_statements[0]' 'set(resource.attributes["service.name"], "hostmetrics")'
         expect "$direct" '.processors["transform/node_exporter"].metric_statements[0]' 'set(resource.attributes["service.name"], "node_exporter")'
         expect "$direct" '.service.pipelines["metrics/hostmetrics"].processors | join(",")' transform/hostmetrics,cumulative_to_delta
-        expect "$direct" '.service.pipelines["metrics/node_exporter"].processors | join(",")' filter/systemd_unit_state,transform/node_exporter,cumulative_to_delta
+        expect "$direct" '.service.pipelines["metrics/node_exporter"].processors | join(",")' filter/systemd_unit_state,filter/hwmon,transform/node_exporter,cumulative_to_delta
+        expect "$direct" .service.telemetry.logs.disable_stacktrace true
         expect "$logsOnly" '.service.pipelines | keys | join(",")' logs
         expect "$logsOnly" '.receivers | keys | join(",")' journald
         expect "$inMemory" "$e.sending_queue.storage" null
