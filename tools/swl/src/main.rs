@@ -73,14 +73,27 @@ use crate::{check::Event, config::Config, forge::AnonApi, shim::Tool, workspace:
 #[command(
     name = "swl",
     version = version::VERSION.as_str(),
-    about = "Swan Lake cross-repo workspaces: checkouts, input overrides, the nix/nh/deploy shims, manifests and CI"
+    about = "Swan Lake cross-repo workspaces: checkouts, overrides, MRs and landing"
 )]
 struct Cli {
-    /// Repos config [default: $SWL_CONFIG, else $XDG_CONFIG_HOME/swl/repos.toml]
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        display_order = 100,
+        help = "Repos config",
+        long_help = "Repos config [default: $SWL_CONFIG, else $XDG_CONFIG_HOME/swl/repos.toml]"
+    )]
     config: Option<PathBuf>,
-    /// Colour the output: auto is on a terminal, unless NO_COLOR is set (CLICOLOR_FORCE forces it)
-    #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "WHEN",
+        display_order = 101,
+        default_value = "auto",
+        help = "Colour the output",
+        long_help = "Colour the output. auto: on a terminal, unless NO_COLOR is set; CLICOLOR_FORCE forces it."
+    )]
     color: style::ColorWhen,
     #[command(subcommand)]
     command: Commands,
@@ -88,125 +101,182 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Manage the workspace's checkouts
+    #[command(about = "Add, remove and prune workspaces' checkouts")]
     Ws {
         #[command(subcommand)]
         command: WsCommands,
     },
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholders as HTML tags.
-    #[command(
-        about = "Create or finish a workspace for one change: <name> <consumer>... <repo>@<input>...; or join a published one: <consumer>#<MR> (or --from <consumer>#<MR>)"
-    )]
+    #[command(about = "Create or join a workspace for one change")]
     Start {
-        /// Workspace name, e.g. SL-0060-foo, whose lower-case form is the branch; or a published consumer MR to join, e.g. swan-lake#12, as with --from
         #[arg(
             value_name = "NAME|CONSUMER#MR",
             required_unless_present = "from",
-            conflicts_with = "from"
+            conflicts_with = "from",
+            help = "Workspace name, e.g. SL-0060-foo, or a consumer MR to join"
         )]
         name: Option<String>,
-        /// Checkouts: at least one consumer, and <repo>@<input> shared checkouts; none with a consumer MR
-        #[arg(conflicts_with = "from")]
+        #[arg(
+            conflicts_with = "from",
+            help = "Consumers and <repo>@<input> checkouts; none when joining"
+        )]
         checkouts: Vec<String>,
-        /// Join a published consumer MR, e.g. swan-lake#12, with the shared MRs its swl.toml names: the explicit form of the consumer MR argument
-        #[arg(long, value_name = "CONSUMER#MR")]
+        #[arg(
+            long,
+            value_name = "CONSUMER#MR",
+            help = "Consumer MR to join, e.g. swan-lake#12"
+        )]
         from: Option<String>,
-        /// Workspace directory [default: configured workspaces/<name or consumer branch>]
-        #[arg(long, value_name = "DIR")]
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Workspace directory [default: under the configured workspaces/]"
+        )]
         workspace: Option<PathBuf>,
-        /// Branch of every checkout [default: <name> lower-cased]
-        #[arg(long, conflicts_with = "from")]
+        #[arg(
+            long,
+            conflicts_with = "from",
+            help = "Branch of every checkout [default: NAME lower-cased]"
+        )]
         branch: Option<String>,
-        /// Do not fetch the sources; use the refs they already have
-        #[arg(long)]
+        #[arg(long, help = "Do not fetch the sources first")]
         no_fetch: bool,
-        /// On success, print only the absolute workspace directory to stdout; send progress to stderr
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Print only the workspace directory on stdout; progress to stderr"
+        )]
         print_workspace: bool,
     },
-    /// Write each consumer's .envrc.local and the workspace's nix, nh and deploy wrappers
+    #[command(about = "Write the consumers' .envrc.local and the workspace's wrappers")]
     Env {
-        /// Workspace name, ticket ID or path (alternative to --workspace)
-        #[arg(value_name = "WORKSPACE", conflicts_with = "workspace")]
+        #[arg(
+            value_name = "WORKSPACE",
+            conflicts_with = "workspace",
+            help = "Workspace name, ticket ID or path [default: the enclosing one]"
+        )]
         workspace_name: Option<PathBuf>,
-        /// Workspace name, ticket ID or path [default: enclosing workspace]
-        #[arg(long, value_name = "WORKSPACE")]
+        #[arg(long, value_name = "WORKSPACE", help = "As WORKSPACE")]
         workspace: Option<PathBuf>,
-        /// Overwrite a .envrc.local that swl did not write
-        #[arg(long)]
+        #[arg(long, help = "Overwrite a .envrc.local that swl did not write")]
         force: bool,
     },
-    /// Where the change stands: per checkout or MR its stage, the next step and who it waits for
     #[command(
-        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of the rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too); 2 on errors, also when the first look fails, after 3 failed looks in a row, or a look still failing at the deadline. A followed workspace that is gone (landed or removed) ends it at once with 0. Ctrl-C just stops."
+        about = "Where a change stands: each checkout's or MR's stage, waits and next step",
+        after_long_help = FOLLOW_AFTER_LONG_HELP
     )]
     Status {
-        /// Workspace name, ticket ID or path (alternative to --workspace); or a published consumer MR, e.g. swan-lake#12, as with --from
         #[arg(
             value_name = "WORKSPACE|CONSUMER#MR",
             conflicts_with = "workspace",
-            conflicts_with = "from"
+            conflicts_with = "from",
+            help = "Workspace name, ticket ID or path, or a published consumer MR [default: the enclosing workspace]"
         )]
         workspace_name: Option<PathBuf>,
-        /// Workspace name, ticket ID or path [default: enclosing workspace]
-        #[arg(long, value_name = "WORKSPACE", conflicts_with = "from")]
+        #[arg(
+            long,
+            value_name = "WORKSPACE",
+            conflicts_with = "from",
+            help = "As WORKSPACE"
+        )]
         workspace: Option<PathBuf>,
-        /// A published consumer MR, e.g. swan-lake#12, without a workspace: the explicit form of the consumer MR argument
-        #[arg(long, value_name = "CONSUMER#MR")]
+        #[arg(
+            long,
+            value_name = "CONSUMER#MR",
+            help = "Published consumer MR, e.g. swan-lake#12"
+        )]
         from: Option<String>,
-        /// Do not fetch; use the refs already known
-        #[arg(long)]
+        #[arg(long, help = "Do not fetch; use the refs already known")]
         no_fetch: bool,
-        /// Keep reading and redraw it as CI, the mirror and the forge move, with a log of the changes; read-only: it acts on nothing and takes no lock. On a terminal until Ctrl-C (or --timeout); without one, a line per change, until settled
-        #[arg(long)]
+        #[arg(
+            long,
+            help_heading = "Following",
+            help = FOLLOW_HELP,
+            long_help = FOLLOW_LONG_HELP
+        )]
         follow: bool,
-        /// With --follow: stop once nothing can move on its own, when no row waits for nobody; implied without a terminal
-        #[arg(long, requires = "follow")]
+        #[arg(
+            long,
+            requires = "follow",
+            help_heading = "Following",
+            help = UNTIL_SETTLED_HELP,
+            long_help = UNTIL_SETTLED_LONG_HELP
+        )]
         until_settled: bool,
-        /// With --follow: seconds before it stops [default: none on a terminal, 3600 without]
-        #[arg(long, requires = "follow", value_name = "SECONDS")]
+        #[arg(
+            long,
+            requires = "follow",
+            value_name = "SECONDS",
+            help_heading = "Following",
+            help = FOLLOW_TIMEOUT_HELP
+        )]
         timeout: Option<u64>,
-        /// With --follow: seconds between looks; at least 1
         #[arg(
             long,
             default_value_t = 10,
             requires = "follow",
-            value_name = "SECONDS"
+            value_name = "SECONDS",
+            help_heading = "Following",
+            help = "Seconds between looks; at least 1"
         )]
         interval: u64,
     },
-    /// All work in progress: each workspace's stage, waits and next step, the consumers whose locked experiment of common (common-next…) is behind their locked common, those whose locked common is behind its promotion branch (swl bump moves them), and the forge's open MRs that no workspace holds; with --local, each workspace's checkouts from local git only
     #[command(
-        after_help = "Exit status: 0, but 2 on errors. With --follow, when it stops by itself (settled, or at the deadline), the most actionable of every workspace's rows: 0 when nothing waits (landed, or no MR needed), 3 when a row waits for the owner, else 4 for anyone, else 5 when the deadline came while a row waited for nobody (CI, a mirror, the forge; an unknown row too, but with --no-fetch not one unknown only as the forge is not read, which waits for anyone); 2 on errors, also when the first look fails, after 3 failed looks in a row, or a look still failing at the deadline. Ctrl-C just stops."
+        about = "All work in progress: workspaces, consumers behind common, MRs in no workspace",
+        after_long_help = FOLLOW_AFTER_LONG_HELP
     )]
     Ls {
-        /// Do not fetch or ask the forge: the workspaces and the consumers behind common only, from the refs already known
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Do not fetch or ask the forge; use the refs already known"
+        )]
         no_fetch: bool,
-        /// Each workspace's checkouts from local git only: repo, branch, commits not on origin (+N) and uncommitted changes (dirty); no forge, no network, no stage
-        #[arg(long, short = 'l', conflicts_with = "no_fetch")]
+        #[arg(
+            long,
+            short = 'l',
+            conflicts_with = "no_fetch",
+            help = "Only each workspace's checkouts, from local git"
+        )]
         local: bool,
-        /// Keep reading and redraw it as CI, the mirror and the forge move, with a log of the changes; read-only: it acts on nothing and takes no lock. On a terminal until Ctrl-C (or --timeout); without one, a line per change, until settled
-        #[arg(long, conflicts_with = "local")]
+        #[arg(
+            long,
+            conflicts_with = "local",
+            value_name = "N",
+            value_parser = clap::value_parser!(usize),
+            help = "Wrap MR titles at N columns [default: the terminal's width]"
+        )]
+        width: Option<usize>,
+        #[arg(
+            long,
+            conflicts_with = "local",
+            help_heading = "Following",
+            help = FOLLOW_HELP,
+            long_help = FOLLOW_LONG_HELP
+        )]
         follow: bool,
-        /// With --follow: stop once nothing can move on its own, when no row waits for nobody; implied without a terminal
-        #[arg(long, requires = "follow")]
+        #[arg(
+            long,
+            requires = "follow",
+            help_heading = "Following",
+            help = UNTIL_SETTLED_HELP,
+            long_help = UNTIL_SETTLED_LONG_HELP
+        )]
         until_settled: bool,
-        /// With --follow: seconds before it stops [default: none on a terminal, 3600 without]
-        #[arg(long, requires = "follow", value_name = "SECONDS")]
+        #[arg(
+            long,
+            requires = "follow",
+            value_name = "SECONDS",
+            help_heading = "Following",
+            help = FOLLOW_TIMEOUT_HELP
+        )]
         timeout: Option<u64>,
-        /// With --follow: seconds between looks; at least 1
         #[arg(
             long,
             default_value_t = 10,
             requires = "follow",
-            value_name = "SECONDS"
+            value_name = "SECONDS",
+            help_heading = "Following",
+            help = "Seconds between looks; at least 1"
         )]
         interval: u64,
-        /// Wrap the MR titles at N columns, continuation lines under the title column; on a terminal they wrap at its width without it
-        #[arg(long, conflicts_with = "local", value_name = "N", value_parser = clap::value_parser!(usize))]
-        width: Option<usize>,
     },
     #[command(
         about = "Land changes: queue them for the lander, or land them in-process",
@@ -335,144 +405,195 @@ enum Commands {
         )]
         log: bool,
     },
-    /// Rebase the change's open MR branches onto their bases and push them with a lease, shared MRs first, then the consumers
     #[command(
-        after_help = "Exit status: 0 when every MR branch contains its base or was rebased (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (the forge: rerun later), 2 on errors."
+        about = "Rebase the change's open MR branches onto their bases and push them",
+        after_long_help = REFRESH_AFTER_LONG_HELP
     )]
     Refresh {
-        /// Print what would be rebased and pushed; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print what would be done; write nothing")]
         dry_run: bool,
-        /// Workspace name, ticket ID or path (alternative to --workspace)
-        #[arg(value_name = "WORKSPACE", conflicts_with = "workspace")]
+        #[arg(
+            value_name = "WORKSPACE",
+            conflicts_with = "workspace",
+            help = "Workspace name, ticket ID or path [default: the enclosing one]"
+        )]
         workspace_name: Option<PathBuf>,
-        /// Workspace name, ticket ID or path [default: enclosing workspace]
-        #[arg(long, value_name = "WORKSPACE")]
+        #[arg(long, value_name = "WORKSPACE", help = "As WORKSPACE")]
         workspace: Option<PathBuf>,
-        /// Seconds to wait for the forge to show a pushed head
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for the forge to show a pushed head"
+        )]
         timeout: u64,
-        /// Seconds between checks while waiting
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
         interval: u64,
     },
-    /// Bump common's inputs forward and push that to its master, promote it, then a bump MR per consumer moving common there, merged
     #[command(
-        after_help = "Exit status: 0 when everything is bumped or there is nothing to bump (and for a dry run), 3 when a step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; with --follow, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. With --follow, a run that fails (a fetch, the forge) is tried again at the next --interval; it fails after 3 failures in a row, or when the deadline comes while it fails."
+        about = "Move common's inputs forward, promote common, then move each consumer to it",
+        after_long_help = BUMP_AFTER_LONG_HELP
     )]
     Bump {
-        /// Print the plan; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print the plan; write nothing")]
         dry_run: bool,
-        /// Run nix flake check --no-build on each relocked tree before committing it
-        #[arg(long)]
+        #[arg(long, help = "Run nix flake check --no-build on each relocked tree")]
         check: bool,
-        /// Keep going where a step waits for nobody (CI, a mirror, the forge), looking again every --interval, until everything is bumped, a step waits for the owner or anyone, or --timeout; a table on a terminal
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Keep going until everything is bumped or waits for someone",
+            long_help = "Look again every --interval while a step waits for nobody (CI, a mirror, the forge), until everything is bumped, a step waits for the owner or anyone, or --timeout passes. A table on a terminal."
+        )]
         follow: bool,
-        /// Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]
-        #[arg(long, value_name = "SECONDS")]
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            help = "Seconds to wait [default: 300; 3600 with --follow]",
+            long_help = "Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]."
+        )]
         timeout: Option<u64>,
-        /// Seconds between checks while waiting; at least 1 with --follow
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks; at least 1 with --follow"
+        )]
         interval: u64,
     },
-    /// Fast-forward each repo's view, its umbrella checkout on master, to the repo's base
     #[command(
-        after_help = "Exit status: 0 when every view is up to date, fast-forwarded or skipped with a warning, 2 on errors."
+        about = "Fast-forward the views, the umbrella's master checkouts, to their bases",
+        after_long_help = "\
+Exit status:
+  0  every view is up to date, fast-forwarded, or skipped with a warning
+  2  error"
     )]
     Views {
-        /// Do not fetch; use the refs already known
-        #[arg(long)]
+        #[arg(long, help = "Do not fetch; use the refs already known")]
         no_fetch: bool,
     },
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholder as an HTML tag.
     #[command(
-        about = "Fast-forward common's promotion branch to <rev> of its master, then wait for its declared sources",
-        after_help = "Exit status: 0 when promoted and mirrored, also when it was already (and for a dry run), 3 when the next step waits for the owner, 5 for nobody (the mirror: rerun later), 2 on errors."
+        about = "Fast-forward common's promotion branch to a commit of its master",
+        after_long_help = PROMOTE_AFTER_LONG_HELP
     )]
     Promote {
-        /// A commit of common's master [default: its origin/master]
+        #[arg(help = "Commit of common's master [default: its origin/master]")]
         rev: Option<String>,
-        /// Print what would be pushed; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print what would be done; write nothing")]
         dry_run: bool,
-        /// Seconds to wait for the mirror
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for the mirror"
+        )]
         timeout: u64,
-        /// Seconds between checks while waiting
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
         interval: u64,
     },
-    /// Move the branches of the owner's GitHub forks that common's inputs point at
+    #[command(about = "Move the owner's GitHub fork branches that common's inputs use")]
     Fork {
         #[command(subcommand)]
         command: ForkCommands,
     },
-    /// A common-next experiment: start it, opt machines in or out, promote it or abandon it
+    #[command(
+        about = "Start, opt machines in or out of, promote or abandon a common-next experiment"
+    )]
     Experiment {
         #[command(subcommand)]
         command: ExperimentCommands,
     },
-    /// Push a consumer's changed shared checkouts and the consumer, open their MRs, and record them in swl.toml
+    #[command(about = "Push the change, open its MRs and record them in the consumer's swl.toml")]
     Publish {
-        /// The consumer checkout, e.g. swan-lake
+        #[arg(help = "Consumer checkout, e.g. swan-lake")]
         consumer: String,
-        /// Workspace name, ticket ID or path [default: enclosing workspace]
-        #[arg(long, value_name = "WORKSPACE")]
+        #[arg(
+            long,
+            value_name = "WORKSPACE",
+            help = "Workspace name, ticket ID or path [default: the enclosing one]"
+        )]
         workspace: Option<PathBuf>,
     },
-    /// Commit, on the consumer's branch, the relock of the swl.toml entries that have landed
+    #[command(about = "Commit the relock of the landed swl.toml entries on the consumer's branch")]
     Finalize {
-        /// The consumer repo [default: current directory]
+        #[arg(help = "Consumer repo [default: current directory]")]
         dir: Option<PathBuf>,
-        /// Wait until every merged entry is promoted (and mirrored), up to --timeout
-        #[arg(long)]
+        #[arg(long, help = "Wait until every merged entry is promoted and mirrored")]
         wait: bool,
-        /// Seconds to wait with --wait
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait with --wait"
+        )]
         timeout: u64,
-        /// Seconds between checks with --wait
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks with --wait"
+        )]
         interval: u64,
     },
-    /// CI gate: on an MR, flake.lock unchanged or changed by a landing, forward moves or experiment retargets, and swl.toml valid; on master, no swl.toml and the pin policy
+    #[command(about = "CI gate: an MR's flake.lock and swl.toml, or master's pin policy")]
     Check {
-        /// The repo [default: current directory]
+        #[arg(help = "Repo [default: current directory]")]
         dir: Option<PathBuf>,
-        /// [default: from GITHUB_EVENT_NAME and GITHUB_REF]
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Event to check [default: from GITHUB_EVENT_NAME and GITHUB_REF]"
+        )]
         event: Option<Event>,
-        /// Revision an MR is compared against [default: origin/$GITHUB_BASE_REF, fetched]
-        #[arg(long, value_name = "REV")]
+        #[arg(
+            long,
+            value_name = "REV",
+            help = "Revision an MR is compared against [default: origin/$GITHUB_BASE_REF, fetched]"
+        )]
         base: Option<String>,
-        /// An MR's head branch; on this repo's merge train leg (swl-train/<repo>, the repo from $GITHUB_REPOSITORY, else the one origin names), common and an idle common-next may be relocked to the head of swl-train/swan-lake-common [default: $GITHUB_HEAD_REF]
-        #[arg(long, value_name = "BRANCH")]
+        #[arg(
+            long,
+            value_name = "BRANCH",
+            help = "MR's head branch [default: $GITHUB_HEAD_REF]"
+        )]
         head_ref: Option<String>,
     },
-    /// Commands for CI jobs, and reading CI's runs and logs
+    #[command(about = "Commands for CI jobs, and reading CI's runs and logs")]
     Ci {
         #[command(subcommand)]
         command: CiCommands,
     },
-    /// Print the shell function `swl`, which changes to the new workspace after `swl start` (and out of a removed one): eval "$(swl hook zsh)"
+    #[command(
+        about = "Print the shell function swl, which cds into a new workspace",
+        after_long_help = "Example:\n  eval \"$(swl hook zsh)\""
+    )]
     Hook { shell: hook::Shell },
-    /// Run the real tool with the workspace's overrides and guards (used by the wrappers)
+    #[command(about = "Run a tool with the workspace's overrides and guards (for the wrappers)")]
     Shim {
         tool: Tool,
         #[arg(long, value_name = "DIR")]
         workspace: PathBuf,
-        /// Arguments for the tool
-        #[arg(last = true, allow_hyphen_values = true)]
+        #[arg(
+            last = true,
+            allow_hyphen_values = true,
+            help = "Arguments for the tool"
+        )]
         args: Vec<OsString>,
     },
-    /// Agent instructions bundled with this swl, as plain text; needs no config or workspace
+    #[command(about = "Print the agent instructions bundled with this swl")]
     AgentHooks {
         #[command(subcommand)]
         command: AgentHooksCommands,
     },
-    /// Git merge drivers that swl views configures; git runs them (interim until SL-493)
+    #[command(about = "Git merge drivers that swl views configures")]
     MergeDriver {
         #[command(subcommand)]
         command: MergeDriverCommands,
@@ -488,32 +609,51 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum AgentHooksCommands {
-    /// Print the paragraph to paste into a project's agent instructions; writes nothing
+    #[command(about = "Print the paragraph for a project's agent instructions")]
     Init,
-    /// Print a bundled document by topic, starting with overview
+    #[command(about = "Print a bundled document")]
     ShowDocument {
-        #[arg(value_name = "TOPIC")]
+        #[arg(value_name = "TOPIC", help = "Topic; start with overview")]
         topic: String,
     },
 }
 
 #[derive(Subcommand)]
 enum MergeDriverCommands {
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholders as HTML tags.
     #[command(
-        about = "Merge tools/swl/version.nix (git's driver swl-version, %O %A %B): a bump on both sides gives the larger changeNumber plus one and the later changeTimestamp; the result goes to <OURS>",
-        after_help = "Exit status: 0 when merged, 2 when it is left as a conflict (a file that does not parse, or both sides changed more than the version), with git's conflict markers in <OURS>."
+        about = "Merge two bumps of tools/swl/version.nix (git's driver swl-version)",
+        after_long_help = "\
+Exit status:
+  0  merged
+  2  left as a conflict, with git's conflict markers in OURS"
     )]
     Version {
-        /// The merge base's version (git's %O)
+        #[arg(help = "The merge base's version (git's %O)")]
         base: PathBuf,
-        /// Ours (git's %A), which gets the result
+        #[arg(help = "Ours (git's %A), which gets the result")]
         ours: PathBuf,
-        /// Theirs (git's %B)
+        #[arg(help = "Theirs (git's %B)")]
         theirs: PathBuf,
     },
 }
+
+const FOLLOW_HELP: &str = "Keep reading and redraw as CI, the mirror and the forge move; read-only";
+const FOLLOW_LONG_HELP: &str = "Keep reading and redraw as CI, the mirror and the forge move, with a log of the changes. Read-only: acts on nothing, takes no lock. On a terminal until Ctrl-C or --timeout; without one, a line per change until settled.";
+const UNTIL_SETTLED_HELP: &str = "Stop once nothing can move on its own";
+const UNTIL_SETTLED_LONG_HELP: &str =
+    "Stop once nothing can move on its own: no row waits for nobody. Implied without a terminal.";
+const FOLLOW_TIMEOUT_HELP: &str =
+    "Seconds before it stops [default: none on a terminal, 3600 without]";
+
+const FOLLOW_AFTER_LONG_HELP: &str = "\
+Exit status:
+  0  done; with --follow, nothing waits (landed, or no MR needed)
+  2  error
+  3  a row waits for the owner
+  4  a row waits for anyone
+  5  the deadline came while a row waited for nobody (CI, a mirror, the forge)
+  3 to 5 come from --follow only, when it stops by itself: the most
+  actionable of the rows.";
 
 const LAND_AFTER_LONG_HELP: &str = "\
 Examples:
@@ -531,210 +671,322 @@ Exit status:
   3 to 5 come from --foreground and --watch only; with several changes,
   the most actionable of their stops.";
 
-const FORK_EXIT: &str = "Exit status: 0 when done or nothing is to do (and for a dry run), 3 when a step waits for the owner, 5 for nobody (a branch moved: rerun), 2 on errors.";
+const REFRESH_AFTER_LONG_HELP: &str = "\
+Exit status:
+  0  every MR branch contains its base or was rebased, or a dry run
+  2  error
+  3  the next step waits for the owner
+  4  the next step waits for anyone
+  5  the next step waits for nobody (the forge): rerun later";
+
+const BUMP_AFTER_LONG_HELP: &str = "\
+Exit status:
+  0  bumped, nothing to bump, or a dry run
+  2  error, also when another land or bump holds a repo
+  3  the next step waits for the owner
+  4  the next step waits for anyone
+  5  the next step waits for nobody (CI, a mirror, the forge): rerun later;
+     with --follow, the deadline came while it did";
+
+const PROMOTE_AFTER_LONG_HELP: &str = "\
+Exit status:
+  0  promoted and mirrored, already promoted, or a dry run
+  2  error
+  3  the next step waits for the owner
+  5  the next step waits for nobody (the mirror): rerun later";
+
+const FORK_AFTER_LONG_HELP: &str = "\
+Exit status:
+  0  done, nothing to do, or a dry run
+  2  error
+  3  the next step waits for the owner
+  5  the next step waits for nobody (a branch moved): rerun later";
 
 #[derive(Subcommand)]
 enum ForkCommands {
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholders as HTML tags.
     #[command(
-        about = "Create or fast-forward a fork branch to an upstream ref: <fork> <branch> <upstream-ref>[@rev]; or --auto [<fork>...]: fast-forward the fork branches common declares to the upstream branches they follow",
-        after_help = FORK_EXIT
+        about = "Create or fast-forward a fork branch to an upstream ref, or with --auto the declared ones",
+        after_long_help = FORK_AFTER_LONG_HELP
     )]
     Set {
-        /// Fast-forward every fork branch that common's master and its running experiments declare (or those of the named forks) to what it follows upstream; with no fork named, a dry run unless --apply
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Fast-forward the fork branches common declares to what they follow upstream",
+            long_help = "Fast-forward every fork branch that common's master and its running experiments declare (or those of the named forks) to what it follows upstream. With no fork named, a dry run unless --apply."
+        )]
         auto: bool,
-        /// With --auto and no fork named: write
-        #[arg(long, requires = "auto", conflicts_with = "dry_run")]
+        #[arg(
+            long,
+            requires = "auto",
+            conflicts_with = "dry_run",
+            help = "With --auto and no fork named: write"
+        )]
         apply: bool,
-        /// Print what would be done; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print what would be done; write nothing")]
         dry_run: bool,
-        /// <fork> <branch> <upstream-ref>[@rev]; with --auto, the forks (<owner>/<repo> or <repo>) to cover [default: all]
-        #[arg(value_name = "ARGS")]
+        #[arg(
+            value_name = "ARGS",
+            help = "<fork> <branch> <upstream-ref>[@rev]; with --auto, forks to cover [default: all]"
+        )]
         args: Vec<String>,
     },
     #[command(
-        about = "Promote an experiment's fork branches: swan-lake-current/<X> created or fast-forwarded to the rev that <common-rev>'s lock pins swan-lake-next/<X> at",
-        after_help = FORK_EXIT
+        about = "Promote an experiment's swan-lake-next fork branches to swan-lake-current",
+        after_long_help = FORK_AFTER_LONG_HELP
     )]
     Promote {
-        /// A commit of swan-lake-common, e.g. origin/<experiment branch>
+        #[arg(help = "Commit of swan-lake-common, e.g. origin/<experiment branch>")]
         common_rev: String,
-        /// Print what would be done; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print what would be done; write nothing")]
         dry_run: bool,
     },
     #[command(
-        about = "Delete fork branches (<owner>/<repo>:<branch>) and common's experiment branches that no base branch's lock references",
-        after_help = FORK_EXIT
+        about = "Delete fork and experiment branches that no base branch's lock references",
+        after_long_help = FORK_AFTER_LONG_HELP
     )]
     Cleanup {
-        /// <owner>/<repo>:<branch>, a swan-lake-next/* or swan-lake-current/* branch of a fork
-        #[arg(value_name = "FORK:BRANCH")]
+        #[arg(
+            value_name = "FORK:BRANCH",
+            help = "A fork's swan-lake-next/* or swan-lake-current/* branch, as <owner>/<repo>:<branch>"
+        )]
         branches: Vec<String>,
-        /// An experiment branch of swan-lake-common
-        #[arg(long = "common-branch", value_name = "BRANCH")]
+        #[arg(
+            long = "common-branch",
+            value_name = "BRANCH",
+            help = "An experiment branch of swan-lake-common"
+        )]
         common_branches: Vec<String>,
-        /// Print what would be deleted; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print what would be deleted; write nothing")]
         dry_run: bool,
     },
 }
 
-const EXPERIMENT_EXIT: &str = "Exit status: 0 when done, and for a dry run; 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors.";
+const EXPERIMENT_AFTER_LONG_HELP: &str = "\
+Exit status:
+  0  done, or a dry run
+  2  error
+  3  the next step waits for the owner
+  4  the next step waits for anyone
+  5  the next step waits for nobody (CI, a mirror, the forge): rerun later";
+
+const EXPERIMENT_END_AFTER_LONG_HELP: &str = "\
+Exit status:
+  0  done, or a dry run; branches still referenced stay for a later run
+  2  error
+  3  the next step waits for the owner
+  4  the next step waits for anyone
+  5  the next step waits for nobody (CI, a mirror, the forge): rerun later";
 
 #[derive(Subcommand)]
 enum ExperimentCommands {
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholders as HTML tags.
     #[command(
-        about = "Start the experiment of the workspace's common branch: push it, its draft MR, then <consumer>'s MR retargeting its idle slot to it, with <machine>... on it",
-        after_help = EXPERIMENT_EXIT
+        about = "Start an experiment of the workspace's common branch in a consumer's idle slot",
+        after_long_help = EXPERIMENT_AFTER_LONG_HELP
     )]
     Start {
-        /// The consumer, e.g. swan-lake
+        #[arg(help = "Consumer, e.g. swan-lake")]
         consumer: String,
-        /// Machines of its common-sets.toml to opt in
+        #[arg(help = "Machines of its common-sets.toml to opt in")]
         machines: Vec<String>,
-        /// The consumer's slot: common-next, or common-next-<label> that its flake.nix declares
-        #[arg(long, default_value = "common-next")]
+        #[arg(
+            long,
+            default_value = "common-next",
+            help = "Slot: common-next, or common-next-<label> that its flake.nix declares"
+        )]
         input: String,
-        /// Workspace name, ticket ID or path [default: enclosing workspace]
-        #[arg(long, value_name = "WORKSPACE")]
+        #[arg(
+            long,
+            value_name = "WORKSPACE",
+            help = "Workspace name, ticket ID or path [default: the enclosing one]"
+        )]
         workspace: Option<PathBuf>,
-        /// Print the first write; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print the first write; write nothing")]
         dry_run: bool,
-        /// Seconds to wait for the mirror and the forge
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for the mirror and the forge"
+        )]
         timeout: u64,
-        /// Seconds between checks while waiting
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
         interval: u64,
     },
     #[command(
-        about = "Opt machines of <consumer>'s common-sets.toml in to its running experiment, by an MR",
-        after_help = EXPERIMENT_EXIT
+        about = "Opt machines in to a consumer's running experiment, by an MR",
+        after_long_help = EXPERIMENT_AFTER_LONG_HELP
     )]
     OptIn {
-        /// The consumer, e.g. swan-lake
+        #[arg(help = "Consumer, e.g. swan-lake")]
         consumer: String,
-        /// Machines of its common-sets.toml
-        #[arg(required = true)]
+        #[arg(required = true, help = "Machines of its common-sets.toml")]
         machines: Vec<String>,
-        /// The experiment input: common-next or common-next-<label>
-        #[arg(long, default_value = "common-next")]
+        #[arg(
+            long,
+            default_value = "common-next",
+            help = "Experiment input: common-next or common-next-<label>"
+        )]
         input: String,
-        /// Print the first write; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print the first write; write nothing")]
         dry_run: bool,
-        /// Seconds to wait for the forge
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for the forge"
+        )]
         timeout: u64,
-        /// Seconds between checks while waiting
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
         interval: u64,
     },
     #[command(
-        about = "Opt machines of <consumer>'s common-sets.toml out of its running experiment, back on common, by an MR",
-        after_help = EXPERIMENT_EXIT
+        about = "Opt machines out of a consumer's running experiment, back on common, by an MR",
+        after_long_help = EXPERIMENT_AFTER_LONG_HELP
     )]
     OptOut {
-        /// The consumer, e.g. swan-lake
+        #[arg(help = "Consumer, e.g. swan-lake")]
         consumer: String,
-        /// Machines of its common-sets.toml
-        #[arg(required = true)]
+        #[arg(required = true, help = "Machines of its common-sets.toml")]
         machines: Vec<String>,
-        /// The experiment input: common-next or common-next-<label>
-        #[arg(long, default_value = "common-next")]
+        #[arg(
+            long,
+            default_value = "common-next",
+            help = "Experiment input: common-next or common-next-<label>"
+        )]
         input: String,
-        /// Print the first write; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print the first write; write nothing")]
         dry_run: bool,
-        /// Seconds to wait for the forge
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for the forge"
+        )]
         timeout: u64,
-        /// Seconds between checks while waiting
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
         interval: u64,
     },
     #[command(
-        about = "Abandon an experiment: close its common MR, put the consumers' inputs back to the idle slot and their machines on common by MRs, clean up its branches",
-        after_help = "Exit status: 0 when abandoned (branches still referenced are left for a later run), and for a dry run; 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, the forge: rerun later), 2 on errors."
+        about = "Abandon an experiment: close its MR, put the consumers back on common, clean up",
+        after_long_help = EXPERIMENT_END_AFTER_LONG_HELP
     )]
     Abandon {
-        /// swan-lake-common#<MR> or the experiment's branch [default: the one running experiment]
-        #[arg(value_name = "EXPERIMENT")]
+        #[arg(
+            value_name = "EXPERIMENT",
+            help = "swan-lake-common#<MR> or its branch [default: the one running experiment]"
+        )]
         experiment: Option<String>,
-        /// Print the plan and the first writes; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print the plan and the first writes; write nothing")]
         dry_run: bool,
-        /// Seconds to wait for the forge
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for the forge"
+        )]
         timeout: u64,
-        /// Seconds between checks while waiting
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
         interval: u64,
     },
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholders as HTML tags.
     #[command(
-        about = "Promote a running experiment: level its branch, its fork branches as swan-lake-current, flip, land its common MR, end it in the consumers, clean up",
-        after_help = "Exit status: 0 when promoted and ended (branches still referenced are left for a later run), and for a dry run; 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later), 2 on errors."
+        about = "Promote a running experiment: land it, end it in the consumers, clean up",
+        after_long_help = EXPERIMENT_END_AFTER_LONG_HELP
     )]
     Promote {
-        /// swan-lake-common#<MR> or the experiment's branch [default: the one running experiment]
-        #[arg(value_name = "EXPERIMENT")]
+        #[arg(
+            value_name = "EXPERIMENT",
+            help = "swan-lake-common#<MR> or its branch [default: the one running experiment]"
+        )]
         experiment: Option<String>,
-        /// Print the plan and the first write; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print the plan and the first write; write nothing")]
         dry_run: bool,
-        /// As the owner: land common's MR by pushing its head to master, as swl land --direct does; the consumers' MRs still merge when green
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Land common's MR as swl land --direct does",
+            long_help = "Land common's MR by pushing its head to master, as swl land --direct does. The consumers' MRs still merge when green."
+        )]
         direct: bool,
-        /// Seconds to wait for the mirror and the forge
-        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for the mirror and the forge"
+        )]
         timeout: u64,
-        /// Seconds between checks while waiting
-        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
         interval: u64,
     },
 }
 
 #[derive(Subcommand)]
 enum CiCommands {
-    /// Resolve swl.toml once for this checkout; print one compact CI snapshot JSON line
+    #[command(about = "Print a CI snapshot of this checkout's swl.toml as one JSON line")]
     Snapshot {
-        /// The repo CI checked out [default: current directory]
+        #[arg(help = "Repo CI checked out [default: current directory]")]
         dir: Option<PathBuf>,
     },
-    /// Put CI wrappers on $GITHUB_PATH, using a snapshot or resolving the MRs' heads
+    #[command(about = "Put CI's nix wrappers on $GITHUB_PATH")]
     Env {
-        /// The repo CI checked out [default: current directory]
+        #[arg(help = "Repo CI checked out [default: current directory]")]
         dir: Option<PathBuf>,
-        /// Use only the given CI snapshot, with no MR lookup (use - for stdin)
-        #[arg(long, value_name = "FILE|-")]
+        #[arg(
+            long,
+            value_name = "FILE|-",
+            help = "Use this CI snapshot, with no MR lookup; - for stdin"
+        )]
         snapshot: Option<PathBuf>,
     },
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholders as HTML tags.
     #[command(
-        about = "Print CI's runs and jobs at an MR's head, a commit or a run, and the failed jobs' logs (or a job's): read with fj's login, read-only",
-        after_help = "A log is its last 60 lines, after the failing lines before them (error, fail, panicked; at most 30), unless --full. Exit status: 0 when printed, also when CI failed; 2 on errors."
+        about = "Print CI's runs and jobs, and the failed jobs' logs; read-only",
+        after_long_help = "\
+Exit status:
+  0  printed, also when CI failed
+  2  error"
     )]
     Log {
-        /// <repo>#<MR> (the runs at its head), <repo>@<commit> (a sha, short or full, or a branch), or <repo> with --run
-        #[arg(value_name = "REPO#MR|REPO@COMMIT|REPO")]
+        #[arg(
+            value_name = "REPO#MR|REPO@COMMIT|REPO",
+            help = "MR (runs at its head), commit or branch, or a repo with --run"
+        )]
         target: String,
-        /// The job whose log to print: its id, its name (a matrix job's also without its values in parentheses), or a part of its name that only it has [default: every failed job]
+        #[arg(help = "Job whose log to print: id, name or part of it [default: every failed job]")]
         job: Option<String>,
-        /// A run, by its API id (13193), not the number in its web URL (runs/1480)
-        #[arg(long, value_name = "ID")]
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "Run by its API id, not the number in its web URL"
+        )]
         run: Option<u64>,
-        /// Print the whole log
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Print the whole log",
+            long_help = "Print the whole log, not just the failing lines and the last 60."
+        )]
         full: bool,
     },
     /// What the wrapper of `ci env` runs
@@ -756,57 +1008,64 @@ enum CiCommands {
 
 #[derive(Subcommand)]
 enum WsCommands {
-    // In `about`, not a doc comment, so that rustdoc does not read the
-    // placeholders as HTML tags.
-    #[command(about = "Add a worktree checkout: <consumer> or <repo>@<input>")]
+    #[command(about = "Add a checkout to the workspace")]
     Add {
+        #[arg(value_name = "CHECKOUT", help = "A consumer, or <repo>@<input>")]
         name: String,
-        /// Check out this branch: the local one, else one tracking the remote's, else a new one at the base [default: the workspace's branch: the one its checkouts are on, else its name lower-cased]
-        #[arg(long)]
+        #[arg(long, help = "Branch to check out [default: the workspace's]")]
         branch: Option<String>,
-        /// Detach the checkout at the base instead, for a checkout that is only built against
-        #[arg(long, conflicts_with = "branch")]
+        #[arg(
+            long,
+            conflicts_with = "branch",
+            help = "Detach at the base, for a checkout only built against"
+        )]
         detached: bool,
-        /// Workspace name, ticket ID or path [default: enclosing workspace]
-        #[arg(long, value_name = "WORKSPACE")]
+        #[arg(
+            long,
+            value_name = "WORKSPACE",
+            help = "Workspace name, ticket ID or path [default: the enclosing one]"
+        )]
         workspace: Option<PathBuf>,
-        /// Do not fetch the source first; use the refs it already has
-        #[arg(long)]
+        #[arg(long, help = "Do not fetch the source first")]
         no_fetch: bool,
-        /// Do not run `swl env` afterwards
-        #[arg(long)]
+        #[arg(long, help = "Do not run swl env afterwards")]
         no_env: bool,
     },
-    /// Make each repo's missing source and view from the config, and repair a source's fetch refspec and git config
     #[command(
-        after_help = "Exit status: 0 when every repo's source is set up, 2 on errors (after the other repos are done)."
+        about = "Make missing sources and views, and repair the sources' git config",
+        after_long_help = "\
+Exit status:
+  0  every repo's source is set up
+  2  error, after the other repos are done"
     )]
     Clone {
-        /// Repos of the config [default: all]
+        #[arg(help = "Repos of the config [default: all]")]
         repos: Vec<String>,
     },
-    /// Remove a workspace: each checkout's worktree, its branch when the branch is pushed or merged rebased, then the directory
+    #[command(about = "Remove a workspace: its worktrees, pushed branches and directory")]
     Remove {
-        /// Workspace name, ticket ID or path (alternative to --workspace)
-        #[arg(value_name = "WORKSPACE", conflicts_with = "workspace")]
+        #[arg(
+            value_name = "WORKSPACE",
+            conflicts_with = "workspace",
+            help = "Workspace name, ticket ID or path [default: the enclosing one]"
+        )]
         workspace_name: Option<PathBuf>,
-        /// Workspace name, ticket ID or path [default: enclosing workspace]
-        #[arg(long, value_name = "WORKSPACE")]
+        #[arg(long, value_name = "WORKSPACE", help = "As WORKSPACE")]
         workspace: Option<PathBuf>,
-        /// Remove checkouts with uncommitted or untracked files, or commits on no remote branch, too; a branch with commits on no remote branch is kept, unless its checkout is clean and its MR merged it rebased (the forge asked)
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Remove dirty or unpushed checkouts too",
+            long_help = "Remove checkouts with uncommitted or untracked files, or commits on no remote branch, too. A branch with commits on no remote branch is kept, unless its checkout is clean and its MR merged it rebased."
+        )]
         force: bool,
-        /// Do not fetch the sources or ask the forge; use the refs they already have
-        #[arg(long)]
+        #[arg(long, help = "Do not fetch the sources or ask the forge")]
         no_fetch: bool,
     },
-    /// Remove every workspace whose checkouts hold nothing that is not in their bases (what swl ls marks removable)
+    #[command(about = "Remove every workspace that swl ls marks removable")]
     Prune {
-        /// Print what would be removed; write nothing
-        #[arg(long)]
+        #[arg(long, help = "Print what would be removed; write nothing")]
         dry_run: bool,
-        /// Do not fetch or ask the forge: judge by the refs already known
-        #[arg(long)]
+        #[arg(long, help = "Do not fetch or ask the forge")]
         no_fetch: bool,
     },
 }

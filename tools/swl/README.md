@@ -1520,6 +1520,29 @@ workspaces in /home/binarin/personal-workspace/swan-lake-umbrella/workspaces:
 A workspace without checkouts says `no checkouts`; one that cannot be read,
 `unknown (<reason>)`.
 
+### Following: `status --follow`, `ls --follow`
+
+Both read again every `--interval` seconds (at least 1) and redraw as CI,
+the mirror and the forge move, with a log of the changes. They are
+read-only: they act on nothing and take no land or bump lock. On a
+terminal they run until Ctrl-C, or `--timeout` seconds, or, with
+`--until-settled`, until no row waits for nobody (an `unknown` row counts
+as waiting for nobody). Without a terminal `--until-settled` is implied,
+with a deadline of 3600 seconds unless `--timeout`, and they print a line
+per change. `ls --local` does not follow.
+
+A look that fails is tried again at the next interval; a first look that
+fails, three failures in a row, or a look still failing at the deadline,
+end the run with exit 2. A followed workspace that is gone (landed or
+removed) ends `status --follow` at once with 0.
+
+Without `--follow` both exit 0, or 2 on errors. With it, a run that stops
+by itself exits with the most actionable of the rows (for `ls`, every
+workspace's): 0 when nothing waits, 3 when a row waits for the owner, else
+4 for anyone, else 5 when the deadline came while a row waited for nobody.
+Under `ls --no-fetch` a row `unknown` only because the forge is not read
+waits for anyone. Ctrl-C just stops.
+
 ## Testing
 
 From a checkout of swan-lake-common:
