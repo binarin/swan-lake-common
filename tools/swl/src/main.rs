@@ -160,7 +160,7 @@ enum Commands {
         force: bool,
     },
     #[command(
-        about = "Where a change stands: each checkout's stage, waits and next step",
+        about = "Where a change stands: each checkout's or MR's stage, waits and next step",
         after_long_help = FOLLOW_AFTER_LONG_HELP
     )]
     Status {
@@ -168,14 +168,14 @@ enum Commands {
             value_name = "WORKSPACE|CONSUMER#MR",
             conflicts_with = "workspace",
             conflicts_with = "from",
-            help = "Workspace, or a published consumer MR [default: the enclosing workspace]"
+            help = "Workspace name, ticket ID or path, or a published consumer MR [default: the enclosing workspace]"
         )]
         workspace_name: Option<PathBuf>,
         #[arg(
             long,
             value_name = "WORKSPACE",
             conflicts_with = "from",
-            help = "Workspace name, ticket ID or path [default: the enclosing one]"
+            help = "As WORKSPACE"
         )]
         workspace: Option<PathBuf>,
         #[arg(
@@ -639,7 +639,7 @@ Exit status:
 
 const FOLLOW_HELP: &str = "Keep reading and redraw as CI, the mirror and the forge move; read-only";
 const FOLLOW_LONG_HELP: &str = "Keep reading and redraw as CI, the mirror and the forge move, with a log of the changes. Read-only: acts on nothing, takes no lock. On a terminal until Ctrl-C or --timeout; without one, a line per change until settled.";
-const UNTIL_SETTLED_HELP: &str = "Stop once no row waits for nobody";
+const UNTIL_SETTLED_HELP: &str = "Stop once nothing can move on its own";
 const UNTIL_SETTLED_LONG_HELP: &str =
     "Stop once nothing can move on its own: no row waits for nobody. Implied without a terminal.";
 const FOLLOW_TIMEOUT_HELP: &str =
@@ -647,11 +647,11 @@ const FOLLOW_TIMEOUT_HELP: &str =
 
 const FOLLOW_AFTER_LONG_HELP: &str = "\
 Exit status:
-  0  shown; with --follow, nothing waits (landed, or no MR needed)
+  0  done; with --follow, nothing waits (landed, or no MR needed)
   2  error
   3  a row waits for the owner
   4  a row waits for anyone
-  5  a row waits for nobody (CI, a mirror, the forge): rerun later
+  5  the deadline came while a row waited for nobody (CI, a mirror, the forge)
   3 to 5 come from --follow only, when it stops by itself: the most
   actionable of the rows.";
 
@@ -685,7 +685,8 @@ Exit status:
   2  error, also when another land or bump holds a repo
   3  the next step waits for the owner
   4  the next step waits for anyone
-  5  the next step waits for nobody (CI, a mirror, the forge): rerun later";
+  5  the next step waits for nobody (CI, a mirror, the forge): rerun later;
+     with --follow, the deadline came while it did";
 
 const PROMOTE_AFTER_LONG_HELP: &str = "\
 Exit status:
@@ -984,7 +985,7 @@ Exit status:
         #[arg(
             long,
             help = "Print the whole log",
-            long_help = "Print the whole log, not its last 60 lines after the failing lines before them."
+            long_help = "Print the whole log, not just the failing lines and the last 60."
         )]
         full: bool,
     },
