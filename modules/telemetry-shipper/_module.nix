@@ -22,15 +22,19 @@
 # hostmetrics receiver for the kernel's counters, and a node_exporter on
 # loopback, owned by this module, for what hostmetrics lacks (pressure
 # stall information, mdraid, btrfs, systemd units, and textfile metrics
-# from scripts), through the prometheus receiver. The resource's
-# service.name is the source, hostmetrics or node_exporter. Monotonic
-# cumulative sums become deltas (cumulative_to_delta), so an increase over
-# a window is the sum of its values; the first point after every start of
-# the Collector is the baseline and is not sent. Of
-# node_systemd_unit_state, only the points of units failed at the time
-# are kept (state="failed" with the value 1): node_exporter has a series
-# for each of a unit's five states, 0 but for the current one, so no
-# failed units means no rows.
+# from scripts) and for the hardware sensors (hwmon), through the
+# prometheus receiver. node_exporter skips a sensor it cannot read, where
+# hostmetrics' hardware scraper fails the scrape and logs an error each
+# time. The resource's service.name is the source, hostmetrics or
+# node_exporter. Monotonic cumulative sums become deltas
+# (cumulative_to_delta), so an increase over a window is the sum of its
+# values; the first point after every start of the Collector is the
+# baseline and is not sent. Of node_systemd_unit_state, only the points
+# of units failed at the time are kept (state="failed" with the value 1):
+# node_exporter has a series for each of a unit's five states, 0 but for
+# the current one, so no failed units means no rows. Of node_hwmon_*, only
+# the readings, alarms and faults are kept, with the series that name the
+# chips and sensors; the limits and fan-control settings are constants.
 #
 # Batches go out every `batchTimeout` at the latest. The sending queue is
 # on disk (file_storage in the state directory), blocks when full and
@@ -112,6 +116,12 @@ let
           ''metric.name == "node_systemd_unit_state" and (datapoint.attributes["state"] != "failed" or datapoint.value_double != 1.0)''
         ];
       };
+      "filter/hwmon" = {
+        error_mode = "ignore";
+        metric_conditions = [
+          ''IsMatch(metric.name, "^node_hwmon_") and not IsMatch(metric.name, "^node_hwmon_(chip_names|sensor_label|humidity|freq_freq_mhz|power_average_watt|[a-z]+_(celsius|volts|amps|rpm|watt|joule_total)|[a-z_]+_(alarm|fault)(_celsius)?)$")''
+        ];
+      };
       cumulative_to_delta = { };
     };
 
@@ -156,7 +166,6 @@ let
           network = { };
           processes = { };
           system = { };
-          hardware = { };
         };
       };
 
@@ -232,6 +241,7 @@ let
           receivers = [ "prometheus" ];
           processors = [
             "filter/systemd_unit_state"
+            "filter/hwmon"
             "transform/node_exporter"
             "cumulative_to_delta"
           ];
@@ -240,6 +250,9 @@ let
       };
       # No listener for the Collector's own metrics.
       telemetry.metrics.level = "none";
+      # Its own log goes to the journal, which it ships: no multi-line
+      # stack trace with every warning.
+      telemetry.logs.disable_stacktrace = true;
     };
   };
 
@@ -430,14 +443,16 @@ in
       enable = true;
       listenAddress = "127.0.0.1";
       port = 9100;
-      # Only what hostmetrics lacks. The module's sandbox allows the D-Bus
-      # socket only for collectors listed here, so systemd must be.
+      # Only what hostmetrics lacks, and the hardware sensors. The
+      # module's sandbox allows the D-Bus socket only for collectors listed
+      # here, so systemd must be.
       enabledCollectors = [
         "pressure"
         "mdadm"
         "btrfs"
         "systemd"
         "textfile"
+        "hwmon"
       ];
       extraFlags = [
         "--collector.disable-defaults"
