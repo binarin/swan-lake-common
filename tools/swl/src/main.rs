@@ -208,61 +208,131 @@ enum Commands {
         #[arg(long, conflicts_with = "local", value_name = "N", value_parser = clap::value_parser!(usize))]
         width: Option<usize>,
     },
-    /// Land changes: queue them for the lander, which lands them together in a merge train across every repo (a leg swl-train/<repo> per repo, one CI round each, merge commits on master, each consumer relocked to common's head, common promoted; no bump MRs); with --direct or --force, or naming common/zwanenzang, each on its own once its consumer MR is on its base and its CI green against the shared MRs' heads (merge the shared MRs, promote, finalize, push and merge each consumer MR, then remove the workspace); --all queues every change that is ready, after y/N; or land them in-process (--foreground)
     #[command(
-        after_help = "swl land X... queues the changes for the lander and returns. The lander is a daemon per user and umbrella that swl land starts when none runs (its socket in $XDG_RUNTIME_DIR; its queue and logs in <umbrella>/.swl-lander). What is queued without --direct or --force, and whose swl.toml names MRs of common only (not common/zwanenzang), rides the merge train: one train at a time across every repo, a leg per repo (common, each consumer, any other repo with an MR aboard): swl-train/<repo> is master plus a --no-ff merge of each MR aboard in queue order (MR branches are never rebased), then for a consumer swl's closing commit 'swl: train <n>: relock ...', which relocks common (and an idle common-next) to common's head in the train and deletes the swl.toml the merges brought (an add/add conflict on swl.toml is none). swl force-pushes each leg, keeps one draft MR 'WIP: swl: train <repo>' per repo whose CI gates the leg (swl ls lists it as a train MR, with no step), and pushes the consumers' legs once common's mirror has common's head. A leg with master's tree (no MR, nothing to relock) has nothing to test: no branch, MR or CI. A leg with the tree of its one MR's head (the MR current with master, nothing to relock) runs no train CI either: no branch or MR, the MR's own CI (its head's combined status) is the leg's, waited for while pending; red parks it as a red train does. A rider behind master gets a train CI run. A shared change boards whole: one of its MRs a draft without a WIP: title, its own CI failing, waiting for a publish, or conflicting with master or an MR ahead of it leaves the whole change out, parked for anyone, in one notification; a WIP: draft boards, marked ready as it boards (its title without the prefix). A master moved, an MR's head moved, or an entry left: the train is built again, with what was queued meanwhile, and a leg that comes out as it was keeps its head and its CI (common's master moved: every leg's CI runs again, the consumers relocking to it; only a consumer's master moved, and nothing new aboard: that leg alone). Red in any leg: a train of one change parks it for anyone, of several parks them all for the owner in one notification naming the red repos. Green in every leg: every master is fetched again (one moved: nothing pushed, built again), then common's master and swan-lake-current are pushed to common's head in one atomic push, then each other master, fast-forward (the owner's pushes, as --direct); a leg whose master moved meanwhile is rolled forward (rebuilt on it, its CI again, then pushed). Each MR of a landed leg is marked merged, its branch deleted, its clean workspace removed; the leg's train MR is marked merged at its head, its branch kept (closed with a comment when the forge refuses), and the next train opens a new one. Once common has landed, the train goes on however often a look fails. No bump follows: the next train's closing commits relock a consumer behind common. What is queued meanwhile boards the next train, or this one when it is built again. The changes with --direct or --force, or naming common/zwanenzang, land on their own as --foreground does, never while a train runs: in a lane per consumer repo, side by side; one queued while others land joins the end of its lane (with --direct or --force, the front; queued already, it takes them from its next run); a landing of common holds the later lanes until it is promoted; no train forms while one of them runs (swl ls: queued, waits for <it>). A change that stops on the owner or anyone, or fails 3 times in a row, stays in the queue (swl ls shows it) until swl land of it queues it again or --drop removes it; one that landed leaves it (swl land --log shows its lines). --bump runs swl bump once nothing else is queued. After each landing (a train's, or a change's on its own) the lander runs swl views quietly: what moved, and each view skipped or failed as a warning, in its log and in --watch (running views meanwhile); no entry's state changes. notify-send tells each stop and the drained queue. Any swl command starts the lander when its queue has work and none runs; it exits after 10 minutes without work, and a newer swl that queues takes over once its run in flight ends.\n\nswl land --all queues every change that is ready: each open MR into its repo's master, in every configured repo, that no other open MR's swl.toml names, with the MRs its swl.toml names, when swl status of it waits only on the owner or on CI (its own CI pending too; a WIP: draft read as ready, which the lander marks ready as it boards; a swl refresh step does not count, the landing rebases or relocks). Left out, each with its reason: swl's own MRs (train MRs, swl-bump-common, a running experiment's), an MR into another branch, a change with an MR closed, a draft without a WIP: title or its own CI failing, one that waits for anyone or for a publish (also in its workspace), or whose status cannot be read. It prints what is ready and what is left out; with --dry-run it queues nothing; else on a terminal it asks y/N first (anything but y or yes queues nothing, exit 2), --yes queues without asking, and without a terminal it refuses unless --yes (exit 2). With nothing ready it queues nothing (exit 0). --all --watch queues, then watches.\n\n--foreground (and --dry-run) lands in-process: one change once (--follow keeps going), several changes followed. Such a run (but a dry run) locks the repos it writes to: another land or bump of them stops, also while the lander holds them. Following, a run that fails (a fetch, the forge) is tried again at the next --interval; the change fails after 3 failures in a row, or when the deadline comes while it fails, or at once on a refusal that running again would not clear (a workspace layout that swl start refuses; common's MR alone that lands with a consumer MR). Common's MR alone, in the workspace of its branch that holds other consumers: refused when one of them names it in its swl.toml (land that consumer MR instead), else landed in a workspace of its own, <workspaces>/<branch>-swan-lake-common. With several changes, an argument naming a workspace that is gone counts as landed when its branch has a merged MR (landing removes the workspace), so that rerunning the same command line resumes; one that names nothing (no workspace, no MR, no merged MR of its branch) fails the run before it lands anything.\n\nExit status: queueing (--drop, --log), 0 when done, 2 on errors; --watch, as --foreground for the changes queued with it (without, every entry). --foreground: 0 when everything has landed or there is nothing to land (and for a dry run), 3 when the next step waits for the owner, 4 for anyone, 5 for nobody (CI, a mirror, the forge: rerun later; following, the deadline came while it waited for nobody), 2 on errors, also when another land or bump holds a repo. Following, the most actionable of the changes' stops."
+        about = "Land changes: queue them for the lander, or land them in-process",
+        after_long_help = LAND_AFTER_LONG_HELP
     )]
     Land {
-        /// Print what would be done; write nothing (in-process, as --foreground). With --all: print what is ready and what is left out, and queue nothing
-        #[arg(long)]
-        dry_run: bool,
-        /// Queue every change that is ready: each open MR into its repo's master, in every configured repo, that waits only on the owner or on CI (its own CI pending too), with the MRs its swl.toml names; on a terminal it prints them, and what is left out with why, then asks y/N
-        #[arg(long, conflicts_with_all = ["targets", "workspace", "from", "foreground", "follow", "drop", "log"])]
-        all: bool,
-        /// With --all: queue without asking; without a terminal, --all refuses without it
-        #[arg(long, requires = "all", conflicts_with = "dry_run")]
-        yes: bool,
-        /// Keep the workspace when everything has landed
-        #[arg(long)]
-        keep: bool,
-        /// As the owner: merge each MR by pushing its head to its base, then mark it merged on the forge; does not wait for an MR's own CI (the consumers' gate before shared MRs merge still does). Queued: first in its lane, and on its own rather than in a merge train
-        #[arg(long)]
-        direct: bool,
-        /// Merge also an MR whose CI is failing, and skip the consumers' CI gate; implies --direct
-        #[arg(long)]
-        force: bool,
-        /// Workspace name, ticket ID or path (alternative to --workspace); or a published MR, e.g. swan-lake#12 (as with --from) or swan-lake-common#5 (common's alone). Several: each lands, common first, then its dependents, the given order breaking ties; an MR of common that another's swl.toml names lands with that one. With --drop and --log: the lander's entries
-        #[arg(value_name = "WORKSPACE|REPO#MR")]
+        #[arg(
+            value_name = "WORKSPACE|REPO#MR",
+            help = "Changes to land: workspaces or published MRs",
+            long_help = "Changes to land: a workspace name, ticket ID or path; a consumer MR, e.g. swan-lake#12; or common's MR alone, e.g. swan-lake-common#5. An MR of common that another change's swl.toml names lands with that change. With --drop or --log, the lander's entries."
+        )]
         targets: Vec<PathBuf>,
-        /// Workspace name, ticket ID or path [default: enclosing workspace; with a consumer MR, configured workspaces/<consumer branch>]
-        #[arg(long, value_name = "WORKSPACE")]
+        #[arg(
+            long,
+            value_name = "WORKSPACE",
+            help_heading = "Selecting changes",
+            help = "Workspace to land [default: the enclosing one]"
+        )]
         workspace: Option<PathBuf>,
-        /// A published consumer MR, e.g. swan-lake#12: swl start it first (or reuse its workspace); the explicit form of the consumer MR argument
-        #[arg(long, value_name = "CONSUMER#MR")]
+        #[arg(
+            long,
+            value_name = "CONSUMER#MR",
+            help_heading = "Selecting changes",
+            help = "Published consumer MR to land, e.g. swan-lake#12"
+        )]
         from: Option<String>,
-        /// Land in-process instead of queueing for the lander, as for tests and debugging; stops where the lander holds the repos
-        #[arg(long)]
-        foreground: bool,
-        /// With --foreground: keep going where the next step waits for nobody (CI, a mirror, the forge), looking again every --interval, until it has landed, a step waits for the owner or anyone, or --timeout; a table on a terminal. At the end, when everything landed and a consumer locks common behind its promotion branch, swl bump, followed too
-        #[arg(long)]
-        follow: bool,
-        /// swl bump: once nothing else is in the lander's queue; at the end of a followed --foreground run also when no consumer is behind; not with --dry-run
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = ["targets", "workspace", "from", "foreground", "follow", "drop", "log"],
+            help_heading = "Queueing",
+            help = "Queue every change that is ready, after asking",
+            long_help = "Queue every change that waits only on the owner or on CI, WIP: drafts included. Without a terminal it refuses unless --yes."
+        )]
+        all: bool,
+        #[arg(
+            long,
+            requires = "all",
+            conflicts_with = "dry_run",
+            help_heading = "Queueing",
+            help = "With --all: queue without asking"
+        )]
+        yes: bool,
+        #[arg(
+            long,
+            help_heading = "Queueing",
+            help = "Land on its own instead of in a merge train",
+            long_help = "Land on its own instead of in a merge train, pushing each MR's head to its base. Does not wait for an MR's own CI; the consumers' CI still gates the shared MRs. Queued, it goes first in its lane."
+        )]
+        direct: bool,
+        #[arg(
+            long,
+            help_heading = "Queueing",
+            help = "As --direct, and merge even when CI is failing",
+            long_help = "As --direct, and merge even an MR whose CI is failing, skipping the consumers' CI gate too."
+        )]
+        force: bool,
+        #[arg(
+            long,
+            help_heading = "Queueing",
+            help = "Keep the workspace after everything has landed"
+        )]
+        keep: bool,
+        #[arg(
+            long,
+            help_heading = "Queueing",
+            help = "Run swl bump once nothing else is queued",
+            long_help = "Run swl bump once nothing else is in the lander's queue; at the end of a followed --foreground run, even when no consumer is behind. Not with --dry-run."
+        )]
         bump: bool,
-        /// With --foreground: seconds to wait for the mirror and the forge [default: 300]; following, for the whole run [default: 3600]
-        #[arg(long, value_name = "SECONDS")]
+        #[arg(
+            long,
+            help_heading = "Landing in-process",
+            help = "Land in-process instead of queueing",
+            long_help = "Land in-process instead of queueing; stops where the lander holds the repos."
+        )]
+        foreground: bool,
+        #[arg(
+            long,
+            help_heading = "Landing in-process",
+            help = "Print what would be done; write nothing",
+            long_help = "Print what would be done; write nothing. Runs in-process, as --foreground. With --all, list what is ready and queue nothing."
+        )]
+        dry_run: bool,
+        #[arg(
+            long,
+            help_heading = "Landing in-process",
+            help = "With --foreground: keep going until it lands or waits for someone",
+            long_help = "With --foreground: look again every --interval while the next step waits for nobody, until everything has landed, a step waits for the owner or anyone, or --timeout passes. When everything has landed and a consumer is behind common's promotion branch, it then runs swl bump."
+        )]
+        follow: bool,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            help_heading = "Landing in-process",
+            help = "With --foreground: seconds to wait [default: 300; 3600 with --follow]",
+            long_help = "With --foreground: seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]."
+        )]
         timeout: Option<u64>,
-        /// With --foreground: seconds between checks while waiting [default: 10]; at least 1 when following
-        #[arg(long, value_name = "SECONDS")]
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            help_heading = "Landing in-process",
+            help = "With --foreground: seconds between checks [default: 10]"
+        )]
         interval: Option<u64>,
-        /// Show the lander's queue live, after queueing the changes given (if any), until it has no work, ending with how long each landed entry took from queued to landed and each landed train from its first build to the push of master; Ctrl-C ends the watch, not the landings
-        #[arg(long, conflicts_with_all = ["foreground", "dry_run", "drop", "log"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["foreground", "dry_run", "drop", "log"],
+            help_heading = "Lander queue",
+            help = "Show the lander's queue live until it has no work",
+        )]
         watch: bool,
-        /// Remove the entries given from the lander's queue
-        #[arg(long, conflicts_with_all = ["foreground", "dry_run", "log", "bump", "direct", "force", "keep"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["foreground", "dry_run", "log", "bump", "direct", "force", "keep"],
+            help_heading = "Lander queue",
+            help = "Remove the given entries from the lander's queue"
+        )]
         drop: bool,
-        /// Print the lander's newest log; with an entry, its lines in every log (kept 30 days)
-        #[arg(long, conflicts_with_all = ["foreground", "dry_run", "bump", "direct", "force", "keep"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["foreground", "dry_run", "bump", "direct", "force", "keep"],
+            help_heading = "Lander queue",
+            help = "Print the lander's newest log, or an entry's lines",
+            long_help = "Print the lander's newest log; with an entry, its lines in every log (kept 30 days)."
+        )]
         log: bool,
     },
     /// Rebase the change's open MR branches onto their bases and push them with a lease, shared MRs first, then the consumers
@@ -444,6 +514,22 @@ enum MergeDriverCommands {
         theirs: PathBuf,
     },
 }
+
+const LAND_AFTER_LONG_HELP: &str = "\
+Examples:
+  swl land swan-lake#12 --watch
+  swl land --all --watch
+  swl land --drop swan-lake#12
+  swl land --log swan-lake#12
+
+Exit status:
+  0  landed, queued, nothing to land, or a dry run
+  2  error, also when another land or bump holds a repo
+  3  the next step waits for the owner
+  4  the next step waits for anyone
+  5  the next step waits for nobody (CI, a mirror, the forge): rerun later
+  3 to 5 come from --foreground and --watch only; with several changes,
+  the most actionable of their stops.";
 
 const FORK_EXIT: &str = "Exit status: 0 when done or nothing is to do (and for a dry run), 3 when a step waits for the owner, 5 for nobody (a branch moved: rerun), 2 on errors.";
 
