@@ -44,6 +44,13 @@
 # so that a machine can mount a file system of its own at the state
 # directory, `stateDirectory`, to keep the queue across reboots or off a
 # small root.
+#
+# With `persistentQueue` off, the sending queues are in memory, still
+# bounded by `queueBytes`, for a machine whose state directory cannot
+# hold the queue's database (bbolt needs a shared, writable mmap). The
+# records queued while the server is unreachable are then lost when the
+# Collector stops or restarts; the journal cursor has moved past them, so
+# the receiver does not read them again.
 {
   config,
   lib,
@@ -80,6 +87,8 @@ let
         directory = "${stateDirectory}/journald";
         create_directory = true;
       };
+    }
+    // lib.optionalAttrs cfg.persistentQueue {
       "file_storage/queue" = {
         directory = "${stateDirectory}/queue";
         create_directory = true;
@@ -187,7 +196,6 @@ let
       retry_on_failure = forever;
       sending_queue = {
         enabled = true;
-        storage = "file_storage/queue";
         sizer = "bytes";
         queue_size = cfg.queueBytes;
         block_on_overflow = true;
@@ -196,17 +204,15 @@ let
           flush_timeout = cfg.batchTimeout;
           min_size = 8192;
         };
-      };
+      }
+      // lib.optionalAttrs cfg.persistentQueue { storage = "file_storage/queue"; };
     }
     // lib.optionalAttrs (cfg.proxy != null) {
       connection_params.http_proxy = cfg.proxy;
     };
 
     service = {
-      extensions = [
-        "file_storage/journald"
-        "file_storage/queue"
-      ];
+      extensions = [ "file_storage/journald" ] ++ lib.optional cfg.persistentQueue "file_storage/queue";
       pipelines = {
         logs = {
           receivers = [ "journald" ];
@@ -326,11 +332,21 @@ in
       default = 1024 * 1024 * 1024;
       defaultText = lib.literalExpression "1024 * 1024 * 1024";
       description = ''
-        The size of each signal's on-disk sending queue, in bytes of
+        The size of each signal's sending queue, in bytes of
         serialized log records or metric data points; the file on disk
         can take more. When the logs' is full, the receiver waits and the
         journal keeps the rest; when the metrics' is, the scrapes wait
         and are lost.
+      '';
+    };
+
+    persistentQueue = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Whether the sending queues are on disk, in the state directory,
+        and so survive a restart of the Collector; off, they are in
+        memory, and what they hold is lost when it stops.
       '';
     };
 
@@ -339,7 +355,8 @@ in
       readOnly = true;
       default = stateDirectory;
       description = ''
-        The Collector's state: the sending queues and the journal cursor.
+        The Collector's state: the journal cursor, and the sending queues
+        with persistentQueue.
         A file system mounted there is the unit's (RequiresMountsFor).
       '';
     };
