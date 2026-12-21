@@ -40,6 +40,12 @@ let
   direct = nixos { };
   proxied = nixos { swanLake.telemetryShipper.proxy = "http://127.0.0.1:1055"; };
   logsOnly = nixos { swanLake.telemetryShipper.metrics.enable = false; };
+  inMemory = nixos {
+    swanLake.telemetryShipper = {
+      persistentQueue = false;
+      queueBytes = 64 * 1024 * 1024;
+    };
+  };
   withMonitored =
     exportMetrics:
     nixos {
@@ -145,10 +151,12 @@ in
       {
         passAsFile = [ "report" ];
         inherit report;
-        checks = direct.system.checks ++ proxied.system.checks ++ logsOnly.system.checks;
+        checks =
+          direct.system.checks ++ proxied.system.checks ++ logsOnly.system.checks ++ inMemory.system.checks;
         direct = direct.services.opentelemetry-collector.configFile;
         proxied = proxied.services.opentelemetry-collector.configFile;
         logsOnly = logsOnly.services.opentelemetry-collector.configFile;
+        inMemory = inMemory.services.opentelemetry-collector.configFile;
         password = "\${file:/run/opentelemetry-collector/clickhouse-password}";
         nativeBuildInputs = [ pkgs.yq-go ];
       }
@@ -201,6 +209,12 @@ in
         expect "$direct" '.service.pipelines["metrics/node_exporter"].processors | join(",")' filter/systemd_unit_state,transform/node_exporter,cumulative_to_delta
         expect "$logsOnly" '.service.pipelines | keys | join(",")' logs
         expect "$logsOnly" '.receivers | keys | join(",")' journald
+        expect "$inMemory" "$e.sending_queue.storage" null
+        expect "$inMemory" "$e.sending_queue.sizer" bytes
+        expect "$inMemory" "$e.sending_queue.queue_size" 67108864
+        expect "$inMemory" '.extensions | keys | join(",")' file_storage/journald
+        expect "$inMemory" '.service.extensions | join(",")' file_storage/journald
+        expect "$inMemory" .receivers.journald.storage file_storage/journald
         echo "${toString (builtins.length (builtins.attrNames cases))} telemetry-shipper cases passed" > $out
       '';
 }
