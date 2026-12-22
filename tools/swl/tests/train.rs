@@ -9,7 +9,7 @@
 //! master moves under it, the old head's CI runs cancelled, and a leg
 //! whose push meets a moved master rolls forward; an MR queued with
 //! `--direct` cancels a train that has not begun landing, and the next one
-//! forms on it; `--watch` ends with how
+//! forms on it; `--follow` ends with how
 //! long the train and each MR took; two bumps of swl's version merge with
 //! swl's driver into one past both;
 //! `swl land --all` takes what is ready and says why the rest is left out,
@@ -297,9 +297,9 @@ impl Trains {
         }
     }
 
-    /// `swl land --watch` until the queue has no work: its output.
-    fn watch(&self, code: i32) -> String {
-        let out = self.queue(&["--watch"]);
+    /// `swl land --follow` until the queue has no work: its output.
+    fn follow(&self, code: i32) -> String {
+        let out = self.queue(&["--follow"]);
         assert_eq!(
             out.status.code(),
             Some(code),
@@ -404,7 +404,7 @@ fn do_not_land_added_while_train_is_pending_parks_it_before_pushing_master() {
     t.f.api
         .set_pr_title(SL, 1, "Temporary canary (do not land): fixture");
     t.set_ci(&train, "success");
-    t.watch(4);
+    t.follow(4);
     assert!(t.reason("swan-lake#1").contains("is marked DO NOT LAND"));
     assert_eq!(t.rev(SL, "master"), master);
     assert_eq!(t.f.api.pr_state(SL, 1), "open");
@@ -475,8 +475,8 @@ fn a_train_of_two_mrs_lands_with_one_ci_round_as_merge_commits_on_master() {
     assert!(ls.contains("  train 1: CI pending in swan-lake\n"), "{ls}");
     // Green: master fast-forwards to the train, each MR is merged.
     t.set_ci(&train, "success");
-    let watched = t.watch(0);
-    assert!(watched.contains("swan-lake#1"), "{watched}");
+    let followed = t.follow(0);
+    assert!(followed.contains("swan-lake#1"), "{followed}");
     assert_eq!(t.rev(SL, "master"), head);
     assert_eq!(
         t.first_parents(SL, &format!("{master}..master")),
@@ -574,7 +574,7 @@ fn a_lone_current_mr_lands_on_its_own_ci_with_no_train_ci_run_shown_as_one_row()
     );
     // Its own CI green: it lands, as the merge on master.
     t.f.api.set_status(SL, &one, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(SL, "master"), head);
     assert_eq!(t.rev(SL, "master^1"), master);
     assert_eq!(t.rev(SL, "master^2"), one);
@@ -647,7 +647,7 @@ fn a_lone_mr_behind_master_gets_a_train_ci_run_whatever_its_own_ci() {
     assert_eq!(t.rev(SL, "master"), master);
     assert_eq!(t.train()["message"], "CI pending in swan-lake");
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(SL, "master"), head);
 }
 
@@ -738,7 +738,7 @@ fn a_shared_change_and_an_unrelated_mr_land_in_one_train_with_common_promoted_an
     // Green in every repo: common's master and current at its head, each
     // consumer's master at its leg, the MRs merged.
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(COMMON, "master"), common_head);
     assert_eq!(t.rev(COMMON, "current"), common_head);
     assert_eq!(
@@ -807,7 +807,7 @@ fn a_lagging_consumer_without_mrs_is_relocked_parks_the_train_red_alone_and_land
     let train = t.wait_for_train(&["swan-lake#1", "swan-lake#2"]);
     assert_eq!(train["number"], 2);
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(COMMON, "current"), ahead);
     assert_eq!(t.rev(COMMON, "master"), ahead);
     assert_eq!(
@@ -855,7 +855,7 @@ fn a_shared_change_is_left_out_whole_and_the_train_goes_on_without_it() {
     let sl = Trains::leg(&train, SL);
     assert_eq!(sl["riders"].as_array().unwrap().len(), 1, "{sl}");
     t.set_ci(&train, "success");
-    t.watch(4);
+    t.follow(4);
     assert_eq!(t.f.api.pr_state(SL, 3), "merged");
     assert_eq!(t.f.api.pr_state(SL, 2), "open");
     // Its draft stays as it was.
@@ -904,21 +904,21 @@ fn a_shared_change_whose_common_mr_is_a_wip_draft_boards_whole_loses_the_prefix_
                 && r.ends_with(" with swan-lake#2 (its swl.toml)")),
         "{ls:?}"
     );
-    // Watched from before its CI is green: it lands whole, and the watch
+    // Followed from before its CI is green: it lands whole, and following
     // ends saying how long the train and the MR took.
-    let watched = std::thread::scope(|s| {
-        let watching = s.spawn(|| t.watch(0));
+    let followed = std::thread::scope(|s| {
+        let following = s.spawn(|| t.follow(0));
         std::thread::sleep(std::time::Duration::from_secs(2));
         t.set_ci(&train, "success");
-        watching.join().unwrap()
+        following.join().unwrap()
     });
     assert_eq!(t.rev(COMMON, "master"), common_head);
     for (repo, n) in [(COMMON, 1), (SL, 2)] {
         assert_eq!(t.f.api.pr_state(repo, n), "merged", "{repo}#{n}");
     }
-    let summary: Vec<Vec<&str>> = watched
+    let summary: Vec<Vec<&str>> = followed
         .split_once("swl land: the lander's queue has no work:\n")
-        .unwrap_or_else(|| panic!("{watched}"))
+        .unwrap_or_else(|| panic!("{followed}"))
         .1
         .lines()
         .map(|l| l.split_whitespace().collect())
@@ -927,34 +927,34 @@ fn a_shared_change_whose_common_mr_is_a_wip_draft_boards_whole_loses_the_prefix_
         summary
             .iter()
             .find(|r| r.starts_with(name))
-            .unwrap_or_else(|| panic!("no {name:?} in {watched}"))
+            .unwrap_or_else(|| panic!("no {name:?} in {followed}"))
             .clone()
     };
     let is_duration = |d: &str| d.ends_with('s') && d[..d.len() - 1].contains(char::is_numeric);
     let mr = row(&["swan-lake#2", "landed"]);
-    assert!(is_duration(mr[2]), "{watched}");
-    assert_eq!(mr[3..].join(" "), "from queued to landed", "{watched}");
+    assert!(is_duration(mr[2]), "{followed}");
+    assert_eq!(mr[3..].join(" "), "from queued to landed", "{followed}");
     let common = row(&["swan-lake-common#1", "landed"]);
-    assert_eq!(common[2], mr[2], "{watched}");
+    assert_eq!(common[2], mr[2], "{followed}");
     assert_eq!(
         common[3..].join(" "),
         "with swan-lake#2 (its swl.toml); from queued to landed",
-        "{watched}"
+        "{followed}"
     );
     let train_row = row(&["train", "1", "landed"]);
-    assert!(is_duration(train_row[3]), "{watched}");
+    assert!(is_duration(train_row[3]), "{followed}");
     assert_eq!(
         train_row[4..].join(" "),
         "from its first build to the push of master, landing swan-lake-common#1, swan-lake#2",
-        "{watched}"
+        "{followed}"
     );
     assert!(
-        watched.contains(" from its first build to the push of master\n"),
-        "{watched}"
+        followed.contains(" from its first build to the push of master\n"),
+        "{followed}"
     );
     assert!(
-        watched.contains("[swan-lake#2] swl land: swan-lake#2: landed with train 1, "),
-        "{watched}"
+        followed.contains("[swan-lake#2] swl land: swan-lake#2: landed with train 1, "),
+        "{followed}"
     );
     t.no_bump();
 }
@@ -987,7 +987,7 @@ fn two_mrs_that_each_add_a_swl_toml_board_together_and_land_without_it() {
         None
     );
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(SL, "master"), head);
     for (repo, n) in [(COMMON, 1), (COMMON, 4), (SL, 2), (SL, 3)] {
         assert_eq!(t.f.api.pr_state(repo, n), "merged", "{repo}#{n}");
@@ -1044,7 +1044,7 @@ fn a_train_leaves_out_red_drafts_and_unpublished_mrs_but_takes_one_whose_ci_is_p
     assert_eq!(t.rev(SL, &format!("{head}^2")), pending);
     // The train lands #4 alone; the others stay parked (exit 4: anyone).
     t.set_ci(&train, "success");
-    t.watch(4);
+    t.follow(4);
     assert_eq!(t.rev(SL, "master"), head);
     assert_eq!(t.f.api.pr_state(SL, 4), "merged");
     assert_eq!(t.f.api.pr_state(SL, 1), "open");
@@ -1158,7 +1158,7 @@ fn an_mr_that_conflicts_as_the_train_is_assembled_is_left_out_naming_what_it_mee
             && notes.contains("swl land: swan-lake#3 stopped (anyone) | swan-lake#3 conflicts with")
     });
     t.set_ci(&train, "success");
-    t.watch(4);
+    t.follow(4);
     assert_eq!(t.rev(SL, "master"), head);
     assert_eq!(t.f.api.pr_state(SL, 1), "merged");
 }
@@ -1208,7 +1208,7 @@ fn a_train_is_built_again_on_master_moved_under_it_with_what_was_queued_meanwhil
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert_eq!(t.rev(SL, "master"), moved);
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(SL, "master"), again);
     assert!(
         !t.f.notifications().contains("stopped"),
@@ -1299,7 +1299,7 @@ fn a_consumers_master_moved_rebuilds_its_leg_alone_and_commons_every_leg_nothing
     assert_eq!(t.rev(COMMON, "current"), t.rev(COMMON, "master^"));
     assert_ne!(t.rev(SL, "master"), Trains::head(&train, SL));
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(COMMON, "current"), common_moved);
     assert_eq!(t.rev(SL, "master"), Trains::head(&train, SL));
     assert_eq!(t.rev(NC, "master"), Trains::head(&train, NC));
@@ -1369,7 +1369,7 @@ fn a_rebuilt_leg_has_its_old_heads_runs_cancelled_a_kept_one_keeps_them_a_refusa
         "{log}"
     );
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(NC, "master"), Trains::head(&train, NC));
     assert_eq!(t.f.api.run_status(SL, 31), "running");
 }
@@ -1450,7 +1450,7 @@ fn a_consumer_push_that_meets_a_moved_master_rolls_forward_after_common_landed()
     assert_eq!(t.train()["landing"], true);
     // Its CI green: it lands too, with no stop told.
     t.f.api.set_status(NC, &head, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(NC, "master"), head);
     assert_eq!(t.f.api.pr_state(NC, 1), "merged");
     assert!(
@@ -1475,7 +1475,7 @@ fn a_leg_parked_as_the_train_lands_leaves_the_mrs_of_landed_legs_marked_merged()
     let train = t.wait_for_train(&["nixos-config#2"]);
     let common_head = train["common_head"].as_str().unwrap().to_string();
     t.set_ci(&train, "success");
-    t.watch(3);
+    t.follow(3);
     // Common landed with its MR, which is marked merged; the change is
     // parked for the owner; swan-lake, relocked, landed too.
     assert_eq!(t.rev(COMMON, "master"), common_head);
@@ -1636,7 +1636,7 @@ fn common_lands_with_its_promotion_in_one_atomic_push_or_not_at_all() {
     stdout(&t.queue(&["swan-lake-common#1"]));
     let train = t.wait_for_train(&["swan-lake-common#1"]);
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     let head = train["common_head"].as_str().unwrap();
     assert_eq!(t.rev(COMMON, "master"), head);
     assert_eq!(t.rev(COMMON, "current"), head);
@@ -1650,7 +1650,7 @@ fn a_consumer_mr_queued_with_direct_lands_on_its_own_without_a_train() {
     let one = t.mr(SL, 1, "one.txt", "one");
     t.f.api.set_status(SL, &one, "success");
     stdout(&t.queue(&["swan-lake#1", "--direct"]));
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(SL, "master"), one, "pushed as it is, no merge commit");
     assert_eq!(t.f.api.pr_state(SL, 1), "merged");
     assert_eq!(t.branch_head(SL), None);
@@ -1690,7 +1690,7 @@ fn an_mr_queued_with_direct_cancels_the_running_train_lands_and_the_next_train_f
         "{log}"
     );
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(SL, "master"), head);
     assert_eq!(
         t.first_parents(SL, &format!("{master}..master")),
@@ -1775,7 +1775,7 @@ fn a_train_mr_the_forge_marked_merged_already_is_left_as_it_is() {
     t.f.api
         .set_pr(SL, mr, "merged", "swl-train/swan-lake", &head, Some(&head));
     t.set_ci(&train, "success");
-    t.watch(0);
+    t.follow(0);
     assert_eq!(t.rev(SL, "master"), head);
     assert_eq!(t.f.api.pr_state(SL, 1), "merged");
     assert_eq!(t.f.api.pr_state(SL, mr), "merged");
@@ -2087,7 +2087,7 @@ fn land_all_takes_every_ready_change_and_says_why_each_other_is_left_out() {
 }
 
 #[test]
-fn land_all_watch_queues_lands_and_the_lander_moves_the_views_warning_of_a_dirty_one() {
+fn land_all_follow_queues_lands_and_the_lander_moves_the_views_warning_of_a_dirty_one() {
     let t = Trains::new("all-views");
     let view = t.f.add_view(SL);
     // A view with uncommitted changes is skipped: a warning only.
@@ -2096,14 +2096,14 @@ fn land_all_watch_queues_lands_and_the_lander_moves_the_views_warning_of_a_dirty
     let before = t.f.git(&view, &["rev-parse", "HEAD"]);
     let one = t.mr(SL, 1, "one.txt", "one");
     t.f.api.set_status(SL, &one, "success");
-    let watch = t.f.swl_spawn(
+    let follow = t.f.swl_spawn(
         &t.f.root,
-        &["land", "--all", "--yes", "--watch"],
+        &["land", "--all", "--yes", "-f"],
         &[("SWL_FJ_KEYS", &t.keys)],
     );
     let train = t.wait_for_train(&["swan-lake#1"]);
     t.set_ci(&train, "success");
-    let out = watch.wait_with_output().unwrap();
+    let out = follow.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(out.status.code(), Some(0), "{}{}", text(&out), t.log());
     let master = t.rev(SL, "master");

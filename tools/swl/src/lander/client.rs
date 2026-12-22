@@ -1,6 +1,6 @@
 //! `swl land` without `--foreground`: the changes queued for the lander
 //! (or dropped, or the bump asked for), the lander woken or started; then,
-//! with `--watch`, the queue shown live. `--all` queues every change that
+//! with `--follow`, the queue shown live. `--all` queues every change that
 //! is ready ([`all`]), once the owner says yes. `--log` prints the
 //! lander's log. And [`ensure_running`], which any swl command runs.
 
@@ -30,12 +30,11 @@ use crate::{
 };
 
 use super::{
-    Hello, Reply, all,
+    Hello, Reply, all, follow_queue,
     log::{self, now_secs},
     paths::Paths,
     queue,
     start_failed::{BACKOFF_SECS, StartFailed},
-    watch,
 };
 
 /// How long the lander may take to answer a hello.
@@ -58,7 +57,7 @@ pub(crate) struct Request {
     pub(crate) flags: Flags,
     pub(crate) bump: bool,
     pub(crate) drop: bool,
-    pub(crate) watch: bool,
+    pub(crate) follow: bool,
     pub(crate) log: bool,
     /// `--all`: every change that is ready, instead of the targets.
     pub(crate) all: bool,
@@ -92,7 +91,7 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
         }
     }
     let items = items(config, targets, request.flags, &Fetcher::new(true), &reader)?;
-    let mut watched: Vec<String> = Vec::new();
+    let mut queued: Vec<String> = Vec::new();
     if !items.is_empty() || request.bump {
         // The lander pushes and merges with fj's login: none, nothing is
         // queued.
@@ -125,19 +124,19 @@ pub(crate) fn run(config: &Config, request: Request) -> Result<ExitCode> {
         })?;
         for (name, tone, text) in said {
             style::say(&format!("{CMD}: {name}"), tone, text);
-            watched.push(name);
+            queued.push(name);
         }
         if work {
             let woke = wake_or_start(config, &paths)?;
             style::say(
                 CMD,
                 Tone::Plain,
-                format!("{woke}; swl land --watch shows the queue, swl ls lists it"),
+                format!("{woke}; swl land --follow shows the queue, swl ls lists it"),
             );
         }
     }
-    match request.watch {
-        true => watch::run(config, &paths, &watched),
+    match request.follow {
+        true => follow_queue::run(config, &paths, &queued),
         false => Ok(ExitCode::SUCCESS),
     }
 }
@@ -178,7 +177,7 @@ fn all_targets(config: &Config, cwd: &Path, request: &Request) -> Result<Option<
 /// What `request` names to queue: each argument, resolved as `swl land`
 /// resolves it ([`plan::target`]); else the consumer MR of `--from`, or
 /// the workspace of `--workspace` or the one that encloses the current
-/// directory (none encloses it: refused); none for `--watch` or `--bump`
+/// directory (none encloses it: refused); none for `--follow` or `--bump`
 /// alone.
 fn targets(
     config: &Config,
@@ -207,7 +206,7 @@ fn targets(
     if let Some(root) = workspace {
         return Ok(vec![Target::Workspace(root)]);
     }
-    if request.watch || request.bump {
+    if request.follow || request.bump {
         return Ok(Vec::new());
     }
     match workspace_location::enclosing(config, cwd)? {

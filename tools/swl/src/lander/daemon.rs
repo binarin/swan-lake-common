@@ -305,7 +305,7 @@ fn serve(
                 busy = true;
                 moved = engine.look();
                 // A landing marks the views' update in flight with what it
-                // writes back, so that `swl land --watch` waits for it.
+                // writes back, so that `swl land --follow` waits for it.
                 let (events, landed) = queue::update(paths, |q| {
                     let events = engine.write_back(q, log::now_secs());
                     let landed = events.iter().any(Event::landed);
@@ -423,7 +423,7 @@ const VIEWS_TAG: &str = "views";
 /// After a look that landed entries (a train's, or one landed on its
 /// own): `swl views`, quietly, as a foreground `swl land` runs it at its
 /// end ([`views::after_landing`]). What moved and each problem, a warning,
-/// go to the log, tagged [`VIEWS_TAG`], which `swl land --watch` shows
+/// go to the log, tagged [`VIEWS_TAG`], which `swl land --follow` shows
 /// (`running views` meanwhile); no entry's state changes.
 fn update_views(config: &Config, log: &Log) {
     let ((lines, progress), told) =

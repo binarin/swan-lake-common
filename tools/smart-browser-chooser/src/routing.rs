@@ -6,7 +6,7 @@ use std::fmt;
 use regex::Regex;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Browser {
     /// Program and leading arguments; the URL is appended.
@@ -19,9 +19,29 @@ pub struct Browser {
     /// them is replaced by the profile's name. Empty: no profiles.
     #[serde(default)]
     pub profile_args: Vec<String>,
+    /// Wayland app id of its windows without a profile. None: its windows
+    /// are not looked for, and a link opens wherever the browser puts it.
+    #[serde(default)]
+    pub app_id: Option<String>,
+    /// App id of a profile's windows; `{profile}` is replaced by the
+    /// profile's name. None: the same as `app_id`.
+    #[serde(default)]
+    pub profile_app_id: Option<String>,
+    /// Arguments that make it open the URL in a new window, put before the
+    /// URL.
+    #[serde(default)]
+    pub new_window_args: Vec<String>,
 }
 
 impl Browser {
+    /// The app id of the windows that `profile` runs in.
+    pub fn app_id(&self, profile: Option<&str>) -> Option<String> {
+        match (profile, &self.profile_app_id) {
+            (Some(p), Some(template)) => Some(template.replace("{profile}", p)),
+            _ => self.app_id.clone(),
+        }
+    }
+
     /// The arguments before the URL: the command, then the profile's.
     pub fn argv(&self, profile: Option<&str>) -> Vec<String> {
         let profile_args = profile.into_iter().flat_map(|p| {
@@ -168,7 +188,7 @@ impl Config {
         let firefox = Browser {
             command: vec!["firefox".into()],
             real_session_bus: true,
-            profile_args: Vec::new(),
+            ..Browser::default()
         };
         Config {
             browsers: BTreeMap::from([("firefox".into(), firefox)]),
@@ -368,11 +388,15 @@ mod tests {
                 "firefox": {
                   "command": ["firefox"],
                   "realSessionBus": true,
-                  "profileArgs": ["-P", "{profile}", "--name", "firefox-{profile}"]
+                  "profileArgs": ["-P", "{profile}", "--name", "firefox-{profile}"],
+                  "appId": "firefox-devedition",
+                  "profileAppId": "firefox-{profile}",
+                  "newWindowArgs": ["--new-window"]
                 },
                 "chrome": {
                   "command": ["google-chrome-stable"],
-                  "profileArgs": ["--profile-directory={profile}"]
+                  "profileArgs": ["--profile-directory={profile}"],
+                  "appId": "google-chrome"
                 }
               },
               "defaultBrowser": "firefox",
@@ -737,5 +761,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("hosts rule"), "{err}");
+    }
+
+    #[test]
+    fn app_ids_follow_the_profile() {
+        let config = config();
+        let firefox = &config.browsers["firefox"];
+        assert_eq!(firefox.app_id(None).as_deref(), Some("firefox-devedition"));
+        assert_eq!(
+            firefox.app_id(Some("forcode")).as_deref(),
+            Some("firefox-forcode")
+        );
+        let chrome = &config.browsers["chrome"];
+        assert_eq!(
+            chrome.app_id(Some("Profile 1")).as_deref(),
+            Some("google-chrome")
+        );
+        assert_eq!(Config::fallback().browsers["firefox"].app_id(None), None);
     }
 }

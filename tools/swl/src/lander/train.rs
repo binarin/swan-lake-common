@@ -317,7 +317,7 @@ impl Leg {
             && !other.head.is_empty()
     }
 
-    /// Its sub-row in `swl ls` and `--watch`, under the train's: named by
+    /// Its sub-row in `swl ls` and `land --follow`, under the train's: named by
     /// its MR, a link ([`MrRef::link`]), by its [`branch`] until the MR is
     /// opened, by its repo when it has nothing to test, or by its lone
     /// rider with [`Leg::rider_ci`].
@@ -387,13 +387,13 @@ impl Train {
     }
 
     /// Whether it carries one MR only, of the entry `name`: that entry's
-    /// row in `swl ls` and `--watch` stands for the train too.
+    /// row in `swl ls` and `land --follow` stands for the train too.
     pub(crate) fn only_mr_of(&self, name: &str) -> bool {
         let mut riders = self.legs.iter().flat_map(|l| &l.riders);
         matches!((riders.next(), riders.next()), (Some(r), None) if r.entry == name)
     }
 
-    /// Its rows in `swl ls` and `--watch`, at `now`: its own, then a
+    /// Its rows in `swl ls` and `land --follow`, at `now`: its own, then a
     /// sub-row per leg.
     pub(crate) fn rows(&self, now: u64) -> Vec<TableRow> {
         let stage = match self.landing {

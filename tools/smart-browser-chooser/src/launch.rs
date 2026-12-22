@@ -59,8 +59,12 @@ impl Launch {
         url: &str,
         extra: &[String],
         runtime_dir: Option<OsString>,
+        new_window: bool,
     ) -> Launch {
         let mut argv = browser.argv(profile);
+        if new_window {
+            argv.extend(browser.new_window_args.iter().cloned());
+        }
         argv.push(url.to_owned());
         argv.extend(extra.iter().cloned());
         let dbus = if browser.real_session_bus {
@@ -170,6 +174,8 @@ mod tests {
             command: command.iter().map(|s| s.to_string()).collect(),
             real_session_bus,
             profile_args: vec!["-P".into(), "{profile}".into()],
+            new_window_args: vec!["--new-window".into()],
+            ..Browser::default()
         }
     }
 
@@ -195,6 +201,7 @@ mod tests {
             "https://example.com/",
             &[],
             Some("/run/user/1000".into()),
+            false,
         );
         assert_eq!(
             strs(&launch.uwsm_argv()),
@@ -220,7 +227,7 @@ mod tests {
 
     #[test]
     fn uwsm_unsets_the_bus_without_a_runtime_dir() {
-        let launch = Launch::new(&browser(&["firefox"], true), None, "u", &[], None);
+        let launch = Launch::new(&browser(&["firefox"], true), None, "u", &[], None, false);
         let argv = launch.uwsm_argv();
         assert!(
             strs(&argv).contains(&"UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS"),
@@ -236,6 +243,7 @@ mod tests {
             "https://example.com/",
             &["--new-window".into()],
             Some("/run/user/1000".into()),
+            false,
         );
         assert_eq!(
             strs(&launch.uwsm_argv()),
@@ -257,6 +265,29 @@ mod tests {
     }
 
     #[test]
+    fn new_window_args_go_before_the_url() {
+        let launch = Launch::new(
+            &browser(&["firefox"], false),
+            Some("forcode"),
+            "https://example.com/",
+            &["--extra".into()],
+            None,
+            true,
+        );
+        assert_eq!(
+            launch.argv,
+            [
+                "firefox",
+                "-P",
+                "forcode",
+                "--new-window",
+                "https://example.com/",
+                "--extra"
+            ]
+        );
+    }
+
+    #[test]
     fn uwsm_escapes_dollars_for_systemd() {
         let launch = Launch::new(
             &browser(&["firefox"], false),
@@ -264,6 +295,7 @@ mod tests {
             "https://example.com/?a=${HOME}&b=$$",
             &[],
             None,
+            false,
         );
         assert_eq!(
             launch.uwsm_argv().last().unwrap(),
@@ -279,6 +311,7 @@ mod tests {
             "https://example.com/?a=$x",
             &[],
             Some("/run/user/1000".into()),
+            false,
         );
         let cmd = launch.direct_command();
         assert_eq!(cmd.get_program(), "firefox");
@@ -294,12 +327,12 @@ mod tests {
             )]
         );
 
-        let unset = Launch::new(&browser(&["firefox"], true), None, "u", &[], None);
+        let unset = Launch::new(&browser(&["firefox"], true), None, "u", &[], None, false);
         assert_eq!(
             unset.direct_command().get_envs().collect::<Vec<_>>(),
             [(std::ffi::OsStr::new(DBUS_VAR), None)]
         );
-        let inherit = Launch::new(&browser(&["chrome"], false), None, "u", &[], None);
+        let inherit = Launch::new(&browser(&["chrome"], false), None, "u", &[], None, false);
         assert_eq!(inherit.direct_command().get_envs().count(), 0);
     }
 }
