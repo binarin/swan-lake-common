@@ -1,6 +1,7 @@
+{ lib, ... }:
 {
   perSystem =
-    { pkgs, ... }:
+    { config, pkgs, ... }:
     let
       audit = pkgs.writers.writePython3Bin "publish-ci-cache-audit" {
         flakeIgnore = [ "E501" ];
@@ -47,6 +48,26 @@
         ];
         text = builtins.readFile ../../tools/publish-ci-cache/publish.sh;
       };
+
+      tests.publish-ci-cache-warm =
+        pkgs.runCommand "publish-ci-cache-warm-test"
+          {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.findutils
+              pkgs.git
+              pkgs.gnugrep
+              pkgs.gnused
+              pkgs.shellcheck
+            ];
+          }
+          ''
+            export HOME=$TMPDIR
+            shellcheck ${../../tools/publish-ci-cache/test-warm.sh}
+            bash ${../../tools/publish-ci-cache/test-warm.sh} ${lib.getExe config.packages.publish-ci-cache} ${locked}
+            touch $out
+          '';
 
       # The audit's refusals, on fixture trees; nix-store is a stand-in that
       # answers --requisites from $REQUISITES/<name>.
