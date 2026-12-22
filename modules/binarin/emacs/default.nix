@@ -201,7 +201,16 @@ in
           ./_pgtk-perf/0002-pgtk-Only-repaint-the-parts-of-frames-that-were-draw.patch
         ];
       });
-      tramp-rpc-server = final.callPackage "${inputs.emacs-tramp-rpc}/default.nix" { };
+      tramp-rpc-server =
+        (final.callPackage "${inputs.emacs-tramp-rpc}/default.nix" { }).overrideAttrs
+          (old: {
+            # The tests create files with non-UTF-8 names, which a build dir
+            # on ZFS with utf8only=on refuses (EILSEQ). The sandbox's
+            # /dev/shm is tmpfs, which takes any name.
+            preCheck = (old.preCheck or "") + ''
+              export TMPDIR=/dev/shm
+            '';
+          });
     };
 
   perSystem =
