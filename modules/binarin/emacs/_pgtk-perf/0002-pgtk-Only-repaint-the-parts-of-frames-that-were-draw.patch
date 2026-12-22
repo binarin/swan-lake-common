@@ -1,0 +1,558 @@
+From aa1d619aa654e93715db6c23843a953c86aa4038 Mon Sep 17 00:00:00 2001
+From: Alexey Lebedeff <binarin@binarin.info>
+Date: Tue, 22 Dec 2026 00:19:33 +0100
+Subject: [PATCH 2/2] pgtk: Only repaint the parts of frames that were drawn
+
+NOTE: This change was written by an LLM (Claude) for private use in
+a local build.  It must not be submitted to Emacs as-is; Emacs does not
+accept LLM-generated contributions.
+
+Redisplay only draws what has changed into a frame's back buffer, but
+pgtk still made GTK repaint the whole frame widget from it, including
+GTK's own background fills underneath.  With large frames on HiDPI
+outputs that costs tens of milliseconds per redisplay.  Record the area
+touched by every drawing operation on the back buffer, and make GTK
+repaint only that.
+
+All drawing on the back buffer now goes through small wrappers around
+cairo_fill, cairo_stroke, cairo_paint, cairo_mask and
+cairo_show_glyphs, which add the operation's extents, restricted to the
+current clip and with a one-pixel margin for antialiasing, to the
+frame's damage region.  Clearing the frame, the visible bell, and new
+back buffers (after resizes or scale changes) repaint the whole frame.
+If something sets cr_dirty without going through a wrapper, the whole
+frame is repainted as well.
+
+The new variable pgtk-debug-full-repaint restores the old behavior of
+repainting every frame completely at the end of every redisplay, even
+if nothing was drawn; it is
+meant for debugging and for comparisons.
+
+* src/pgtkterm.h (struct pgtk_output): New members cr_damage,
+cr_damage_full and cr_damage_noted.
+(pgtk_cr_fill, pgtk_cr_show_glyphs): Declare.
+* src/pgtkterm.c (PGTK_MAX_DAMAGE_RECTANGLES): New macro.
+(pgtk_damage_frame, pgtk_damage_user_box, pgtk_clear_damage)
+(pgtk_cr_fill, pgtk_cr_fill_preserve, pgtk_cr_stroke, pgtk_cr_paint)
+(pgtk_cr_mask, pgtk_cr_show_glyphs): New functions.
+(pgtk_show_back_buffer): Queue a redraw of the damaged region only.
+Don't flip to a back buffer that has not been created yet.
+(fill_background_by_face, pgtk_draw_rectangle)
+(pgtk_fill_trapezoid_for_relief, pgtk_erase_corners_for_relief)
+(pgtk_draw_horizontal_wave, pgtk_cr_draw_image, pgtk_draw_dash)
+(pgtk_copy_bits, pgtk_draw_vertical_window_border)
+(pgtk_draw_window_divider, pgtk_fill_rectangle, pgtk_clear_area): Use
+the new wrappers.
+(pgtk_clear_frame, pgtk_flash): Damage the whole frame.
+(pgtk_free_frame_resources): Free the damage region.
+(syms_of_pgtkterm) <pgtk-debug-full-repaint>: New variable.
+* src/ftcrfont.c (ftcrfont_draw) [HAVE_PGTK]: Use pgtk_cr_fill and
+pgtk_cr_show_glyphs.
+---
+ src/ftcrfont.c |   8 ++
+ src/pgtkterm.c | 266 +++++++++++++++++++++++++++++++++++++++++++------
+ src/pgtkterm.h |  11 ++
+ 3 files changed, 256 insertions(+), 29 deletions(-)
+
+diff --git a/src/ftcrfont.c b/src/ftcrfont.c
+index ac5f52eccc..66dcc75941 100644
+--- a/src/ftcrfont.c
++++ b/src/ftcrfont.c
+@@ -598,7 +598,11 @@ ftcrfont_draw (struct glyph_string *s,
+ #endif
+       cairo_rectangle (cr, x, y - FONT_BASE (s->font),
+ 		       s->width, FONT_HEIGHT (s->font));
++#ifdef HAVE_PGTK
++      pgtk_cr_fill (f, cr);
++#else
+       cairo_fill (cr);
++#endif
+     }
+ 
+   glyphs = alloca (sizeof (cairo_glyph_t) * len);
+@@ -625,7 +629,11 @@ ftcrfont_draw (struct glyph_string *s,
+ 			BLUE_FROM_ULONG (col) / 255.0);
+ #endif
+   cairo_set_scaled_font (cr, ftcrfont_info->cr_scaled_font);
++#ifdef HAVE_PGTK
++  pgtk_cr_show_glyphs (f, cr, glyphs, len);
++#else
+   cairo_show_glyphs (cr, glyphs, len);
++#endif
+ #ifndef USE_BE_CAIRO
+ #ifdef HAVE_X_WINDOWS
+   x_end_cr_clip (f);
+diff --git a/src/pgtkterm.c b/src/pgtkterm.c
+index 202244cb3b..d01ea34d8a 100644
+--- a/src/pgtkterm.c
++++ b/src/pgtkterm.c
+@@ -283,23 +283,217 @@ flip_cr_context (struct frame *f)
+   unblock_input ();
+ }
+ 
++/* Damage tracking.
++
++   Redisplay only draws the parts of a frame that have changed, but
++   GTK repaints whatever part of the frame's widget it is told to
++   from the back buffer, and with large frames on HiDPI outputs
++   repainting the whole widget takes long enough to slow Emacs down.
++   So every drawing operation on the back buffer goes through one of
++   the pgtk_cr_* functions below, which record the area the operation
++   can touch in the frame's damage region, and pgtk_show_back_buffer
++   asks GTK to repaint just that region.
++
++   Damage is kept in frame pixels, which are both GTK's widget
++   coordinates and the device space of cairo contexts on the back
++   buffer (cairo keeps the surface's device scale out of the CTM).  */
++
++/* A damage region with more rectangles than this is replaced by its
++   extents, so that maintaining it stays cheap.  */
++#define PGTK_MAX_DAMAGE_RECTANGLES 64
++
++/* Record that all of frame F must be repainted.  */
++
++static void
++pgtk_damage_frame (struct frame *f)
++{
++  FRAME_X_OUTPUT (f)->cr_damage_full = true;
++}
++
++/* Record that the box X0, Y0, X1, Y1, in the user space of CR, which
++   draws into frame F's back buffer, might have been drawn into.  The
++   box is restricted to CR's clip.  */
++
++static void
++pgtk_damage_user_box (struct frame *f, cairo_t *cr,
++		      double x0, double y0, double x1, double y1)
++{
++  struct pgtk_output *output = FRAME_X_OUTPUT (f);
++  double cx0, cy0, cx1, cy1, dx0, dy0, dx1, dy1;
++  cairo_rectangle_int_t rect;
++  int i;
++
++  output->cr_damage_noted = true;
++  if (output->cr_damage_full)
++    return;
++
++  cairo_clip_extents (cr, &cx0, &cy0, &cx1, &cy1);
++  x0 = max (x0, cx0);
++  y0 = max (y0, cy0);
++  x1 = min (x1, cx1);
++  y1 = min (y1, cy1);
++  if (x0 >= x1 || y0 >= y1)
++    return;
++
++  /* The caller may have transformed user space, e.g. translated it
++     to draw an image, so map all corners to device space.  */
++  dx0 = dy0 = DBL_MAX;
++  dx1 = dy1 = -DBL_MAX;
++  for (i = 0; i < 4; i++)
++    {
++      double x = i & 1 ? x1 : x0, y = i & 2 ? y1 : y0;
++
++      cairo_user_to_device (cr, &x, &y);
++      dx0 = min (dx0, x);
++      dy0 = min (dy0, y);
++      dx1 = max (dx1, x);
++      dy1 = max (dy1, y);
++    }
++
++  /* Leave a margin for antialiasing and glyph rendering, which can
++     touch pixels just outside of the computed extents.  */
++  rect.x = floor (dx0) - 1;
++  rect.y = floor (dy0) - 1;
++  rect.width = ceil (dx1) + 1 - rect.x;
++  rect.height = ceil (dy1) + 1 - rect.y;
++
++  if (!output->cr_damage)
++    output->cr_damage = cairo_region_create_rectangle (&rect);
++  else
++    {
++      cairo_region_union_rectangle (output->cr_damage, &rect);
++
++      if (cairo_region_num_rectangles (output->cr_damage)
++	  > PGTK_MAX_DAMAGE_RECTANGLES)
++	{
++	  cairo_region_get_extents (output->cr_damage, &rect);
++	  cairo_region_destroy (output->cr_damage);
++	  output->cr_damage = cairo_region_create_rectangle (&rect);
++	}
++    }
++}
++
++/* Forget the damage recorded for frame F.  */
++
++static void
++pgtk_clear_damage (struct frame *f)
++{
++  struct pgtk_output *output = FRAME_X_OUTPUT (f);
++
++  if (output->cr_damage)
++    {
++      cairo_region_destroy (output->cr_damage);
++      output->cr_damage = NULL;
++    }
++  output->cr_damage_full = false;
++  output->cr_damage_noted = false;
++}
++
++/* Wrappers around cairo drawing operations, for use on contexts
++   returned by pgtk_begin_cr_clip.  */
++
++void
++pgtk_cr_fill (struct frame *f, cairo_t *cr)
++{
++  double x0, y0, x1, y1;
++
++  cairo_fill_extents (cr, &x0, &y0, &x1, &y1);
++  pgtk_damage_user_box (f, cr, x0, y0, x1, y1);
++  cairo_fill (cr);
++}
++
++static void
++pgtk_cr_fill_preserve (struct frame *f, cairo_t *cr)
++{
++  double x0, y0, x1, y1;
++
++  cairo_fill_extents (cr, &x0, &y0, &x1, &y1);
++  pgtk_damage_user_box (f, cr, x0, y0, x1, y1);
++  cairo_fill_preserve (cr);
++}
++
++static void
++pgtk_cr_stroke (struct frame *f, cairo_t *cr)
++{
++  double x0, y0, x1, y1;
++
++  cairo_stroke_extents (cr, &x0, &y0, &x1, &y1);
++  pgtk_damage_user_box (f, cr, x0, y0, x1, y1);
++  cairo_stroke (cr);
++}
++
++/* The area touched by painting or masking is bounded by the clip
++   only; callers clip to what they intend to draw.  */
++
++static void
++pgtk_cr_paint (struct frame *f, cairo_t *cr)
++{
++  pgtk_damage_user_box (f, cr, -DBL_MAX, -DBL_MAX, DBL_MAX, DBL_MAX);
++  cairo_paint (cr);
++}
++
++static void
++pgtk_cr_mask (struct frame *f, cairo_t *cr, cairo_pattern_t *pattern)
++{
++  pgtk_damage_user_box (f, cr, -DBL_MAX, -DBL_MAX, DBL_MAX, DBL_MAX);
++  cairo_mask (cr, pattern);
++}
++
++void
++pgtk_cr_show_glyphs (struct frame *f, cairo_t *cr,
++		     const cairo_glyph_t *glyphs, int num_glyphs)
++{
++  cairo_text_extents_t extents;
++
++  if (num_glyphs <= 0)
++    return;
++
++  /* The bearings are relative to the position of the first glyph.  */
++  cairo_glyph_extents (cr, glyphs, num_glyphs, &extents);
++  pgtk_damage_user_box (f, cr,
++			glyphs[0].x + extents.x_bearing,
++			glyphs[0].y + extents.y_bearing,
++			glyphs[0].x + extents.x_bearing + extents.width,
++			glyphs[0].y + extents.y_bearing + extents.height);
++  cairo_show_glyphs (cr, glyphs, num_glyphs);
++}
++
+ /* Make what has been drawn into frame F's back buffer visible, by
+-   asking GTK to repaint F's widget from it.  This is called at the
+-   end of every redisplay and after timers have run, so it does
+-   nothing unless something was drawn since the last time: each
+-   repaint copies the whole widget, which at high resolutions takes
+-   long enough to slow down Emacs.  */
++   asking GTK to repaint the damaged part of F's widget from it.  This
++   is called at the end of every redisplay and after timers have run,
++   so it does nothing unless something was drawn since the last
++   time.  */
+ 
+ static void
+ pgtk_show_back_buffer (struct frame *f)
+ {
++  struct pgtk_output *output = FRAME_X_OUTPUT (f);
++
+   block_input ();
+-  if (FRAME_X_OUTPUT (f)->cr_dirty)
++
++  /* While the back buffer is being recreated at a new size, keep
++     showing the old one, instead of nothing.  */
++  if ((output->cr_dirty || pgtk_debug_full_repaint)
++      && FRAME_CR_CONTEXT (f))
+     {
++      bool new_context = FRAME_CR_ACTIVE_CONTEXT (f) != FRAME_CR_CONTEXT (f);
++
+       flip_cr_context (f);
+-      gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
+-      FRAME_X_OUTPUT (f)->cr_dirty = false;
++
++      /* pgtk_begin_cr_clip sets cr_dirty, so if none of the pgtk_cr_*
++	 wrappers was used since, something drew without them, and only
++	 a full repaint is sure to show it.  */
++      if (new_context || output->cr_damage_full
++	  || !output->cr_damage_noted || pgtk_debug_full_repaint)
++	gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
++      else if (output->cr_damage)
++	gtk_widget_queue_draw_region (FRAME_GTK_WIDGET (f),
++				      output->cr_damage);
++
++      pgtk_clear_damage (f);
++      output->cr_dirty = false;
+     }
++
+   unblock_input ();
+ }
+ 
+@@ -610,6 +804,8 @@ #define CLEAR_IF_EQ(FIELD)	\
+       FRAME_X_OUTPUT (f)->atimer_visible_bell = NULL;
+     }
+ 
++  pgtk_clear_damage (f);
++
+   xfree (f->output_data.pgtk);
+   f->output_data.pgtk = NULL;
+ 
+@@ -1386,7 +1582,7 @@ fill_background_by_face (struct frame *f, struct face *face, int x, int y,
+   b = ((face->background >> 0) & 0xff) / 255.0;
+   a = f->alpha_background;
+   cairo_set_source_rgba (cr, r, g, b, a);
+-  cairo_paint (cr);
++  pgtk_cr_paint (f, cr);
+ 
+   if (face->stipple != 0)
+     {
+@@ -1397,7 +1593,7 @@ fill_background_by_face (struct frame *f, struct face *face, int x, int y,
+       g = ((face->foreground >> 8) & 0xff) / 255.0;
+       b = ((face->foreground >> 0) & 0xff) / 255.0;
+       cairo_set_source_rgba (cr, r, g, b, a);
+-      cairo_mask (cr, mask);
++      pgtk_cr_mask (f, cr, mask);
+     }
+ 
+   pgtk_end_cr_clip (f);
+@@ -1459,7 +1655,7 @@ pgtk_draw_rectangle (struct frame *f, unsigned long color, int x, int y,
+   pgtk_set_cr_source_with_color (f, color, respect_alpha_background);
+   cairo_rectangle (cr, x + 0.5, y + 0.5, width, height);
+   cairo_set_line_width (cr, 1);
+-  cairo_stroke (cr);
++  pgtk_cr_stroke (f, cr);
+   pgtk_end_cr_clip (f);
+ }
+ 
+@@ -1784,7 +1980,7 @@ pgtk_fill_trapezoid_for_relief (struct frame *f, unsigned long color, int x,
+   cairo_line_to (cr, x, y + height);
+   cairo_line_to (cr, top_p ? x + width - height : x + width, y + height);
+   cairo_line_to (cr, x + width, y);
+-  cairo_fill (cr);
++  pgtk_cr_fill (f, cr);
+   pgtk_end_cr_clip (f);
+ }
+ 
+@@ -1826,7 +2022,7 @@ pgtk_erase_corners_for_relief (struct frame *f, unsigned long color, int x,
+       }
+   cairo_clip (cr);
+   cairo_rectangle (cr, x, y, width, height);
+-  cairo_fill (cr);
++  pgtk_cr_fill (f, cr);
+   pgtk_end_cr_clip (f);
+ }
+ 
+@@ -2111,7 +2307,7 @@ pgtk_draw_horizontal_wave (struct frame *f, unsigned long color, int x, int y,
+       dy = -dy;
+     }
+   cairo_set_line_width (cr, 1);
+-  cairo_stroke (cr);
++  pgtk_cr_stroke (f, cr);
+   pgtk_end_cr_clip (f);
+ }
+ 
+@@ -2242,7 +2438,7 @@ pgtk_cr_draw_image (struct frame *f, Emacs_GC *gc, cairo_pattern_t *image,
+     {
+       pgtk_set_cr_source_with_gc_background (f, gc, false);
+       cairo_rectangle (cr, dest_x, dest_y, width, height);
+-      cairo_fill_preserve (cr);
++      pgtk_cr_fill_preserve (f, cr);
+     }
+ 
+   cairo_translate (cr, dest_x - src_x, dest_y - src_y);
+@@ -2253,13 +2449,13 @@ pgtk_cr_draw_image (struct frame *f, Emacs_GC *gc, cairo_pattern_t *image,
+   if (format != CAIRO_FORMAT_A8 && format != CAIRO_FORMAT_A1)
+     {
+       cairo_set_source (cr, image);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+     }
+   else
+     {
+       pgtk_set_cr_source_with_gc_foreground (f, gc, false);
+       cairo_clip (cr);
+-      cairo_mask (cr, image);
++      pgtk_cr_mask (f, cr, image);
+     }
+ 
+   pgtk_end_cr_clip (f);
+@@ -2503,7 +2699,7 @@ pgtk_draw_dash (struct frame *f, struct glyph_string *s,
+   cairo_set_line_width (cr, thickness);
+   cairo_move_to (cr, s->x, y_center);
+   cairo_line_to (cr, s->x + width, y_center);
+-  cairo_stroke (cr);
++  pgtk_cr_stroke (f, cr);
+   pgtk_end_cr_clip (f);
+ }
+ 
+@@ -3130,7 +3326,7 @@ pgtk_copy_bits (struct frame *f, cairo_rectangle_t *src_rect,
+   cairo_rectangle (cr, dst_rect->x, dst_rect->y, dst_rect->width,
+ 		   dst_rect->height);
+   cairo_clip (cr);
+-  cairo_paint (cr);
++  pgtk_cr_paint (f, cr);
+   pgtk_end_cr_clip (f);
+ 
+   cairo_surface_destroy (surface);
+@@ -3390,7 +3586,7 @@ pgtk_draw_vertical_window_border (struct window *w, int x, int y0, int y1)
+     pgtk_set_cr_source_with_color (f, face->foreground, false);
+ 
+   cairo_rectangle (cr, x, y0, 1, y1 - y0);
+-  cairo_fill (cr);
++  pgtk_cr_fill (f, cr);
+ 
+   pgtk_end_cr_clip (f);
+ }
+@@ -3421,15 +3617,15 @@ pgtk_draw_window_divider (struct window *w, int x0, int x1, int y0, int y1)
+       pgtk_set_cr_source_with_color (f, color_first,
+                                      f->borders_respect_alpha_background);
+       cairo_rectangle (cr, x0, y0, 1, y1 - y0);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+       pgtk_set_cr_source_with_color (f, color,
+                                      f->borders_respect_alpha_background);
+       cairo_rectangle (cr, x0 + 1, y0, x1 - x0 - 2, y1 - y0);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+       pgtk_set_cr_source_with_color (f, color_last,
+                                      f->borders_respect_alpha_background);
+       cairo_rectangle (cr, x1 - 1, y0, 1, y1 - y0);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+     }
+   else if (x1 - x0 > y1 - y0 && y1 - y0 > 3)
+     /* Horizontal.  */
+@@ -3437,22 +3633,22 @@ pgtk_draw_window_divider (struct window *w, int x0, int x1, int y0, int y1)
+       pgtk_set_cr_source_with_color (f, color_first,
+                                      f->borders_respect_alpha_background);
+       cairo_rectangle (cr, x0, y0, x1 - x0, 1);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+       pgtk_set_cr_source_with_color (f, color,
+                                      f->borders_respect_alpha_background);
+       cairo_rectangle (cr, x0, y0 + 1, x1 - x0, y1 - y0 - 2);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+       pgtk_set_cr_source_with_color (f, color_last,
+                                      f->borders_respect_alpha_background);
+       cairo_rectangle (cr, x0, y1 - 1, x1 - x0, 1);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+     }
+   else
+     {
+       pgtk_set_cr_source_with_color (f, color,
+                                      f->borders_respect_alpha_background);
+       cairo_rectangle (cr, x0, y0, x1 - x0, y1 - y0);
+-      cairo_fill (cr);
++      pgtk_cr_fill (f, cr);
+     }
+ 
+   pgtk_end_cr_clip (f);
+@@ -3808,6 +4004,7 @@ pgtk_clear_frame (struct frame *f)
+ 
+   block_input ();
+   pgtk_clear_area (f, 0, 0, FRAME_PIXEL_WIDTH (f), FRAME_PIXEL_HEIGHT (f));
++  pgtk_damage_frame (f);
+   unblock_input ();
+ }
+ 
+@@ -3906,6 +4103,7 @@ pgtk_flash (struct frame *f)
+     cairo_surface_destroy (FRAME_X_OUTPUT (f)->cr_surface_visible_bell);
+   FRAME_X_OUTPUT (f)->cr_surface_visible_bell = surface;
+   FRAME_X_OUTPUT (f)->cr_dirty = true;
++  pgtk_damage_frame (f);
+ 
+   delay = make_timespec (0, 50 * 1000 * 1000);
+ 
+@@ -5055,7 +5253,7 @@ pgtk_fill_rectangle (struct frame *f, unsigned long color, int x, int y,
+   cr = pgtk_begin_cr_clip (f);
+   pgtk_set_cr_source_with_color (f, color, respect_alpha_background);
+   cairo_rectangle (cr, x, y, width, height);
+-  cairo_fill (cr);
++  pgtk_cr_fill (f, cr);
+   pgtk_end_cr_clip (f);
+ }
+ 
+@@ -7500,7 +7698,7 @@ pgtk_clear_area (struct frame *f, int x, int y, int width, int height)
+   pgtk_set_cr_source_with_color (f, FRAME_X_OUTPUT (f)->background_color,
+ 				 true);
+   cairo_rectangle (cr, x, y, width, height);
+-  cairo_fill (cr);
++  pgtk_cr_fill (f, cr);
+   pgtk_end_cr_clip (f);
+ }
+ 
+@@ -7575,6 +7773,16 @@ syms_of_pgtkterm (void)
+      doc: /* SKIP: real doc in xterm.c.  */);
+   Vx_toolkit_scroll_bars = intern_c_string ("gtk");
+ 
++  DEFVAR_BOOL ("pgtk-debug-full-repaint", pgtk_debug_full_repaint,
++    doc: /* Non-nil means always repaint whole frames after redisplay.
++Normally, at the end of redisplay, GTK is asked to repaint only those
++parts of a frame that have been drawn since the last repaint, and
++nothing at all if nothing was drawn.  If this variable is non-nil, every
++frame is completely repainted at the end of every redisplay, even if
++nothing was drawn.  This is meant for debugging display problems and
++for comparing performance.  */);
++  pgtk_debug_full_repaint = false;
++
+   DEFVAR_LISP ("pgtk-wait-for-event-timeout", Vpgtk_wait_for_event_timeout,
+ 	       doc: /* How long to wait for GTK events.
+ 
+diff --git a/src/pgtkterm.h b/src/pgtkterm.h
+index eead80e654..008536d2fe 100644
+--- a/src/pgtkterm.h
++++ b/src/pgtkterm.h
+@@ -422,6 +422,14 @@ #define BLUE_FROM_ULONG(color)	((color) & 0xff)
+      contents to show have otherwise changed, since GTK was last
+      asked to repaint the widget from it.  */
+   bool cr_dirty;
++  /* The part of cr_context drawn into since GTK was last asked to
++     repaint, in frame pixels, or NULL if nothing was recorded.  */
++  cairo_region_t *cr_damage;
++  /* True if the whole frame must be repainted.  */
++  bool cr_damage_full;
++  /* True if damage was recorded, even if empty, since cr_dirty was
++     last cleared.  */
++  bool cr_damage_noted;
+ #endif
+   struct atimer *atimer_visible_bell;
+ 
+@@ -615,6 +623,9 @@ #define SELECTION_EVENT_TIME(eventp)	\
+ extern void pgtk_cr_update_surface_desired_size (struct frame *, int, int, bool);
+ extern cairo_t *pgtk_begin_cr_clip (struct frame *);
+ extern void pgtk_end_cr_clip (struct frame *);
++extern void pgtk_cr_fill (struct frame *, cairo_t *);
++extern void pgtk_cr_show_glyphs (struct frame *, cairo_t *,
++				 const cairo_glyph_t *, int);
+ extern void pgtk_set_cr_source_with_gc_foreground (struct frame *, Emacs_GC *, bool);
+ extern void pgtk_set_cr_source_with_gc_background (struct frame *, Emacs_GC *, bool);
+ extern void pgtk_set_cr_source_with_color (struct frame *, unsigned long, bool);
+-- 
+2.56.1
+

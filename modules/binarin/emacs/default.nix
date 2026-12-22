@@ -10,6 +10,13 @@ let
   # already applied an overlay providing my-emacs keeps its own package set.
   withMyEmacs = pkgs: if pkgs ? my-emacs then pkgs else pkgs.extend self.overlays.my-emacs;
 
+  # Force GTK's GL renderer: with partial repaints it reuses its own
+  # buffers, while the shm path copies the whole previous frame whenever
+  # the compositor still holds the last one.
+  pgtkDamageEnvironment = {
+    GDK_GL = "always";
+  };
+
   # The types the open-file-link desktop entry claims and is the default
   # application for. Each must be one open-file-link sends to Emacs (text/*
   # but text/html, its application/* list, inode/directory), or xdg-open and
@@ -175,6 +182,23 @@ in
       my-emacs = emacsMaker final.bleeding.emacs-nox;
       my-emacs-nox = emacsMaker final.bleeding.emacs-nox;
       my-emacs-pgtk = emacsMaker final.bleeding.emacs-pgtk;
+      # X11 (Lucid), for Xwayland.
+      my-emacs-x11 = emacsMaker final.bleeding.emacs;
+      my-emacs-pgtk-damage = (emacsMaker final.emacs-pgtk-damage).override {
+        wrapperEnvironment = pgtkDamageEnvironment;
+      };
+
+      # pgtk that asks GTK to repaint only what redisplay drew, instead
+      # of the whole frame after every redisplay and timer; that is too
+      # slow for large frames on fractionally scaled outputs, where GTK 3
+      # renders at twice the size. The patches are LLM-written, for this
+      # build only, and must not be sent to Emacs.
+      emacs-pgtk-damage = final.bleeding.emacs-pgtk.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [
+          ./_pgtk-perf/0001-pgtk-Don-t-repaint-frames-when-nothing-was-drawn.patch
+          ./_pgtk-perf/0002-pgtk-Only-repaint-the-parts-of-frames-that-were-draw.patch
+        ];
+      });
       tramp-rpc-server = final.callPackage "${inputs.emacs-tramp-rpc}/default.nix" { };
     };
 
@@ -193,6 +217,8 @@ in
           my-emacs
           my-emacs-nox
           my-emacs-pgtk
+          my-emacs-x11
+          my-emacs-pgtk-damage
           tramp-rpc-server
           ;
       };
@@ -411,7 +437,8 @@ in
 
           programs.emacs.package = lib.mkForce (
             emacsPkgs.my-emacs.override {
-              emacsBasePackage = pkgs.bleeding.emacs-pgtk;
+              emacsBasePackage = emacsPkgs.emacs-pgtk-damage;
+              wrapperEnvironment = pgtkDamageEnvironment;
               extraPackages =
                 with pkgs;
                 [

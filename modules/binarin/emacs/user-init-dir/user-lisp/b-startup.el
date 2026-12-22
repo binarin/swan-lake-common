@@ -2,6 +2,9 @@
 
 (setf inhibit-startup-screen t)
 
+;; The X11 build beeps on errors such as "End of buffer".
+(setf ring-bell-function #'ignore)
+
 (require 'emacs-lock)
 
 (defun b-startup--wayland-env-p ()
