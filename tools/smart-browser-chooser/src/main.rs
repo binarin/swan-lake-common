@@ -5,6 +5,7 @@
 mod launch;
 mod project;
 mod routing;
+mod window;
 
 use std::env;
 use std::io::ErrorKind;
@@ -13,20 +14,21 @@ use std::process::ExitCode;
 
 use launch::{Dbus, Launch};
 use project::{Project, Source};
-use routing::Config;
+use routing::{Browser, Config};
+use window::{Choice, Niri, Step};
 
 const USAGE: &str = "\
 usage: smart-browser-chooser [--config FILE] [--project NAME] URL [ARG...]
        smart-browser-chooser [--config FILE] [--project NAME] --explain URL
        smart-browser-chooser [--config FILE] --check
 
-  --explain  print the project, the browser, the rule that chose it and the command; launch nothing
+  --explain  print the project, the browser, the rule that chose it, the window and the steps; do nothing
   --check    load the config and exit; fails on a missing or invalid config
   --config   default: $XDG_CONFIG_HOME/smart-browser-chooser/config.json
   --project  use this project instead of asking niri-desk
 
 Without a usable config, a URL opens in firefox after a warning.
-When niri-desk does not answer, the project is home.";
+When niri-desk does not answer, the project is home, and the browser picks the window.";
 
 enum Mode {
     Open,
@@ -56,6 +58,70 @@ fn config_or_fallback(path: Option<&Path>) -> (Config, Option<String>) {
     match load_config(path) {
         Ok(config) => (config, None),
         Err(e) => (Config::fallback(), Some(e)),
+    }
+}
+
+/// The window for the link, and niri to focus it through. Without a project
+/// from niri-desk, which also shows the browser slot, no window is chosen.
+fn choose_window(
+    browser: &Browser,
+    profile: Option<&str>,
+    project: &Project,
+) -> (Choice, Option<Niri>) {
+    let skip = |reason: &str| {
+        (
+            Choice::Skip {
+                reason: reason.into(),
+            },
+            None,
+        )
+    };
+    let Source::Daemon { socket } = &project.source else {
+        return skip("the project does not come from niri-desk");
+    };
+    let Some(app_id) = browser.app_id(profile) else {
+        return skip("the browser has no appId");
+    };
+    let Some(niri_socket) = window::niri_socket_path(env::var_os("NIRI_SOCKET"), socket) else {
+        return skip("no niri socket");
+    };
+    let niri = Niri {
+        socket: niri_socket,
+    };
+    match niri.windows_and_workspaces() {
+        Ok((windows, workspaces)) => (
+            window::choose(&windows, &workspaces, &project.name, &app_id),
+            Some(niri),
+        ),
+        Err(e) => skip(&e),
+    }
+}
+
+/// Runs the steps before the browser command. A failed step only warns: the
+/// link opens in any case.
+fn prepare_window(steps: &[Step], niri: Option<&Niri>, project: &Project) {
+    let mut focused = false;
+    for step in steps {
+        let result = match step {
+            Step::ShowSlot { .. } => match &project.source {
+                Source::Daemon { socket } => window::show_slot(socket, window::BROWSER_SLOT),
+                _ => Err("no niri-desk".into()),
+            },
+            Step::Focus { window } => niri
+                .ok_or_else(|| "no niri".to_string())
+                .and_then(|n| n.focus(*window))
+                .inspect(|()| focused = true),
+            Step::Settle => {
+                if focused {
+                    std::thread::sleep(window::SETTLE);
+                }
+                Ok(())
+            }
+            Step::Open | Step::OpenNewWindow => Ok(()),
+        };
+        if let Err(e) = result {
+            eprintln!("smart-browser-chooser: warning: {step}: {e}");
+        }
     }
 }
 
@@ -133,12 +199,15 @@ fn main() -> ExitCode {
 
     let decision = config.decide(url, &project.name);
     let browser = &config.browsers[decision.browser];
+    let (choice, niri) = choose_window(browser, decision.profile, &project);
+    let steps = choice.steps();
     let launch = Launch::new(
         browser,
         decision.profile,
         &decision.url,
         extra,
         env::var_os("XDG_RUNTIME_DIR"),
+        choice.new_window(),
     );
 
     if let Mode::Explain = mode {
@@ -166,6 +235,12 @@ fn main() -> ExitCode {
             println!("profile: {profile}");
         }
         println!("rule: {}", decision.reason);
+        if let Some(app_id) = browser.app_id(decision.profile) {
+            println!("app id: {app_id}");
+        }
+        println!("window: {choice}");
+        let steps: Vec<String> = steps.iter().map(Step::to_string).collect();
+        println!("steps: {}", steps.join("; "));
         println!("command: {}", launch::show(launch.uwsm_argv()));
         println!(
             "without uwsm: {} in a new session",
@@ -179,6 +254,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    prepare_window(&steps, niri.as_ref(), &project);
     match launch.uwsm_command().status() {
         Ok(status) if status.success() => return ExitCode::SUCCESS,
         Ok(status) => {
@@ -211,6 +287,7 @@ mod tests {
             &decision.url,
             &[],
             Some("/run/user/1000".into()),
+            false,
         );
         assert_eq!(launch.argv, ["firefox", "https://example.com/"]);
         assert_ne!(launch.dbus, Dbus::Inherit, "the D-Bus workaround applies");

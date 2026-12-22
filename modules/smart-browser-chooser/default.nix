@@ -1,11 +1,21 @@
 { self, ... }:
 let
+  # The chooser uses niri-desk's library (workspace names, protocol) through
+  # a path dependency, so its source holds both crates.
   packageFn =
-    { rustPlatform }:
+    { lib, rustPlatform }:
     rustPlatform.buildRustPackage {
       pname = "smart-browser-chooser";
       version = "0.1.0";
-      src = ../../tools/smart-browser-chooser;
+      src = lib.fileset.toSource {
+        root = ../../tools;
+        fileset = lib.fileset.unions [
+          ../../tools/niri-desk
+          ../../tools/smart-browser-chooser
+        ];
+      };
+      cargoRoot = "smart-browser-chooser";
+      buildAndTestSubdir = "smart-browser-chooser";
       cargoLock.lockFile = ../../tools/smart-browser-chooser/Cargo.lock;
       # The build runs the unit tests in src/; tests.smart-browser-chooser
       # runs fmt and clippy.
@@ -25,8 +35,10 @@ in
         ];
         checkPhase = ''
           runHook preCheck
+          cd smart-browser-chooser
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
+          cd ..
           runHook postCheck
         '';
       });
@@ -45,7 +57,8 @@ in
 
   # The default browser: opens each http(s) or file link in the browser that
   # the current niri-desk project's browser setting
-  # (services.niri-desk.projects) and the rules pick.
+  # (services.niri-desk.projects) and the rules pick, in a window of that
+  # project, which gets the focus.
   # `smart-browser-chooser --explain URL` shows the choice.
   flake.homeModules.smart-browser-chooser =
     {
@@ -69,7 +82,19 @@ in
       ];
       configJson = pkgs.writeText "smart-browser-chooser.json" (
         builtins.toJSON {
-          browsers = lib.mapAttrs (_: b: { inherit (b) command realSessionBus profileArgs; }) cfg.browsers;
+          browsers = lib.mapAttrs (
+            _: b:
+            {
+              inherit (b)
+                command
+                realSessionBus
+                profileArgs
+                newWindowArgs
+                ;
+            }
+            // lib.optionalAttrs (b.appId != null) { inherit (b) appId; }
+            // lib.optionalAttrs (b.profileAppId != null) { inherit (b) profileAppId; }
+          ) cfg.browsers;
           inherit (cfg) defaultBrowser;
           projects = lib.listToAttrs (
             map (p: lib.nameValuePair p.name p.browser) (lib.filter (p: p.browser != null) niriDeskProjects)
@@ -126,6 +151,21 @@ in
                   default = [ ];
                   description = "Arguments that select a profile, put after command; {profile} is replaced by the profile's name. Empty: projects cannot name a profile of this browser.";
                 };
+                appId = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "Wayland app id of its windows without a profile. A link is opened in the current project's window with this app id, focused first; null: wherever the browser puts it.";
+                };
+                profileAppId = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "App id of a profile's windows; {profile} is replaced by the profile's name. Null: appId.";
+                };
+                newWindowArgs = mkOption {
+                  type = types.listOf types.str;
+                  default = [ "--new-window" ];
+                  description = "Arguments that open the URL in a new window, for a project with no window of this browser yet.";
+                };
               };
             }
           );
@@ -165,10 +205,20 @@ in
               "--name"
               "firefox-{profile}"
             ];
+            # nixpkgs builds Firefox with its binary's name as the remoting
+            # name, which is the app id of windows started without --name.
+            appId = lib.mkDefault (
+              if config.programs.firefox.enable && config.programs.firefox.package != null then
+                config.programs.firefox.package.meta.mainProgram or "firefox"
+              else
+                "firefox"
+            );
+            profileAppId = lib.mkDefault "firefox-{profile}";
           };
           chrome = {
             command = lib.mkDefault [ (lib.getExe pkgs.shitty-shit-google-chrome) ];
             profileArgs = lib.mkDefault [ "--profile-directory={profile}" ];
+            appId = lib.mkDefault "google-chrome";
           };
         };
 
