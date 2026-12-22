@@ -50,7 +50,8 @@ let
           (lib.evalModules {
             specialArgs = {
               nixosModulesPath = "${nixos}/modules";
-            } // specialArgs;
+            }
+            // specialArgs;
             modules = [
               extraArgsModule
               "${system-manager-src}/nix/modules"

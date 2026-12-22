@@ -102,10 +102,12 @@
           clipboard.source = lib.mkDefault ./_skills/clipboard;
           runbooks.source = lib.mkDefault ./_skills/runbooks;
           wrapup-session.source = lib.mkDefault ./_skills/wrapup-session;
-          claudy-comment-detector.source = lib.mkDefault (builtins.fetchurl {
-            url = "https://raw.githubusercontent.com/citelao/dotfiles/d804f322eac538576230ddeeeafc780542bd98f3/dotfiles/.chezmoitemplates/skills/claudy-comment-detector/SKILL.md";
-            sha256 = "sha256-4kE0FLldUuutxrWjmCEU7j38uNb0p0SngFAxG+pncbw=";
-          });
+          claudy-comment-detector.source = lib.mkDefault (
+            builtins.fetchurl {
+              url = "https://raw.githubusercontent.com/citelao/dotfiles/d804f322eac538576230ddeeeafc780542bd98f3/dotfiles/.chezmoitemplates/skills/claudy-comment-detector/SKILL.md";
+              sha256 = "sha256-4kE0FLldUuutxrWjmCEU7j38uNb0p0SngFAxG+pncbw=";
+            }
+          );
         };
 
         assertions = lib.mapAttrsToList (

@@ -1,7 +1,12 @@
 { self, ... }:
 {
   flake.systemModules.chrome-policies =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.programs.chromium;
       policyFile = pkgs.writeText "chrome-policies-extra.json" (builtins.toJSON cfg.extraOpts);
@@ -13,8 +18,9 @@
       };
 
       config = lib.mkIf (cfg.extraOpts != { }) {
-        environment.etc."opt/chrome/policies/managed/extra.json".source =
-          "${policyFile.overrideAttrs { preferLocalBuild = true; }}";
+        environment.etc."opt/chrome/policies/managed/extra.json".source = "${policyFile.overrideAttrs {
+          preferLocalBuild = true;
+        }}";
       };
     };
 }

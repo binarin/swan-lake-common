@@ -33,16 +33,16 @@
       }:
       let
         flags = lib.escapeShellArgs (
-          (map (n: "--talk=${n}") talk)
-          ++ (map (n: "--own=${n}") own)
-          ++ (map (n: "--see=${n}") see)
+          (map (n: "--talk=${n}") talk) ++ (map (n: "--own=${n}") own) ++ (map (n: "--see=${n}") see)
         );
         runner = lib.getExe final.shitty-shit-run;
       in
       final.runCommandLocal "${pkg.name}-shitty"
         {
           meta = (pkg.meta or { });
-          passthru = (pkg.passthru or { }) // { unwrapped = pkg; };
+          passthru = (pkg.passthru or { }) // {
+            unwrapped = pkg;
+          };
         }
         ''
           # Writable clone of the package as a symlink tree.
@@ -95,8 +95,7 @@
     {
       key = "swan-lake-common.modules.home.shitty-shit-slice";
 
-      options.programs.shitty-shit-slice.enable =
-        lib.mkEnableOption "app-shitty_shit.slice (memory-capped Slack + Chrome)";
+      options.programs.shitty-shit-slice.enable = lib.mkEnableOption "app-shitty_shit.slice (memory-capped Slack + Chrome)";
 
       config = lib.mkIf config.programs.shitty-shit-slice.enable {
         # pkgs is the NixOS pkgs (home-manager.useGlobalPkgs), which carries
