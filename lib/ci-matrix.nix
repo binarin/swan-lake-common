@@ -13,22 +13,27 @@
 # - test-<name> (t:<name>): the system's legacyPackages.tests.
 #
 # ciMatrixHeavy is the separate set heavy-<name> (x:<name>) of
-# legacyPackages.heavy. Configurations are not per system: they are in
-# every system's matrix.
+# legacyPackages.heavy. ciMatrixWarm is the separate set
+# warm-<set>-<machine> (w:<machine>@<set>): the toplevel of each of the
+# flake's warmConfigurations.<set>.<machine>, a machine evaluated on a common
+# set it is not on. Configurations are not per system: they are in every
+# system's matrix.
 #
-# ciMatrix and ciMatrixHeavy map each name to its output. ciMatrixLabels
-# and ciMatrixHeavyLabels list the same entries, by name, as
-# { name, label }: what CI's defining job emits. A label comes with its
-# name from the same kind below, so the two cannot drift apart.
+# ciMatrix, ciMatrixHeavy and ciMatrixWarm map each name to its output.
+# ciMatrixLabels, ciMatrixHeavyLabels and ciMatrixWarmLabels list the same
+# entries, by name, as { name, label }: what CI's defining job emits. A
+# label comes with its name from the same kind below, so the two cannot
+# drift apart.
 #
 # Listing the entries' names or labels forces no output, except that the
 # `ci.doBuild` filter evaluates each nixosConfiguration that is no deploy
 # node far enough to read that option.
 #
 # ciMatrixEval is what checks.eval evaluates in one nix process: the
-# entries of both sets that are no system, by kind (packages, devShells,
-# tests and heavy entries), less the test-<name> and heavy-<name> entries
-# named in `systemEntries` (perSystem.ciMatrixSystems, ../modules/ci-matrix.nix).
+# entries of ciMatrix and ciMatrixHeavy that are no system, by kind
+# (packages, devShells, tests and heavy entries), less the test-<name> and
+# heavy-<name> entries named in `systemEntries` (perSystem.ciMatrixSystems,
+# ../modules/ci-matrix.nix).
 { lib }:
 let
   # The entries of one kind: <namePrefix>-<key>, labelled <labelPrefix>:<key>,
@@ -49,6 +54,36 @@ let
     // ofKind "devshell" "s" (flake.devShells.${system} or { });
   testEntries = { flake, system }: ofKind "test" "t" (flake.legacyPackages.${system}.tests or { });
   heavyEntries = { flake, system }: ofKind "heavy" "x" (flake.legacyPackages.${system}.heavy or { });
+
+  # Refuses names that collide (set a-b with machine c, set a with machine
+  # b-c) or that no CI job can take, rather than dropping or renaming one.
+  warmEntries =
+    { flake, system }:
+    let
+      entries = lib.concatLists (
+        lib.mapAttrsToList (
+          set:
+          lib.mapAttrsToList (
+            machine: nixos: {
+              name = "warm-${set}-${machine}";
+              value = {
+                label = "w:${machine}@${set}";
+                output = nixos.config.system.build.toplevel;
+              };
+            }
+          )
+        ) (flake.warmConfigurations or { })
+      );
+      names = map (entry: entry.name) entries;
+      invalid = lib.filter (name: builtins.match "[A-Za-z0-9_-]+" name == null) names;
+      duplicate = lib.filter (name: lib.count (other: other == name) names > 1) (lib.unique names);
+    in
+    if invalid != [ ] then
+      throw "warmConfigurations give entry names outside [A-Za-z0-9_-]: ${toString invalid}"
+    else if duplicate != [ ] then
+      throw "warmConfigurations give the same entry name twice: ${toString duplicate}"
+    else
+      lib.listToAttrs entries;
 
   matrixEntries =
     { flake, system }:
@@ -93,6 +128,9 @@ in
 
   ciMatrixHeavy = args: outputs (heavyEntries args);
   ciMatrixHeavyLabels = args: labels (heavyEntries args);
+
+  ciMatrixWarm = args: outputs (warmEntries args);
+  ciMatrixWarmLabels = args: labels (warmEntries args);
 
   ciMatrixEval =
     {
