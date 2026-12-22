@@ -31,8 +31,8 @@ trace() {
     check_trace
 }
 
-# Like trace, but keeps the evaluation's stdout apart in $1, without
-# repeating the evaluation through an unwrapped nix command.
+# Like trace, for an evaluation whose output is read: its stdout goes to $1
+# and the trace to stderr, so the output needs no second, unwrapped call.
 traced_eval() {
     local out=$1 name=$2
     shift 2
@@ -74,7 +74,8 @@ push_roots() {
 # A warm entry is a machine evaluated on a running common-next* set. Its
 # build may fail without failing the job: everything of its closure that
 # did build is published, so a toplevel that fails late keeps the
-# dependencies it built, and the derivations that failed are listed.
+# dependencies it built, and the derivations that failed are listed
+# (ADR-0035).
 warm_build() {
     local entry=$1 drv status=0
     traced_eval "$work/drv" "$entry" --raw ".#ciMatrixWarm.x86_64-linux.$entry.drvPath"
@@ -87,10 +88,33 @@ warm_build() {
         tee "$work/trace" || status=$?
     check_trace
 
+    # A failed build roots nothing, so what it did build is rooted first,
+    # before a collection can take it (ADR-0015): every valid output of the
+    # derivations in the closure. Only those that no other of them refers
+    # to are rooted: their closures hold the rest. nix-store --graph draws
+    # "<reference>" -> "<referrer>" between base names.
+    nix-store --query --requisites "$drv" | grep '\.drv$' |
+        xargs -r nix-store --query --outputs | sort -u > "$work/outputs"
+    xargs -r nix-store --check-validity --print-invalid < "$work/outputs" | sort -u > "$work/invalid"
+    comm -23 "$work/outputs" "$work/invalid" > "$work/valid"
+    xargs -r nix-store --query --graph < "$work/valid" |
+        sed -nE 's#^"([^"]+)" -> .*#/nix/store/\1#p' | sort -u > "$work/referenced"
+    local roots
+    mapfile -t roots < <(comm -23 "$work/valid" "$work/referenced")
+    if (( ${#roots[@]} > 0 )); then
+        mkdir -p "$CI_GCROOT_DIR/warm"
+        nix-store --add-root "$CI_GCROOT_DIR/warm/out" --realise "${roots[@]}" > /dev/null
+    fi
+    printf '%s of %s outputs of %s are in the store, under %s roots\n' \
+        "$(wc -l < "$work/valid")" "$(wc -l < "$work/outputs")" "$entry" "${#roots[@]}"
+
     # What is still to be built: the failed derivations and those that
-    # depend on one. A derivation that did not need building (its output
-    # was substituted, or nothing needed it) is not in this list.
-    nix build --dry-run "$drv^*" 2> "$work/dry-run"
+    # depend on one. Derivations whose outputs were substituted are not in
+    # it.
+    nix build --dry-run "$drv^*" 2> "$work/dry-run" || {
+        cat "$work/dry-run" >&2
+        exit 1
+    }
     grep -E '^ +/nix/store/[^ ]+\.drv$' "$work/dry-run" | sed 's/^ *//' | sort -u > "$work/unbuilt" || true
     : > "$work/failed"
     : > "$work/blocked"
@@ -108,25 +132,6 @@ warm_build() {
         printf 'nix build of %s failed with %s, but no derivation is left unbuilt\n' "$entry" "$status" >&2
         exit 1
     fi
-
-    # Every valid output of the derivations in the closure. Only those that
-    # no other of them refers to are rooted: their closures hold the rest.
-    # nix-store --graph draws "<reference>" -> "<referrer>" between base
-    # names.
-    nix-store --query --requisites "$drv" | grep '\.drv$' |
-        xargs -r nix-store --query --outputs | sort -u > "$work/outputs"
-    xargs -r nix-store --check-validity --print-invalid < "$work/outputs" | sort -u > "$work/invalid"
-    comm -23 "$work/outputs" "$work/invalid" > "$work/valid"
-    xargs -r nix-store --query --graph < "$work/valid" |
-        sed -nE 's#^"([^"]+)" -> .*#/nix/store/\1#p' | sort -u > "$work/referenced"
-    local roots
-    mapfile -t roots < <(comm -23 "$work/valid" "$work/referenced")
-    if (( ${#roots[@]} > 0 )); then
-        mkdir -p "$CI_GCROOT_DIR/warm"
-        nix-store --add-root "$CI_GCROOT_DIR/warm/out" --realise "${roots[@]}" > /dev/null
-    fi
-    printf '%s of %s outputs of %s are in the store, under %s roots\n' \
-        "$(wc -l < "$work/valid")" "$(wc -l < "$work/outputs")" "$entry" "${#roots[@]}"
 
     if (( status == 0 )); then
         local outputs
@@ -219,7 +224,8 @@ case "$mode" in
         ;;
     warm-inputs)
         # Lists the warm entries and publishes nothing: the inputs job has
-        # published the inputs. No entries, no output, and no warm-build jobs.
+        # published the inputs. Without entries it writes no output, so no
+        # warm-build job starts.
         traced_eval "$work/entries" warm-matrix --json .#ciMatrixWarmLabels.x86_64-linux
         entries=$(jq -ce 'arrays' "$work/entries")
         if [[ "$entries" == '[]' ]]; then
