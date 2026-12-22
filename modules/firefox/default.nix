@@ -86,10 +86,15 @@ in
             "ru"
             "es-ES"
           ];
-          policies.ExtensionSettings = builtins.mapAttrs (_: slug: {
-            installation_mode = "force_installed";
-            install_url = "https://addons.mozilla.org/firefox/downloads/latest/${slug}/latest.xpi";
-          }) amoExtensions;
+          policies = {
+            ExtensionSettings = builtins.mapAttrs (_: slug: {
+              installation_mode = "force_installed";
+              install_url = "https://addons.mozilla.org/firefox/downloads/latest/${slug}/latest.xpi";
+            }) amoExtensions;
+            # Locks browser.shell.checkDefaultBrowser to false, which also gates
+            # the default-browser screens of a new profile's onboarding.
+            DontCheckDefaultBrowser = true;
+          };
         };
       };
     };
