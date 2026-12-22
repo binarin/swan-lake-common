@@ -2,42 +2,42 @@
   description = "Shared parts of my infra / personal configs";
 
   inputs = {
-    flake-parts.url = "github:binarin/flake-parts/swan-lake-current";
+    flake-parts.url = "github:binarin/flake-parts/swan-lake-next";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
 
-    nixpkgs.url = "github:binarin/nixpkgs/swan-lake-current/nixos-26.11";
-    nixpkgs-unstable.url = "github:binarin/nixpkgs/swan-lake-current/nixpkgs-unstable";
+    nixpkgs.url = "github:binarin/nixpkgs/swan-lake-next/nixos-26.11";
+    nixpkgs-unstable.url = "github:binarin/nixpkgs/swan-lake-next/nixpkgs-unstable";
 
-    import-tree.url = "github:binarin/import-tree/swan-lake-current";
+    import-tree.url = "github:binarin/import-tree/swan-lake-next";
 
-    llm-agents.url = "github:binarin/llm-agents.nix/swan-lake-current";
+    llm-agents.url = "github:binarin/llm-agents.nix/swan-lake-next";
     llm-agents.inputs.nixpkgs.follows = "nixpkgs-unstable";
     llm-agents.inputs.flake-parts.follows = "flake-parts";
 
-    disko.url = "github:binarin/disko/swan-lake-current";
+    disko.url = "github:binarin/disko/swan-lake-next";
     disko.inputs.nixpkgs.follows = "nixpkgs";
 
-    home-manager.url = "github:binarin/home-manager/swan-lake-current/release-26.11";
+    home-manager.url = "github:binarin/home-manager/swan-lake-next/release-26.11";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
-    sops-nix.url = "github:binarin/sops-nix/swan-lake-current";
+    sops-nix.url = "github:binarin/sops-nix/swan-lake-next";
     sops-nix.inputs.nixpkgs.follows = "nixpkgs";
 
     emacs-niri-awareness.url = "github:binarin/emacs-niri-awareness";
     emacs-niri-awareness.flake = false;
 
-    emacs-overlay.url = "github:binarin/emacs-overlay/swan-lake-current";
+    emacs-overlay.url = "github:binarin/emacs-overlay/swan-lake-next";
     emacs-overlay.inputs.nixpkgs.follows = "nixpkgs";
     emacs-overlay.inputs.nixpkgs-stable.follows = "nixpkgs";
 
-    emacs-tramp-rpc.url = "github:binarin/emacs-tramp-rpc/swan-lake-current";
+    emacs-tramp-rpc.url = "github:binarin/emacs-tramp-rpc/swan-lake-next";
     emacs-tramp-rpc.flake = false;
 
     # Not a flake: only the checkout is needed, and modules/omnidiff.nix builds
     # it against this flake's nixpkgs. Declaring it this way keeps omnidiff's
     # own nixpkgs and flake-utils inputs out of flake.lock, rather than locking
     # a second nixpkgs merely to read the derivation.
-    omnidiff.url = "github:binarin/omnidiff/swan-lake-current";
+    omnidiff.url = "github:binarin/omnidiff/swan-lake-next";
     omnidiff.flake = false;
 
     zwanenzang.url = "github:binarin/zwanenzang";
@@ -46,33 +46,33 @@
     zwanenzang.inputs.nixpkgs-unstable.follows = "nixpkgs-unstable";
     zwanenzang.inputs.import-tree.follows = "import-tree";
 
-    impermanence.url = "github:binarin/impermanence/swan-lake-current";
+    impermanence.url = "github:binarin/impermanence/swan-lake-next";
     impermanence.inputs.nixpkgs.follows = "nixpkgs";
     impermanence.inputs.home-manager.follows = "home-manager";
 
-    nixos-hardware.url = "github:binarin/nixos-hardware/swan-lake-current";
+    nixos-hardware.url = "github:binarin/nixos-hardware/swan-lake-next";
 
-    nix-index-database.url = "github:binarin/nix-index-database/swan-lake-current";
+    nix-index-database.url = "github:binarin/nix-index-database/swan-lake-next";
     nix-index-database.inputs.nixpkgs.follows = "nixpkgs";
 
-    stylix.url = "github:binarin/stylix/swan-lake-current/release-26.11";
+    stylix.url = "github:binarin/stylix/swan-lake-next/release-26.11";
     stylix.inputs.nixpkgs.follows = "nixpkgs";
     stylix.inputs.flake-parts.follows = "flake-parts";
 
-    niks3.url = "github:binarin/niks3/swan-lake-current";
+    niks3.url = "github:binarin/niks3/swan-lake-next";
     niks3.inputs.nixpkgs.follows = "nixpkgs";
 
-    wprintidle-c.url = "github:binarin/wprintidle-c/swan-lake-current";
+    wprintidle-c.url = "github:binarin/wprintidle-c/swan-lake-next";
     wprintidle-c.flake = false;
 
     # system-manager for the non-NixOS hosts (flakeModules.system-manager).
     # No release-26.11 yet; release-26.05 collides with nixpkgs 26.11's
     # nix.nix (both declare nix.enable).
-    system-manager.url = "github:binarin/system-manager/swan-lake-current";
+    system-manager.url = "github:binarin/system-manager/swan-lake-next";
     system-manager.inputs.nixpkgs.follows = "nixpkgs";
 
     # nixGL for the non-NixOS hosts' GPU programs.
-    nixgl.url = "github:binarin/nixgl/swan-lake-current";
+    nixgl.url = "github:binarin/nixgl/swan-lake-next";
     nixgl.inputs.nixpkgs.follows = "nixpkgs";
   };
 
