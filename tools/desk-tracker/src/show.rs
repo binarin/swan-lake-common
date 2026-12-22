@@ -57,7 +57,7 @@ fn parse_age(s: &str) -> Option<Duration> {
 }
 
 /// A local time that a DST change skips is taken at its later side.
-fn local<Tz: TimeZone>(tz: &Tz, datetime: NaiveDateTime) -> Result<DateTime<Tz>> {
+pub fn local<Tz: TimeZone>(tz: &Tz, datetime: NaiveDateTime) -> Result<DateTime<Tz>> {
     match tz.from_local_datetime(&datetime) {
         LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => Ok(t),
         LocalResult::None => tz
