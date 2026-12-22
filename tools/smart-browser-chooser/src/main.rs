@@ -2,17 +2,18 @@
 //! rules pick: the default browser's handler for http, https, file and
 //! text/html.
 
+mod launch;
 mod project;
 mod routing;
 
 use std::env;
-use std::ffi::OsString;
-use std::os::unix::process::CommandExt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
+use launch::{Dbus, Launch};
 use project::{Project, Source};
-use routing::{Browser, Config};
+use routing::Config;
 
 const USAGE: &str = "\
 usage: smart-browser-chooser [--config FILE] [--project NAME] URL [ARG...]
@@ -61,35 +62,6 @@ fn config_or_fallback(path: Option<&Path>) -> (Config, Option<String>) {
 fn usage_error(msg: &str) -> ExitCode {
     eprintln!("smart-browser-chooser: {msg}\n{USAGE}");
     ExitCode::from(2)
-}
-
-/// The value DBUS_SESSION_BUS_ADDRESS gets for a browser that needs the real
-/// session bus: `None` unsets it.
-///
-/// Inside the shitty-shit slice DBUS_SESSION_BUS_ADDRESS points at a filtered
-/// xdg-dbus-proxy socket. A newly started Firefox then cannot see the running
-/// instance's org.mozilla.firefox.* name, which it uses for remoting, and
-/// tries to start a second instance against the locked profile.
-fn real_session_bus(runtime_dir: Option<OsString>) -> Option<OsString> {
-    runtime_dir.filter(|d| !d.is_empty()).map(|d| {
-        let mut addr = OsString::from("unix:path=");
-        addr.push(d);
-        addr.push("/bus");
-        addr
-    })
-}
-
-fn command(browser: &Browser, profile: Option<&str>, url: &str, extra: &[String]) -> Command {
-    let argv = browser.argv(profile);
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]).arg(url).args(extra);
-    if browser.real_session_bus {
-        match real_session_bus(env::var_os("XDG_RUNTIME_DIR")) {
-            Some(addr) => cmd.env("DBUS_SESSION_BUS_ADDRESS", addr),
-            None => cmd.env_remove("DBUS_SESSION_BUS_ADDRESS"),
-        };
-    }
-    cmd
 }
 
 fn main() -> ExitCode {
@@ -161,7 +133,13 @@ fn main() -> ExitCode {
 
     let decision = config.decide(url, &project.name);
     let browser = &config.browsers[decision.browser];
-    let cmd = command(browser, decision.profile, &decision.url, extra);
+    let launch = Launch::new(
+        browser,
+        decision.profile,
+        &decision.url,
+        extra,
+        env::var_os("XDG_RUNTIME_DIR"),
+    );
 
     if let Mode::Explain = mode {
         if !extra.is_empty() {
@@ -188,57 +166,54 @@ fn main() -> ExitCode {
             println!("profile: {profile}");
         }
         println!("rule: {}", decision.reason);
-        let argv: Vec<_> = std::iter::once(cmd.get_program())
-            .chain(cmd.get_args())
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        println!("command: {argv:?}");
-        for (key, value) in cmd.get_envs() {
-            match value {
-                Some(v) => println!("env: {}={}", key.to_string_lossy(), v.to_string_lossy()),
-                None => println!("env: unset {}", key.to_string_lossy()),
-            }
+        println!("command: {}", launch::show(launch.uwsm_argv()));
+        println!(
+            "without uwsm: {} in a new session",
+            launch::show(&launch.argv)
+        );
+        match &launch.dbus {
+            Dbus::Inherit => {}
+            Dbus::Set(addr) => println!("env: DBUS_SESSION_BUS_ADDRESS={}", addr.to_string_lossy()),
+            Dbus::Unset => println!("env: unset DBUS_SESSION_BUS_ADDRESS"),
         }
         return ExitCode::SUCCESS;
     }
 
-    let mut cmd = cmd;
-    let err = cmd.exec();
-    eprintln!("smart-browser-chooser: {}: {err}", browser.command[0]);
-    ExitCode::from(127)
+    match launch.uwsm_command().status() {
+        Ok(status) if status.success() => return ExitCode::SUCCESS,
+        Ok(status) => {
+            eprintln!("smart-browser-chooser: uwsm app: {status}; starting the browser directly")
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => eprintln!("smart-browser-chooser: uwsm: {e}; starting the browser directly"),
+    }
+    match launch.direct_command().spawn() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("smart-browser-chooser: {}: {e}", launch.argv[0]);
+            ExitCode::from(127)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn real_session_bus_is_under_the_runtime_dir() {
-        assert_eq!(
-            real_session_bus(Some("/run/user/1000".into())),
-            Some("unix:path=/run/user/1000/bus".into())
-        );
-        assert_eq!(real_session_bus(Some("".into())), None);
-        assert_eq!(real_session_bus(None), None);
-    }
-
     fn assert_falls_back(path: Option<&Path>) {
         let (config, err) = config_or_fallback(path);
         assert!(err.is_some(), "{path:?}");
         let decision = config.decide("https://example.com/", "booking");
         assert_eq!(decision.browser, "firefox");
-        let cmd = command(
+        let launch = Launch::new(
             &config.browsers[decision.browser],
             decision.profile,
             &decision.url,
             &[],
+            Some("/run/user/1000".into()),
         );
-        assert_eq!(cmd.get_program(), "firefox");
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["https://example.com/"]);
-        assert!(
-            cmd.get_envs().any(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS"),
-            "the D-Bus workaround applies"
-        );
+        assert_eq!(launch.argv, ["firefox", "https://example.com/"]);
+        assert_ne!(launch.dbus, Dbus::Inherit, "the D-Bus workaround applies");
     }
 
     #[test]
