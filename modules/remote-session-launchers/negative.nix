@@ -186,15 +186,13 @@
       failures = lib.filter (r: !r.pass) results;
     in
     {
-      tests.remote-session-launchers-negative =
-        pkgs.runCommand "remote-session-launchers-negative" { }
-          ''
-            cat <<'EOF'
-            ${lib.concatMapStringsSep "\n" (
-              r: "${if r.pass then "ok  " else "FAIL"} ${r.case}: ${r.detail}"
-            ) results}
-            EOF
-            ${if failures == [ ] then "touch $out" else "exit 1"}
-          '';
+      tests.remote-session-launchers-negative = pkgs.runCommand "remote-session-launchers-negative" { } ''
+        cat <<'EOF'
+        ${lib.concatMapStringsSep "\n" (
+          r: "${if r.pass then "ok  " else "FAIL"} ${r.case}: ${r.detail}"
+        ) results}
+        EOF
+        ${if failures == [ ] then "touch $out" else "exit 1"}
+      '';
     };
 }

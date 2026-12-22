@@ -1,7 +1,12 @@
 { self, ... }:
 {
   flake.systemModules.nix-path =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.bubuntu.nix.envPath;
       nixBin = "/nix/var/nix/profiles/default/bin";

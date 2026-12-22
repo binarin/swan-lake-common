@@ -5,7 +5,12 @@
 }:
 {
   flake.systemModules.apt-packages =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.bubuntu.apt.packages;
     in
@@ -14,7 +19,10 @@
         type = lib.types.listOf lib.types.str;
         default = [ ];
         description = "Packages to ensure are installed via apt.";
-        example = [ "swaylock" "gdm3" ];
+        example = [
+          "swaylock"
+          "gdm3"
+        ];
       };
 
       config = lib.mkIf (cfg != [ ]) {

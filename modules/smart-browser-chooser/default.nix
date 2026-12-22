@@ -172,6 +172,17 @@ in
           };
         };
 
+        # Firefox would show its profile manager for an unknown -P profile.
+        assertions = lib.optionals config.programs.firefox.enable (
+          map (p: {
+            assertion =
+              p.browser.browser != "firefox"
+              || p.browser.profile == null
+              || config.programs.firefox.profiles ? ${p.browser.profile};
+            message = "niri-desk project ${p.name} names Firefox profile ${toString p.browser.profile}, which programs.firefox.profiles does not declare";
+          }) (lib.filter (p: p.browser != null) niriDeskProjects)
+        );
+
         home.packages = [ cfg.package ];
         xdg.configFile."smart-browser-chooser/config.json".source = checkedConfig;
         xdg.dataFile."applications/smart-browser-chooser.desktop".source = ./smart-browser-chooser.desktop;

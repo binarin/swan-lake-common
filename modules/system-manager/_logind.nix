@@ -1,7 +1,12 @@
 { self, ... }:
 {
   flake.systemModules.logind =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.services.logind;
 
@@ -19,8 +24,7 @@
         lib.concatStrings (
           lib.concatLists (
             lib.mapAttrsToList (
-              name: value:
-              map (x: "${name}=${toOption x}\n") (if lib.isList value then value else [ value ])
+              name: value: map (x: "${name}=${toOption x}\n") (if lib.isList value then value else [ value ])
             ) as
           )
         );
@@ -28,12 +32,10 @@
       settingsToSections =
         settings:
         lib.concatStringsSep "\n" (
-          lib.mapAttrsToList (
-            section_name: section_attrs: ''
-              [${section_name}]
-              ${attrsToSection section_attrs}
-            ''
-          ) settings
+          lib.mapAttrsToList (section_name: section_attrs: ''
+            [${section_name}]
+            ${attrsToSection section_attrs}
+          '') settings
         );
     in
     {
@@ -44,11 +46,13 @@
             See {manpage}`logind.conf(5)` for available options.
           '';
           type = lib.types.submodule {
-            freeformType = lib.types.attrsOf (lib.types.oneOf [
-              lib.types.bool
-              lib.types.int
-              lib.types.str
-            ]);
+            freeformType = lib.types.attrsOf (
+              lib.types.oneOf [
+                lib.types.bool
+                lib.types.int
+                lib.types.str
+              ]
+            );
           };
           default = { };
           example = {

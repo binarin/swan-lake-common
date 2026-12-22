@@ -365,7 +365,7 @@ window-rule {
 spawn-at-startup "firefox"
 
 window-rule {
-  match app-id="firefox" title="^Picture-in-Picture$"
+  match app-id="^firefox" title="^Picture-in-Picture$"
   open-floating true
 }
 
@@ -375,7 +375,7 @@ window-rule {
 }
 
 window-rule {
-  match app-id="firefox" at-startup=true
+  match app-id="^firefox-devedition$" at-startup=true
   open-on-workspace "home/4"
 }
 

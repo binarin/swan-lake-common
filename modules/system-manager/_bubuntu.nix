@@ -7,7 +7,12 @@ common:
 }:
 {
   flake.systemModules.bubuntu =
-    { lib, pkgs, nixosModulesPath, ... }:
+    {
+      lib,
+      pkgs,
+      nixosModulesPath,
+      ...
+    }:
     {
       key = "swan-lake-common.systemModules.bubuntu";
 
@@ -17,40 +22,39 @@ common:
         (nixosModulesPath + "/services/web-servers/nginx/")
       ];
 
-      imports =
-        [
-          self.systemModules.sysctl
-          self.systemModules.nix-path
-          self.systemModules.logind
-          self.systemModules.uwsm
-          self.systemModules.apt-packages
-          self.systemModules.chrome-policies
-          self.systemModules.compat
-          common.modules.generic.chrome-policies
+      imports = [
+        self.systemModules.sysctl
+        self.systemModules.nix-path
+        self.systemModules.logind
+        self.systemModules.uwsm
+        self.systemModules.apt-packages
+        self.systemModules.chrome-policies
+        self.systemModules.compat
+        common.modules.generic.chrome-policies
 
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/firewall.nix"
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/nix.nix"
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/programs/ssh.nix"
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/security-wrappers.nix"
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/security/sudo.nix"
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/userborn.nix"
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/users-groups.nix"
-          "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/openssh.nix"
-        ]
-        ++ map (path: nixosModulesPath + path) [
-          "/misc/meta.nix"
-          "/misc/ids.nix"
-          "/security/acme/"
-          "/security/sudo.nix"
-          "/security/wrappers/"
-          "/config/nix.nix"
-          "/config/nix-channel.nix"
-          "/config/nix-flakes.nix"
-          "/config/nix-remote-build.nix"
-          "/misc/nixpkgs-flake.nix"
-          "/services/system/userborn.nix"
-          "/system/build.nix"
-        ];
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/firewall.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/nix.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/programs/ssh.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/security-wrappers.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/security/sudo.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/userborn.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/users-groups.nix"
+        "${common.inputs.system-manager}/nix/modules/upstream/nixpkgs/openssh.nix"
+      ]
+      ++ map (path: nixosModulesPath + path) [
+        "/misc/meta.nix"
+        "/misc/ids.nix"
+        "/security/acme/"
+        "/security/sudo.nix"
+        "/security/wrappers/"
+        "/config/nix.nix"
+        "/config/nix-channel.nix"
+        "/config/nix-flakes.nix"
+        "/config/nix-remote-build.nix"
+        "/misc/nixpkgs-flake.nix"
+        "/services/system/userborn.nix"
+        "/system/build.nix"
+      ];
 
       options = {
         lib = lib.mkOption {

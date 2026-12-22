@@ -16,8 +16,7 @@
     {
       key = "swan-lake-common.modules.home.herdr-slice";
 
-      options.programs.herdr-slice.enable =
-        lib.mkEnableOption "app-herdr.slice (memory-capped herdr-core terminals)";
+      options.programs.herdr-slice.enable = lib.mkEnableOption "app-herdr.slice (memory-capped herdr-core terminals)";
 
       config = lib.mkIf config.programs.herdr-slice.enable {
         # Named app-herdr.slice so systemd nests it under the user app.slice.
