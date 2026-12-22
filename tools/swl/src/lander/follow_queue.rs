@@ -1,5 +1,5 @@
-//! `swl land --follow`, queued: the lander's queue, live, read from its
-//! files: on a terminal a table of the entries (and those that left the
+//! `swl land --follow` without `--foreground`: the lander's queue, live,
+//! read from its files: on a terminal a table of the entries (and those that left the
 //! queue since following began) redrawn in place, with the newest lines of
 //! the lander's log under it; elsewhere the log's lines as they come. It
 //! ends once the queue has no work and no run is in flight, with the table

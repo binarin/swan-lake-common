@@ -91,7 +91,7 @@ swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander's merge train: a leg per repo, one CI round each, merge commits on master, consumers relocked, common promoted, no bump MRs; returns at once
 swl land swan-lake#12 nixos-config#20     # a shared change (swan-lake#12 names swan-lake-common#5) and an unrelated MR: one train
 swl land --direct [--force] swan-lake#12  # on its own: merges, promotes, finalizes, the owner pushing each MR to its base, first in its lane; --force implies --direct; cancels a running train not yet landing
-swl land [swan-lake#12] --follow          # queued, then the lander's queue live until it has no work (-f); Ctrl-C ends only the view
+swl land [swan-lake#12] --follow          # queued, then the lander's queue live until it has no work; -f for short; Ctrl-C ends only the view
 swl land --all [--dry-run|--yes] [--follow] # every change that is ready (open MRs that wait only on the owner or CI, with what their swl.toml names): listed with what is left out and why, queued after y/N
 swl land --drop swan-lake#12              # out of the lander's queue
 swl land --log [swan-lake#12]             # the lander's newest log, or an entry's lines in every log
@@ -1536,8 +1536,9 @@ A workspace without checkouts says `no checkouts`; one that cannot be read,
 
 ### Following: `status --follow`, `ls --follow`
 
-With `--follow` (`-f`), both read again every `--interval` seconds (at least 1) and redraw as CI,
-the mirror and the forge move, with a log of the changes. They are
+With `--follow` (`-f`), both read again every `--interval` seconds (at
+least 1) and redraw as CI, the mirror and the forge move, with a log of
+the changes. They are
 read-only: they act on nothing and take no land or bump lock. On a
 terminal they run until Ctrl-C, or `--timeout` seconds, or, with
 `--until-settled`, until no row waits for nobody (an `unknown` row counts
@@ -2367,10 +2368,9 @@ workspace, including a differently cased or zero-padded name (not a ticket-prefi
 search); ambiguity is an error. This is an existing-operation lookup, unlike `start`'s duplicate-name
 refusal.
 
-`--follow` (`-f`) follows what the mode runs: queued, the lander's queue
-until it has no work (see [The lander](#the-lander)); with `--foreground`,
-the in-process run (see
-[Following in-process](#following-in-process---foreground---follow)).
+`--follow` (`-f`) shows the lander's queue live until it has no work (see
+[The lander](#the-lander)); with `--foreground`, it follows the in-process
+run (see [Following in-process](#following-in-process---foreground---follow)).
 
 Common's MR alone (`swl land swan-lake-common#5`, without `--workspace`)
 lands in a consumer checkout of common, `swan-lake-common`, which a
@@ -2882,7 +2882,8 @@ than its base (one that is detached or on its base holds no change). A
 refusal queues nothing.
 
 `--timeout` and `--interval` are refused without `--foreground`, and
-`--follow` with `--all --dry-run`, which queues nothing; queueing, `--drop` and `--log` exit 0, or 2 on errors.
+`--follow` is refused with `--all --dry-run`, which queues nothing;
+queueing, `--drop` and `--log` exit 0, or 2 on errors.
 
 After each look that landed something (a train, or an entry landed on its
 own, also one found merged already), the lander runs `swl views` quietly,
@@ -3451,14 +3452,15 @@ same branch. A run (but a dry run) locks every repo of the config, as
 `land` locks its repos (see [Landing](#landing)): a second `bump`, or a
 `land` of any of them, stops before it writes anything. `--follow` (`-f`)
 keeps going where a step waits for nobody (CI of the bump MRs, the mirror,
-the forge), as `land --foreground --follow` does (see [Landing](#landing)): `--timeout` the
-whole run's, 3600 s by default; while it waits, every `--interval` it reads
+the forge), as `land --foreground --follow` does (see
+[Following in-process](#following-in-process---foreground---follow)):
+`--timeout` the whole run's, 3600 s by default; while it waits, every `--interval` it reads
 common's master and promotion branch on the forge and each consumer's bump
 MR, its head and CI, and runs `bump` again when they changed (and at least
 every minute); a table with the row `bump` on a terminal. A run that fails
 (one of its consumers, a fetch) is tried again at the next `--interval`,
-as `land --foreground --follow` tries one again: the bump fails after 3 in a row, or at
-the deadline.
+as `land --foreground --follow` tries one again: the bump fails after 3 in
+a row, or at the deadline.
 
 In the table, here and where `land` runs a bump, the row `bump` (`every
 repo`) says how far it is, `N/M consumers merged`, and the first clause of

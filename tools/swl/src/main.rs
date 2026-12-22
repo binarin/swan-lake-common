@@ -368,7 +368,7 @@ enum Commands {
             short = 'f',
             conflicts_with_all = ["drop", "log"],
             help = "Follow until done: the lander's queue, or the --foreground run",
-            long_help = "Queued: show the lander's queue live until it has no work; Ctrl-C ends only the view. With --foreground: look again every --interval while the next step waits for nobody, until everything has landed, a step waits for the owner or anyone, or --timeout passes; when everything has landed and a consumer is behind common's promotion branch, it then runs swl bump."
+            long_help = "Follow until done: the lander's queue, or the --foreground run. Ctrl-C ends only the view, not the landings. With --foreground, once everything has landed and a consumer is behind common's promotion branch, it runs swl bump."
         )]
         follow: bool,
         #[arg(
