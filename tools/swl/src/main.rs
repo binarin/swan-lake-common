@@ -2110,12 +2110,13 @@ fn main() -> ExitCode {
     logging::init(shim, style::stderr_colored());
     // A removed current directory fails git and direnv in ways that do not
     // say so: refused at once, but by the shims (nix's to say), the
-    // commands that only print and `swl cd`, the way out.
-    let prints = matches!(
+    // commands that only print, and `swl cd`, which leaves the removed
+    // directory.
+    let exempt = matches!(
         cli.command,
         Commands::Hook { .. } | Commands::Cd { .. } | Commands::AgentHooks { .. }
     );
-    let ran = match shim || prints {
+    let ran = match shim || exempt {
         true => run(cli),
         false => workspace_location::current_dir().and_then(|_| run(cli)),
     };
