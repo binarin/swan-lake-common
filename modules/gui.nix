@@ -171,7 +171,7 @@
             ];
           })
           (lib.mkIf config.programs.telegram-desktop.enable {
-            home.packages = [ pkgs.telegram-desktop-tray-remap ];
+            home.packages = [ pkgs.telegram-desktop-niri ];
             impermanence.local-directories = [ ".local/share/TelegramDesktop" ];
           })
           (lib.mkIf config.programs.thunderbird.enable {
