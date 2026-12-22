@@ -13,6 +13,7 @@ in
       commonSelf.flakeModules.configured-pkgs
       commonSelf.flakeModules.swl
       commonSelf.flakeModules.ci-matrix
+      commonSelf.flakeModules.format
       inputs.flake-parts.flakeModules.flakeModules
     ];
   };

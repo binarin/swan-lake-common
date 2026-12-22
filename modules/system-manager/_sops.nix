@@ -3,7 +3,12 @@ common:
 { ... }:
 {
   flake.systemModules.sops =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.sops;
       users = config.users.users;
@@ -58,7 +63,13 @@ common:
               description = "Path where secrets are symlinked to.";
             };
             format = lib.mkOption {
-              type = lib.types.enum [ "yaml" "json" "binary" "dotenv" "ini" ];
+              type = lib.types.enum [
+                "yaml"
+                "json"
+                "binary"
+                "dotenv"
+                "ini"
+              ];
               default = cfg.defaultSopsFormat;
               description = "File format used to decrypt the sops secret.";
             };
@@ -193,12 +204,14 @@ common:
         };
 
         placeholder = lib.mkOption {
-          type = lib.types.attrsOf (lib.types.mkOptionType {
-            name = "coercibleToString";
-            description = "value that can be coerced to string";
-            check = lib.strings.isConvertibleWithToString;
-            merge = lib.mergeEqualOption;
-          });
+          type = lib.types.attrsOf (
+            lib.types.mkOptionType {
+              name = "coercibleToString";
+              description = "value that can be coerced to string";
+              check = lib.strings.isConvertibleWithToString;
+              merge = lib.mergeEqualOption;
+            }
+          );
           default = { };
           visible = false;
         };
@@ -245,8 +258,16 @@ common:
         };
 
         log = lib.mkOption {
-          type = lib.types.listOf (lib.types.enum [ "keyImport" "secretChanges" ]);
-          default = [ "keyImport" "secretChanges" ];
+          type = lib.types.listOf (
+            lib.types.enum [
+              "keyImport"
+              "secretChanges"
+            ]
+          );
+          default = [
+            "keyImport"
+            "secretChanges"
+          ];
           description = "What to log.";
         };
 
@@ -321,12 +342,12 @@ common:
             default =
               if config.services.openssh.enable or false then
                 map (e: e.path) (
-                  lib.filter (
-                    e: e.type == "ed25519" && !(lib.hasPrefix "/run/secrets" e.path)
-                  ) (config.services.openssh.hostKeys or [])
+                  lib.filter (e: e.type == "ed25519" && !(lib.hasPrefix "/run/secrets" e.path)) (
+                    config.services.openssh.hostKeys or [ ]
+                  )
                 )
               else
-                [];
+                [ ];
             description = "Paths to ssh keys added as age keys.";
           };
         };
@@ -340,7 +361,7 @@ common:
 
           sshKeyPaths = lib.mkOption {
             type = lib.types.listOf lib.types.path;
-            default = [];
+            default = [ ];
             description = "Path to ssh keys added as GPG keys.";
           };
 
@@ -398,15 +419,17 @@ common:
             Type = "oneshot";
             RemainAfterExit = true;
           };
-          script = let
-            escapedKeyFile = lib.escapeShellArg cfg.age.keyFile;
-          in ''
-            if [[ ! -f ${escapedKeyFile} ]]; then
-              echo generating machine-specific age key...
-              mkdir -p $(dirname ${escapedKeyFile})
-              ${pkgs.age}/bin/age-keygen -o ${escapedKeyFile}
-            fi
-          '';
+          script =
+            let
+              escapedKeyFile = lib.escapeShellArg cfg.age.keyFile;
+            in
+            ''
+              if [[ ! -f ${escapedKeyFile} ]]; then
+                echo generating machine-specific age key...
+                mkdir -p $(dirname ${escapedKeyFile})
+                ${pkgs.age}/bin/age-keygen -o ${escapedKeyFile}
+              fi
+            '';
         };
       };
     };

@@ -5,7 +5,12 @@
 }:
 {
   flake.systemModules.yum-packages =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.bentos.yum.packages;
     in
@@ -14,7 +19,10 @@
         type = lib.types.listOf lib.types.str;
         default = [ ];
         description = "Packages to ensure are installed via yum.";
-        example = [ "python3-pip" "htop" ];
+        example = [
+          "python3-pip"
+          "htop"
+        ];
       };
 
       config = lib.mkIf (cfg != [ ]) {

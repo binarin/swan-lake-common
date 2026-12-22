@@ -24,7 +24,8 @@ common:
           systemManagerConfig = config;
           osClass = null;
           modulesPath = toString "${common.inputs.home-manager}/modules";
-        } // cfg.extraSpecialArgs;
+        }
+        // cfg.extraSpecialArgs;
 
         modules = [
           ({ name, ... }: {
@@ -42,7 +43,8 @@ common:
               home = {
                 username = config.users.users.${name}.name;
                 homeDirectory = config.users.users.${name}.home;
-              } // lib.optionalAttrs (config.users.users.${name}.uid != null) {
+              }
+              // lib.optionalAttrs (config.users.users.${name}.uid != null) {
                 uid = config.users.users.${name}.uid;
               };
 
@@ -50,9 +52,7 @@ common:
 
               # Only the host's own swaylock authenticates through the host's
               # PAM stack (swaylock-host in modules/nixpkgs.nix).
-              programs.swaylock.package = lib.mkIf (pkgs ? swaylock-host) (
-                lib.mkDefault pkgs.swaylock-host
-              );
+              programs.swaylock.package = lib.mkIf (pkgs ? swaylock-host) (lib.mkDefault pkgs.swaylock-host);
             };
           })
         ];
@@ -128,38 +128,39 @@ common:
               TimeoutStartSec = "5m";
               SyslogIdentifier = "hm-activate-${username}";
               User = username;
-              ExecStart = let
-                systemctl = "XDG_RUNTIME_DIR=\${XDG_RUNTIME_DIR:-/run/user/$UID} systemctl";
-                sed = "${pkgs.gnused}/bin/sed";
-                exportedSystemdVariables = lib.concatStringsSep "|" [
-                  "DBUS_SESSION_BUS_ADDRESS"
-                  "DISPLAY"
-                  "WAYLAND_DISPLAY"
-                  "XAUTHORITY"
-                  "XDG_RUNTIME_DIR"
-                ];
-                setupEnv = pkgs.writeScript "hm-setup-env" ''
-                  #! ${pkgs.runtimeShell} -e
+              ExecStart =
+                let
+                  systemctl = "XDG_RUNTIME_DIR=\${XDG_RUNTIME_DIR:-/run/user/$UID} systemctl";
+                  sed = "${pkgs.gnused}/bin/sed";
+                  exportedSystemdVariables = lib.concatStringsSep "|" [
+                    "DBUS_SESSION_BUS_ADDRESS"
+                    "DISPLAY"
+                    "WAYLAND_DISPLAY"
+                    "XAUTHORITY"
+                    "XDG_RUNTIME_DIR"
+                  ];
+                  setupEnv = pkgs.writeScript "hm-setup-env" ''
+                    #! ${pkgs.runtimeShell} -e
 
-                  # Source nix environment without a full login shell
-                  # (login shell sources /etc/profile.d/* which may contain
-                  # broken scripts on hosts managed by other tools)
-                  if [ -e '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
-                    . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
-                  fi
-                  export PATH="/run/current-system/sw/bin:$PATH"
+                    # Source nix environment without a full login shell
+                    # (login shell sources /etc/profile.d/* which may contain
+                    # broken scripts on hosts managed by other tools)
+                    if [ -e '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh' ]; then
+                      . '/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh'
+                    fi
+                    export PATH="/run/current-system/sw/bin:$PATH"
 
-                  # If the user is logged in, import variables from their current
-                  # session environment.
-                  eval "$(
-                    ${systemctl} --user show-environment 2> /dev/null \
-                    | ${sed} -En '/^(${exportedSystemdVariables})=/s/^/export /p'
-                  )"
+                    # If the user is logged in, import variables from their current
+                    # session environment.
+                    eval "$(
+                      ${systemctl} --user show-environment 2> /dev/null \
+                      | ${sed} -En '/^(${exportedSystemdVariables})=/s/^/export /p'
+                    )"
 
-                  exec "$1/activate"
-                '';
-              in
-              "${setupEnv} ${activationPackage}";
+                    exec "$1/activate"
+                  '';
+                in
+                "${setupEnv} ${activationPackage}";
             };
 
             environment = lib.mkMerge [

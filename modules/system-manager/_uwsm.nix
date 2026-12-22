@@ -5,7 +5,12 @@
 }:
 {
   flake.systemModules.uwsm =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.programs.uwsm;
       uwsmPkg = cfg.package;
@@ -31,7 +36,12 @@
           wrapper = pkgs.writeShellScript "uwsm-${name}" ''
             export UWSM_BIN="${lib.getExe uwsmPkg}"
             ${value.preExec}
-            exec ${if value.execCommand != null then value.execCommand else "$UWSM_BIN start -N ${name} -D ${name} -C ${name} -e -- ${value.binPath} ${lib.escapeShellArgs value.extraArgs}"}
+            exec ${
+              if value.execCommand != null then
+                value.execCommand
+              else
+                "$UWSM_BIN start -N ${name} -D ${name} -C ${name} -e -- ${value.binPath} ${lib.escapeShellArgs value.extraArgs}"
+            }
           '';
           desktop = pkgs.writeTextFile {
             name = "${name}-uwsm-desktop";
@@ -47,7 +57,9 @@
             destination = "/share/wayland-sessions/${name}-uwsm.desktop";
           };
         in
-        { inherit wrapper desktop; };
+        {
+          inherit wrapper desktop;
+        };
 
       compositorEntries = lib.mapAttrs mk_uwsm_desktop_entry cfg.waylandCompositors;
     in
@@ -103,37 +115,44 @@
       config = lib.mkIf cfg.enable {
         environment.systemPackages = [ uwsmPkg ];
 
-        environment.etc = userUnitEtcEntries // userPresetEtcEntries // {
-          "profile.d/zz-prefer-nix-paths.sh".text = ''
-            # Reorder PATH, XDG_DATA_DIRS, XDG_CONFIG_DIRS to prefer nix paths
-            __reorder_paths() {
-              local IFS=:
-              local -a nix_paths=() other_paths=()
-              for p in $1; do
-                case "$p" in
-                  /home/*|/nix/*) nix_paths+=("$p") ;;
-                  *) other_paths+=("$p") ;;
-                esac
-              done
-              local result=""
-              for p in "''${nix_paths[@]}" "''${other_paths[@]}"; do
-                [ -n "$p" ] && result="''${result:+$result:}$p"
-              done
-              echo "$result"
-            }
+        environment.etc =
+          userUnitEtcEntries
+          // userPresetEtcEntries
+          // {
+            "profile.d/zz-prefer-nix-paths.sh".text = ''
+              # Reorder PATH, XDG_DATA_DIRS, XDG_CONFIG_DIRS to prefer nix paths
+              __reorder_paths() {
+                local IFS=:
+                local -a nix_paths=() other_paths=()
+                for p in $1; do
+                  case "$p" in
+                    /home/*|/nix/*) nix_paths+=("$p") ;;
+                    *) other_paths+=("$p") ;;
+                  esac
+                done
+                local result=""
+                for p in "''${nix_paths[@]}" "''${other_paths[@]}"; do
+                  [ -n "$p" ] && result="''${result:+$result:}$p"
+                done
+                echo "$result"
+              }
 
-            export PATH="$(__reorder_paths "$PATH")"
-            export XDG_DATA_DIRS="$(__reorder_paths "''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}")"
-            export XDG_CONFIG_DIRS="$(__reorder_paths "''${XDG_CONFIG_DIRS:-/etc/xdg}")"
-            unset -f __reorder_paths
-          '';
-        };
+              export PATH="$(__reorder_paths "$PATH")"
+              export XDG_DATA_DIRS="$(__reorder_paths "''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}")"
+              export XDG_CONFIG_DIRS="$(__reorder_paths "''${XDG_CONFIG_DIRS:-/etc/xdg}")"
+              unset -f __reorder_paths
+            '';
+          };
 
         systemd.tmpfiles.rules = lib.mkIf (cfg.waylandCompositors != { }) (
-          lib.concatLists (lib.mapAttrsToList (name: v: [
-            "d /usr/local/share/wayland-sessions 0755 root root -"
-            "L+ /usr/local/share/wayland-sessions/${name}-uwsm.desktop - - - - ${compositorEntries.${name}.desktop}/share/wayland-sessions/${name}-uwsm.desktop"
-          ]) cfg.waylandCompositors)
+          lib.concatLists (
+            lib.mapAttrsToList (name: v: [
+              "d /usr/local/share/wayland-sessions 0755 root root -"
+              "L+ /usr/local/share/wayland-sessions/${name}-uwsm.desktop - - - - ${
+                compositorEntries.${name}.desktop
+              }/share/wayland-sessions/${name}-uwsm.desktop"
+            ]) cfg.waylandCompositors
+          )
         );
       };
     };

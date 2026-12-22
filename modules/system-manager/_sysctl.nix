@@ -1,7 +1,12 @@
 { self, ... }:
 {
   flake.systemModules.sysctl =
-    { lib, pkgs, config, ... }:
+    {
+      lib,
+      pkgs,
+      config,
+      ...
+    }:
     let
       cfg = config.boot.kernel.sysctl;
 
