@@ -160,6 +160,18 @@ window#waybar {
     background: {{ zenburn.yellow_minus_2 }};
 }
 
+#custom-meeting-recorder {
+    border-radius: 5px;
+    margin: 1px 2px;
+    padding: 0 0.5em;
+    background: {{ zenburn.bg_plus_1 }};
+}
+
+#custom-meeting-recorder.recording {
+    background: {{ zenburn.red_minus_3 }};
+    color: {{ zenburn.fg_plus_1 }};
+}
+
 tooltip {
   background: {{ zenburn.bg }};
   border: 2px solid {{ zenburn.cyan }};

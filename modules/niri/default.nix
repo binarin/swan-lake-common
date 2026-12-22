@@ -86,9 +86,9 @@
   # niri's config.kdl is linked from the swan-lake-common checkout, so edits
   # apply at once: the configuration names that checkout `swan-lake-common` in
   # home.localCheckoutLinks.checkouts (null: the store copy). config.kdl
-  # includes two files from its directory: dynamic-binds.kdl, which niri-desk
-  # writes, and dynamic-outputs.kdl, the outputs' settings, which the
-  # configuration provides. Mod+Semicolon runs `sshmenu`, which the
+  # includes three files from its directory: dynamic-binds.kdl, which niri-desk
+  # writes, dynamic-outputs.kdl, the outputs' settings, which the
+  # configuration provides, and meeting-recorder.kdl, meeting-recorder's keys. Mod+Semicolon runs `sshmenu`, which the
   # configuration provides too.
   flake.homeModules.niri =
     {
@@ -109,6 +109,7 @@
         self.homeModules.swayidle
         self.homeModules.niri-desk
         self.homeModules.desk-tracker
+        self.homeModules.meeting-recorder
         self.homeModules.wprintidle
         self.homeModules.herdr-slice
       ];
