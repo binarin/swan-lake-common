@@ -22,7 +22,15 @@ let
       # Tools a Pi tool registers or unregisters mid-turn (registerTool,
       # registerMcpServer) otherwise stay invisible to Claude Code until the
       # next user message. Local until it lands upstream (SL-0053).
-      patches = [ ./pi-claude-bridge-midturn-tools.patch ];
+      #
+      # Claude Code 2.1.349 and later keep a unicode escape the model writes
+      # in a tool argument, such as \u00e9, as typed instead of decoding it.
+      # The bridge passes on the arguments Claude Code runs and records, so
+      # only the test's expectation changes. Local until it lands upstream.
+      patches = [
+        ./pi-claude-bridge-midturn-tools.patch
+        ./pi-claude-bridge-literal-escapes.patch
+      ];
 
       nodejs = nodejs_24;
       npmDepsHash = "sha256-CPwQO76XLihf2sSb5g1BeGKeVvBog7SrXEuNkFQNzQ0=";
