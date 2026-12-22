@@ -1,0 +1,14 @@
+diff --git a/tests/unit-tool-call-args.mjs b/tests/unit-tool-call-args.mjs
+index a8382c9..3b46275 100644
+--- a/tests/unit-tool-call-args.mjs
++++ b/tests/unit-tool-call-args.mjs
+@@ -71,7 +71,8 @@ it("pi runs tools with Claude Code's converted arguments and the next prompt reu
+ 	const user = (content) => ({ role: "user", content, timestamp: 1 });
+ 	const first = await call([user("call the tools")]);
+ 	assert.deepEqual(first.content.filter((b) => b.type === "toolCall").map((b) => b.arguments), [
+-		{ display: { name: "step 1" }, count: 5, enabled: true, note: "café" },
++		// Claude Code 2.1.349 and later keep a written \u00e9 as typed.
++		{ display: { name: "step 1" }, count: 5, enabled: true, note: "caf\\u00e9" },
+ 		{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] },
+ 	]);
+ 	const results = first.content.filter((b) => b.type === "toolCall")
