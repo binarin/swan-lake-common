@@ -9,9 +9,12 @@ let
       version = "0.1.0";
       src = ../tools/niri-desk;
       cargoLock.lockFile = ../tools/niri-desk/Cargo.lock;
-      # The build runs the unit tests in src/ (niri-desk has no library
-      # target); tests.niri-desk runs fmt and clippy.
-      cargoTestFlags = [ "--bins" ];
+      # The build runs the unit tests in src/; tests.niri-desk runs fmt and
+      # clippy.
+      cargoTestFlags = [
+        "--lib"
+        "--bins"
+      ];
       meta.mainProgram = "niri-desk";
     };
 in
