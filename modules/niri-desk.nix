@@ -79,7 +79,7 @@ in
                       "force"
                       "default"
                     ];
-                    description = "force: every link, local files included, opens in this browser. default: it replaces the default browser, smart-browser-chooser's rules still apply.";
+                    description = "force: every link, local files included, opens in this browser. default: it replaces the default browser, smart-browser-chooser's rules still apply, and a rule to this browser opens it in this profile.";
                   };
                   browser = mkOption {
                     type = types.str;

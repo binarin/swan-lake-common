@@ -53,11 +53,25 @@ in
       packages.org-capture-extension = pkgs.callPackage orgCaptureExtensionFn { };
     };
 
+  # Policies go here rather than into home-manager's programs.firefox.policies:
+  # Firefox reads /etc/firefox/policies/policies.json in place of the policies
+  # built into the package, so on a machine with this module home-manager's
+  # would be ignored.
   flake.nixosModules.firefox =
     {
       pkgs,
       ...
     }:
+    let
+      # Installed from addons.mozilla.org in every profile; Firefox updates them.
+      amoExtensions = {
+        "{3c078156-979c-498b-8990-85f7987dd929}" = "sidebery";
+        "{531906d3-e22f-4a6c-a102-8057b88a1a63}" = "single-file";
+        "{446900e4-71c2-419f-a6a7-df9c091e268b}" = "bitwarden-password-manager";
+        "myallychou@gmail.com" = "youtube-recommended-videos";
+        "{08f0f80f-2b26-4809-9267-287a5bdda2da}" = "tubearchivist-companion";
+      };
+    in
     {
       key = "swan-lake-common.modules.nixos.firefox";
 
@@ -72,10 +86,19 @@ in
             "ru"
             "es-ES"
           ];
+          policies.ExtensionSettings = builtins.mapAttrs (_: slug: {
+            installation_mode = "force_installed";
+            install_url = "https://addons.mozilla.org/firefox/downloads/latest/${slug}/latest.xpi";
+          }) amoExtensions;
         };
       };
     };
 
+  # Every profile declared in programs.firefox.profiles gets the settings,
+  # userChrome.css and packaged extensions below, each overridable per
+  # profile. The personal profile is the default one, which plain `firefox`
+  # opens; other profiles are started with `-P <name> --name firefox-<name>`
+  # so that each has its own Wayland app id.
   flake.homeModules.firefox =
     {
       config,
@@ -83,17 +106,65 @@ in
       pkgs,
       ...
     }:
+    let
+      baseSettings = {
+        "xpinstall.signatures.required" = false;
+        "browser.aboutConfig.showWarning" = false;
+        "browser.legacyUserProfileCustomizations.stylesheets" = true;
+        "browser.search.suggest.enabled" = true;
+        "browser.sessionstore.restore_on_demand" = true;
+        "browser.sessionstore.restore_pinned_tabs_on_demand" = false;
+        "browser.startup.page" = 3;
+        "browser.tabs.closeWindowWithLastTab" = false;
+        "browser.tabs.hoverPreview.enabled" = true;
+        "browser.urlbar.suggest.searches" = true;
+        "devtools.chrome.enabled" = true;
+        "devtools.debugger.prompt-connection" = false;
+        "devtools.debugger.remote-enabled" = true;
+        # The built-in theme following the system colour scheme, which the
+        # next pref forces to dark. It must be an int: Firefox ignores a bool.
+        "extensions.activeThemeID" = "default-theme@mozilla.org";
+        "ui.systemUsesDarkTheme" = 1;
+        "extensions.autoDisableScopes" = 0;
+        "font.minimum-size.x-western" = 16;
+        "font.size.monospace.x-western" = 16;
+        "gfx.webrender.all" = true;
+        "intl.accept_languages" = "en,nl,ru";
+        "layers.acceleration.force-enabled" = true;
+        "media.autoplay.blocking_policy" = 2;
+        "media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled" = true;
+        "network.protocol-handler.external.zoommtg" = false;
+        "privacy.clearOnShutdown_v2.cookiesAndStorage" = false;
+        "privacy.clearOnShutdown_v2.historyFormDataAndDownloads" = false;
+        "privacy.sanitize.sanitizeOnShutdown" = false;
+        "sidebar.revamp" = true;
+        "sidebar.verticalTabs" = false;
+        "svg.context-properties.content.enabled" = true;
+        "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
+        "toolkit.tabbox.switchByScrolling" = false;
+        "ui.key.chromeAccess" = 3; # Ctrl-Shift
+        "ui.key.contentAccess" = 5; # Alt-Shift
+        "ui.key.menuAccessKey" = -1;
+      };
+    in
     {
       key = "swan-lake-common.modules.home.firefox";
-      imports = [
-        self.homeModules.stylix
-      ];
+
+      # Extends home-manager's profile submodule, so the base applies to
+      # profiles that consumers declare too.
+      options.programs.firefox.profiles = lib.mkOption {
+        type = lib.types.attrsOf (
+          lib.types.submodule {
+            userChrome = lib.mkDefault (builtins.readFile ./userChrome.css);
+            extensions.packages = [
+              self.packages.${pkgs.stdenv.hostPlatform.system}.org-capture-extension
+            ];
+            settings = lib.mapAttrs (_: lib.mkDefault) baseSettings;
+          }
+        );
+      };
 
       config = {
-        stylix.targets.firefox.enable = true;
-        stylix.targets.firefox.profileNames = [ "dev-edition-default" ];
-        stylix.targets.firefox.firefoxGnomeTheme.enable = true;
-
         impermanence.local-directories = [ ".config/mozilla/firefox" ];
 
         home.packages = [
@@ -109,55 +180,11 @@ in
           enable = true;
           package = pkgs.firefox-devedition;
           configPath = "${config.xdg.configHome}/mozilla/firefox";
+          # The personal profile. Its path is the name of an existing profile
+          # directory: renaming it would start an empty profile.
           profiles.dev-edition-default = {
             id = 0;
             isDefault = true;
-
-            userChrome = (builtins.readFile ./userChrome.css);
-
-            userContent = "";
-
-            extensions.packages = [
-              self.packages.${pkgs.stdenv.hostPlatform.system}.org-capture-extension
-            ];
-
-            settings = {
-              "xpinstall.signatures.required" = false;
-              "browser.aboutConfig.showWarning" = false;
-              "browser.legacyUserProfileCustomizations.stylesheets" = true;
-              "browser.search.suggest.enabled" = true;
-              "browser.sessionstore.restore_on_demand" = true;
-              "browser.sessionstore.restore_pinned_tabs_on_demand" = false;
-              "browser.startup.page" = 3;
-              "browser.tabs.closeWindowWithLastTab" = false;
-              "browser.tabs.hoverPreview.enabled" = true;
-              "browser.urlbar.suggest.searches" = true;
-              "devtools.chrome.enabled" = true;
-              "devtools.debugger.prompt-connection" = false;
-              "devtools.debugger.remote-enabled" = true;
-              "extensions.activeThemeID" = "default-theme@mozilla.org";
-              "extensions.autoDisableScopes" = 0;
-              "ui.systemUsesDarkTheme" = true;
-              "font.minimum-size.x-western" = lib.mkForce 16;
-              "font.size.monospace.x-western" = lib.mkForce 16;
-              "gfx.webrender.all" = true;
-              "intl.accept_languages" = "en,nl,ru";
-              "layers.acceleration.force-enabled" = true;
-              "media.autoplay.blocking_policy" = 2;
-              "media.videocontrols.picture-in-picture.enable-when-switching-tabs.enabled" = true;
-              "network.protocol-handler.external.zoommtg" = false;
-              "privacy.clearOnShutdown_v2.cookiesAndStorage" = false;
-              "privacy.clearOnShutdown_v2.historyFormDataAndDownloads" = false;
-              "privacy.sanitize.sanitizeOnShutdown" = false;
-              "sidebar.revamp" = true;
-              "sidebar.verticalTabs" = false;
-              "svg.context-properties.content.enabled" = true;
-              "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
-              "toolkit.tabbox.switchByScrolling" = false;
-              "ui.key.chromeAccess" = 3; # Ctrl-Shift
-              "ui.key.contentAccess" = 5; # Alt-Shift
-              "ui.key.menuAccessKey" = -1;
-            };
           };
         };
       };

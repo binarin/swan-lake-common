@@ -38,7 +38,8 @@ impl Browser {
 pub enum ProjectMode {
     /// Everything opens in the project's browser; rules are not consulted.
     Force,
-    /// The project's browser replaces the default browser; rules still apply.
+    /// The project's browser replaces the default browser; rules still apply,
+    /// and a rule to the project's browser opens it in the project's profile.
     Default,
 }
 
@@ -182,8 +183,9 @@ impl Config {
     /// Picks the browser for `url` in `project`. A project in `force` mode
     /// takes everything. Otherwise rule kinds are tried in a fixed order:
     /// file patterns, then any other local file (default browser), then host
-    /// patterns, then host+path patterns, then the default browser; a project
-    /// in `default` mode replaces the default browser.
+    /// patterns, then host+path patterns, then the default browser. A project
+    /// in `default` mode replaces the default browser, and a rule that picks
+    /// the project's browser gets the project's profile.
     pub fn decide<'a>(&'a self, url: &str, project: &'a str) -> Decision<'a> {
         let setting = self.projects.get(project);
         // A bare absolute path is a local file: foot strips file:// from
@@ -209,12 +211,19 @@ impl Config {
             Some(p) => (p.browser.as_str(), p.profile.as_deref(), Some(project)),
             None => (self.default_browser.as_str(), None, None),
         };
+        // A rule naming the project's browser opens it in the project's
+        // profile.
+        let rule_profile = |browser: &str| {
+            setting
+                .filter(|p| p.browser == browser)
+                .and_then(|p| p.profile.as_deref())
+        };
 
         if let Some(file_url) = file_url {
             if let Some(rule) = self.files.iter().find(|r| r.regex.is_match(&file_url)) {
                 return Decision {
                     browser: &rule.browser,
-                    profile: None,
+                    profile: rule_profile(&rule.browser),
                     url: url.to_string(),
                     reason: Reason::File {
                         pattern: rule.regex.as_str(),
@@ -238,7 +247,7 @@ impl Config {
         if let Some(rule) = self.hosts.iter().find(|r| r.regex.is_match(host)) {
             return Decision {
                 browser: &rule.browser,
-                profile: None,
+                profile: rule_profile(&rule.browser),
                 url: url.to_string(),
                 reason: Reason::Host {
                     pattern: rule.regex.as_str(),
@@ -253,7 +262,7 @@ impl Config {
         {
             return Decision {
                 browser: &rule.browser,
-                profile: None,
+                profile: rule_profile(&rule.browser),
                 url: url.to_string(),
                 reason: Reason::HostPath {
                     pattern: rule.regex.as_str(),
@@ -363,24 +372,31 @@ mod tests {
                   "realSessionBus": true,
                   "profileArgs": ["-P", "{profile}", "--name", "firefox-{profile}"]
                 },
-                "chrome": { "command": ["google-chrome-stable"] }
+                "chrome": {
+                  "command": ["google-chrome-stable"],
+                  "profileArgs": ["--profile-directory={profile}"]
+                }
               },
               "defaultBrowser": "firefox",
               "projects": {
                 "booking": { "mode": "force", "browser": "chrome" },
                 "forcode": { "mode": "default", "browser": "firefox", "profile": "forcode" },
-                "work": { "mode": "default", "browser": "chrome" }
+                "work": { "mode": "default", "browser": "chrome" },
+                "office": { "mode": "default", "browser": "chrome", "profile": "Profile 1" }
               },
               "rules": {
                 "files": [
-                  { "pattern": "^file://.*GP_HTML.*\\.html$", "browser": "chrome" }
+                  { "pattern": "^file://.*GP_HTML.*\\.html$", "browser": "chrome" },
+                  { "pattern": "^file:///srv/firefox/", "browser": "firefox" }
                 ],
                 "hosts": [
                   { "pattern": "(^|\\.)okta(\\.|$)", "browser": "chrome" },
                   { "pattern": "^mail\\.google\\.com$", "browser": "chrome" },
-                  { "pattern": "\\.atlassian\\.net$", "browser": "chrome" }
+                  { "pattern": "\\.atlassian\\.net$", "browser": "chrome" },
+                  { "pattern": "^developer\\.mozilla\\.org$", "browser": "firefox" }
                 ],
                 "hostPaths": [
+                  { "pattern": "^github\\.com/mozilla/", "browser": "firefox" },
                   { "pattern": "^gitlab\\.com/b......-..m", "browser": "chrome" },
                   { "pattern": "^gitlab\\.com/oauth/authorize\\?client_id=790b322", "browser": "chrome" }
                 ]
@@ -641,6 +657,42 @@ mod tests {
         let (browser, _, _, reason) = decide_in("forcode", "/tmp/GP_HTML_1.html");
         assert_eq!(browser, "chrome");
         assert!(reason.starts_with("files pattern"), "{reason}");
+    }
+
+    #[test]
+    fn a_rule_to_the_projects_browser_uses_the_projects_profile() {
+        for (url, kind) in [
+            ("https://developer.mozilla.org/en-US/", "hosts"),
+            ("https://github.com/mozilla/gecko-dev", "hostPaths"),
+            ("/srv/firefox/index.html", "files"),
+        ] {
+            let (browser, profile, _, reason) = decide_in("forcode", url);
+            assert_eq!(
+                (browser.as_str(), profile.as_deref()),
+                ("firefox", Some("forcode")),
+                "{url}"
+            );
+            assert!(reason.starts_with(kind), "{url}: {reason}");
+            // Without a project profile the rule opens the plain browser.
+            for project in ["home", "unlisted", "work"] {
+                let (browser, profile, _, _) = decide_in(project, url);
+                assert_eq!(
+                    (browser.as_str(), profile),
+                    ("firefox", None),
+                    "{project} {url}"
+                );
+            }
+        }
+        let (browser, profile, _, _) = decide_in("office", "https://acme.okta.com/");
+        assert_eq!(
+            (browser.as_str(), profile.as_deref()),
+            ("chrome", Some("Profile 1"))
+        );
+        // A rule to another browser never takes the project's profile.
+        let (browser, profile, _, _) = decide_in("office", "https://developer.mozilla.org/");
+        assert_eq!((browser.as_str(), profile), ("firefox", None));
+        let (browser, profile, _, _) = decide_in("forcode", "https://acme.okta.com/");
+        assert_eq!((browser.as_str(), profile), ("chrome", None));
     }
 
     #[test]
