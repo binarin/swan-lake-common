@@ -2,6 +2,7 @@ mod agent_hooks;
 mod ancestry;
 mod behind_promoted;
 mod bump;
+mod cd;
 mod check;
 mod ci;
 mod ci_log;
@@ -572,7 +573,7 @@ Exit status:
         command: CiCommands,
     },
     #[command(
-        about = "Print the shell function swl, which cds into a new workspace",
+        about = "Print the shell function swl, which cds after start and cd",
         after_long_help = "Example:\n  eval \"$(swl hook zsh)\""
     )]
     Hook { shell: hook::Shell },
@@ -587,6 +588,13 @@ Exit status:
             help = "Arguments for the tool"
         )]
         args: Vec<OsString>,
+    },
+    #[command(about = "Change the shell to a workspace or checkout; fzf picks without arguments")]
+    Cd {
+        #[arg(help = "Workspace: name, ticket or path [default: pick with fzf]")]
+        workspace: Option<String>,
+        #[arg(help = "Checkout of it: name or unique prefix")]
+        checkout: Option<String>,
     },
     #[command(about = "Print the agent instructions bundled with this swl")]
     AgentHooks {
@@ -1198,6 +1206,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             | Commands::Check { .. }
             | Commands::Finalize { .. }
             | Commands::Hook { .. }
+            | Commands::Cd { .. }
             | Commands::AgentHooks { .. }
             | Commands::MergeDriver { .. }
             | Commands::LanderDaemon { .. }
@@ -2051,6 +2060,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             command: MergeDriverCommands::Version { base, ours, theirs },
         } => return merge_driver::run(&base, &ours, &theirs),
         Commands::Hook { shell } => print!("{}", hook::script(shell)),
+        Commands::Cd {
+            workspace,
+            checkout,
+        } => {
+            return cd::run(
+                &Config::load(config_flag)?,
+                workspace.as_deref(),
+                checkout.as_deref(),
+            );
+        }
         Commands::AgentHooks {
             command: AgentHooksCommands::Init,
         } => print!("{}", agent_hooks::bootstrap()),
@@ -2090,11 +2109,11 @@ fn main() -> ExitCode {
     style::init(cli.color, progress_to_stderr);
     logging::init(shim, style::stderr_colored());
     // A removed current directory fails git and direnv in ways that do not
-    // say so: refused at once, but by the shims (nix's to say) and the
-    // commands that only print.
+    // say so: refused at once, but by the shims (nix's to say), the
+    // commands that only print and `swl cd`, the way out.
     let prints = matches!(
         cli.command,
-        Commands::Hook { .. } | Commands::AgentHooks { .. }
+        Commands::Hook { .. } | Commands::Cd { .. } | Commands::AgentHooks { .. }
     );
     let ran = match shim || prints {
         true => run(cli),

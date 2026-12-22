@@ -111,7 +111,8 @@ swl experiment promote [<experiment>] [--dry-run] [--direct]   # a running exper
 swl experiment abandon [<experiment>] [--dry-run]   # its MR closed, the consumers' slots idle again by MRs, its branches cleaned up
 swl views [--no-fetch]                    # the configured views (master checkouts) fast-forwarded to their bases; swl's merge driver set in each source's git config
 swl merge-driver version %O %A %B         # git's merge driver swl-version for tools/swl/version.nix (interim until SL-493)
-swl hook zsh|bash                         # the shell function swl, which cds after start (and out of a removed workspace): eval "$(swl hook zsh)"
+swl cd [sl-60 [swan-lake]]                # the shell to a workspace or a checkout of it (name or unique prefix); fzf picks without arguments
+swl hook zsh|bash                         # the shell function swl, which cds after start and cd (and out of a removed workspace): eval "$(swl hook zsh)"
 swl agent-hooks show-document overview    # the agents' guide bundled with this swl; init: the paragraph for AGENTS.md
 ```
 
@@ -171,7 +172,7 @@ current-directory behavior (so `ws add` can build up an empty directory).
 The global `--config FILE` selects the repos config.
 
 Started in a directory that was removed (a shell left in a workspace that
-`land` or `ws remove` removed), every command but the shims, `hook` and
+`land` or `ws remove` removed), every command but the shims, `hook`, `cd` and
 `agent-hooks` refuses at once, exit 2: `the current directory is gone
 (removed, as a landed workspace is): cd to a directory that exists, such
 as the workspaces directory, and run swl again`. Git commands that need
@@ -754,12 +755,25 @@ just removed.
   else writes that directory's absolute path to the file named by
   `$SWL_CD_FILE`, as the file's only content (no newline), when the variable
   is set and not empty, and only on success. `start` (also with `--from`)
-  writes the first consumer's checkout, the one its `cd` hint names; `land`
+  writes the first consumer's checkout, the one its `cd` hint names; `cd`
+  the directory it selects (below); `land`
   (also with `--from`), `ws remove` and `ws prune`, when they removed the
   workspace that held the current directory (they say `cd out of it`),
   write the directory that held it, the workspaces directory. Without the
   variable (or with it empty) nothing is written; a failure to write is a
   warning.
+- `cd [<workspace> [<checkout>]]` selects a directory for the function to
+  change to, from any directory. `<workspace>` is a selector as above
+  (name, ticket or path; several matches are an error listing them), its
+  root the result; `<checkout>` one of its checkouts, by exact name or
+  unique prefix (`swan-lake-common` finds `swan-lake-common@common`).
+  Without arguments, fzf picks among every workspace below the workspaces
+  root and each of its checkouts: a line `<workspace>` or
+  `<workspace>/<checkout>`, the latter with its branch (or `detached`) in a
+  second, tab-separated column. With `SWL_CD_FILE` set the absolute path
+  goes there, else on stdout, so `cd "$(swl cd)"` works without the
+  function. fzf not on `PATH` is an error (exit 2); a pick cancelled (fzf's
+  exit 130, or 1 with nothing picked) exits 130 and writes nothing.
 
 `publish`, `check`, `ci env`, `finalize`, `land` and `refresh` are
 described under [Manifest and landing](#manifest-and-landing), `bump` under
