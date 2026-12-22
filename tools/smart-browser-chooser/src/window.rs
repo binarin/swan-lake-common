@@ -96,12 +96,12 @@ impl fmt::Display for Choice {
         match self {
             Choice::Skip { reason } => write!(f, "none looked for: {reason}"),
             Choice::Visible { window, workspace } => {
-                write!(f, "1, window {window} on {workspace}, which is shown")
+                write!(f, "window {window} on {workspace}, which is shown")
             }
             Choice::OnSlot { window, workspace } => {
-                write!(f, "2, window {window} on {workspace}, which is not shown")
+                write!(f, "window {window} on {workspace}, which is not shown")
             }
-            Choice::New { workspace } => write!(f, "3, a new window on {workspace}"),
+            Choice::New { workspace } => write!(f, "a new window on {workspace}"),
         }
     }
 }
@@ -127,8 +127,8 @@ pub fn choose(windows: &[Window], workspaces: &[Workspace], project: &str, app_i
             .and_then(placement_slot)
             .is_some_and(|(p, _)| p == project)
     };
-    // Only the slot's own name: niri-desk shows `PROJECT/4`, not a legacy
-    // workspace of home's.
+    // By name, not placement_slot: niri-desk shows `PROJECT/4`, never a
+    // pre-project name that placement_slot maps to home's slot 4.
     let slot_name = browser_slot.workspace_name(project);
     let on_slot = |ws: &Workspace| ws.name.as_deref() == Some(slot_name.as_str());
     let candidates: Vec<(&Window, &Workspace)> = windows
