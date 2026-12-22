@@ -61,8 +61,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// Not yet handed over to the transcriber's final step: the keep flag
-    /// may still change.
+    /// Stopped and still in the queue: the keep flag may still change.
     pub fn is_pending(&self) -> bool {
         matches!(self.state, State::Queued | State::Processing)
     }

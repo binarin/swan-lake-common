@@ -41,8 +41,8 @@ a stereo pair of the same signal would double its level. The default
 devices are read once, at the start; switching devices mid-meeting is not
 followed.
 
-The audio is 16-bit FLAC at `sampleRate` (48 kHz by default, PipeWire's
-usual rate). The transcriber resamples and mixes it down itself.
+The audio is 16-bit FLAC at `sampleRate`. The transcriber resamples and
+mixes it down itself.
 
 ## Echo cancellation
 
@@ -55,11 +55,9 @@ so meeting apps play to the ordinary sink. Noise suppression is off.
 
 `echoCancel` chooses:
 
-- `auto` (default): on, unless the default sink is a headset or
-  headphones: its node's or device's `device.form-factor` is `headset`,
-  `headphone`, `hands-free` or `handset`, or the device's active output
-  route is named like headphones (a jack on a card that also drives
-  speakers);
+- `auto`: on, unless the default sink is a headset or headphones, by its
+  `device.form-factor` or by the name of its device's active output route
+  (a jack on a card that also drives speakers);
 - `on`, `off`: always, never.
 
 If the echo canceller does not come up, the recording goes on with the
@@ -68,15 +66,13 @@ was used.
 
 ## Keep flag and the store
 
-A new recording's keep flag comes from `keep` (default true). It can be
-changed while recording and while the recording waits for the
-transcriber:
+A new recording's keep flag comes from `keep`. It can be changed while
+recording and while the recording waits for the transcriber:
 
 - set on a stopped recording: the audio is encrypted to `ageRecipients`
-  into `storeDir` (default `$XDG_DATA_HOME/meeting-recorder`) as
-  `ID.flac.age`, with the metadata in plaintext beside it as `ID.json`
-  (project and times, to find a recording without the key). A recording
-  stopped with the flag set is stored at once.
+  into `storeDir` as `ID.flac.age`, with the metadata in plaintext
+  beside it as `ID.json` (project and times, to find a recording without
+  the key). A recording stopped with the flag set is stored at once.
 - cleared: the stored copy is deleted again.
 
 Only public keys are used: a YubiKey recipient (`age1yubikey1...`) needs

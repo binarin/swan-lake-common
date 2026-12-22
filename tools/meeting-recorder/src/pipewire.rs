@@ -151,10 +151,9 @@ fn quote(s: &str) -> String {
 /// canceller for the duration of one recording, so the mic is open only
 /// while recording. Its reference is a stream on the sink's monitor
 /// (`monitor.mode`), so the remote side playing to the ordinary sink is what
-/// gets cancelled. Mono, and linked by capture rather than the session
-/// manager (`node.autoconnect = false`). Noise suppression is off: it eats
-/// steady sounds, and the transcriber copes with noise better than with
-/// its artifacts.
+/// gets cancelled. Capture links its nodes, not the session manager. Noise
+/// suppression is off: it eats steady sounds, and the transcriber copes
+/// with noise better than with its artifacts.
 pub fn aec_config(names: &Names) -> String {
     format!(
         r#"context.properties = {{
