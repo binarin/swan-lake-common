@@ -211,8 +211,6 @@ impl Config {
             Some(p) => (p.browser.as_str(), p.profile.as_deref(), Some(project)),
             None => (self.default_browser.as_str(), None, None),
         };
-        // A rule naming the project's browser opens it in the project's
-        // profile.
         let rule_profile = |browser: &str| {
             setting
                 .filter(|p| p.browser == browser)

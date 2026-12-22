@@ -94,11 +94,9 @@ in
       };
     };
 
-  # Every profile declared in programs.firefox.profiles gets the settings,
-  # userChrome.css and packaged extensions below, each overridable per
-  # profile. The personal profile is the default one, which plain `firefox`
-  # opens; other profiles are started with `-P <name> --name firefox-<name>`
-  # so that each has its own Wayland app id.
+  # Plain `firefox` opens the default, personal profile; other profiles need
+  # their own Wayland app id (`--name firefox-<name>`) for window rules to
+  # tell them apart.
   flake.homeModules.firefox =
     {
       config,
@@ -107,6 +105,7 @@ in
       ...
     }:
     let
+      inherit (config.stylix) fonts;
       baseSettings = {
         "xpinstall.signatures.required" = false;
         "browser.aboutConfig.showWarning" = false;
@@ -126,8 +125,13 @@ in
         "extensions.activeThemeID" = "default-theme@mozilla.org";
         "ui.systemUsesDarkTheme" = 1;
         "extensions.autoDisableScopes" = 0;
+        "font.name.monospace.x-western" = fonts.monospace.name;
+        "font.name.sans-serif.x-western" = fonts.sansSerif.name;
+        "font.name.serif.x-western" = fonts.serif.name;
         "font.minimum-size.x-western" = 16;
         "font.size.monospace.x-western" = 16;
+        # Stylix sizes are in points; Firefox wants whole pixels.
+        "font.size.variable.x-western" = builtins.floor (fonts.sizes.applications * 4.0 / 3.0 + 0.5);
         "gfx.webrender.all" = true;
         "intl.accept_languages" = "en,nl,ru";
         "layers.acceleration.force-enabled" = true;
@@ -149,6 +153,11 @@ in
     in
     {
       key = "swan-lake-common.modules.home.firefox";
+
+      # stylix.fonts supplies the font settings.
+      imports = [
+        self.homeModules.stylix
+      ];
 
       # Extends home-manager's profile submodule, so the base applies to
       # profiles that consumers declare too.
