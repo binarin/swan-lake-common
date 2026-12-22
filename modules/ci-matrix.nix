@@ -21,6 +21,13 @@
 # ciMatrixHeavyLabels.<system> list the entries as { name, label }: CI's
 # defining job emits that list, and each job is titled by its short label.
 #
+# ciMatrixWarm.<system> and ciMatrixWarmLabels.<system> are the warm entries
+# of the flake's warmConfigurations (../lib/ci-matrix.nix), kept out of
+# ciMatrix so that the merge request gate and build jobs do not take them.
+# Merge requests only evaluate them, all in one process, with
+# `nix run .#ci-warm-eval` (../tools/ci-warm-eval). They are systems, so
+# checks.eval leaves them out.
+#
 # One system per nix process. Nix does not free an evaluated NixOS,
 # system-manager or home-manager configuration before the process ends, so
 # memory only grows with each configuration one process evaluates: forcing
@@ -112,6 +119,20 @@ let
             inherit system;
           }
         );
+        flake.ciMatrixWarm = lib.genAttrs config.systems (
+          system:
+          commonSelf.lib.ciMatrixWarm {
+            flake = self;
+            inherit system;
+          }
+        );
+        flake.ciMatrixWarmLabels = lib.genAttrs config.systems (
+          system:
+          commonSelf.lib.ciMatrixWarmLabels {
+            flake = self;
+            inherit system;
+          }
+        );
 
         perSystem =
           {
@@ -131,6 +152,11 @@ let
               type = "app";
               program = lib.getExe commonSelf.packages.${system}.check-no-flake-source-leak;
               meta.description = "Check that a system's closure does not hold the flake's own source";
+            };
+            apps.ci-warm-eval = lib.mapAttrsRecursive (_: lib.mkDefault) {
+              type = "app";
+              program = lib.getExe commonSelf.legacyPackages.${system}.ci-warm-eval;
+              meta.description = "Evaluate every warm CI matrix entry in one Determinate Nix process";
             };
 
             checks.eval = pkgs.writeText "ci-matrix-eval" (
@@ -159,6 +185,8 @@ in
       ciMatrixHeavy
       ciMatrixLabels
       ciMatrixHeavyLabels
+      ciMatrixWarm
+      ciMatrixWarmLabels
       ciMatrixEval
       ;
   };
@@ -168,9 +196,9 @@ in
     { pkgs, ... }:
     {
       # lib.ciMatrix's names and labels, on a flake with one output of each
-      # kind, and what lib.ciMatrixEval leaves to checks.eval. The labels
-      # are also listed from the same flake with every output a throw, which
-      # fails if listing them evaluates an output.
+      # kind, and what lib.ciMatrixEval leaves to checks.eval; warm entries
+      # are in neither. The labels are also listed from the same flake with
+      # every output a throw, which fails if listing them evaluates an output.
       tests.ci-matrix =
         let
           flakeWith = output: {
@@ -193,6 +221,13 @@ in
               deployed = output "deployed-system-config";
               manager = output "manager";
             };
+            warmConfigurations = {
+              common-next = {
+                deployed.config.system.build.toplevel = output "warm-deployed";
+                plain.config.system.build.toplevel = output "warm-plain";
+              };
+              common-next-x.plain.config.system.build.toplevel = output "warm-x-plain";
+            };
             legacyPackages.x86_64-linux = {
               tests = {
                 unit = output "unit";
@@ -207,6 +242,14 @@ in
           flake = flakeWith (output: output);
           unevaluatedFlake = flakeWith (output: throw "listing the labels evaluated the output ${output}");
           system = "x86_64-linux";
+          warmRefused =
+            warmConfigurations:
+            !(builtins.tryEval (
+              builtins.deepSeq (ciMatrix.ciMatrixWarmLabels {
+                flake = { inherit warmConfigurations; };
+                inherit system;
+              }) true
+            )).success;
           labelsOf =
             entries:
             let
@@ -231,6 +274,22 @@ in
                 inherit system;
               }) (ciMatrix.ciMatrixHeavyLabels { inherit flake system; })
             );
+            warm = ciMatrix.ciMatrixWarm { inherit flake system; };
+            warmLabels = labelsOf (
+              builtins.deepSeq (ciMatrix.ciMatrixWarmLabels {
+                flake = unevaluatedFlake;
+                inherit system;
+              }) (ciMatrix.ciMatrixWarmLabels { inherit flake system; })
+            );
+            noWarm = ciMatrix.ciMatrixWarm {
+              flake = { };
+              inherit system;
+            };
+            ambiguousWarmNameRefused = warmRefused {
+              a-b.c = { };
+              a.b-c = { };
+            };
+            invalidWarmNameRefused = warmRefused { common-next."m.x" = { }; };
             eval = ciMatrix.ciMatrixEval {
               inherit flake system;
               systemEntries = [
@@ -316,6 +375,31 @@ in
               ];
               unique = true;
             };
+            warm = {
+              warm-common-next-deployed = "warm-deployed";
+              warm-common-next-plain = "warm-plain";
+              warm-common-next-x-plain = "warm-x-plain";
+            };
+            warmLabels = {
+              entries = [
+                {
+                  name = "warm-common-next-deployed";
+                  label = "w:deployed@common-next";
+                }
+                {
+                  name = "warm-common-next-plain";
+                  label = "w:plain@common-next";
+                }
+                {
+                  name = "warm-common-next-x-plain";
+                  label = "w:plain@common-next-x";
+                }
+              ];
+              unique = true;
+            };
+            noWarm = { };
+            ambiguousWarmNameRefused = true;
+            invalidWarmNameRefused = true;
             eval = {
               package-package = "package";
               devshell-default = "devshell";
