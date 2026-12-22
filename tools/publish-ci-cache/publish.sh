@@ -31,6 +31,19 @@ trace() {
     check_trace
 }
 
+# Like trace, but keeps the evaluation's stdout apart in $1, without
+# repeating the evaluation through an unwrapped nix command.
+traced_eval() {
+    local out=$1 name=$2
+    shift 2
+    ci-gcroot nix --name "$name" -- eval --no-write-lock-file "$@" > "$out" 2> "$work/trace" || {
+        cat "$work/trace" >&2
+        exit 1
+    }
+    cat "$work/trace" >&2
+    check_trace
+}
+
 push_roots() {
     find "$CI_GCROOT_DIR" -type l -exec readlink -f {} \; | sort -u > "$work/paths"
     if [[ ! -s "$work/paths" ]] || grep -qv '^/nix/store/' "$work/paths"; then
@@ -42,13 +55,13 @@ push_roots() {
         mv "$work/publishable" "$work/paths"
         if [[ ! -s "$work/paths" ]]; then
             echo 'Nothing to publish: every root holds git-crypt ciphertext'
-            exit 0
+            return 0
         fi
     fi
     if [[ -n "$dry_run" ]]; then
         printf 'Dry run on %s, nothing pushed. Would publish these roots and their closures:\n' "$GITHUB_REF"
         cat "$work/paths"
-        exit 0
+        return 0
     fi
     get_token
     printf 'Publishing these roots and their closures:\n'
@@ -58,7 +71,106 @@ push_roots() {
         sed -uE 's#(https?://[^?"[:space:]]+)\?[^"[:space:]]+#\1?[redacted]#g'
 }
 
-mode=${1:?expected inputs, build or probe}
+# A warm entry is a machine evaluated on a running common-next* set. Its
+# build may fail without failing the job: everything of its closure that
+# did build is published, so a toplevel that fails late keeps the
+# dependencies it built, and the derivations that failed are listed.
+warm_build() {
+    local entry=$1 drv status=0
+    traced_eval "$work/drv" "$entry" --raw ".#ciMatrixWarm.x86_64-linux.$entry.drvPath"
+    drv=$(<"$work/drv")
+    if [[ ! "$drv" =~ ^/nix/store/[^/]+\.drv$ ]]; then
+        printf 'Not a derivation: %s\n' "$drv" >&2
+        exit 1
+    fi
+    ci-gcroot build "$drv^*" --name "$entry" --keep-going -L 2>&1 |
+        tee "$work/trace" || status=$?
+    check_trace
+
+    # What is still to be built: the failed derivations and those that
+    # depend on one. A derivation that did not need building (its output
+    # was substituted, or nothing needed it) is not in this list.
+    nix build --dry-run "$drv^*" 2> "$work/dry-run"
+    grep -E '^ +/nix/store/[^ ]+\.drv$' "$work/dry-run" | sed 's/^ *//' | sort -u > "$work/unbuilt" || true
+    : > "$work/failed"
+    : > "$work/blocked"
+    local unbuilt drv_unbuilt references
+    mapfile -t unbuilt < "$work/unbuilt"
+    for drv_unbuilt in "${unbuilt[@]}"; do
+        references=$(nix-store --query --references "$drv_unbuilt")
+        if grep -qxF -f "$work/unbuilt" <<< "$references"; then
+            echo "$drv_unbuilt" >> "$work/blocked"
+        else
+            echo "$drv_unbuilt" >> "$work/failed"
+        fi
+    done
+    if (( status != 0 )) && [[ ! -s "$work/failed" ]]; then
+        printf 'nix build of %s failed with %s, but no derivation is left unbuilt\n' "$entry" "$status" >&2
+        exit 1
+    fi
+
+    # Every valid output of the derivations in the closure. Only those that
+    # no other of them refers to are rooted: their closures hold the rest.
+    # nix-store --graph draws "<reference>" -> "<referrer>" between base
+    # names.
+    nix-store --query --requisites "$drv" | grep '\.drv$' |
+        xargs -r nix-store --query --outputs | sort -u > "$work/outputs"
+    xargs -r nix-store --check-validity --print-invalid < "$work/outputs" | sort -u > "$work/invalid"
+    comm -23 "$work/outputs" "$work/invalid" > "$work/valid"
+    xargs -r nix-store --query --graph < "$work/valid" |
+        sed -nE 's#^"([^"]+)" -> .*#/nix/store/\1#p' | sort -u > "$work/referenced"
+    local roots
+    mapfile -t roots < <(comm -23 "$work/valid" "$work/referenced")
+    if (( ${#roots[@]} > 0 )); then
+        mkdir -p "$CI_GCROOT_DIR/warm"
+        nix-store --add-root "$CI_GCROOT_DIR/warm/out" --realise "${roots[@]}" > /dev/null
+    fi
+    printf '%s of %s outputs of %s are in the store, under %s roots\n' \
+        "$(wc -l < "$work/valid")" "$(wc -l < "$work/outputs")" "$entry" "${#roots[@]}"
+
+    if (( status == 0 )); then
+        local outputs
+        mapfile -t outputs < <(find "$CI_GCROOT_DIR" -type l -name 'result*' -exec readlink -f {} \;)
+        (( ${#outputs[@]} > 0 ))
+        trace nix --name closure-check -- run --no-write-lock-file .#check-no-flake-source-leak -- --entry "$entry" "${outputs[@]}"
+    fi
+    warm_summary "$entry" >> "${FORGEJO_STEP_SUMMARY:-/dev/null}"
+}
+
+# Markdown for the job's summary, shown above the job's log.
+warm_summary() {
+    local entry=$1
+    if [[ ! -s "$work/unbuilt" ]]; then
+        printf '### %s: built\n' "$entry"
+        return
+    fi
+    printf '### %s: %s derivations failed to build\n\n' "$entry" "$(wc -l < "$work/failed")"
+    sed "s/.*/- \`&\`/" "$work/failed"
+    if [[ -s "$work/blocked" ]]; then
+        printf '\n%s more were not built because a dependency failed; the log lists them.\n' \
+            "$(wc -l < "$work/blocked")"
+    fi
+}
+
+# Ends the log, after the push, so that the list is where a reader of the
+# log looks first.
+warm_report() {
+    local entry=$1
+    if [[ ! -s "$work/unbuilt" ]]; then
+        printf '==== %s: built ====\n' "$entry"
+        return
+    fi
+    if [[ -s "$work/blocked" ]]; then
+        printf '==== %s: not built because a dependency failed ====\n' "$entry"
+        cat "$work/blocked"
+    fi
+    printf '==== %s: derivations that failed to build ====\n' "$entry"
+    cat "$work/failed"
+    printf '==== %s: %s failed, %s not built after a failure ====\n' \
+        "$entry" "$(wc -l < "$work/failed")" "$(wc -l < "$work/blocked")"
+}
+
+mode=${1:?expected inputs, build, warm-inputs, warm-build or probe}
 if [[ "$mode" == probe ]]; then
     [[ "${GITHUB_REF:?}" != refs/heads/master ]]
     get_token
@@ -70,8 +182,8 @@ if [[ "$mode" == probe ]]; then
     [[ "$status" == 401 || "$status" == 403 ]]
     exit
 fi
-# Off master, inputs and build are a dry run: they stop before the push and
-# never ask for a token.
+# Off master, every other mode is a dry run: it stops before the push and
+# never asks for a token.
 dry_run=
 [[ "${GITHUB_REF:?}" == refs/heads/master ]] || dry_run=1
 # A repository with git-crypt files publishes from a locked checkout, with
@@ -90,15 +202,7 @@ case "$mode" in
     inputs)
         trace inputs
         trace nix --name flake-check -- flake check --no-write-lock-file
-        # Keep traced diagnostics separate from the matrix output, without
-        # repeating evaluation through an unwrapped nix command.
-        ci-gcroot nix --name matrix -- eval --no-write-lock-file --json \
-            .#ciMatrixLabels.x86_64-linux > "$work/entries" 2> "$work/trace" || {
-            cat "$work/trace" >&2
-            exit 1
-        }
-        cat "$work/trace" >&2
-        check_trace
+        traced_eval "$work/entries" matrix --json .#ciMatrixLabels.x86_64-linux
         entries=$(jq -ce 'select(type == "array" and length > 0)' "$work/entries")
         printf 'entries=%s\n' "$entries" >> "$FORGEJO_OUTPUT"
         ;;
@@ -112,6 +216,29 @@ case "$mode" in
         mapfile -t outputs < <(find "$CI_GCROOT_DIR" -type l -name 'result*' -exec readlink -f {} \;)
         (( ${#outputs[@]} > 0 ))
         trace nix --name closure-check -- run --no-write-lock-file .#check-no-flake-source-leak -- --entry "$entry" "${outputs[@]}"
+        ;;
+    warm-inputs)
+        # Lists the warm entries and publishes nothing: the inputs job has
+        # published the inputs. No entries, no output, and no warm-build jobs.
+        traced_eval "$work/entries" warm-matrix --json .#ciMatrixWarmLabels.x86_64-linux
+        entries=$(jq -ce 'arrays' "$work/entries")
+        if [[ "$entries" == '[]' ]]; then
+            echo 'No warm entries: no common-next* set is running'
+        else
+            printf 'entries=%s\n' "$entries" >> "$FORGEJO_OUTPUT"
+        fi
+        exit 0
+        ;;
+    warm-build)
+        entry=${2:?missing ciMatrixWarm entry}
+        if [[ ! "$entry" =~ ^warm-[A-Za-z0-9_-]+$ ]]; then
+            printf 'Not a ciMatrixWarm entry: %s\n' "$entry" >&2
+            exit 1
+        fi
+        warm_build "$entry"
+        push_roots
+        warm_report "$entry"
+        exit 0
         ;;
     *)
         printf 'Unknown publication mode: %s\n' "$mode" >&2
