@@ -104,16 +104,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1792526520,
-        "narHash": "sha256-3hSJlv8mUVnZPMWK2+CM7a9O+nR6Z4mCh27NfLCmTPc=",
+        "lastModified": 1797831594,
+        "narHash": "sha256-g3pRPnE1Tp53eoaaEpDQSryDX2CSKh25rW2f+Hz+l78=",
         "owner": "binarin",
         "repo": "disko",
-        "rev": "cedd626e11b635470fa6f9fdb8ad79b0075dd7f9",
+        "rev": "3e14a26897708a94c42a5ffdf1a5b5b20a46138f",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "disko",
         "type": "github"
       }
@@ -144,16 +144,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1793772322,
-        "narHash": "sha256-d+8KUtXg79GqnoIGnKADaJQ4T8ZKv8mC1o2V193jwEI=",
+        "lastModified": 1797920393,
+        "narHash": "sha256-1a9zFagVLCMhrGUe7eG2Rq3ZsO6H6GMi/swU7q6iuSE=",
         "owner": "binarin",
         "repo": "emacs-overlay",
-        "rev": "693a02e24d99e44651298d1612d64d9cd24364b7",
+        "rev": "58630e63c735d999dc2ccd032233e71261ce8412",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "emacs-overlay",
         "type": "github"
       }
@@ -161,16 +161,16 @@
     "emacs-tramp-rpc": {
       "flake": false,
       "locked": {
-        "lastModified": 1791350417,
-        "narHash": "sha256-PsqmbRdppVWZpN+M0FFSMvjKrQHGVR8X/yTev09Mhw4=",
+        "lastModified": 1797924938,
+        "narHash": "sha256-5oTsS0Qj+TJrrk0bSKLEyCKEhUEbGrUJbyLSYt6J+0Q=",
         "owner": "binarin",
         "repo": "emacs-tramp-rpc",
-        "rev": "c9cb8bfc0bd7f4e2c49245902fefa49fbe6ac8b4",
+        "rev": "b8f1454c9101e8403ed09659ec0434e09fb1bc05",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "emacs-tramp-rpc",
         "type": "github"
       }
@@ -214,16 +214,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1790898470,
-        "narHash": "sha256-zTwuwezD0w3hpga6a6P8emidzAZFyWqlNeRBlpWOOl8=",
+        "lastModified": 1796169493,
+        "narHash": "sha256-Ljl9I/IJyDOIfWQtXod8f81JnDgc4HoveQrobekrtX4=",
         "owner": "binarin",
         "repo": "flake-parts",
-        "rev": "024633cd702b10285db5cb19b40ad48d2399ba60",
+        "rev": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "flake-parts",
         "type": "github"
       }
@@ -333,16 +333,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1796789813,
-        "narHash": "sha256-xM7h7yqLkcKaEeRxS8BCQp1h+CJFV/e7UpSgYVuA8jc=",
+        "lastModified": 1797704460,
+        "narHash": "sha256-vJwVuPSAgaguvZVio39P/dAYZvXuGq5iHJxAwUh1TF8=",
         "owner": "binarin",
         "repo": "home-manager",
-        "rev": "2020811f261f0a8257e5da64fcff740fb11e6b2e",
+        "rev": "9119e111003c5f7bacaf5c51e554f93d8c32f1f1",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current/release-26.11",
+        "ref": "swan-lake-next/release-26.11",
         "repo": "home-manager",
         "type": "github"
       }
@@ -357,16 +357,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1792739756,
-        "narHash": "sha256-s0TeXWG5Ci75Y/Hzon0Z7NrN/fG773Rc54/z6oPFszQ=",
+        "lastModified": 1797613556,
+        "narHash": "sha256-lKaNbpmwVoKm6Red1AC3L2KWmRzlu0KhtDoz3nF4Xxk=",
         "owner": "binarin",
         "repo": "impermanence",
-        "rev": "fa627f4c8b8e92f58f58a73d99ee4e1304e64eb2",
+        "rev": "2d2055b71d42671d37737ca52deb45851d4ed51b",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "impermanence",
         "type": "github"
       }
@@ -382,7 +382,7 @@
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "import-tree",
         "type": "github"
       }
@@ -399,16 +399,16 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1797362893,
-        "narHash": "sha256-4PTm5sxeBOQnF+FVGhxXBoV5OS1r1HYoye6KP6k0gVA=",
+        "lastModified": 1797914558,
+        "narHash": "sha256-GfnyDbRNTTvoq4JnLSy+d3jRMTDyklHALmmctLYRoto=",
         "owner": "binarin",
         "repo": "llm-agents.nix",
-        "rev": "04992abe532bba89573bb40f8c08d975729928f9",
+        "rev": "e74d995463b46319bf3099c232e768a1316e562c",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "llm-agents.nix",
         "type": "github"
       }
@@ -417,20 +417,19 @@
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
-        ],
-        "treefmt-nix": "treefmt-nix"
+        ]
       },
       "locked": {
-        "lastModified": 1789067981,
-        "narHash": "sha256-5uAELLs24viJQllCa6xIkvzJUTP0ySOAz5JJrXkkHfM=",
+        "lastModified": 1797928281,
+        "narHash": "sha256-LbGV6oskM79Pw1TuzmJmlg/mm7Ri0aYKjD/fvTo5TkU=",
         "owner": "binarin",
         "repo": "niks3",
-        "rev": "2f5fec835903cb1c87c149f06e0898f137423c2f",
+        "rev": "f189c2aa15564b1570d00460f341fb25ff1f1482",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "niks3",
         "type": "github"
       }
@@ -442,16 +441,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1789286446,
-        "narHash": "sha256-xVstyCdg0DpzjyrEacm72VJAIP9DMhfWJdPDzhWxHuo=",
+        "lastModified": 1797756384,
+        "narHash": "sha256-Bv8nKtl0ILD7Eat593E3jH4DOqHkiimDMb+G9YbQN5A=",
         "owner": "binarin",
         "repo": "nix-index-database",
-        "rev": "a74e173407559083a412ea89a1cc58ea389c3b65",
+        "rev": "4894db370ace3c3b695b176365a012301beff053",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "nix-index-database",
         "type": "github"
       }
@@ -473,7 +472,7 @@
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "nixgl",
         "type": "github"
       }
@@ -483,27 +482,27 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1796585350,
-        "narHash": "sha256-Dk0+iKrFuEIWe8OwbFun2M5pZ5+ddsqcqAa0bO6/alk=",
+        "lastModified": 1797933450,
+        "narHash": "sha256-xjuiIqhOLyxfK163UxnnctDbedzKKRkDQzD9FY74Fig=",
         "owner": "binarin",
         "repo": "nixos-hardware",
-        "rev": "14eac95b1e36fede3d2c7e4f4c659b2ceb5307c1",
+        "rev": "aad6797258890a23f1199530403b552d09c75ac6",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "nixos-hardware",
         "type": "github"
       }
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1789546076,
-        "narHash": "sha256-vWkSk5bbfTqdtMoSgD9FshACO8JCvXTFi+3cqEp0mH0=",
-        "rev": "b1b875982b17dabde9b4a37f3e229e74913e6db3",
+        "lastModified": 1797333387,
+        "narHash": "sha256-Tc0WyYoS6/KxHqm+f/ooxVXN+gkCKskTbI52wMeiFdI=",
+        "rev": "0e38b80e89954d74990f056730ca713b6d95cdd6",
         "type": "tarball",
-        "url": "https://releases.nixos.org/nixos/unstable/nixos-26.11pre1074753.b1b875982b17/nixexprs.tar.xz"
+        "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1143173.0e38b80e8995/nixexprs.tar.xz"
       },
       "original": {
         "type": "tarball",
@@ -512,32 +511,32 @@
     },
     "nixpkgs-unstable": {
       "locked": {
-        "lastModified": 1796459985,
-        "narHash": "sha256-AZFmkgxVzf8pAhn1IBXYyU2NJbHI5o0zg+6ptEIfHbA=",
+        "lastModified": 1797493581,
+        "narHash": "sha256-HMxPvn+E8xe2pPmMSAfY5wTMsLiTMo8adcwFCTZ0T9A=",
         "owner": "binarin",
         "repo": "nixpkgs",
-        "rev": "81aaf405385a4a2b475fa9983647adf5e057f87b",
+        "rev": "1e69be93f90631933f1b6cb823bc985c152d2575",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current/nixpkgs-unstable",
+        "ref": "swan-lake-next/nixpkgs-unstable",
         "repo": "nixpkgs",
         "type": "github"
       }
     },
     "nixpkgs_2": {
       "locked": {
-        "lastModified": 1796465000,
-        "narHash": "sha256-XLk/3XG8HewsCup96zvoSelliDgIY5J/uQJTBHFRLLk=",
+        "lastModified": 1797808816,
+        "narHash": "sha256-vJFigjmXHH8iHNqF5rExgZeRZktXNgyxaGLo+jFnY28=",
         "owner": "binarin",
         "repo": "nixpkgs",
-        "rev": "c8885d2a398f53541d10ffc942829889bb43c941",
+        "rev": "1fbe61b5b2777efca71359c92e61e1a638760997",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current/nixos-26.11",
+        "ref": "swan-lake-next/nixos-26.11",
         "repo": "nixpkgs",
         "type": "github"
       }
@@ -570,16 +569,16 @@
     "omnidiff": {
       "flake": false,
       "locked": {
-        "lastModified": 1794252301,
-        "narHash": "sha256-P5GR2hCvNkjj3EM1bXDVMnISL4K26QPQa8FSUMbBLsQ=",
+        "lastModified": 1797841008,
+        "narHash": "sha256-OlbYDK4xPYW2F1/656x9wbfaxLzr5a7TqfxjpEii+44=",
         "owner": "binarin",
         "repo": "omnidiff",
-        "rev": "6cfd22d4a662df41c6d6f0fe2289105dfa7ed1ea",
+        "rev": "8e2a3e3870294ebea440531a5e608f57660deaaa",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "omnidiff",
         "type": "github"
       }
@@ -644,16 +643,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1793052255,
-        "narHash": "sha256-Y/JIHTnMlOabDfyaSBubWGLDIVGihLEUuoMhFvQKaDo=",
+        "lastModified": 1796704025,
+        "narHash": "sha256-aE8NIdGrZ/b9c6htSyYU7kl9tEXyLayCduCYMewX1Yw=",
         "owner": "binarin",
         "repo": "sops-nix",
-        "rev": "60182817ee048ac94b4c68ea76d5ef2e8aac730d",
+        "rev": "031cadb3ecf121a36c6808fd920bc7475e4215e7",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "sops-nix",
         "type": "github"
       }
@@ -680,16 +679,16 @@
         "tinted-zed": "tinted-zed"
       },
       "locked": {
-        "lastModified": 1795894783,
-        "narHash": "sha256-Mv2wmGmur+kkEF3WdSfqrwrraAbRTnYjMPKVoWHpLd8=",
+        "lastModified": 1796787155,
+        "narHash": "sha256-buVxjx9JBaAM7XKRxfGqdIn92XEVZ1hJ29mRWmKWcLw=",
         "owner": "binarin",
         "repo": "stylix",
-        "rev": "3482216365d1a373c31b5d500a8671ff78f66a10",
+        "rev": "c8a6be49c0593703dc865c8b139ca3d50ffac451",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current/release-26.11",
+        "ref": "swan-lake-next/release-26.11",
         "repo": "stylix",
         "type": "github"
       }
@@ -703,16 +702,16 @@
         "userborn": "userborn"
       },
       "locked": {
-        "lastModified": 1794675770,
-        "narHash": "sha256-CSYQ71PDu1ba18yrGo1XtxXUI5X1lR1M4fpqEPyVgWI=",
+        "lastModified": 1797859169,
+        "narHash": "sha256-7HRrW9k7F53YZBODgzJp3ZeZv19B5grfRSrP3bP+lRE=",
         "owner": "binarin",
         "repo": "system-manager",
-        "rev": "d6acd046a24810781d447346149fcf5f8a6a4813",
+        "rev": "3e5abde510a953185d463cfeb18b60c4577c2dbf",
         "type": "github"
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "system-manager",
         "type": "github"
       }
@@ -842,27 +841,6 @@
         "type": "github"
       }
     },
-    "treefmt-nix": {
-      "inputs": {
-        "nixpkgs": [
-          "niks3",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1786901030,
-        "narHash": "sha256-WSFCsDSE5ffgD2MqzkM2CYjeFiKhRF/dJUN8uedb6YE=",
-        "owner": "numtide",
-        "repo": "treefmt-nix",
-        "rev": "27b3b12a8e6375f28ebe122f07d230ca5459bbfa",
-        "type": "github"
-      },
-      "original": {
-        "owner": "numtide",
-        "repo": "treefmt-nix",
-        "type": "github"
-      }
-    },
     "userborn": {
       "inputs": {
         "flake-compat": [
@@ -904,7 +882,7 @@
       },
       "original": {
         "owner": "binarin",
-        "ref": "swan-lake-current",
+        "ref": "swan-lake-next",
         "repo": "wprintidle-c",
         "type": "github"
       }
