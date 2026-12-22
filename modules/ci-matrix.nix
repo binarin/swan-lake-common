@@ -79,7 +79,11 @@ let
 
       config = {
         flake.ciMatrix = lib.genAttrs config.systems (
-          system: commonSelf.lib.ciMatrix { flake = self; inherit system; }
+          system:
+          commonSelf.lib.ciMatrix {
+            flake = self;
+            inherit system;
+          }
         );
         # Acquired source and entries are projected in one evaluation for the PR fixture gate.
         flake.ciMatrixGateView = lib.genAttrs config.systems (system: {
@@ -88,13 +92,25 @@ let
           matrix = self.ciMatrix.${system};
         });
         flake.ciMatrixHeavy = lib.genAttrs config.systems (
-          system: commonSelf.lib.ciMatrixHeavy { flake = self; inherit system; }
+          system:
+          commonSelf.lib.ciMatrixHeavy {
+            flake = self;
+            inherit system;
+          }
         );
         flake.ciMatrixLabels = lib.genAttrs config.systems (
-          system: commonSelf.lib.ciMatrixLabels { flake = self; inherit system; }
+          system:
+          commonSelf.lib.ciMatrixLabels {
+            flake = self;
+            inherit system;
+          }
         );
         flake.ciMatrixHeavyLabels = lib.genAttrs config.systems (
-          system: commonSelf.lib.ciMatrixHeavyLabels { flake = self; inherit system; }
+          system:
+          commonSelf.lib.ciMatrixHeavyLabels {
+            flake = self;
+            inherit system;
+          }
         );
 
         perSystem =
@@ -309,8 +325,9 @@ in
             unknownSystemEntryRefused = true;
           };
         in
-        assert lib.assertMsg (actual == expected)
-          "lib.ciMatrix: expected ${builtins.toJSON expected}, got ${builtins.toJSON actual}";
+        assert lib.assertMsg (
+          actual == expected
+        ) "lib.ciMatrix: expected ${builtins.toJSON expected}, got ${builtins.toJSON actual}";
         pkgs.writeText "ci-matrix-test" (builtins.toJSON actual);
     };
 }
