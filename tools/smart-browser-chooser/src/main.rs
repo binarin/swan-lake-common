@@ -1,6 +1,8 @@
-//! Opens a URL in the browser its rules pick: the default browser's handler
-//! for http, https, file and text/html.
+//! Opens a URL in the browser that the current niri-desk project and the
+//! rules pick: the default browser's handler for http, https, file and
+//! text/html.
 
+mod project;
 mod routing;
 
 use std::env;
@@ -9,18 +11,21 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use project::{Project, Source};
 use routing::{Browser, Config};
 
 const USAGE: &str = "\
-usage: smart-browser-chooser [--config FILE] URL [ARG...]
-       smart-browser-chooser [--config FILE] --explain URL
+usage: smart-browser-chooser [--config FILE] [--project NAME] URL [ARG...]
+       smart-browser-chooser [--config FILE] [--project NAME] --explain URL
        smart-browser-chooser [--config FILE] --check
 
-  --explain  print the browser, the rule that chose it and the command; launch nothing
+  --explain  print the project, the browser, the rule that chose it and the command; launch nothing
   --check    load the config and exit; fails on a missing or invalid config
   --config   default: $XDG_CONFIG_HOME/smart-browser-chooser/config.json
+  --project  use this project instead of asking niri-desk
 
-Without a usable config, a URL opens in firefox after a warning.";
+Without a usable config, a URL opens in firefox after a warning.
+When niri-desk does not answer, the project is home.";
 
 enum Mode {
     Open,
@@ -74,9 +79,10 @@ fn real_session_bus(runtime_dir: Option<OsString>) -> Option<OsString> {
     })
 }
 
-fn command(browser: &Browser, url: &str, extra: &[String]) -> Command {
-    let mut cmd = Command::new(&browser.command[0]);
-    cmd.args(&browser.command[1..]).arg(url).args(extra);
+fn command(browser: &Browser, profile: Option<&str>, url: &str, extra: &[String]) -> Command {
+    let argv = browser.argv(profile);
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).arg(url).args(extra);
     if browser.real_session_bus {
         match real_session_bus(env::var_os("XDG_RUNTIME_DIR")) {
             Some(addr) => cmd.env("DBUS_SESSION_BUS_ADDRESS", addr),
@@ -90,6 +96,7 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mut mode = Mode::Open;
     let mut config_path = None;
+    let mut project_flag = None;
     while let Some(first) = args.first() {
         match first.as_str() {
             "--explain" => mode = Mode::Explain,
@@ -99,6 +106,12 @@ fn main() -> ExitCode {
                     return usage_error("--config needs a file");
                 }
                 config_path = Some(PathBuf::from(args.remove(1)));
+            }
+            "--project" => {
+                if args.len() < 2 {
+                    return usage_error("--project needs a name");
+                }
+                project_flag = Some(args.remove(1));
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -135,9 +148,20 @@ fn main() -> ExitCode {
         eprintln!("smart-browser-chooser: warning: {e}; opening in firefox");
     }
 
-    let decision = config.decide(url);
+    let project = match project_flag {
+        Some(name) => Project {
+            name,
+            source: Source::Flag,
+        },
+        None => project::current(
+            project::socket_path(env::var_os("XDG_RUNTIME_DIR"), env::var_os("NIRI_SOCKET")),
+            project::TIMEOUT,
+        ),
+    };
+
+    let decision = config.decide(url, &project.name);
     let browser = &config.browsers[decision.browser];
-    let cmd = command(browser, &decision.url, extra);
+    let cmd = command(browser, decision.profile, &decision.url, extra);
 
     if let Mode::Explain = mode {
         if !extra.is_empty() {
@@ -146,7 +170,23 @@ fn main() -> ExitCode {
         if let Some(e) = &config_error {
             println!("fallback: config unusable ({e}), built-in firefox route");
         }
+        println!("project: {} ({})", project.name, project.source);
+        match config.projects.get(&project.name) {
+            Some(p) => println!(
+                "project browser: {} {}{}",
+                p.mode,
+                p.browser,
+                p.profile
+                    .as_deref()
+                    .map(|pr| format!(", profile {pr}"))
+                    .unwrap_or_default()
+            ),
+            None => println!("project browser: none, the rules and the default browser"),
+        }
         println!("browser: {}", decision.browser);
+        if let Some(profile) = decision.profile {
+            println!("profile: {profile}");
+        }
         println!("rule: {}", decision.reason);
         let argv: Vec<_> = std::iter::once(cmd.get_program())
             .chain(cmd.get_args())
@@ -185,9 +225,14 @@ mod tests {
     fn assert_falls_back(path: Option<&Path>) {
         let (config, err) = config_or_fallback(path);
         assert!(err.is_some(), "{path:?}");
-        let decision = config.decide("https://example.com/");
+        let decision = config.decide("https://example.com/", "booking");
         assert_eq!(decision.browser, "firefox");
-        let cmd = command(&config.browsers[decision.browser], &decision.url, &[]);
+        let cmd = command(
+            &config.browsers[decision.browser],
+            decision.profile,
+            &decision.url,
+            &[],
+        );
         assert_eq!(cmd.get_program(), "firefox");
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["https://example.com/"]);
         assert!(

@@ -43,17 +43,25 @@ in
       };
     };
 
-  # The default browser: opens each http(s) or file link in the browser its
-  # rules pick. `smart-browser-chooser --explain URL` shows the choice.
+  # The default browser: opens each http(s) or file link in the browser that
+  # the current niri-desk project's browser setting
+  # (services.niri-desk.projects) and the rules pick.
+  # `smart-browser-chooser --explain URL` shows the choice.
   flake.homeModules.smart-browser-chooser =
     {
       config,
+      options,
       lib,
       pkgs,
       ...
     }:
     let
       cfg = config.programs.smart-browser-chooser;
+      niriDeskProjects =
+        if lib.hasAttrByPath [ "services" "niri-desk" "projects" ] options then
+          config.services.niri-desk.projects
+        else
+          [ ];
       kinds = [
         "files"
         "hosts"
@@ -61,8 +69,11 @@ in
       ];
       configJson = pkgs.writeText "smart-browser-chooser.json" (
         builtins.toJSON {
-          browsers = lib.mapAttrs (_: b: { inherit (b) command realSessionBus; }) cfg.browsers;
+          browsers = lib.mapAttrs (_: b: { inherit (b) command realSessionBus profileArgs; }) cfg.browsers;
           inherit (cfg) defaultBrowser;
+          projects = lib.listToAttrs (
+            map (p: lib.nameValuePair p.name p.browser) (lib.filter (p: p.browser != null) niriDeskProjects)
+          );
           rules = lib.genAttrs kinds (
             kind:
             lib.concatLists (
@@ -71,8 +82,9 @@ in
           );
         }
       );
-      # A bad pattern or an unknown browser fails the build: at run time a
-      # broken config only warns and sends every link to firefox.
+      # A bad pattern, an unknown browser or a profile of a browser without
+      # profileArgs fails the build: at run time a broken config only warns
+      # and sends every link to firefox.
       checkedConfig = pkgs.runCommand "smart-browser-chooser-config.json" { } ''
         ${lib.getExe cfg.package} --config ${configJson} --check
         cp ${configJson} $out
@@ -109,6 +121,11 @@ in
                   default = false;
                   description = "Start it on $XDG_RUNTIME_DIR/bus rather than the caller's DBUS_SESSION_BUS_ADDRESS, which inside the shitty-shit slice is a filtered proxy.";
                 };
+                profileArgs = mkOption {
+                  type = types.listOf types.str;
+                  default = [ ];
+                  description = "Arguments that select a profile, put after command; {profile} is replaced by the profile's name. Empty: projects cannot name a profile of this browser.";
+                };
               };
             }
           );
@@ -140,8 +157,19 @@ in
           firefox = {
             command = lib.mkDefault [ "firefox" ];
             realSessionBus = lib.mkDefault true;
+            # Its own app id per profile, so that niri rules can tell
+            # profiles' windows apart.
+            profileArgs = lib.mkDefault [
+              "-P"
+              "{profile}"
+              "--name"
+              "firefox-{profile}"
+            ];
           };
-          chrome.command = lib.mkDefault [ (lib.getExe pkgs.shitty-shit-google-chrome) ];
+          chrome = {
+            command = lib.mkDefault [ (lib.getExe pkgs.shitty-shit-google-chrome) ];
+            profileArgs = lib.mkDefault [ "--profile-directory={profile}" ];
+          };
         };
 
         home.packages = [ cfg.package ];
