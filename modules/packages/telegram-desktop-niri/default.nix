@@ -1,8 +1,6 @@
 let
   # telegram-desktop-tray-remap behind a launcher that first brings the
-  # Telegram window to the focused niri workspace. Its own derivation over the
-  # patched Telegram, so changing the launcher never rebuilds Telegram. The gui
-  # home module installs it.
+  # Telegram window to the focused niri workspace.
   packageFn =
     {
       symlinkJoin,
