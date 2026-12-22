@@ -3,19 +3,6 @@
 //! switches projects, pins screens out of that routing, and binds the layout
 //! switch key outside Emacs.
 
-mod daemon;
-mod keybindings;
-mod layouts;
-mod lifecycle;
-mod niri;
-mod ops;
-mod pins;
-mod placement;
-mod projects;
-mod protocol;
-mod routing;
-mod state;
-
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -27,11 +14,12 @@ use log::LevelFilter;
 
 use serde_json::Value;
 
-use crate::niri::{DeskAction, Direction, Snapshot};
-use crate::projects::{HOME, ProjectList};
-use crate::protocol::{DaemonReply, DaemonRequest, ask_daemon, write_line};
-use crate::routing::Slot;
-use crate::state::{Desk, daemon_socket_path};
+use niri_desk::niri::{DeskAction, Direction, Snapshot};
+use niri_desk::projects::{self, HOME, ProjectList};
+use niri_desk::protocol::{DaemonReply, DaemonRequest, ask_daemon, write_line};
+use niri_desk::routing::Slot;
+use niri_desk::state::{Desk, daemon_socket_path};
+use niri_desk::{daemon, ops, pins};
 
 /// How long `focus`, `move-column`, `move-workspace`, `pin`, `pinned` and
 /// `project` wait for the daemon.

@@ -74,6 +74,24 @@
               };
             };
           };
+
+          hooks = {
+            lockWatcher = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Command started before swaylock with a pipe on its stdin: it reads the line `locked` once swaylock holds the lock, and end of file once swaylock has exited. Its failure does not affect locking.";
+            };
+            beforeSleep = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = "Commands started in the background before suspend, after the lock request.";
+            };
+            afterResume = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = "Commands started in the background after resume.";
+            };
+          };
         };
       };
 
@@ -125,11 +143,64 @@
             # swayidle blocks its event loop until this script exits, and
             # emacsclient waits for as long as Emacs is busy: lock first, and
             # clock out in the background with a time limit.
-            text = ''
-              swaylock --show-failed-attempts --daemonize --show-keyboard-layout --indicator-caps-lock
-              (timeout 30 emacsclient -n -a true --eval "(b/clock-out-on-screen-lock)" || true) &
-            '';
+            text =
+              if cfg.hooks.lockWatcher == null then
+                ''
+                  ${swaylockCommand}
+                  ${clockOut}
+                ''
+              else
+                # swaylock inherits fd 3 and holds it until it exits, after
+                # --daemonize too, so the watcher's end of file is the unlock.
+                # A watcher that is gone only leaves a pipe nobody reads, and
+                # swaylock never writes to it; the echo runs in a subshell so
+                # that its SIGPIPE cannot end this script.
+                ''
+                  exec 3> >(exec ${cfg.hooks.lockWatcher}) || true
+                  ${swaylockCommand}
+                  (echo locked >&3) 2>/dev/null || true
+                  exec 3>&-
+                  ${clockOut}
+                '';
           };
+          swaylockCommand = "swaylock --show-failed-attempts --daemonize --show-keyboard-layout --indicator-caps-lock";
+          clockOut = ''(timeout 30 emacsclient -n -a true --eval "(b/clock-out-on-screen-lock)" || true) &'';
+
+          beforeSleep =
+            let
+              lockSession = "${lib.getExe' pkgs.systemd "loginctl"} lock-session";
+            in
+            if cfg.hooks.beforeSleep == [ ] then
+              lockSession
+            else
+              lib.getExe (
+                pkgs.writeShellApplication {
+                  name = "before-sleep";
+                  text = ''
+                    status=0
+                    ${lockSession} || status=$?
+                    ${lib.concatMapStrings (c: "(${c}) &\n") cfg.hooks.beforeSleep}
+                    exit "$status"
+                  '';
+                }
+              );
+
+          afterResume =
+            let
+              powerOn = "${lib.getExe pkgs.niri-patched} msg action power-on-monitors";
+            in
+            if cfg.hooks.afterResume == [ ] then
+              powerOn
+            else
+              lib.getExe (
+                pkgs.writeShellApplication {
+                  name = "after-resume";
+                  text = ''
+                    ${lib.concatMapStrings (c: "(${c}) &\n") cfg.hooks.afterResume}
+                    exec ${powerOn}
+                  '';
+                }
+              );
 
           # Wrapped commands for brightness control (using wrapper for DDC monitor support)
           dimBrightnessAc = onAcPower "br-10" "${lib.getExe brightnessctl-wrapper} -s s 10%";
@@ -155,8 +226,8 @@
               "-d"
             ];
             events = {
-              before-sleep = "${lib.getExe' pkgs.systemd "loginctl"} lock-session";
-              after-resume = "${lib.getExe pkgs.niri-patched} msg action power-on-monitors";
+              before-sleep = beforeSleep;
+              after-resume = afterResume;
               lock = "${lib.getExe doSessionLock}";
             };
             timeouts = [

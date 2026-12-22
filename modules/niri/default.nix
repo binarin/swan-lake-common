@@ -108,6 +108,7 @@
         self.homeModules.wl-kbptr
         self.homeModules.swayidle
         self.homeModules.niri-desk
+        self.homeModules.desk-tracker
         self.homeModules.wprintidle
         self.homeModules.herdr-slice
       ];
