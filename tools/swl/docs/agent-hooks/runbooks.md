@@ -18,8 +18,8 @@ hosts, preconditions, commands and checks in it, not a pointer to this hook.
   (checkouts on master) are in `$HOME/personal-workspace/swan-lake-umbrella/`
   on the owner's host.
 - Landing is the owner's. A step that needs a merged MR holds
-  `swl land --watch <consumer>#<MR>`, which the owner runs from the
-  runbook (never you): it queues the MR for the lander and watches until
+  `swl land --follow <consumer>#<MR>`, which the owner runs from the
+  runbook (never you): it queues the MR for the lander and follows until
   the queue has no work, exit 0 once it landed. Then check that
   master has the commit by its subject: a landing may rebase it, or merge
   it in a merge train.
@@ -83,7 +83,7 @@ cd "$workspace/swan-lake" && direnv exec . nix flake check
 :END:
 The demo plans master's commit, so swan-lake#203 must be on master first.
 #+begin_src bash
-swl land --watch swan-lake#203
+swl land --follow swan-lake#203
 #+end_src
 #+begin_src bash :expect lines ">=1"
 cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && git fetch -q && git log -1 --format='%h %s' -F --grep='tofu/cloudflare: fix its comment' origin/master

@@ -629,7 +629,7 @@ fn ls_no_fetch_follow_settles_on_rows_unknown_as_the_forge_is_not_read() {
         &[
             "ls",
             "--no-fetch",
-            "--follow",
+            "-f",
             "--interval",
             "1",
             "--timeout",

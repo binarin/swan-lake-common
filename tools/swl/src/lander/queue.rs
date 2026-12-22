@@ -51,7 +51,7 @@ use super::{
     train::{self, Train},
 };
 
-/// How many of the entries that left the queue it keeps, for `--watch`.
+/// How many of the entries that left the queue it keeps, for `land --follow`.
 const FINISHED_KEPT: usize = 50;
 
 /// The format of the queue file that this swl writes. Raise it when a
@@ -669,7 +669,7 @@ impl Queue {
     }
 
     /// The rows of the entries at `now` (seconds since the epoch), for
-    /// `swl ls` and `--watch`: first, with `since`, those that left the
+    /// `swl ls` and `land --follow`: first, with `since`, those that left the
     /// queue at `since` or later (one that landed with the time from its
     /// queueing to its landing), and the trains that landed since then
     /// (with the time from their first build to the push of their last
@@ -678,7 +678,7 @@ impl Queue {
     /// `swl.toml` names and that is no entry of its own follows that entry,
     /// as it stands. A parked entry that was parked before `since` (any,
     /// without `since`) says how long ago, so that its reason is not read
-    /// as the outcome of the run being watched.
+    /// as the outcome of the run being followed.
     pub(crate) fn rows(&self, now: u64, since: Option<u64>) -> Vec<TableRow> {
         let mut out: Vec<TableRow> = Vec::new();
         let shown: Vec<&Finished> = match since {
@@ -1026,7 +1026,7 @@ mod tests {
             (e.keep, e.began_at, e.settled_at, e.queued_at),
             (false, None, None, 200)
         );
-        // Dropped: gone, and said so for --watch.
+        // Dropped: gone, and said so for land --follow.
         assert_eq!(
             q.drop_entry("NIXOS-CONFIG#2", 300).as_deref(),
             Some("stopped (owner): merge it")
@@ -1040,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_parked_before_the_watch_says_how_long_ago() {
+    fn an_entry_parked_before_following_began_says_how_long_ago() {
         let mut q = Queue::default();
         q.enqueue(&[mr("swan-lake#1", &[]), mr("swan-lake#2", &[])], 1);
         stop(&mut q, "swan-lake#1");
@@ -1052,7 +1052,7 @@ mod tests {
                 .map(|r| format!("{} {}", r.name, r.message))
                 .collect()
         };
-        // Parked by the run being watched: its reason alone.
+        // Parked by the run being followed: its reason alone.
         assert_eq!(
             messages(Some(3000)),
             [
