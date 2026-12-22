@@ -340,19 +340,10 @@ impl Workspace {
             .canonicalize()
             .with_context(|| format!("workspace {}", root.display()))?;
         let mut checkouts = Vec::new();
-        for entry in fs::read_dir(&root).with_context(|| format!("reading {}", root.display()))? {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let dir = entry.path();
-            if name.starts_with('.') || !dir.is_dir() || !dir.join("flake.nix").is_file() {
-                continue;
-            }
+        for (name, dir) in checkout_dirs(&root)? {
             let shared = parse_shared_name(&name)?;
             checkouts.push(Checkout { name, dir, shared });
         }
-        checkouts.sort_by(|a, b| a.name.cmp(&b.name));
         let mut inputs = BTreeSet::new();
         for c in &checkouts {
             if let Some((_, input)) = &c.shared
@@ -579,6 +570,25 @@ fn root_inputs_locked_to(config: &Config, lock: &Lock, repo: &str) -> Vec<String
         .filter(|(_, node)| node.urls().iter().any(|u| config.url_names_repo(u, repo)))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// The checkouts of the workspace at `root` as `(name, dir)`, sorted by
+/// name: every direct subdirectory with a `flake.nix`, but dot directories.
+pub fn checkout_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut checkouts = Vec::new();
+    for entry in fs::read_dir(root).with_context(|| format!("reading {}", root.display()))? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let dir = entry.path();
+        if name.starts_with('.') || !dir.is_dir() || !dir.join("flake.nix").is_file() {
+            continue;
+        }
+        checkouts.push((name, dir));
+    }
+    checkouts.sort();
+    Ok(checkouts)
 }
 
 /// The directory of the flake a path flake reference names: the nearest
