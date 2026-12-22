@@ -194,6 +194,8 @@ in
       # renders at twice the size. The patches are LLM-written, for this
       # build only, and must not be sent to Emacs.
       emacs-pgtk-damage = final.bleeding.emacs-pgtk.overrideAttrs (old: {
+        # So the store path, and with it `ps`, tells this build apart.
+        pname = "emacs-pgtk-damage";
         patches = (old.patches or [ ]) ++ [
           ./_pgtk-perf/0001-pgtk-Don-t-repaint-frames-when-nothing-was-drawn.patch
           ./_pgtk-perf/0002-pgtk-Only-repaint-the-parts-of-frames-that-were-draw.patch
