@@ -36,9 +36,9 @@ impl Browser {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProjectMode {
-    /// Everything opens in the project's target; rules are not consulted.
+    /// Everything opens in the project's browser; rules are not consulted.
     Force,
-    /// The target replaces the default browser; rules still apply.
+    /// The project's browser replaces the default browser; rules still apply.
     Default,
 }
 

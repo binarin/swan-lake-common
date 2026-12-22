@@ -79,7 +79,7 @@ in
                       "force"
                       "default"
                     ];
-                    description = "force: every link, local files included, opens in this browser. default: it replaces the default browser, URL routes still apply.";
+                    description = "force: every link, local files included, opens in this browser. default: it replaces the default browser, smart-browser-chooser's rules still apply.";
                   };
                   browser = mkOption {
                     type = types.str;
@@ -94,7 +94,7 @@ in
               }
             );
             default = null;
-            description = "Where smart-browser-chooser opens links while this project is current; null: its routes and default browser.";
+            description = "Where smart-browser-chooser opens links while this project is current; null: its rules and default browser.";
           };
         };
       };
