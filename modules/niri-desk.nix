@@ -66,6 +66,39 @@ in
     }:
     let
       cfg = config.services.niri-desk;
+      projectName = lib.types.strMatching "[^/[:space:]]+";
+      project = lib.types.submodule {
+        options = with lib; {
+          name = mkOption { type = projectName; };
+          browser = mkOption {
+            type = types.nullOr (
+              types.submodule {
+                options = {
+                  mode = mkOption {
+                    type = types.enum [
+                      "force"
+                      "default"
+                    ];
+                    description = "force: every link, local files included, opens in this browser. default: it replaces the default browser, smart-browser-chooser's rules still apply.";
+                  };
+                  browser = mkOption {
+                    type = types.str;
+                    description = "A browser of programs.smart-browser-chooser.browsers.";
+                  };
+                  profile = mkOption {
+                    type = types.nullOr types.str;
+                    default = null;
+                    description = "Profile name, passed through the browser's profileArgs.";
+                  };
+                };
+              }
+            );
+            default = null;
+            description = "Where smart-browser-chooser opens links while this project is current; null: its rules and default browser.";
+          };
+        };
+      };
+      projectNames = map (p: p.name) cfg.projects;
     in
     {
       key = "swan-lake-common.modules.home.niri-desk";
@@ -84,9 +117,9 @@ in
           description = "kanshi whose kanshictl re-applies the desk after a niri config reload.";
         };
         projects = mkOption {
-          type = types.listOf (types.strMatching "[^/[:space:]]+");
+          type = types.listOf (types.coercedTo projectName (name: { inherit name; }) project);
           default = [ "home" ] ++ genList (i: "proj-${toString (i + 2)}") 11;
-          description = "Projects by function key: the first is on Mod+F1 and must be home, the twelfth on Mod+F12.";
+          description = "Projects by function key: the first is on Mod+F1 and must be home, the twelfth on Mod+F12. An entry is a name, or an attrset with the name and per-project settings.";
         };
         dynamicBindsFile = mkOption {
           type = types.str;
@@ -111,11 +144,11 @@ in
       config = lib.mkIf cfg.enable {
         assertions = [
           {
-            assertion = cfg.projects != [ ] && lib.head cfg.projects == "home" && lib.length cfg.projects <= 12;
+            assertion = projectNames != [ ] && lib.head projectNames == "home" && lib.length projectNames <= 12;
             message = "services.niri-desk.projects: home first (Mod+F1), at most 12 projects (F1..F12).";
           }
           {
-            assertion = lib.allUnique cfg.projects;
+            assertion = lib.allUnique projectNames;
             message = "services.niri-desk.projects: each project once.";
           }
         ];
@@ -162,7 +195,7 @@ in
               ++ lib.concatMap (project: [
                 "--project"
                 project
-              ]) cfg.projects
+              ]) projectNames
             );
           };
         };

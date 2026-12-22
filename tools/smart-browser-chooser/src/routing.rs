@@ -15,6 +15,49 @@ pub struct Browser {
     /// instead of the inherited `DBUS_SESSION_BUS_ADDRESS`.
     #[serde(default)]
     pub real_session_bus: bool,
+    /// Arguments that select a profile, put before the URL; `{profile}` in
+    /// them is replaced by the profile's name. Empty: no profiles.
+    #[serde(default)]
+    pub profile_args: Vec<String>,
+}
+
+impl Browser {
+    /// The arguments before the URL: the command, then the profile's.
+    pub fn argv(&self, profile: Option<&str>) -> Vec<String> {
+        let profile_args = profile.into_iter().flat_map(|p| {
+            self.profile_args
+                .iter()
+                .map(move |a| a.replace("{profile}", p))
+        });
+        self.command.iter().cloned().chain(profile_args).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectMode {
+    /// Everything opens in the project's browser; rules are not consulted.
+    Force,
+    /// The project's browser replaces the default browser; rules still apply.
+    Default,
+}
+
+impl fmt::Display for ProjectMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ProjectMode::Force => "force",
+            ProjectMode::Default => "default",
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectBrowser {
+    pub mode: ProjectMode,
+    pub browser: String,
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +85,8 @@ struct RawConfig {
     default_browser: String,
     #[serde(default)]
     rules: RawRules,
+    #[serde(default)]
+    projects: BTreeMap<String, ProjectBrowser>,
 }
 
 #[derive(Debug)]
@@ -57,11 +102,15 @@ pub struct Config {
     files: Vec<Rule>,
     hosts: Vec<Rule>,
     host_paths: Vec<Rule>,
+    /// Projects with a browser setting; any other project uses the rules
+    /// and the default browser.
+    pub projects: BTreeMap<String, ProjectBrowser>,
 }
 
 impl Config {
-    /// Parses the JSON config and compiles its patterns. Every browser a rule
-    /// or the default names must be defined.
+    /// Parses the JSON config and compiles its patterns. Every browser a
+    /// rule, the default or a project names must be defined, and a project's
+    /// profile needs a browser with profile arguments.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let raw: RawConfig = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let known = |name: &str, what: &str| {
@@ -78,6 +127,16 @@ impl Config {
             }
         };
         known(&raw.default_browser, "defaultBrowser")?;
+        for (name, p) in &raw.projects {
+            let what = format!("project {name:?}");
+            known(&p.browser, &what)?;
+            if p.profile.is_some() && raw.browsers[&p.browser].profile_args.is_empty() {
+                return Err(format!(
+                    "{what} names a profile of browser {:?}, which has no profileArgs",
+                    p.browser
+                ));
+            }
+        }
         let compile = |kind: &str, rules: Vec<RawRule>| -> Result<Vec<Rule>, String> {
             rules
                 .into_iter()
@@ -98,6 +157,7 @@ impl Config {
             host_paths: compile("hostPaths", raw.rules.host_paths)?,
             browsers: raw.browsers,
             default_browser: raw.default_browser,
+            projects: raw.projects,
         })
     }
 
@@ -107,6 +167,7 @@ impl Config {
         let firefox = Browser {
             command: vec!["firefox".into()],
             real_session_bus: true,
+            profile_args: Vec::new(),
         };
         Config {
             browsers: BTreeMap::from([("firefox".into(), firefox)]),
@@ -114,13 +175,17 @@ impl Config {
             files: Vec::new(),
             hosts: Vec::new(),
             host_paths: Vec::new(),
+            projects: BTreeMap::new(),
         }
     }
 
-    /// Picks the browser for `url`. Rule kinds are tried in a fixed order:
+    /// Picks the browser for `url` in `project`. A project in `force` mode
+    /// takes everything. Otherwise rule kinds are tried in a fixed order:
     /// file patterns, then any other local file (default browser), then host
-    /// patterns, then host+path patterns, then the default browser.
-    pub fn decide(&self, url: &str) -> Decision<'_> {
+    /// patterns, then host+path patterns, then the default browser; a project
+    /// in `default` mode replaces the default browser.
+    pub fn decide<'a>(&'a self, url: &str, project: &'a str) -> Decision<'a> {
+        let setting = self.projects.get(project);
         // A bare absolute path is a local file: foot strips file:// from
         // localhost URLs.
         let file_url = if url.starts_with("file://") {
@@ -131,10 +196,25 @@ impl Config {
             None
         };
 
+        if let Some(p) = setting.filter(|p| p.mode == ProjectMode::Force) {
+            return Decision {
+                browser: &p.browser,
+                profile: p.profile.as_deref(),
+                url: file_url.unwrap_or_else(|| url.to_string()),
+                reason: Reason::Forced { project },
+            };
+        }
+        // The default browser, replaced by a project in `default` mode.
+        let (default_browser, default_profile, by_project) = match setting {
+            Some(p) => (p.browser.as_str(), p.profile.as_deref(), Some(project)),
+            None => (self.default_browser.as_str(), None, None),
+        };
+
         if let Some(file_url) = file_url {
             if let Some(rule) = self.files.iter().find(|r| r.regex.is_match(&file_url)) {
                 return Decision {
                     browser: &rule.browser,
+                    profile: None,
                     url: url.to_string(),
                     reason: Reason::File {
                         pattern: rule.regex.as_str(),
@@ -145,9 +225,12 @@ impl Config {
             // Passed as a file:// URL so that a #fragment of a bare path
             // still works.
             return Decision {
-                browser: &self.default_browser,
+                browser: default_browser,
+                profile: default_profile,
                 url: file_url,
-                reason: Reason::LocalFile,
+                reason: Reason::LocalFile {
+                    project: by_project,
+                },
             };
         }
 
@@ -155,6 +238,7 @@ impl Config {
         if let Some(rule) = self.hosts.iter().find(|r| r.regex.is_match(host)) {
             return Decision {
                 browser: &rule.browser,
+                profile: None,
                 url: url.to_string(),
                 reason: Reason::Host {
                     pattern: rule.regex.as_str(),
@@ -169,6 +253,7 @@ impl Config {
         {
             return Decision {
                 browser: &rule.browser,
+                profile: None,
                 url: url.to_string(),
                 reason: Reason::HostPath {
                     pattern: rule.regex.as_str(),
@@ -177,9 +262,12 @@ impl Config {
             };
         }
         Decision {
-            browser: &self.default_browser,
+            browser: default_browser,
+            profile: default_profile,
             url: url.to_string(),
-            reason: Reason::Default,
+            reason: Reason::Default {
+                project: by_project,
+            },
         }
     }
 }
@@ -200,6 +288,7 @@ pub fn split_host(url: &str) -> (&str, String) {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Decision<'a> {
     pub browser: &'a str,
+    pub profile: Option<&'a str>,
     /// The URL handed to the browser.
     pub url: String,
     pub reason: Reason<'a>,
@@ -207,27 +296,56 @@ pub struct Decision<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reason<'a> {
-    File { pattern: &'a str, subject: String },
-    LocalFile,
-    Host { pattern: &'a str, subject: String },
-    HostPath { pattern: &'a str, subject: String },
-    Default,
+    Forced {
+        project: &'a str,
+    },
+    File {
+        pattern: &'a str,
+        subject: String,
+    },
+    /// `project` is set when its setting replaced the default browser.
+    LocalFile {
+        project: Option<&'a str>,
+    },
+    Host {
+        pattern: &'a str,
+        subject: String,
+    },
+    HostPath {
+        pattern: &'a str,
+        subject: String,
+    },
+    Default {
+        project: Option<&'a str>,
+    },
+}
+
+fn default_browser_of(project: &Option<&str>) -> String {
+    match project {
+        Some(p) => format!("project {p:?}'s default browser"),
+        None => "default browser".into(),
+    }
 }
 
 impl fmt::Display for Reason<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Reason::Forced { project } => write!(f, "project {project:?} forces its browser"),
             Reason::File { pattern, subject } => {
                 write!(f, "files pattern {pattern:?} matched {subject:?}")
             }
-            Reason::LocalFile => write!(f, "local file, default browser"),
+            Reason::LocalFile { project } => {
+                write!(f, "local file, {}", default_browser_of(project))
+            }
             Reason::Host { pattern, subject } => {
                 write!(f, "hosts pattern {pattern:?} matched host {subject:?}")
             }
             Reason::HostPath { pattern, subject } => {
                 write!(f, "hostPaths pattern {pattern:?} matched {subject:?}")
             }
-            Reason::Default => write!(f, "no rule matched, default browser"),
+            Reason::Default { project } => {
+                write!(f, "no rule matched, {}", default_browser_of(project))
+            }
         }
     }
 }
@@ -240,10 +358,19 @@ mod tests {
         Config::from_json(
             r#"{
               "browsers": {
-                "firefox": { "command": ["firefox"], "realSessionBus": true },
+                "firefox": {
+                  "command": ["firefox"],
+                  "realSessionBus": true,
+                  "profileArgs": ["-P", "{profile}", "--name", "firefox-{profile}"]
+                },
                 "chrome": { "command": ["google-chrome-stable"] }
               },
               "defaultBrowser": "firefox",
+              "projects": {
+                "booking": { "mode": "force", "browser": "chrome" },
+                "forcode": { "mode": "default", "browser": "firefox", "profile": "forcode" },
+                "work": { "mode": "default", "browser": "chrome" }
+              },
               "rules": {
                 "files": [
                   { "pattern": "^file://.*GP_HTML.*\\.html$", "browser": "chrome" }
@@ -265,13 +392,14 @@ mod tests {
 
     fn pick(url: &str) -> (String, String, String) {
         let c = config();
-        let d = c.decide(url);
+        let d = c.decide(url, "home");
         let kind = match d.reason {
             Reason::File { .. } => "file",
-            Reason::LocalFile => "local",
+            Reason::LocalFile { .. } => "local",
             Reason::Host { .. } => "host",
             Reason::HostPath { .. } => "hostpath",
-            Reason::Default => "default",
+            Reason::Default { .. } => "default",
+            Reason::Forced { .. } => "forced",
         };
         (d.browser.to_string(), d.url, kind.to_string())
     }
@@ -425,13 +553,130 @@ mod tests {
     #[test]
     fn fallback_opens_everything_in_firefox() {
         let c = Config::fallback();
-        let d = c.decide("https://acme.okta.com/");
-        assert_eq!((d.browser, d.reason), ("firefox", Reason::Default));
-        let d = c.decide("/tmp/a.html#x");
+        let d = c.decide("https://acme.okta.com/", "home");
+        assert_eq!(
+            (d.browser, d.reason),
+            ("firefox", Reason::Default { project: None })
+        );
+        let d = c.decide("/tmp/a.html#x", "home");
         assert_eq!(d.url, "file:///tmp/a.html#x");
         let firefox = &c.browsers["firefox"];
         assert_eq!(firefox.command, ["firefox"]);
         assert!(firefox.real_session_bus);
+    }
+
+    fn decide_in(project: &str, url: &str) -> (String, Option<String>, String, String) {
+        let c = config();
+        let d = c.decide(url, project);
+        let reason = d.reason.to_string();
+        (d.browser.into(), d.profile.map(Into::into), d.url, reason)
+    }
+
+    #[test]
+    fn a_project_without_a_setting_routes_by_the_rules() {
+        for project in ["home", "unlisted"] {
+            for url in [
+                "https://acme.okta.com/",
+                "https://example.com/",
+                "/tmp/a/GP_HTML_1.html",
+                "/etc/hosts",
+            ] {
+                let c = config();
+                let mut bare = config();
+                bare.projects.clear();
+                let (with, without) = (c.decide(url, project), bare.decide(url, project));
+                assert_eq!(with, without, "{project} {url}");
+                assert_eq!(with.profile, None);
+            }
+        }
+        assert_eq!(
+            decide_in("home", "https://example.com/").3,
+            "no rule matched, default browser"
+        );
+    }
+
+    #[test]
+    fn force_takes_every_url_and_file() {
+        let forced = |url: &str, passed: &str| {
+            assert_eq!(
+                decide_in("booking", url),
+                (
+                    "chrome".into(),
+                    None,
+                    passed.into(),
+                    "project \"booking\" forces its browser".into()
+                ),
+                "{url}"
+            );
+        };
+        forced("https://example.com/", "https://example.com/");
+        forced("https://acme.okta.com/", "https://acme.okta.com/");
+        forced("/home/u/doc.html#sec", "file:///home/u/doc.html#sec");
+        forced("file:///tmp/GP_HTML_x.html", "file:///tmp/GP_HTML_x.html");
+    }
+
+    #[test]
+    fn default_replaces_the_default_browser_and_rules_still_win() {
+        assert_eq!(
+            decide_in("forcode", "https://example.com/"),
+            (
+                "firefox".into(),
+                Some("forcode".into()),
+                "https://example.com/".into(),
+                "no rule matched, project \"forcode\"'s default browser".into()
+            )
+        );
+        assert_eq!(
+            decide_in("work", "/etc/hosts"),
+            (
+                "chrome".into(),
+                None,
+                "file:///etc/hosts".into(),
+                "local file, project \"work\"'s default browser".into()
+            )
+        );
+        let (browser, profile, _, reason) = decide_in("forcode", "https://acme.okta.com/");
+        assert_eq!((browser.as_str(), profile), ("chrome", None));
+        assert!(reason.starts_with("hosts pattern"), "{reason}");
+        let (browser, _, _, reason) = decide_in("forcode", "/tmp/GP_HTML_1.html");
+        assert_eq!(browser, "chrome");
+        assert!(reason.starts_with("files pattern"), "{reason}");
+    }
+
+    #[test]
+    fn a_profile_goes_before_the_url() {
+        let c = config();
+        assert_eq!(
+            c.browsers["firefox"].argv(Some("forcode")),
+            ["firefox", "-P", "forcode", "--name", "firefox-forcode"]
+        );
+        assert_eq!(c.browsers["firefox"].argv(None), ["firefox"]);
+        assert_eq!(c.browsers["chrome"].argv(None), ["google-chrome-stable"]);
+    }
+
+    #[test]
+    fn projects_must_name_defined_browsers_and_usable_profiles() {
+        let err = Config::from_json(
+            r#"{"browsers": {"f": {"command": ["f"]}}, "defaultBrowser": "f",
+                "projects": {"booking": {"mode": "force", "browser": "chrome"}}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("project \"booking\"") && err.contains("chrome"),
+            "{err}"
+        );
+        let err = Config::from_json(
+            r#"{"browsers": {"f": {"command": ["f"]}}, "defaultBrowser": "f",
+                "projects": {"p": {"mode": "default", "browser": "f", "profile": "x"}}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("profileArgs"), "{err}");
+        let err = Config::from_json(
+            r#"{"browsers": {"f": {"command": ["f"]}}, "defaultBrowser": "f",
+                "projects": {"p": {"mode": "sometimes", "browser": "f"}}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("sometimes"), "{err}");
     }
 
     #[test]
