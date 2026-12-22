@@ -71,8 +71,8 @@ in
           );
         }
       );
-      # A bad pattern or an unknown browser fails the build instead of every
-      # link click.
+      # A bad pattern or an unknown browser fails the build: at run time a
+      # broken config only warns and sends every link to firefox.
       checkedConfig = pkgs.runCommand "smart-browser-chooser-config.json" { } ''
         ${lib.getExe cfg.package} --config ${configJson} --check
         cp ${configJson} $out

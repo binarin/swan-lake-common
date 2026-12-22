@@ -101,6 +101,22 @@ impl Config {
         })
     }
 
+    /// No rules: everything opens in firefox on the real session bus, as the
+    /// module's default browser does.
+    pub fn fallback() -> Config {
+        let firefox = Browser {
+            command: vec!["firefox".into()],
+            real_session_bus: true,
+        };
+        Config {
+            browsers: BTreeMap::from([("firefox".into(), firefox)]),
+            default_browser: "firefox".into(),
+            files: Vec::new(),
+            hosts: Vec::new(),
+            host_paths: Vec::new(),
+        }
+    }
+
     /// Picks the browser for `url`. Rule kinds are tried in a fixed order:
     /// file patterns, then any other local file (default browser), then host
     /// patterns, then host+path patterns, then the default browser.
@@ -404,6 +420,18 @@ mod tests {
         let err =
             Config::from_json(r#"{"browsers": {}, "defaultBrowser": "firefox"}"#).unwrap_err();
         assert!(err.contains("defaultBrowser"), "{err}");
+    }
+
+    #[test]
+    fn fallback_opens_everything_in_firefox() {
+        let c = Config::fallback();
+        let d = c.decide("https://acme.okta.com/");
+        assert_eq!((d.browser, d.reason), ("firefox", Reason::Default));
+        let d = c.decide("/tmp/a.html#x");
+        assert_eq!(d.url, "file:///tmp/a.html#x");
+        let firefox = &c.browsers["firefox"];
+        assert_eq!(firefox.command, ["firefox"]);
+        assert!(firefox.real_session_bus);
     }
 
     #[test]

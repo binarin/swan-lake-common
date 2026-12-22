@@ -6,7 +6,7 @@ mod routing;
 use std::env;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use routing::{Browser, Config};
@@ -17,8 +17,10 @@ usage: smart-browser-chooser [--config FILE] URL [ARG...]
        smart-browser-chooser [--config FILE] --check
 
   --explain  print the browser, the rule that chose it and the command; launch nothing
-  --check    load the config and exit
-  --config   default: $XDG_CONFIG_HOME/smart-browser-chooser/config.json";
+  --check    load the config and exit; fails on a missing or invalid config
+  --config   default: $XDG_CONFIG_HOME/smart-browser-chooser/config.json
+
+Without a usable config, a URL opens in firefox after a warning.";
 
 enum Mode {
     Open,
@@ -32,6 +34,23 @@ fn default_config_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("smart-browser-chooser/config.json"))
+}
+
+fn load_config(path: Option<&Path>) -> Result<Config, String> {
+    let path = path.ok_or("no --config, and neither XDG_CONFIG_HOME nor HOME is set")?;
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| Config::from_json(&text))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A link must still open when the config is broken: the error comes back
+/// beside `Config::fallback()`.
+fn config_or_fallback(path: Option<&Path>) -> (Config, Option<String>) {
+    match load_config(path) {
+        Ok(config) => (config, None),
+        Err(e) => (Config::fallback(), Some(e)),
+    }
 }
 
 fn usage_error(msg: &str) -> ExitCode {
@@ -94,21 +113,13 @@ fn main() -> ExitCode {
         args.remove(0);
     }
 
-    let Some(config_path) = config_path.or_else(default_config_path) else {
-        return usage_error("no --config, and neither XDG_CONFIG_HOME nor HOME is set");
-    };
-    let config = match std::fs::read_to_string(&config_path)
-        .map_err(|e| e.to_string())
-        .and_then(|text| Config::from_json(&text))
-    {
-        Ok(config) => config,
-        Err(e) => {
-            eprintln!("smart-browser-chooser: {}: {e}", config_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
+    let config_path = config_path.or_else(default_config_path);
 
     if let Mode::Check = mode {
+        if let Err(e) = load_config(config_path.as_deref()) {
+            eprintln!("smart-browser-chooser: {e}");
+            return ExitCode::FAILURE;
+        }
         return if args.is_empty() {
             ExitCode::SUCCESS
         } else {
@@ -119,6 +130,11 @@ fn main() -> ExitCode {
         return usage_error("no URL");
     };
 
+    let (config, config_error) = config_or_fallback(config_path.as_deref());
+    if let Some(e) = &config_error {
+        eprintln!("smart-browser-chooser: warning: {e}; opening in firefox");
+    }
+
     let decision = config.decide(url);
     let browser = &config.browsers[decision.browser];
     let cmd = command(browser, &decision.url, extra);
@@ -126,6 +142,9 @@ fn main() -> ExitCode {
     if let Mode::Explain = mode {
         if !extra.is_empty() {
             return usage_error("--explain takes one URL");
+        }
+        if let Some(e) = &config_error {
+            println!("fallback: config unusable ({e}), built-in firefox route");
         }
         println!("browser: {}", decision.browser);
         println!("rule: {}", decision.reason);
@@ -161,5 +180,50 @@ mod tests {
         );
         assert_eq!(real_session_bus(Some("".into())), None);
         assert_eq!(real_session_bus(None), None);
+    }
+
+    fn assert_falls_back(path: Option<&Path>) {
+        let (config, err) = config_or_fallback(path);
+        assert!(err.is_some(), "{path:?}");
+        let decision = config.decide("https://example.com/");
+        assert_eq!(decision.browser, "firefox");
+        let cmd = command(&config.browsers[decision.browser], &decision.url, &[]);
+        assert_eq!(cmd.get_program(), "firefox");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["https://example.com/"]);
+        assert!(
+            cmd.get_envs().any(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS"),
+            "the D-Bus workaround applies"
+        );
+    }
+
+    #[test]
+    fn a_broken_config_falls_back_to_firefox() {
+        let dir =
+            env::temp_dir().join(format!("smart-browser-chooser-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let invalid = dir.join("invalid.json");
+        std::fs::write(&invalid, "{\"browsers\": {}}").unwrap();
+
+        assert_falls_back(Some(&dir.join("missing.json")));
+        assert_falls_back(Some(&invalid));
+        assert_falls_back(Some(&dir));
+        assert_falls_back(None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_valid_config_does_not_fall_back() {
+        let dir = env::temp_dir().join(format!("smart-browser-chooser-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"browsers": {"c": {"command": ["chrome"]}}, "defaultBrowser": "c"}"#,
+        )
+        .unwrap();
+        let (config, err) = config_or_fallback(Some(&path));
+        assert_eq!((err, config.default_browser.as_str()), (None, "c"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
