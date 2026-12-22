@@ -35,7 +35,7 @@ pub struct Rules {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class {
-    /// At the desk on the project; `idle` marks a stretch under the cap.
+    /// At the desk on the project; `idle` marks idle within the cap.
     Project {
         project: Option<String>,
         idle: bool,
@@ -247,7 +247,7 @@ pub fn segments(events: &[Event], end_ms: i64, rules: &Rules) -> Vec<Segment> {
 pub struct ProjectTime {
     /// Present and active.
     pub active_ms: i64,
-    /// Idle under the cap, counted.
+    /// Idle within the cap, counted.
     pub counted_idle_ms: i64,
     /// Idle not counted.
     pub idle_ms: i64,
@@ -642,7 +642,7 @@ mod tests {
         events.push(ev(60, "resume"));
         events.push(ev(61, "idle-end"));
         let m = minutes(&events, 70);
-        // From the resume to the first input is idle under the cap.
+        // From the resume to the first input is idle within the cap.
         assert_eq!(m.projects, vec![p("a", 19, 1, 0)]);
         assert_eq!(m.away, 50);
     }
