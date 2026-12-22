@@ -5,7 +5,9 @@
 # repository tree with one git-crypt file, in ciphertext.
 #
 # The fixture's entry warm-common-next-m builds top.drv, which needs app.drv
-# and broken.drv (both on lib.drv) and sub.drv, whose output is substituted.
+# and broken.drv, both built with lib.drv, and sub.drv, whose output is
+# substituted. app.drv also builds with tool.drv, whose output is fetched.
+# Neither lib-out nor tool-out is in a runtime closure.
 set -euo pipefail
 
 tool=$1
@@ -18,20 +20,16 @@ mkdir -p "$stubs" "$store"/{requisites,outputs,references} "$work/tmp"
 export TMPDIR=$work/tmp LOG=$work/log STORE=$store
 
 s=/nix/store
-for name in top app lib broken sub; do
+for name in top app lib broken sub tool; do
   echo "$s/$name-out" >"$store/outputs/$name.drv"
+  echo "$s/$name-out" >"$store/requisites/$name-out"
 done
-printf '%s\n' "$s/top.drv" "$s/app.drv" "$s/broken.drv" "$s/lib.drv" "$s/sub.drv" "$s/patch" \
-  >"$store/requisites/top.drv"
 printf '%s\n' "$s/app.drv" "$s/broken.drv" "$s/sub.drv" "$s/patch" >"$store/references/top.drv"
-echo "$s/lib.drv" >"$store/references/app.drv"
+printf '%s\n' "$s/lib.drv" "$s/tool.drv" >"$store/references/app.drv"
 echo "$s/lib.drv" >"$store/references/broken.drv"
 : >"$store/references/lib.drv"
 : >"$store/references/sub.drv"
-for name in top app lib broken sub; do
-  echo "$s/$name-out" >"$store/requisites/$name-out"
-done
-echo "$s/lib-out" >>"$store/requisites/app-out"
+: >"$store/references/tool.drv"
 echo "$locked" >"$store/requisites/$(basename "$locked")"
 echo "$s/top.drv" >"$store/drv"
 
@@ -74,9 +72,10 @@ case "$*" in
     printf '%s\n' "$STUB_WARM_LABELS"
     ;;
   'build --dry-run /nix/store/top.drv^*')
-    cat "$STORE/dry-run" >&2
+    if [[ -e "$STORE/built" ]]; then cat "$STORE/dry-run" >&2; else cat "$STORE/dry-run-before" >&2; fi
     ;;
   'build /nix/store/top.drv^* --out-link '*' --keep-going -L')
+    touch "$STORE/built"
     if [[ "$(<"$STORE/build-status")" == 0 ]]; then
       ln -s /nix/store/top-out "$4"
     else
@@ -144,19 +143,22 @@ fail() {
 }
 
 # Sets which outputs are valid, the edges between them, and what is left to
-# build, as the store holds them after a build that exited with $1.
+# build, as the store holds them after a build that exited with $1. Before
+# the build, sub-out and tool-out are to be fetched and the rest built.
 scenario() {
   echo "$1" >"$store/build-status"
   printf '%s\n' "${@:2}" | sed "s#^#$s/#" >"$store/valid"
+  printf '%s\n' 'these 4 derivations will be built:' "  $s/top.drv" "  $s/app.drv" "  $s/broken.drv" \
+    "  $s/lib.drv" 'these 2 paths will be fetched (1.00 MiB download, 4.00 MiB unpacked):' \
+    "  $s/sub-out" "  $s/tool-out" >"$store/dry-run-before"
   : >"$store/edges"
   : >"$store/dry-run"
   case "$1" in
     0)
-      printf '"%s" -> "%s" [color = "black"];\n' lib-out app-out lib-out broken-out app-out top-out \
-        broken-out top-out sub-out top-out >"$store/edges"
+      printf '"%s" -> "%s" [color = "black"];\n' app-out top-out broken-out top-out sub-out top-out \
+        >"$store/edges"
       ;;
     *)
-      printf '"%s" -> "%s" [color = "black"];\n' lib-out app-out >"$store/edges"
       printf 'these 2 derivations will be built:\n  %s\n  %s\n' "$s/top.drv" "$s/broken.drv" >"$store/dry-run"
       ;;
   esac
@@ -178,7 +180,7 @@ repo() {
 
 echo '{"value":"token"}' >"$work/token.json"
 run() {
-  rm -f "$LOG" "$work/output" "$work/summary"
+  rm -f "$LOG" "$work/output" "$work/summary" "$store/built"
   touch "$LOG"
   set +e
   out=$(cd "$work/repo" && PATH="$stubs:$PATH" GITHUB_REF=${REF:-refs/heads/master} \
@@ -209,8 +211,8 @@ STUB_WARM_LABELS='[]' run warm-inputs
 run warm-build heavy-x
 [[ $status != 0 ]] || fail "a non-warm entry was accepted"
 
-# A full build: the toplevel roots every output and is leak-checked.
-scenario 0 top-out app-out lib-out broken-out sub-out
+# A full build: the toplevel's result is published and leak-checked.
+scenario 0 top-out app-out lib-out broken-out sub-out tool-out
 run warm-build warm-common-next-m
 [[ $status == 0 ]] || fail "full build: exit $status: $out"
 [[ "$(pushed)" == "$s/top-out " ]] || fail "full build pushed: $(pushed)"
@@ -220,12 +222,13 @@ grep -q -- '--keep-going' "$LOG" || fail "full build: no --keep-going"
 [[ "$(<"$work/summary")" == '### warm-common-next-m: built' ]] || fail "full build summary: $(cat "$work/summary")"
 [[ "$(tail -n 1 <<<"$out")" == '==== warm-common-next-m: built ====' ]] || fail "full build log: $out"
 
-# A partial build: what did build is pushed, the failures are listed, and
-# the job succeeds.
-scenario 1 app-out lib-out sub-out
+# A partial build: the outputs it built are pushed, lib-out too, though the
+# only derivation that refers to it failed; the substituted sub-out and the
+# fetched tool-out are not. The failures are listed, and the job succeeds.
+scenario 1 app-out lib-out sub-out tool-out
 run warm-build warm-common-next-m
 [[ $status == 0 ]] || fail "partial build: exit $status: $out"
-[[ "$(pushed)" == "$s/app-out $s/sub-out " ]] || fail "partial build pushed: $(pushed)"
+[[ "$(pushed)" == "$s/app-out $s/lib-out " ]] || fail "partial build pushed: $(pushed)"
 ! grep -q 'check-no-flake-source-leak' "$LOG" || fail "partial build: leak check without a toplevel"
 grep -qx -- "- \`$s/broken.drv\`" "$work/summary" || fail "partial build summary: $(cat "$work/summary")"
 ! grep -q "top.drv" "$work/summary" || fail "partial build summary lists the dependent: $(cat "$work/summary")"
@@ -254,14 +257,24 @@ STUB_EVAL_FAIL=1 run warm-build warm-common-next-m
 [[ $status != 0 ]] || fail "evaluation failure: exit 0: $out"
 ! grep -q '^nix build' "$LOG" || fail "evaluation failure: built"
 
-scenario 1 app-out lib-out sub-out
+# A failure before anything built publishes nothing, and the job succeeds.
+scenario 1 sub-out tool-out
+printf '%s\n' 'these 4 derivations will be built:' "  $s/top.drv" "  $s/app.drv" "  $s/broken.drv" \
+  "  $s/lib.drv" >"$store/dry-run"
+run warm-build warm-common-next-m
+[[ $status == 0 ]] || fail "nothing built: exit $status: $out"
+! grep -q '^niks3' "$LOG" || fail "nothing built: pushed"
+[[ "$out" == *'Nothing to publish'* ]] || fail "nothing built: $out"
+grep -qx -- "- \`$s/lib.drv\`" "$work/summary" || fail "nothing built summary: $(cat "$work/summary")"
+
+scenario 1 app-out lib-out sub-out tool-out
 : >"$store/dry-run"
 run warm-build warm-common-next-m
 [[ $status != 0 ]] || fail "failed build with nothing unbuilt: exit 0: $out"
 [[ "$out" == *'no derivation is left unbuilt'* ]] || fail "failed build with nothing unbuilt: $out"
 ! grep -q '^niks3' "$LOG" || fail "failed build with nothing unbuilt: pushed"
 
-scenario 0 top-out app-out lib-out broken-out sub-out
+scenario 0 top-out app-out lib-out broken-out sub-out tool-out
 STUB_LEAK_STATUS=1 run warm-build warm-common-next-m
 [[ $status != 0 ]] || fail "source leak: exit 0: $out"
 ! grep -q '^niks3' "$LOG" || fail "source leak: pushed"
@@ -269,8 +282,8 @@ STUB_LEAK_STATUS=1 run warm-build warm-common-next-m
 # With git-crypt files, the roots go through the audit, which refuses one
 # that holds the repository's tree.
 repo locked
-echo "$locked" >>"$store/outputs/sub.drv"
-scenario 1 app-out lib-out sub-out
+echo "$locked" >>"$store/outputs/lib.drv"
+scenario 1 app-out lib-out sub-out tool-out
 echo "$locked" >>"$store/valid"
 STUB_SOURCE=$locked run warm-build warm-common-next-m
 [[ $status != 0 ]] || fail "audit: exit 0: $out"

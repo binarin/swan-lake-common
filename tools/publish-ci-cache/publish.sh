@@ -71,11 +71,23 @@ push_roots() {
         sed -uE 's#(https?://[^?"[:space:]]+)\?[^"[:space:]]+#\1?[redacted]#g'
 }
 
+# The derivations that building $1 would build, one per line: the dry
+# run's "will be built" section, not the paths it "will be fetched".
+to_build() {
+    nix build --dry-run "$1^*" 2> "$work/dry-run" || {
+        cat "$work/dry-run" >&2
+        exit 1
+    }
+    awk '/^[^ ].* will be built:$/ { built = 1; next }
+         /^[^ ]/ { built = 0; next }
+         built && /^ +\/nix\/store\/[^ ]+\.drv$/ { print $1 }' "$work/dry-run" | sort -u
+}
+
 # A warm entry is a machine evaluated on a running common-next* set. Its
-# build may fail without failing the job: everything of its closure that
-# did build is published, so a toplevel that fails late keeps the
-# dependencies it built, and the derivations that failed are listed
-# (ADR-0035).
+# build may fail without failing the job: the outputs it built are
+# published, so a toplevel that fails late keeps the dependencies it built,
+# and the derivations that failed are listed (ADR-0035). Build-time inputs
+# that were fetched are left out: they are in a cache already.
 warm_build() {
     local entry=$1 drv status=0
     traced_eval "$work/drv" "$entry" --raw ".#ciMatrixWarm.x86_64-linux.$entry.drvPath"
@@ -84,38 +96,36 @@ warm_build() {
         printf 'Not a derivation: %s\n' "$drv" >&2
         exit 1
     fi
+    to_build "$drv" > "$work/to-build"
     ci-gcroot build "$drv^*" --name "$entry" --keep-going -L 2>&1 |
         tee "$work/trace" || status=$?
     check_trace
 
-    # A failed build roots nothing, so what it did build is rooted first,
-    # before a collection can take it (ADR-0015): every valid output of the
-    # derivations in the closure. Only those that no other of them refers
-    # to are rooted: their closures hold the rest. nix-store --graph draws
+    # A built toplevel is rooted as its result, whose closure holds what
+    # the machine needs at run time. A failed build roots nothing, so the
+    # outputs it did build are rooted first, before a collection can take
+    # them (ADR-0015). Only those that no other of them refers to are
+    # rooted: their closures hold the rest. nix-store --graph draws
     # "<reference>" -> "<referrer>" between base names.
-    nix-store --query --requisites "$drv" | grep '\.drv$' |
-        xargs -r nix-store --query --outputs | sort -u > "$work/outputs"
-    xargs -r nix-store --check-validity --print-invalid < "$work/outputs" | sort -u > "$work/invalid"
-    comm -23 "$work/outputs" "$work/invalid" > "$work/valid"
-    xargs -r nix-store --query --graph < "$work/valid" |
-        sed -nE 's#^"([^"]+)" -> .*#/nix/store/\1#p' | sort -u > "$work/referenced"
-    local roots
-    mapfile -t roots < <(comm -23 "$work/valid" "$work/referenced")
-    if (( ${#roots[@]} > 0 )); then
-        mkdir -p "$CI_GCROOT_DIR/warm"
-        nix-store --add-root "$CI_GCROOT_DIR/warm/out" --realise "${roots[@]}" > /dev/null
+    if (( status != 0 )); then
+        xargs -r nix-store --query --outputs < "$work/to-build" | sort -u > "$work/outputs"
+        xargs -r nix-store --check-validity --print-invalid < "$work/outputs" | sort -u > "$work/invalid"
+        comm -23 "$work/outputs" "$work/invalid" > "$work/valid"
+        xargs -r nix-store --query --graph < "$work/valid" |
+            sed -nE 's#^"([^"]+)" -> .*#/nix/store/\1#p' | sort -u > "$work/referenced"
+        local roots
+        mapfile -t roots < <(comm -23 "$work/valid" "$work/referenced")
+        if (( ${#roots[@]} > 0 )); then
+            mkdir -p "$CI_GCROOT_DIR/warm"
+            nix-store --add-root "$CI_GCROOT_DIR/warm/out" --realise "${roots[@]}" > /dev/null
+        fi
+        printf '%s of %s outputs to build for %s were built, under %s roots\n' \
+            "$(wc -l < "$work/valid")" "$(wc -l < "$work/outputs")" "$entry" "${#roots[@]}"
     fi
-    printf '%s of %s outputs of %s are in the store, under %s roots\n' \
-        "$(wc -l < "$work/valid")" "$(wc -l < "$work/outputs")" "$entry" "${#roots[@]}"
 
     # What is still to be built: the failed derivations and those that
-    # depend on one. Derivations whose outputs were substituted are not in
-    # it.
-    nix build --dry-run "$drv^*" 2> "$work/dry-run" || {
-        cat "$work/dry-run" >&2
-        exit 1
-    }
-    grep -E '^ +/nix/store/[^ ]+\.drv$' "$work/dry-run" | sed 's/^ *//' | sort -u > "$work/unbuilt" || true
+    # depend on one.
+    to_build "$drv" > "$work/unbuilt"
     : > "$work/failed"
     : > "$work/blocked"
     local unbuilt drv_unbuilt references
@@ -242,7 +252,11 @@ case "$mode" in
             exit 1
         fi
         warm_build "$entry"
-        push_roots
+        if [[ -n "$(find "$CI_GCROOT_DIR" -type l -print -quit 2> /dev/null)" ]]; then
+            push_roots
+        else
+            echo 'Nothing to publish: no derivation of the entry built'
+        fi
         warm_report "$entry"
         exit 0
         ;;
