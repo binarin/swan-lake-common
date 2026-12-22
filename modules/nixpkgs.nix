@@ -44,6 +44,7 @@ let
     self.overlays.wprintidle-c
     self.overlays.foot-no-strip-file-url
     self.overlays.telegram-desktop-tray-remap
+    self.overlays.telegram-desktop-niri
     self.overlays.niri-patched
   ];
 
