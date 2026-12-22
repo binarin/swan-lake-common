@@ -1,0 +1,180 @@
+From 14e6e20205b39612fa5e733be0c9dcebba921c7c Mon Sep 17 00:00:00 2001
+From: Alexey Lebedeff <binarin@binarin.info>
+Date: Mon, 21 Dec 2026 23:46:58 +0100
+Subject: [PATCH 1/2] pgtk: Don't repaint frames when nothing was drawn
+
+NOTE: This change was written by an LLM (Claude) for private use in
+a local build.  It must not be submitted to Emacs as-is; Emacs does not
+accept LLM-generated contributions.
+
+pgtk asked GTK to repaint the whole frame widget from the back buffer
+at the end of every redisplay, and after every timer, even when
+redisplay had not drawn anything.  With large frames on HiDPI outputs
+each such repaint costs tens of milliseconds of CPU.  Like the X
+backend, only flip the back buffer when something was drawn into it.
+
+Also copy the back buffer with CAIRO_OPERATOR_SOURCE instead of the
+default OVER when the frame is opaque.
+
+GTK 3's own background fills before the draw handler is called (in
+gdk_window_begin_paint_internal and gtk_window_draw) cannot be avoided
+without making the window app-paintable, which also makes GTK drop the
+window's opaque region, so they are left alone.
+
+* src/pgtkterm.h (struct pgtk_output): New member cr_dirty.
+* src/pgtkterm.c (pgtk_show_back_buffer): New function.  Flip and queue
+a redraw only if cr_dirty is set.
+(pgtk_frame_up_to_date, pgtk_buffer_flipping_unblocked_hook): Use it.
+(pgtk_begin_cr_clip): Set cr_dirty.  Fill a newly created back buffer
+with the frame's background color.
+(pgtk_flash): Set cr_dirty.
+(recover_from_visible_bell): Queue a redraw of the frame widget.
+(pgtk_handle_draw): Use CAIRO_OPERATOR_SOURCE, restricted to the source
+surface's extents, when the frame is opaque.
+---
+ src/pgtkterm.c | 69 ++++++++++++++++++++++++++++++++++++++++++++------
+ src/pgtkterm.h |  4 +++
+ 2 files changed, 65 insertions(+), 8 deletions(-)
+
+diff --git a/src/pgtkterm.c b/src/pgtkterm.c
+index 733c7d27c4..202244cb3b 100644
+--- a/src/pgtkterm.c
++++ b/src/pgtkterm.c
+@@ -283,6 +283,26 @@ flip_cr_context (struct frame *f)
+   unblock_input ();
+ }
+ 
++/* Make what has been drawn into frame F's back buffer visible, by
++   asking GTK to repaint F's widget from it.  This is called at the
++   end of every redisplay and after timers have run, so it does
++   nothing unless something was drawn since the last time: each
++   repaint copies the whole widget, which at high resolutions takes
++   long enough to slow down Emacs.  */
++
++static void
++pgtk_show_back_buffer (struct frame *f)
++{
++  block_input ();
++  if (FRAME_X_OUTPUT (f)->cr_dirty)
++    {
++      flip_cr_context (f);
++      gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
++      FRAME_X_OUTPUT (f)->cr_dirty = false;
++    }
++  unblock_input ();
++}
++
+ 
+ static void
+ evq_enqueue (union buffered_input_event *ev)
+@@ -3454,10 +3474,7 @@ pgtk_frame_up_to_date (struct frame *f)
+   block_input ();
+   FRAME_MOUSE_UPDATE (f);
+   if (!buffer_flipping_blocked_p ())
+-    {
+-      flip_cr_context (f);
+-      gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
+-    }
++    pgtk_show_back_buffer (f);
+   unblock_input ();
+ }
+ 
+@@ -3803,6 +3820,10 @@ recover_from_visible_bell (struct atimer *timer)
+     {
+       cairo_surface_destroy (FRAME_X_OUTPUT (f)->cr_surface_visible_bell);
+       FRAME_X_OUTPUT (f)->cr_surface_visible_bell = NULL;
++
++      /* Nothing else might cause a repaint soon, since the back
++	 buffer has not changed.  */
++      gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
+     }
+ 
+   if (FRAME_X_OUTPUT (f)->atimer_visible_bell != NULL)
+@@ -3884,6 +3905,7 @@ pgtk_flash (struct frame *f)
+   if (FRAME_X_OUTPUT (f)->cr_surface_visible_bell)
+     cairo_surface_destroy (FRAME_X_OUTPUT (f)->cr_surface_visible_bell);
+   FRAME_X_OUTPUT (f)->cr_surface_visible_bell = surface;
++  FRAME_X_OUTPUT (f)->cr_dirty = true;
+ 
+   delay = make_timespec (0, 50 * 1000 * 1000);
+ 
+@@ -4857,10 +4879,7 @@ pgtk_new_focus_frame (struct pgtk_display_info *dpyinfo, struct frame *frame)
+ static void
+ pgtk_buffer_flipping_unblocked_hook (struct frame *f)
+ {
+-  block_input ();
+-  flip_cr_context (f);
+-  gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
+-  unblock_input ();
++  pgtk_show_back_buffer (f);
+ }
+ 
+ static struct terminal *
+@@ -5109,6 +5128,27 @@ pgtk_handle_draw (GtkWidget *widget, cairo_t *cr, gpointer *data)
+       if (src != NULL)
+ 	{
+ 	  cairo_set_source_surface (cr, src, 0, 0);
++
++	  /* When the frame is opaque, everything in SRC is opaque, so
++	     copying it over what GTK has drawn underneath gives the
++	     same result as blending, at a fraction of the cost.  The
++	     copy is restricted to SRC's extents, so that GTK's own
++	     background remains visible outside of them, as it does
++	     with blending, while the frame is being resized.  */
++	  if (f->alpha_background >= 1.0
++	      && gtk_widget_get_opacity (widget) >= 1.0
++	      && cairo_surface_get_type (src) == CAIRO_SURFACE_TYPE_IMAGE)
++	    {
++	      double sx, sy;
++
++	      cairo_surface_get_device_scale (src, &sx, &sy);
++	      cairo_rectangle (cr, 0, 0,
++			       cairo_image_surface_get_width (src) / sx,
++			       cairo_image_surface_get_height (src) / sy);
++	      cairo_clip (cr);
++	      cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
++	    }
++
+ 	  cairo_paint (cr);
+ 	}
+     }
+@@ -7596,8 +7636,21 @@ pgtk_begin_cr_clip (struct frame *f)
+ 
+       cr = FRAME_CR_CONTEXT (f) = cairo_create (surface);
+       cairo_surface_destroy (surface);
++
++      /* Start out with the frame's background rather than with
++	 transparent pixels, so that parts of the surface which
++	 redisplay does not cover (for example while the frame's size
++	 is changing) look as if they had been cleared;
++	 pgtk_handle_draw relies on this when it copies the surface
++	 without blending.  */
++      cairo_save (cr);
++      pgtk_set_cr_source_with_color (f, FRAME_BACKGROUND_PIXEL (f), true);
++      cairo_paint (cr);
++      cairo_restore (cr);
+     }
+ 
++  /* Every drawing operation on the back buffer comes through here.  */
++  FRAME_X_OUTPUT (f)->cr_dirty = true;
+   cairo_save (cr);
+ 
+   return cr;
+diff --git a/src/pgtkterm.h b/src/pgtkterm.h
+index abf16b3aef..eead80e654 100644
+--- a/src/pgtkterm.h
++++ b/src/pgtkterm.h
+@@ -418,6 +418,10 @@ #define BLUE_FROM_ULONG(color)	((color) & 0xff)
+   int cr_surface_desired_width, cr_surface_desired_height;
+   /* Cairo surface for double buffering */
+   cairo_surface_t *cr_surface_visible_bell;
++  /* True if something has been drawn into cr_context, or the
++     contents to show have otherwise changed, since GTK was last
++     asked to repaint the widget from it.  */
++  bool cr_dirty;
+ #endif
+   struct atimer *atimer_visible_bell;
+ 
+-- 
+2.56.1
+

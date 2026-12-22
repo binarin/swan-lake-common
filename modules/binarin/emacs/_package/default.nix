@@ -19,6 +19,8 @@
   # emacs package set used to source a fresher ghostel than pinned nixpkgs.
   bleedingEmacsPackages ? null,
   impureConfigDir ? "personal-workspace/swan-lake-umbrella/swan-lake-common/modules/binarin/emacs/user-init-dir",
+  # Environment variables the emacs wrapper sets unless already set.
+  wrapperEnvironment ? { },
   flakyConfigDir,
   ...
 }:
@@ -87,6 +89,11 @@ let
   emacsBinaryWrapper = writeShellApplication {
     name = "emacs-env-aware-wrapper";
     text = ''
+      ${lib.concatStrings (
+        lib.mapAttrsToList (name: value: ''
+          export ${name}="''${${name}-${value}}"
+        '') wrapperEnvironment
+      )}
       init_directory="${flakyConfigDir { inherit emacsWithPackages; }}"
       if [[ -n ''${HOME+x} && -d "$HOME/${impureConfigDir}" ]]; then
          init_directory="$HOME/${impureConfigDir}"
