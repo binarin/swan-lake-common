@@ -311,7 +311,7 @@ fn status_follows_a_change_from_local_to_landed() {
             "status",
             "--workspace",
             &ws_s,
-            "--follow",
+            "-f",
             "--interval",
             "1",
             "--timeout",

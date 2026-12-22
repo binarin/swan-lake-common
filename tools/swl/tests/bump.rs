@@ -2558,14 +2558,8 @@ fn bump_follow_waits_for_the_bump_mrs_ci_in_process() {
     t.f.commit_on_forge("zwanenzang", "master", "z2");
     // Common is bumped and promoted; the bump MRs wait for CI, and the
     // run with them, until it is green.
-    let (out, log) = t.follow_until_the_bump_mrs_wait(&[
-        "bump",
-        "--follow",
-        "--interval",
-        "1",
-        "--timeout",
-        "120",
-    ]);
+    let (out, log) =
+        t.follow_until_the_bump_mrs_wait(&["bump", "-f", "--interval", "1", "--timeout", "120"]);
     let bumped = t.rev(COMMON, "master");
     assert_eq!(out.status.code(), Some(0), "{log}{}", text(&out));
     assert!(

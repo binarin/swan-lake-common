@@ -1,10 +1,10 @@
-//! `swl land --watch`: the lander's queue, live, read from its files: on a
-//! terminal a table of the entries (and those that left the queue since
-//! the watch began) redrawn in place, with the newest lines of the
-//! lander's log under it; elsewhere the log's lines as they come. It ends
-//! once the queue has no work and no run is in flight, with the table as
-//! the summary; Ctrl-C only ends the watch. A lander that is gone while the queue has work is
-//! started again ([`client::ensure_running`]).
+//! `swl land --follow`, queued: the lander's queue, live, read from its
+//! files: on a terminal a table of the entries (and those that left the
+//! queue since following began) redrawn in place, with the newest lines of
+//! the lander's log under it; elsewhere the log's lines as they come. It
+//! ends once the queue has no work and no run is in flight, with the table
+//! as the summary; Ctrl-C only ends the view. A lander that is gone while
+//! the queue has work is started again ([`client::ensure_running`]).
 
 use std::{
     fs::File,
@@ -35,10 +35,10 @@ use super::{
 /// How often a lander that is gone is started again.
 const ENSURE_PERIOD: Duration = Duration::from_secs(5);
 
-/// `swl land --watch`, after queueing `watched` (none: the whole queue);
-/// the exit status of the entries watched, as `swl land --foreground`'s
+/// `swl land --follow`, after queueing `followed` (none: the whole queue);
+/// the exit status of the entries followed, as `swl land --foreground`'s
 /// ([`follow::exit_code`]).
-pub(crate) fn run(config: &Config, paths: &Paths, watched: &[String]) -> Result<ExitCode> {
+pub(crate) fn run(config: &Config, paths: &Paths, followed: &[String]) -> Result<ExitCode> {
     let began = now_secs();
     let mut display = Display::stdout("swl land");
     let mut tail = Tail::at_end(&paths.logs());
@@ -47,7 +47,7 @@ pub(crate) fn run(config: &Config, paths: &Paths, watched: &[String]) -> Result<
         true => display::TICK,
         false => Duration::from_secs(1),
     };
-    display.begin("watching the lander's queue (Ctrl-C ends the watch, not the landings)");
+    display.begin("following the lander's queue (Ctrl-C ends the view, not the landings)");
     loop {
         let q = queue::read(paths)?;
         if ensured.elapsed() >= ENSURE_PERIOD {
@@ -64,7 +64,7 @@ pub(crate) fn run(config: &Config, paths: &Paths, watched: &[String]) -> Result<
                 false => "the lander's queue has no work:".to_string(),
             };
             display.finish_with(&header, &table_lines(&rows, None, true));
-            return Ok(ExitCode::from(exit_code(&q, watched, began)));
+            return Ok(ExitCode::from(exit_code(&q, followed, began)));
         }
         let cols = display::terminal_size().map(|(_, cols)| cols);
         let header = style::line("swl land", Tone::Plain, heading(&q));
@@ -95,19 +95,19 @@ fn heading(q: &Queue) -> String {
     text
 }
 
-/// The exit status of the entries `watched` (none: every entry in `q`,
+/// The exit status of the entries `followed` (none: every entry in `q`,
 /// and those that left it since `began`): as [`follow::exit_code`] takes
 /// their states, an entry that left the queue landed.
-fn exit_code(q: &Queue, watched: &[String], began: u64) -> u8 {
+fn exit_code(q: &Queue, followed: &[String], began: u64) -> u8 {
     let left = q.finished.iter().filter(|f| f.at >= began);
-    let states: Vec<follow::State> = match watched.is_empty() {
+    let states: Vec<follow::State> = match followed.is_empty() {
         true => q
             .entries
             .iter()
             .map(|e| e.state.follow_state())
             .chain(left.map(|_| follow::State::Landed))
             .collect(),
-        false => watched
+        false => followed
             .iter()
             .filter_map(|name| match q.find(name) {
                 Some(i) => Some(q.entries[i].state.follow_state()),
@@ -123,7 +123,7 @@ fn exit_code(q: &Queue, watched: &[String], began: u64) -> u8 {
 }
 
 /// The lander's log, read as it grows: the newest file, from where the
-/// watch began; then the next one, once a new lander writes one.
+/// view began; then the next one, once a new lander writes one.
 struct Tail {
     logs: PathBuf,
     file: Option<PathBuf>,
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn the_exit_status_is_the_watched_entries_most_actionable_stop() {
+    fn the_exit_status_is_the_followed_entries_most_actionable_stop() {
         let mut q = Queue::default();
         q.enqueue(
             &[Item::mr("swan-lake#1", None), Item::mr("swan-lake#2", None)],

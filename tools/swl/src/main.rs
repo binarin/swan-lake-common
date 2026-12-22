@@ -189,6 +189,7 @@ enum Commands {
         no_fetch: bool,
         #[arg(
             long,
+            short = 'f',
             help_heading = "Following",
             help = FOLLOW_HELP,
             long_help = FOLLOW_LONG_HELP
@@ -247,6 +248,7 @@ enum Commands {
         width: Option<usize>,
         #[arg(
             long,
+            short = 'f',
             conflicts_with = "local",
             help_heading = "Following",
             help = FOLLOW_HELP,
@@ -306,7 +308,7 @@ enum Commands {
         from: Option<String>,
         #[arg(
             long,
-            conflicts_with_all = ["targets", "workspace", "from", "foreground", "follow", "drop", "log"],
+            conflicts_with_all = ["targets", "workspace", "from", "foreground", "drop", "log"],
             help_heading = "Queueing",
             help = "Queue every change that is ready, after asking",
             long_help = "Queue every change that waits only on the owner or on CI, WIP: drafts included. Without a terminal it refuses unless --yes."
@@ -363,9 +365,10 @@ enum Commands {
         dry_run: bool,
         #[arg(
             long,
-            help_heading = "Landing in-process",
-            help = "With --foreground: keep going until it lands or waits for someone",
-            long_help = "With --foreground: look again every --interval while the next step waits for nobody, until everything has landed, a step waits for the owner or anyone, or --timeout passes. When everything has landed and a consumer is behind common's promotion branch, it then runs swl bump."
+            short = 'f',
+            conflicts_with_all = ["drop", "log"],
+            help = "Follow until done: the lander's queue, or the --foreground run",
+            long_help = "Queued: show the lander's queue live until it has no work; Ctrl-C ends only the view. With --foreground: look again every --interval while the next step waits for nobody, until everything has landed, a step waits for the owner or anyone, or --timeout passes; when everything has landed and a consumer is behind common's promotion branch, it then runs swl bump."
         )]
         follow: bool,
         #[arg(
@@ -383,13 +386,6 @@ enum Commands {
             help = "With --foreground: seconds between checks [default: 10]"
         )]
         interval: Option<u64>,
-        #[arg(
-            long,
-            conflicts_with_all = ["foreground", "dry_run", "drop", "log"],
-            help_heading = "Lander queue",
-            help = "Show the lander's queue live until it has no work",
-        )]
-        watch: bool,
         #[arg(
             long,
             conflicts_with_all = ["foreground", "dry_run", "log", "bump", "direct", "force", "keep"],
@@ -447,6 +443,7 @@ enum Commands {
         check: bool,
         #[arg(
             long,
+            short = 'f',
             help = "Keep going until everything is bumped or waits for someone",
             long_help = "Look again every --interval while a step waits for nobody (CI, a mirror, the forge), until everything is bumped, a step waits for the owner or anyone, or --timeout passes. A table on a terminal."
         )]
@@ -665,8 +662,8 @@ Exit status:
 
 const LAND_AFTER_LONG_HELP: &str = "\
 Examples:
-  swl land swan-lake#12 --watch
-  swl land --all --watch
+  swl land swan-lake#12 --follow
+  swl land --all --follow
   swl land --drop swan-lake#12
   swl land --log swan-lake#12
 
@@ -676,7 +673,7 @@ Exit status:
   3  the next step waits for the owner
   4  the next step waits for anyone
   5  the next step waits for nobody (CI, a mirror, the forge): rerun later
-  3 to 5 come from --foreground and --watch only; with several changes,
+  3 to 5 come from --follow and --foreground only; with several changes,
   the most actionable of their stops.";
 
 const REFRESH_AFTER_LONG_HELP: &str = "\
@@ -1460,7 +1457,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
             bump,
             timeout,
             interval,
-            watch,
             drop,
             log,
         } => {
@@ -1475,11 +1471,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 if let Some(i) = interval {
                     bail!("--interval {i} is for --foreground: the lander looks every 10s");
                 }
-                if follow {
-                    bail!(
-                        "--follow is for --foreground: swl land queues the changes for the lander, \
-                         which follows them; --watch shows its queue live"
-                    );
+                if follow && dry_run {
+                    bail!("--follow with --all --dry-run: a dry run queues nothing to follow");
                 }
                 if !targets.is_empty() && (workspace.is_some() || from.is_some()) {
                     bail!(
@@ -1498,7 +1491,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     },
                     bump,
                     drop,
-                    watch,
+                    follow,
                     log,
                     all,
                     yes,
@@ -2126,5 +2119,51 @@ fn main() -> ExitCode {
             style::tell("swl", style::Tone::Error, format!("{e:#}"));
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser, error::ErrorKind};
+
+    use super::{Cli, Commands};
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn f_is_follow_on_land_bump_status_and_ls() {
+        let follows = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["swl"], args].concat()).unwrap();
+            match cli.command {
+                Commands::Land { follow, .. }
+                | Commands::Bump { follow, .. }
+                | Commands::Status { follow, .. }
+                | Commands::Ls { follow, .. } => follow,
+                _ => unreachable!(),
+            }
+        };
+        for args in [
+            &["land", "swan-lake#12", "-f"][..],
+            &["land", "-f"],
+            &["land", "--all", "-f"],
+            &["land", "--foreground", "swan-lake#12", "-f"],
+            &["bump", "-f"],
+            &["status", "-f"],
+            &["ls", "-f"],
+        ] {
+            assert!(follows(args), "{args:?}");
+        }
+        assert!(!follows(&["land", "swan-lake#12"]));
+    }
+
+    #[test]
+    fn land_has_no_watch() {
+        let Err(err) = Cli::try_parse_from(["swl", "land", "--watch"]) else {
+            panic!("swl land --watch parsed");
+        };
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
     }
 }

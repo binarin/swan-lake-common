@@ -24,20 +24,20 @@
 //! other swl command that finds work in the queue and no lander running
 //! ([`client::ensure_running`]); it exits after
 //! [`daemon::IDLE`] without work. [`client`] is `swl land`'s side,
-//! [`daemon`] the lander's, [`watch`] `swl land --watch`, [`all`] the set
-//! of `swl land --all`.
+//! [`daemon`] the lander's, [`follow_queue`] `swl land --follow`, [`all`]
+//! the set of `swl land --all`.
 
 pub(crate) mod all;
 pub(crate) mod client;
 pub(crate) mod daemon;
 pub(crate) mod engine;
+pub(crate) mod follow_queue;
 pub(crate) mod log;
 pub(crate) mod notify;
 pub(crate) mod paths;
 pub(crate) mod queue;
 pub(crate) mod start_failed;
 pub(crate) mod train;
-pub(crate) mod watch;
 
 use serde::{Deserialize, Serialize};
 

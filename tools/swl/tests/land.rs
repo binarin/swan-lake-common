@@ -5232,7 +5232,7 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
     let said = stdout(&t.queue(&["SL-0020-land"]));
     assert_eq!(
         said,
-        "swl land: SL-0020-land: queued\nswl land: started the lander; swl land --watch shows \
+        "swl land: SL-0020-land: queued\nswl land: started the lander; swl land --follow shows \
          the queue, swl ls lists it",
     );
     t.wait_until("SL-0020-land in its train", || {
@@ -5242,7 +5242,7 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
     let said = stdout(&t.queue(&["nixos-config#3"]));
     assert_eq!(
         said,
-        "swl land: nixos-config#3: queued\nswl land: the lander takes it up; swl land --watch \
+        "swl land: nixos-config#3: queued\nswl land: the lander takes it up; swl land --follow \
          shows the queue, swl ls lists it",
     );
     let ls = stdout(&t.f.swl(&t.f.root, &["ls", "--local"]));
@@ -5268,20 +5268,20 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
     );
     // CI turns green: the change lands, then nixos-config#3 in the next
     // train, and the queue drains; no bump follows.
-    let watch =
-        t.f.swl_spawn(&t.f.root, &["land", "--watch"], &[("SWL_FJ_KEYS", &t.keys)]);
+    let follow =
+        t.f.swl_spawn(&t.f.root, &["land", "-f"], &[("SWL_FJ_KEYS", &t.keys)]);
     let first = t.green_train("SL-0020-land");
     let second = t.green_train("nixos-config#3");
-    let out = watch.wait_with_output().unwrap();
-    let watched = out_text(&out);
-    assert_eq!(out.status.code(), Some(0), "{watched}{}", text(&out));
+    let out = follow.wait_with_output().unwrap();
+    let followed = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{followed}{}", text(&out));
     assert!(
-        watched.starts_with(
-            "swl land: watching the lander's queue (Ctrl-C ends the watch, not the landings)\n"
+        followed.starts_with(
+            "swl land: following the lander's queue (Ctrl-C ends the view, not the landings)\n"
         ),
-        "{watched}"
+        "{followed}"
     );
-    let summary: Vec<String> = watched
+    let summary: Vec<String> = followed
         .rsplit_once("swl land: the lander's queue has no work:\n")
         .unwrap()
         .1
@@ -5291,11 +5291,11 @@ fn lander_lands_what_is_queued_while_it_runs_and_notifies_when_the_queue_drains(
     for row in ["SL-0020-land landed", "nixos-config#3 landed"] {
         assert!(
             summary.contains(&row.to_string()),
-            "{row:?} in {watched}\n{}",
+            "{row:?} in {followed}\n{}",
             t.lander_log()
         );
     }
-    assert!(!summary.iter().any(|r| r.starts_with("bump")), "{watched}");
+    assert!(!summary.iter().any(|r| r.starts_with("bump")), "{followed}");
     // Each MR as a merge commit of its train.
     let forge_consumer = t.f.forge_repo("swan-lake");
     let landing = t.f.git(&forge_consumer, &["rev-parse", "refs/pull/2/head"]);
@@ -5354,39 +5354,49 @@ fn lander_parks_a_stop_until_it_is_queued_again_and_notifies_it() {
         "{ls}"
     );
     assert!(ls.contains(" ago: swan-lake-common#1 is a draft"), "{ls}");
-    // Parked: the lander does not run it again by itself, and a watch of
+    // Parked: the lander does not run it again by itself, and following
     // the queue ends at once, with the stop's exit status; the stop is from
-    // before the watch, which says how long ago.
+    // before following began, which says how long ago.
     let left_out = || t.lander_log().matches("left out of the train").count();
     let before = left_out();
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(left_out(), before);
-    let out = t.queue(&["--watch"]);
+    let out = t.queue(&["--follow"]);
     assert_eq!(out.status.code(), Some(4), "{}", text(&out));
-    let watched = String::from_utf8_lossy(&out.stdout);
-    let row = watched
+    let followed = String::from_utf8_lossy(&out.stdout);
+    let row = followed
         .lines()
         .find(|l| l.contains("swan-lake#2") && l.contains("is a draft"))
         .unwrap_or_default();
     assert!(
         row.contains("  parked ") && row.contains("s ago: swan-lake-common#1 is a draft"),
-        "{watched}"
+        "{followed}"
     );
-    // Dropping what is not queued fails; queued again, it lands.
+    // Dropping what is not queued fails; queued again and followed, it
+    // lands.
     failed(
         &t.queue(&["--drop", "swan-lake#9"]),
         2,
         "not in the lander's queue: swan-lake#9 (swl ls lists it)",
     );
     t.ready_for_the_train();
-    let said = stdout(&t.queue(&["swan-lake#2"]));
+    let follow = t.f.swl_spawn(
+        &t.f.root,
+        &["land", "swan-lake#2", "-f"],
+        &[("SWL_FJ_KEYS", &t.keys)],
+    );
+    let train = t.green_train("swan-lake#2");
+    let out = follow.wait_with_output().unwrap();
+    let said = out_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out));
     assert!(
         said.starts_with("swl land: swan-lake#2: queued again (it was stopped (anyone): "),
         "{said}"
     );
-    let train = t.green_train("swan-lake#2");
-    let out = t.queue(&["--watch"]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        said.contains("\nswl land: following the lander's queue (Ctrl-C ends the view, "),
+        "{said}"
+    );
     let forge_consumer = t.f.forge_repo("swan-lake");
     assert_eq!(
         t.f.git(&forge_consumer, &["rev-parse", "master"]),
@@ -5507,7 +5517,7 @@ fn lander_resumes_after_a_kill_restarts_for_another_swl_and_holds_the_repos() {
     let out = t.f.swl_exe_env(
         &copy,
         &t.f.root,
-        &["land", "--watch"],
+        &["land", "--follow"],
         &[("SWL_FJ_KEYS", &t.keys)],
     );
     assert_eq!(
@@ -5589,9 +5599,12 @@ fn lander_refuses_what_is_for_foreground_and_queues_nothing_without_a_login() {
             "--interval 3 is for --foreground",
         ),
         (
-            &["SL-0020-land", "--follow"],
-            "--follow is for --foreground: swl land queues the changes for the lander, which \
-             follows them; --watch shows its queue live",
+            &["--all", "--dry-run", "--follow"],
+            "--follow with --all --dry-run: a dry run queues nothing to follow",
+        ),
+        (
+            &["SL-0020-land", "--watch"],
+            "unexpected argument '--watch' found",
         ),
         (
             &["SL-0020-land", "--workspace", "SL-0020-land"],
@@ -5687,7 +5700,7 @@ fn lander_queue_of_a_newer_swl_says_to_update_and_is_left_as_it_is() {
     for args in [
         &["SL-0020-land"][..],
         &["--drop", "swan-lake#2"],
-        &["--watch"],
+        &["--follow"],
         &["--bump"],
     ] {
         let out = t.queue(args);

@@ -60,7 +60,7 @@ on stderr.
 | building and testing, the wrappers, testing swl | `swl agent-hooks show-document testing` |
 | `publish`, `swl.toml`, `refresh` | `swl agent-hooks show-document publish` |
 | `status` and `ls`: stages, waits, next steps | `swl agent-hooks show-document status` |
-| watching them: `--follow`, read-only | `swl agent-hooks show-document follow` |
+| following them: `--follow`, read-only | `swl agent-hooks show-document follow` |
 | forge logins, CI logs, "must be public" errors | `swl agent-hooks show-document forge` |
 | experiments and forks, dry runs | `swl agent-hooks show-document experiment` |
 | writing or reviewing runbooks | `swl agent-hooks show-document runbooks` |
