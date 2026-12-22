@@ -88,7 +88,8 @@
   # home.localCheckoutLinks.checkouts (null: the store copy). config.kdl
   # includes three files from its directory: dynamic-binds.kdl, which niri-desk
   # writes, dynamic-outputs.kdl, the outputs' settings, which the
-  # configuration provides, and meeting-recorder.kdl, meeting-recorder's keys. Mod+Semicolon runs `sshmenu`, which the
+  # configuration provides, and meeting-recorder.kdl, which the
+  # meeting-recorder module writes. Mod+Semicolon runs `sshmenu`, which the
   # configuration provides too.
   flake.homeModules.niri =
     {
