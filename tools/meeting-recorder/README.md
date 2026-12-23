@@ -3,11 +3,13 @@
 Records a meeting when asked to, never on its own: a key starts and stops
 a recording. Each recording is tagged with niri-desk's current project
 and waits on tmpfs for transcription. With its keep flag set, the audio
-is also encrypted with age into a store on disk.
+is also encrypted with age into a store on disk. The transcriber has a
+private whisper server transcribe each recording into a transcript queue
+on disk, telling apart "me" and "them".
 
 The home-manager module `homeModules.meeting-recorder`
 (`services.meeting-recorder`) installs it, writes its config, its niri
-keys, its systemd unit and its waybar module.
+keys, its systemd units and its waybar module.
 
 ## Commands
 
@@ -19,9 +21,10 @@ keys, its systemd unit and its waybar module.
 | `status` | prints the queue's metadata as a JSON array |
 | `waybar` | runs as the waybar custom module |
 | `capture ID` | records until stopped; run by `meeting-recorder@ID.service` |
+| `transcribe` | transcribes the queue until stopped; run by `meeting-transcriber.service` |
 
-Errors of the commands run from a key or a click show up as desktop
-notifications.
+Errors of the commands run from a key or a click, and of the transcriber,
+show up as desktop notifications.
 
 ## Capture
 
@@ -113,8 +116,9 @@ start with a dot are being created; ignore them.
 - `project`: niri-desk's project at the start; null if niri-desk did not
   answer.
 - `ended_at`: null while recording.
-- `state`: `recording`, `queued` (stopped, waiting), or `processing`,
-  which the transcriber sets while it works.
+- `state`: `recording`, `queued` (stopped, waiting), `processing`,
+  which the transcriber sets while it works, or `transcribed`, when only
+  the keep flag's encryption holds the entry back.
 - `audio`: file name in the directory; `channels` names its channels in
   order.
 - `mic`, `monitor`: the PipeWire nodes captured; null until capture is set
@@ -130,3 +134,105 @@ Rules for the transcriber:
 - Remove the directory when done, unless `keep` is true and `kept` is
   still null (encryption pending or failed). The recorder removes an
   entry only when its capture failed before writing any audio.
+
+## Transcriber
+
+`meeting-transcriber.service` polls the queue every few seconds and
+takes the oldest `queued` recording:
+
+1. ffmpeg decodes the audio to 16 kHz; the two channels are averaged into
+   one, so whisper hears both sides of the conversation together.
+2. The mix goes to the whisper server (`transcriber.url`,
+   `/v1/audio/transcriptions`, `response_format=verbose_json`) as 16-bit
+   WAV in pieces of about `chunkSeconds`, each cut in the quietest half
+   second within 30 seconds of its nominal end, so that no upload hits the
+   server's size limit or timeout and words are rarely split. The answer's
+   segments have times relative to the piece; the piece's offset is added.
+3. Each segment is labelled `me` or `them` by whichever channel has the
+   higher RMS level over the segment's span; a tie goes to `them`.
+4. The transcript is written into the transcript queue; the entry becomes
+   `transcribed` and is removed under the rules above. A kept recording
+   whose encryption had failed is encrypted again first.
+
+The audio never leaves tmpfs except to the whisper server and, when kept,
+encrypted into the store.
+
+Languages: the project's entry in `transcriber.projectLanguages`, else
+`transcriber.languages`. A single language is passed to whisper. With
+several, the request asks for `auto`, whisper's language detection, which
+picks one language per piece: whisper-server takes one language per
+request, and without one it assumes English, translating the rest.
+
+Failures (server down, decoding) put the recording back in `queued` and
+retry after a minute, doubling the wait up to half an hour; a restart of
+the service retries at once. The first failure of a recording is a
+notification, and so is the success after it.
+
+A recording still without a transcript 24 hours after it ended is given
+up, with a notification: unkept audio is deleted then regardless, and of
+kept audio only the encrypted copy in the store remains. A recording whose
+keep flag is set but whose encryption has not succeeded is never deleted;
+a failed encryption is a notification too, and is retried like a
+transcription. The whole queue is on tmpfs, gone at logout or reboot
+anyway.
+
+## Transcripts
+
+The transcript queue: `transcriber.transcriptDir`
+(`~/.local/share/meeting-transcripts` by default), persisted, one
+directory per recording named by its id (`-2`, `-3`... if taken), created
+complete by rename; names starting with a dot are being written. Nothing
+removes them: whatever reads them deletes them, or the human does. Each
+holds:
+
+`transcript.txt`, for reading: a header, then a line per turn, with the
+time from the start of the recording:
+
+```
+Meeting 20261222-140512, project swan-lake
+2026-12-22 14:05 to 14:52
+
+[0:00:00] me: Hello, this is a short test of the meeting transcriber.
+[0:00:06] them: And this is the other side answering.
+```
+
+`transcript.json`, version 1:
+
+```json
+{
+  "version": 1,
+  "id": "20261222-140512",
+  "project": "swan-lake",
+  "started_at": "2026-12-22T14:05:12.335+01:00",
+  "ended_at": "2026-12-22T14:52:40.114+01:00",
+  "languages": ["en"],
+  "model": "whisper-large-v3-turbo",
+  "transcribed_at": "2026-12-22T14:53:31.020+01:00",
+  "segments": [
+    {
+      "start": 0.0,
+      "end": 3.15,
+      "speaker": "me",
+      "level_db": { "me": -20.9, "them": -120.0 },
+      "text": " Hello, this is a short test of the meeting trans"
+    },
+    {
+      "start": 3.15,
+      "end": 5.06,
+      "speaker": "me",
+      "level_db": { "me": -20.3, "them": -120.0 },
+      "text": "criber."
+    }
+  ]
+}
+```
+
+- `id`, `project`, `started_at`, `ended_at`: the recording's, from
+  `meta.json`.
+- `languages`: the meeting languages the transcription used.
+- `segments`: in order; `start`, `end` in seconds from the start of the
+  recording; `speaker` `me` or `them`; `level_db` each channel's RMS
+  level over the segment in dBFS, floored at -120, the basis of the label.
+- `text`: as whisper gave it. A segment can end in the middle of a word: a
+  leading space starts a new word, so joining the texts as they are gives
+  the running text, as `transcript.txt` does within a turn.

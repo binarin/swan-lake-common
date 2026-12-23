@@ -26,6 +26,8 @@ pub enum State {
     Queued,
     /// Set by the transcriber while it works on the recording.
     Processing,
+    /// Transcribed; the entry stays only until its kept audio is stored.
+    Transcribed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,7 +65,10 @@ pub struct Meta {
 impl Meta {
     /// Stopped and still in the queue: the keep flag may still change.
     pub fn is_pending(&self) -> bool {
-        matches!(self.state, State::Queued | State::Processing)
+        matches!(
+            self.state,
+            State::Queued | State::Processing | State::Transcribed
+        )
     }
 }
 
