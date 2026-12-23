@@ -73,13 +73,30 @@ jobs:
       - name: Record verified SWL matrix hits
         if: ${{ matrix.entry.gateResult == true }}
         run: echo "All SWL matrix entries were verified on the eval runner."
-      - if: ${{ !matrix.entry.gateResult }}
+      # A superseded run's queued jobs free the runner here; a job already
+      # building finishes. If ls-remote fails, it builds.
+      - id: current
+        if: ${{ !matrix.entry.gateResult }}
+        env:
+          REF: refs/pull/${{ github.event.pull_request.number }}/head
+          SHA: ${{ github.event.pull_request.head.sha }}
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          head=$(git -c http.extraHeader="Authorization: basic $auth" ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$REF" | awk -v r="$REF" '$2 == r { print $1 }')
+          if [ -n "$head" ] && [ "$head" != "$SHA" ]; then
+            echo "superseded: $REF is at $head; not building $SHA" | tee -a "${FORGEJO_STEP_SUMMARY:-${GITHUB_STEP_SUMMARY:-/dev/null}}"
+            echo superseded=true >> "${FORGEJO_OUTPUT:-$GITHUB_OUTPUT}"
+          else
+            echo "not superseded: $REF is at ${head:-unknown}; building $SHA"
+          fi
+      - if: ${{ !matrix.entry.gateResult && steps.current.outputs.superseded != 'true' }}
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - if: ${{ !matrix.entry.gateResult }}
+      - if: ${{ !matrix.entry.gateResult && steps.current.outputs.superseded != 'true' }}
         uses: ./.forgejo/actions/ci-gcroot-inputs
-      - if: ${{ !matrix.entry.gateResult }}
+      - if: ${{ !matrix.entry.gateResult && steps.current.outputs.superseded != 'true' }}
         uses: ./.forgejo/actions/build-matrix-entry
         with:
           entry: ${{ matrix.entry.name }}
