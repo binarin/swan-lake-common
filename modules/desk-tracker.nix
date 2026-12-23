@@ -64,8 +64,9 @@ in
   # Records niri-desk project switches, idle stretches (idle start dated at
   # the last input), screen locks and unlocks, suspends and resumes in
   # ~/.local/share/desk-tracker/events.sqlite; `desk-tracker events` prints
-  # them. Idle, lock and sleep come from swayidle's hooks, which run the
-  # recording in the background so it never holds up locking or sleep.
+  # them and `desk-tracker report` adds up time per project per day. Idle,
+  # lock and sleep come from swayidle's hooks, which run the recording in
+  # the background so it never holds up locking or sleep.
   flake.homeModules.desk-tracker =
     {
       config,
