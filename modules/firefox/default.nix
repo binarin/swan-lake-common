@@ -28,9 +28,8 @@ let
     org-capture.id = orgCaptureAddonId;
   };
 
-  # null disables the command. Org Capture's Alt+C/Z/X repeat its manifest's
-  # suggested keys; they are declared so that a profile where they were
-  # changed by hand gets them back.
+  # null disables the command. Org Capture's keys repeat its manifest's
+  # suggestions so that a profile where they were changed by hand gets them back.
   defaultShortcuts = {
     bitwarden = {
       _execute_browser_action = "Alt+Shift+V";

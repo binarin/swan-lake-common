@@ -52,7 +52,7 @@ class Marionette:
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=180)
         self.buf = b""
         self.msg_id = 0
-        self.read()  # The server's greeting.
+        self.read()  # Discard the server's greeting.
 
     def read(self):
         while b":" not in self.buf:

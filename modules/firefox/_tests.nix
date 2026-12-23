@@ -33,8 +33,8 @@ let
   profile = firefoxCfg.profiles.${profileName};
   userJs = hm.config.home.file."${firefoxCfg.profilesPath}/${profile.path}/user.js".source;
 
-  # addons.mozilla.org is out of reach: unsigned stand-ins with the policy
-  # extensions' ids, each with the commands the profile declares for it.
+  # The build sandbox cannot reach addons.mozilla.org, so each AMO extension
+  # is replaced by an unsigned stand-in with its id and declared commands.
   standIn =
     name: ext:
     let
