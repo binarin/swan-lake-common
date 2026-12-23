@@ -11,6 +11,8 @@ let
       age,
       age-plugin-yubikey,
       libnotify,
+      curl,
+      ffmpeg-headless,
       systemd,
     }:
     rustPlatform.buildRustPackage {
@@ -41,6 +43,8 @@ let
               age
               age-plugin-yubikey
               libnotify
+              curl
+              ffmpeg-headless
             ]
           } \
           --suffix PATH : ${lib.makeBinPath [ systemd ]}
@@ -82,8 +86,10 @@ in
   # Records a meeting on a hotkey: the mic and the remote side as one
   # two-channel file on tmpfs, tagged with niri-desk's project, waiting for
   # transcription; kept audio is also encrypted into storeDir. The waybar
-  # module shows the recording and toggles its keep flag on click.
-  # tools/meeting-recorder/README.md has the details and the queue format.
+  # module shows the recording and toggles its keep flag on click. The
+  # transcriber unit sends the queue to whisper and writes transcripts into
+  # transcriber.transcriptDir.
+  # tools/meeting-recorder/README.md has the details and both queues' formats.
   #
   # niri's config.kdl includes meeting-recorder.kdl, so this module writes
   # it whether enabled or not.
@@ -166,6 +172,45 @@ in
           type = types.str;
           default = config.wayland.systemd.target;
         };
+        transcriber = {
+          enable = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Transcribe the recordings; without it they wait on tmpfs until logout.";
+          };
+          url = mkOption {
+            type = types.str;
+            default = "https://llm-runner.lynx-lizard.ts.net";
+            description = "Base URL of the OpenAI-compatible whisper server that meeting audio is sent to.";
+          };
+          model = mkOption {
+            type = types.str;
+            default = "whisper-large-v3-turbo";
+          };
+          languages = mkOption {
+            type = types.listOf types.str;
+            default = [ "en" ];
+            description = "Meeting languages of a project not in projectLanguages. One is passed to whisper; with several, whisper detects the language.";
+          };
+          projectLanguages = mkOption {
+            type = types.attrsOf (types.listOf types.str);
+            default = { };
+            example = {
+              work = [ "en" ];
+            };
+            description = "Meeting languages by niri-desk project.";
+          };
+          transcriptDir = mkOption {
+            type = types.str;
+            default = "${config.xdg.dataHome}/meeting-transcripts";
+            description = "The transcript queue: a directory per recording.";
+          };
+          chunkSeconds = mkOption {
+            type = types.ints.between 60 1800;
+            default = 600;
+            description = "Audio goes to whisper in pieces of about this length, cut at a pause, as 16 kHz mono WAV: 32 kB per second, plus 30 seconds' slack, must fit the server's upload limit.";
+          };
+        };
       };
 
       config = lib.mkMerge [
@@ -192,6 +237,12 @@ in
                 sample_rate = cfg.sampleRate;
                 store_dir = cfg.storeDir;
                 unit = "meeting-recorder";
+                transcriber = {
+                  inherit (cfg.transcriber) url model languages;
+                  project_languages = cfg.transcriber.projectLanguages;
+                  transcript_dir = cfg.transcriber.transcriptDir;
+                  chunk_secs = cfg.transcriber.chunkSeconds;
+                };
               };
 
               # One instance per recording, named by its id; stopping it ends
@@ -210,6 +261,21 @@ in
                 };
               };
 
+              systemd.user.services.meeting-transcriber = lib.mkIf cfg.transcriber.enable {
+                Unit = {
+                  Description = "Transcribe recorded meetings";
+                  PartOf = [ cfg.systemdTarget ];
+                  After = [ cfg.systemdTarget ];
+                };
+                Service = {
+                  Type = "simple";
+                  ExecStart = "${exe} transcribe";
+                  Restart = "on-failure";
+                  RestartSec = "30s";
+                };
+                Install.WantedBy = [ cfg.systemdTarget ];
+              };
+
               programs.waybar.settings.mainBar = {
                 modules-right = lib.mkBefore [ "custom/meeting-recorder" ];
                 "custom/meeting-recorder" = {
@@ -220,8 +286,10 @@ in
               };
             }
             (lib.optionalAttrs (options ? impermanence) {
-              impermanence.persist-directories = lib.optional (lib.hasPrefix homePrefix cfg.storeDir) (
-                lib.removePrefix homePrefix cfg.storeDir
+              impermanence.persist-directories = map (lib.removePrefix homePrefix) (
+                lib.filter (lib.hasPrefix homePrefix) (
+                  [ cfg.storeDir ] ++ lib.optional cfg.transcriber.enable cfg.transcriber.transcriptDir
+                )
               );
             })
           ]
