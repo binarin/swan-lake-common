@@ -1,6 +1,5 @@
 ;; -*- lexical-binding: t; -*-
 (require 'direnv)
-(direnv-mode t)
 
 (setf direnv-show-paths-in-summary nil)
 
@@ -9,26 +8,22 @@
 
 (advice-add 'direnv--summarise-changes :filter-args #'binarin/direnv--summarise-changes)
 
-(defvar binarin/direnv--last-check nil
-  "(INPUTS . ACTIVE-DIRECTORY) after the last direnv check.
-INPUTS are what `direnv--directory' read.")
+;; Upstream checks on every command via `post-command-hook', which goes
+;; through TRAMP on each keypress in remote buffers; checking when the
+;; window's buffer changes is enough.
+(setq direnv--hooks '(before-hack-local-variables-hook after-save-hook))
 
-;; `direnv--maybe-update-environment' runs on every command, and in a
-;; TRAMP buffer its file name calls go through the file name handler
-;; on each keypress.  Its result can only change with the buffer's
-;; file name, mode or default directory, or when direnv was updated
-;; elsewhere.
-(defun binarin/direnv--maybe-update-environment (orig)
-  (let* ((buffer (window-buffer))
-         (base (or (buffer-base-buffer buffer) buffer))
-         (key (list (buffer-local-value 'buffer-file-name base)
-                    (buffer-local-value 'major-mode base)
-                    (buffer-local-value 'default-directory base))))
-    (unless (and (equal key (car binarin/direnv--last-check))
-                 (equal direnv--active-directory (cdr binarin/direnv--last-check)))
-      (funcall orig)
-      (setq binarin/direnv--last-check (cons key direnv--active-directory)))))
+(defun binarin/direnv--window-changed (_frame)
+  (direnv--maybe-update-environment))
 
-(advice-add 'direnv--maybe-update-environment :around #'binarin/direnv--maybe-update-environment)
+(defun binarin/direnv--window-hooks ()
+  (dolist (hook '(window-buffer-change-functions window-selection-change-functions))
+    (if direnv-mode
+        (add-hook hook #'binarin/direnv--window-changed)
+      (remove-hook hook #'binarin/direnv--window-changed))))
+
+(add-hook 'direnv-mode-hook #'binarin/direnv--window-hooks)
+
+(direnv-mode t)
 
 (provide 'b-direnv)

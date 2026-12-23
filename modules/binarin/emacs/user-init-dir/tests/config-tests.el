@@ -913,43 +913,57 @@ returned, so seat-level idle was never reported."
       (delete-directory dir t))))
 
 (defvar direnv--active-directory)
-(defvar binarin/direnv--last-check)
-(ert-deftest b-direnv-test-same-directory-skips-checks ()
-  "Repeated checks in an unchanged buffer touch neither TRAMP nor direnv."
+(defvar direnv-mode)
+(ert-deftest b-direnv-test-checks-on-window-change-and-save ()
+  "direnv checks on window buffer changes and saves, not on every command."
   (require 'b-direnv)
+  (direnv-mode -1)
+  (unwind-protect
+      (b-direnv-test--checks)
+    ;; Later tests save files and have no direnv executable.
+    (direnv-mode -1)))
+
+(defun b-direnv-test--checks ()
+  (should-not (memq #'binarin/direnv--window-changed
+                    (default-value 'window-buffer-change-functions)))
+  (direnv-mode 1)
+  (should (memq #'binarin/direnv--window-changed
+                (default-value 'window-buffer-change-functions)))
+  (should (memq #'binarin/direnv--window-changed
+                (default-value 'window-selection-change-functions)))
+  (should-not (memq #'direnv--maybe-update-environment
+                    (default-value 'post-command-hook)))
   (let* ((dir (file-name-as-directory (make-temp-file "b-direnv-ert-" t)))
          (other (file-name-as-directory (make-temp-file "b-direnv-ert-" t)))
-         (remote-calls 0)
+         (new-dir (file-name-as-directory (expand-file-name "new" other)))
          (exported nil)
          (direnv--active-directory nil)
-         (binarin/direnv--last-check nil)
-         (check (lambda (file)
-                  "Visit FILE: the first check asks `file-remote-p', the next two do not."
-                  (with-temp-buffer
-                    (setq buffer-file-name file)
-                    (set-window-buffer (selected-window) (current-buffer))
-                    (setq remote-calls 0)
-                    (direnv--maybe-update-environment)
-                    (should (> remote-calls 0))
-                    (setq remote-calls 0)
-                    (direnv--maybe-update-environment)
-                    (direnv--maybe-update-environment)
-                    (should (= remote-calls 0))
-                    (setq buffer-file-name nil)))))
+         ;; Batch Emacs skips redisplay, and with it window change functions.
+         (redisplay-skip-initial-frame nil)
+         (create-lockfiles nil)
+         (show (lambda (file)
+                 (setq buffer-file-name file)
+                 (set-window-buffer (selected-window) (current-buffer))
+                 (redisplay))))
     (unwind-protect
         (save-window-excursion
-          (cl-letf* ((orig-remote-p (symbol-function 'file-remote-p))
-                     ((symbol-function 'file-remote-p)
-                      (lambda (&rest args)
-                        (cl-incf remote-calls)
-                        (apply orig-remote-p args)))
-                     ((symbol-function 'direnv--export)
-                      (lambda (directory) (push directory exported) nil)))
-            (funcall check "/ssh:b-direnv-ert:/src/main.rs")
-            (should-not exported)
-            (funcall check (expand-file-name "a.el" dir))
-            (should (equal (list dir) exported))
-            (funcall check (expand-file-name "b.el" other))
-            (should (equal (list other dir) exported))))
+          (cl-letf (((symbol-function 'direnv--export)
+                     (lambda (directory) (push directory exported) nil))
+                    ((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+            (with-temp-buffer
+              (funcall show "/ssh:b-direnv-ert:/src/main.rs")
+              (should-not exported)
+              (setq buffer-file-name nil))
+            (with-temp-buffer
+              (funcall show (expand-file-name "a.txt" dir))
+              (should (equal (list dir) exported))
+              (setq buffer-file-name (expand-file-name "b.txt" other))
+              (run-hooks 'post-command-hook)
+              (redisplay)
+              (should (equal (list dir) exported))
+              (should-not (file-directory-p new-dir))
+              (write-file (expand-file-name "c.txt" new-dir))
+              (should (equal (list new-dir dir) exported))
+              (set-buffer-modified-p nil))))
       (delete-directory dir t)
       (delete-directory other t))))
