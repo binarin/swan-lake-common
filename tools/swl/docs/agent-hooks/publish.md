@@ -58,12 +58,8 @@ mr = 7
   owner's lander daemon: everything queued lands together in a merge
   train, a branch `swl-train/<repo>` and draft MR `swl: train <repo>`
   per repo (master plus a merge of each MR; consumers relocked to
-  common's train head, `swl.toml` dropped) with one CI round; each
-  running experiment's branch gets common's head merged in (pushed as
-  `swl-train-next/<branch>`, no CI gate) and the consumers' `common-next…`
-  relock to it, one that does not merge is left as it is; once all
-  are green, each master lands at its train head, the experiment
-  branches with common's. A shared change boards
+  common's train head, `swl.toml` dropped) with one CI round; once all
+  are green, each master lands at its train head. A shared change boards
   whole or not at all; queuing is the go-ahead for its `WIP:` drafts,
   which the lander marks ready
   as they board (title without the prefix); a draft without `WIP:`
@@ -74,7 +70,7 @@ mr = 7
   every change that waits only on the owner or CI (`WIP:` drafts too):
   publish only what is meant to land. The lander moves the views to
   master after each landing. Not for agents: report the MRs and stop;
-  never push `swl-train/*` or `swl-train-next/*`, or touch the train MRs.
+  never push `swl-train*/*` or touch the train MRs.
 
 ## After publishing
 
