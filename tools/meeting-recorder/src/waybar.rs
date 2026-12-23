@@ -8,9 +8,12 @@ use serde_json::{Value, json};
 use crate::queue::{Meta, State};
 
 const KEEP: &str = "💾";
-// U+FE0F asks for the emoji glyph: without it the wastebasket falls back to
-// a narrower text glyph and the module changes width on every click.
+// U+FE0F asks for the emoji glyph of the symbols below: their default text
+// glyph is narrower, and the module would change width with the state.
 const DISCARD: &str = "\u{1F5D1}\u{FE0F}";
+const RECORDING: &str = "\u{23FA}\u{FE0F}";
+const GRACE: &str = "\u{23F8}\u{FE0F}";
+const PROCESSING: &str = "\u{270D}\u{FE0F}";
 
 fn project(meta: &Meta) -> &str {
     meta.project.as_deref().unwrap_or("no project")
@@ -60,7 +63,7 @@ fn stage(meta: &Meta, now: DateTime<FixedOffset>, grace: TimeDelta) -> Stage {
             Some(until) => {
                 let left = remaining(until, now);
                 Stage {
-                    mark: "⏸",
+                    mark: GRACE,
                     line: format!("Stopped: {project}, {at}; transcription starts in {left}"),
                     left: Some(left),
                     class: "grace",
@@ -74,7 +77,7 @@ fn stage(meta: &Meta, now: DateTime<FixedOffset>, grace: TimeDelta) -> Stage {
             },
         },
         State::Processing => Stage {
-            mark: "✍",
+            mark: PROCESSING,
             left: None,
             class: "processing",
             line: format!("Being transcribed: {project}, {at}"),
@@ -115,7 +118,7 @@ pub fn render(metas: &[Meta], now: DateTime<FixedOffset>, grace: TimeDelta) -> V
         }
         tooltip.push("Click: keep or discard the audio".into());
         return json!({
-            "text": format!("⏺ {} {} {}", project(active), elapsed(active.started_at, now), icon(active)),
+            "text": format!("{RECORDING} {} {} {}", project(active), elapsed(active.started_at, now), icon(active)),
             "tooltip": tooltip.join("\n"),
             "class": ["recording", keep_class(active)],
         });
@@ -152,7 +155,7 @@ mod tests {
     use crate::queue::tests::at;
     use crate::queue::{AUDIO_FILE, FORMAT_VERSION, Source};
 
-    const GRACE: TimeDelta = TimeDelta::minutes(5);
+    const GRACE_PERIOD: TimeDelta = TimeDelta::minutes(5);
 
     fn meta(id: &str, start: &str, state: State, keep: bool) -> Meta {
         Meta {
@@ -174,7 +177,10 @@ mod tests {
 
     #[test]
     fn nothing_to_show_hides_the_module() {
-        assert_eq!(render(&[], at("2026-12-22T14:00:00Z"), GRACE)["text"], "");
+        assert_eq!(
+            render(&[], at("2026-12-22T14:00:00Z"), GRACE_PERIOD)["text"],
+            ""
+        );
     }
 
     #[test]
@@ -184,15 +190,18 @@ mod tests {
             node: "aec".into(),
             echo_cancel: true,
         });
-        let out = render(&[m.clone()], at("2026-12-22T14:05:09Z"), GRACE);
-        assert_eq!(out["text"], "⏺ work 05:09 💾");
+        let out = render(&[m.clone()], at("2026-12-22T14:05:09Z"), GRACE_PERIOD);
+        assert_eq!(out["text"], "\u{23FA}\u{FE0F} work 05:09 💾");
         assert_eq!(out["class"], json!(["recording", "keep"]));
         assert!(out["tooltip"].as_str().unwrap().contains("echo-cancelled"));
 
         m.keep = false;
         m.project = None;
-        let out = render(&[m], at("2026-12-22T15:00:01Z"), GRACE);
-        assert_eq!(out["text"], format!("⏺ no project 1:00:01 {DISCARD}"));
+        let out = render(&[m], at("2026-12-22T15:00:01Z"), GRACE_PERIOD);
+        assert_eq!(
+            out["text"],
+            format!("\u{23FA}\u{FE0F} no project 1:00:01 {DISCARD}")
+        );
         assert_eq!(out["class"], json!(["recording", "discard"]));
     }
 
@@ -202,7 +211,7 @@ mod tests {
             meta("a", "2026-12-22T09:00:00Z", State::Queued, false),
             meta("b", "2026-12-22T10:00:00Z", State::Queued, true),
         ];
-        let out = render(&metas, at("2026-12-22T14:00:00Z"), GRACE);
+        let out = render(&metas, at("2026-12-22T14:00:00Z"), GRACE_PERIOD);
         assert_eq!(out["text"], "⏳ work +1 💾");
         assert_eq!(out["class"], json!(["queued", "keep"]));
     }
@@ -211,8 +220,15 @@ mod tests {
     fn a_just_stopped_recording_counts_down_the_grace_period() {
         // Ended at 11:00.
         let m = meta("a", "2026-12-22T10:00:00Z", State::Queued, false);
-        let out = render(std::slice::from_ref(&m), at("2026-12-22T11:00:00Z"), GRACE);
-        assert_eq!(out["text"], format!("⏸ work 05:00 {DISCARD}"));
+        let out = render(
+            std::slice::from_ref(&m),
+            at("2026-12-22T11:00:00Z"),
+            GRACE_PERIOD,
+        );
+        assert_eq!(
+            out["text"],
+            format!("\u{23F8}\u{FE0F} work 05:00 {DISCARD}")
+        );
         assert_eq!(out["class"], json!(["grace", "discard"]));
         let tooltip = out["tooltip"].as_str().unwrap();
         assert!(tooltip.contains("starts in 05:00"), "{tooltip}");
@@ -221,10 +237,13 @@ mod tests {
         let out = render(
             std::slice::from_ref(&m),
             at("2026-12-22T11:04:59.2Z"),
-            GRACE,
+            GRACE_PERIOD,
         );
-        assert_eq!(out["text"], format!("⏸ work 00:01 {DISCARD}"));
-        let out = render(&[m], at("2026-12-22T11:05:00Z"), GRACE);
+        assert_eq!(
+            out["text"],
+            format!("\u{23F8}\u{FE0F} work 00:01 {DISCARD}")
+        );
+        let out = render(&[m], at("2026-12-22T11:05:00Z"), GRACE_PERIOD);
         assert_eq!(out["class"], json!(["queued", "discard"]));
     }
 
@@ -232,12 +251,12 @@ mod tests {
     fn processing_and_transcribed_have_their_own_states() {
         let now = at("2026-12-22T14:00:00Z");
         let m = meta("a", "2026-12-22T10:00:00Z", State::Processing, false);
-        let out = render(&[m], now, GRACE);
-        assert_eq!(out["text"], format!("✍ work {DISCARD}"));
+        let out = render(&[m], now, GRACE_PERIOD);
+        assert_eq!(out["text"], format!("\u{270D}\u{FE0F} work {DISCARD}"));
         assert_eq!(out["class"], json!(["processing", "discard"]));
 
         let m = meta("a", "2026-12-22T10:00:00Z", State::Transcribed, true);
-        let out = render(&[m], now, GRACE);
+        let out = render(&[m], now, GRACE_PERIOD);
         assert_eq!(out["text"], "🔒 work 💾");
         assert_eq!(out["class"], json!(["transcribed", "keep"]));
         let tooltip = out["tooltip"].as_str().unwrap();
