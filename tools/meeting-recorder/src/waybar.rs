@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use crate::queue::{Meta, State};
 
 const KEEP: &str = "💾";
-const DISCARD: &str = "🗑";
+// U+FE0F asks for the emoji glyph: without it the wastebasket falls back to
+// a narrower text glyph and the module changes width on every click.
+const DISCARD: &str = "\u{1F5D1}\u{FE0F}";
 
 fn project(meta: &Meta) -> &str {
     meta.project.as_deref().unwrap_or("no project")
@@ -135,7 +137,7 @@ mod tests {
         m.keep = false;
         m.project = None;
         let out = render(&[m], at("2026-12-22T15:00:01Z"));
-        assert_eq!(out["text"], "⏺ no project 1:00:01 🗑");
+        assert_eq!(out["text"], format!("⏺ no project 1:00:01 {DISCARD}"));
         assert_eq!(out["class"], json!(["recording", "discard"]));
     }
 
