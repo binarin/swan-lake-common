@@ -13,11 +13,11 @@
   "(INPUTS . ACTIVE-DIRECTORY) after the last direnv check.
 INPUTS are what `direnv--directory' read.")
 
-;; The original runs on every command and calls `file-remote-p' (and
-;; `direnv--directory' calls `file-name-directory'), which in a TRAMP
-;; buffer go through the file name handler on each keypress.  Its
-;; result can only change when the buffer's file name, mode or
-;; default directory changes, or something else updates direnv.
+;; `direnv--maybe-update-environment' runs on every command, and in a
+;; TRAMP buffer its file name calls go through the file name handler
+;; on each keypress.  Its result can only change with the buffer's
+;; file name, mode or default directory, or when direnv was updated
+;; elsewhere.
 (defun binarin/direnv--maybe-update-environment (orig)
   (let* ((buffer (window-buffer))
          (base (or (buffer-base-buffer buffer) buffer))
