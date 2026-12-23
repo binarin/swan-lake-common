@@ -9,6 +9,7 @@
       pkgs,
       lib,
       config,
+      utils,
       ...
     }:
     let
@@ -22,6 +23,7 @@
           path = entry: if lib.isString entry then entry else entry.${pathAttr};
         in
         lib.sort (a: b: path a < path b) (lib.unique entries);
+      quoteUnitPath = path: ''"${lib.replaceStrings [ "\\" "\"" "%" ] [ "\\\\" "\\\"" "%%" ] path}"'';
     in
     {
       key = "swan-lake-common.modules.nixos.impermanence";
@@ -149,6 +151,28 @@
                 );
             };
           }
+
+          # A switch restarts home-manager-<user>.service, which starts user
+          # services, before it starts new mount units; requiring the mounts
+          # makes the restart wait for them. Files need none: activation links
+          # them before any restart. systemd splits this setting on whitespace
+          # and expands specifiers, hence the quoting.
+          (lib.mkIf (!config.home-manager.startAsUserService) {
+            systemd.services = lib.mapAttrs' (
+              u: h:
+              lib.nameValuePair "home-manager-${utils.escapeSystemdPath h.home.username}" {
+                unitConfig.RequiresMountsFor =
+                  lib.concatMap
+                    (
+                      root: map (d: quoteUnitPath d.dirPath) config.environment.persistence.${root}.users.${u}.directories
+                    )
+                    [
+                      "/persist"
+                      "/local"
+                    ];
+              }
+            ) config.home-manager.users;
+          })
 
           (lib.mkIf
             (
@@ -438,6 +462,7 @@
           persist-directories = [
             "Projects/notes"
             "Projects"
+            "Saved Games"
           ];
           persist-files = [ ".workstation-test-file" ];
           local-directories = [ ".cache/workstation-test" ];
@@ -457,7 +482,10 @@
       ];
     in
     {
-      ciMatrixSystems = [ "test-impermanence-sorted-entries" ];
+      ciMatrixSystems = [
+        "test-impermanence-sorted-entries"
+        "test-impermanence-hm-requires-mounts"
+      ];
       # Duplicates would fail impermanence's assertions, which the toplevel's
       # evaluation checks.
       tests.impermanence-sorted-entries =
@@ -472,5 +500,27 @@
           [ "$(count ' /local /home/tester/.cache/workstation-test ')" = 1 ]
           touch $out
         '';
+      tests.impermanence-hm-requires-mounts =
+        pkgs.runCommand "impermanence-hm-requires-mounts-check"
+          {
+            unit = inOrder.systemd.units."home-manager-tester.service".unit;
+          }
+          ''
+            unit=$unit/home-manager-tester.service
+            # home-manager's own entry is the home directory, unquoted.
+            for value in /home/tester '"/home/tester/.gnupg"' '"/home/tester/Projects"' \
+              '"/home/tester/Projects/notes"' '"/home/tester/Saved Games"' \
+              '"/home/tester/Documents"' '"/home/tester/.cache/workstation-test"'; do
+              grep -qxF "RequiresMountsFor=$value" "$unit" || {
+                echo "$unit lacks RequiresMountsFor=$value" >&2
+                exit 1
+              }
+            done
+            if grep -F 'RequiresMountsFor=' "$unit" | grep -q test-file; then
+              echo "$unit requires mounts for persisted files" >&2
+              exit 1
+            fi
+            touch $out
+          '';
     };
 }
