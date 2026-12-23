@@ -1,0 +1,17 @@
+[package]
+name = "meeting-recorder"
+version = "0.1.0"
+edition = "2024"
+description = "Records a meeting's mic and remote side on a hotkey, tagged with the niri-desk project"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
+log = "0.4.35"
+niri-desk = { path = "../niri-desk" }
+pretty_env_logger = "0.5.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+signal-hook = "0.4.6"
