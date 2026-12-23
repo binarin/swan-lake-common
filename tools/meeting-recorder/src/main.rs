@@ -1,15 +1,20 @@
 //! Records a meeting on demand: the mic and the remote side as two
 //! channels, tagged with niri-desk's current project, queued on tmpfs for
-//! transcription; kept audio is also encrypted into a store. README.md has
-//! the queue format.
+//! transcription; kept audio is also encrypted into a store. The
+//! transcriber turns the queue into transcripts with whisper. README.md has
+//! both queues' formats.
 
+mod audio;
 mod capture;
 mod commands;
 mod config;
 mod pipewire;
 mod queue;
 mod store;
+mod transcribe;
+mod transcript;
 mod waybar;
+mod whisper;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -21,10 +26,14 @@ use clap::{Parser, Subcommand};
 use log::LevelFilter;
 use niri_desk::protocol::{DaemonRequest, ask_daemon};
 
+use crate::audio::Ffmpeg;
 use crate::commands::{Ctx, KeepMode, Systemd, now};
 use crate::config::Config;
 use crate::queue::Queue;
 use crate::store::{Age, Store};
+use crate::transcribe::Transcriber;
+use crate::transcript::Output;
+use crate::whisper::Curl;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -55,6 +64,8 @@ enum Cmd {
     Status,
     /// Run as a waybar custom module.
     Waybar,
+    /// Transcribe queued recordings until stopped; run by the systemd unit.
+    Transcribe,
     /// Capture a recording until stopped; run by the systemd unit.
     #[command(hide = true)]
     Capture {
@@ -105,10 +116,30 @@ fn run_waybar(ctx: &Ctx) -> Result<()> {
     }
 }
 
+fn run_transcriber(ctx: Ctx) -> Result<()> {
+    let settings = &ctx.config.transcriber;
+    let whisper = Box::new(Curl {
+        url: settings.url.clone(),
+        model: settings.model.clone(),
+    });
+    let output = Output {
+        dir: transcribe::output_dir(settings.transcript_dir.as_ref())?,
+    };
+    Transcriber::new(
+        ctx,
+        whisper,
+        Box::new(Ffmpeg),
+        output,
+        Box::new(notify),
+        Box::new(now),
+    )
+    .run()
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let level = match cli.command {
-        Cmd::Capture { .. } => LevelFilter::Info,
+        Cmd::Capture { .. } | Cmd::Transcribe => LevelFilter::Info,
         _ => LevelFilter::Warn,
     };
     pretty_env_logger::formatted_timed_builder()
@@ -145,6 +176,7 @@ fn main() -> Result<()> {
         }
         Cmd::Waybar => run_waybar(&ctx),
         Cmd::Capture { id } => capture::capture(&ctx, &id),
+        Cmd::Transcribe => run_transcriber(ctx),
     };
     if let Err(e) = &result
         && interactive

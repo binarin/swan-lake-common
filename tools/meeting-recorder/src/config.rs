@@ -1,6 +1,7 @@
 //! Settings shared by every invocation (hotkey, waybar, the capture unit),
 //! from one JSON file so they need not be repeated on each command line.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -29,6 +30,45 @@ pub struct Config {
     pub store_dir: Option<PathBuf>,
     /// Name of the systemd user template unit that captures, without `@`.
     pub unit: String,
+    pub transcriber: Transcriber,
+}
+
+/// Settings of the `transcribe` daemon.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Transcriber {
+    /// Base URL of an OpenAI-compatible server; the request goes to
+    /// `/v1/audio/transcriptions` below it.
+    pub url: String,
+    pub model: String,
+    /// The meeting languages of a project not in `project_languages`.
+    pub languages: Vec<String>,
+    pub project_languages: BTreeMap<String, Vec<String>>,
+    /// The transcript queue; `$XDG_DATA_HOME/meeting-transcripts` when unset.
+    pub transcript_dir: Option<PathBuf>,
+    /// Audio is sent in pieces of about this length, cut at a quiet spot.
+    pub chunk_secs: u32,
+}
+
+impl Default for Transcriber {
+    fn default() -> Self {
+        Self {
+            url: "https://llm-runner.lynx-lizard.ts.net".into(),
+            model: "whisper-large-v3-turbo".into(),
+            languages: vec!["en".into()],
+            project_languages: BTreeMap::new(),
+            transcript_dir: None,
+            chunk_secs: 600,
+        }
+    }
+}
+
+impl Transcriber {
+    pub fn languages_of(&self, project: Option<&str>) -> &[String] {
+        project
+            .and_then(|p| self.project_languages.get(p))
+            .unwrap_or(&self.languages)
+    }
 }
 
 impl Default for Config {
@@ -40,6 +80,7 @@ impl Default for Config {
             sample_rate: 48000,
             store_dir: None,
             unit: "meeting-recorder".into(),
+            transcriber: Transcriber::default(),
         }
     }
 }
@@ -84,5 +125,18 @@ mod tests {
         );
         assert!(Config::default().keep);
         assert!(serde_json::from_str::<Config>(r#"{"kepe": false}"#).is_err());
+    }
+
+    #[test]
+    fn languages_come_from_the_project_else_the_default() {
+        let config: Config = serde_json::from_str(
+            r#"{"transcriber": {"project_languages": {"work": ["ru", "en"]}}}"#,
+        )
+        .unwrap();
+        let t = &config.transcriber;
+        assert_eq!(t.languages_of(Some("work")), ["ru", "en"]);
+        assert_eq!(t.languages_of(Some("home")), ["en"]);
+        assert_eq!(t.languages_of(None), ["en"]);
+        assert_eq!(t.chunk_secs, 600);
     }
 }
