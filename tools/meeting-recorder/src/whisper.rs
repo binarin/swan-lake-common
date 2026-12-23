@@ -1,6 +1,6 @@
-//! The speech-to-text server: whisper.cpp's whisper-server behind
-//! llama-swap, at the OpenAI path. `verbose_json` gives segments with their
-//! times in seconds from the start of the uploaded file.
+//! The speech-to-text server: whisper.cpp's whisper-server or another
+//! OpenAI-compatible one. `verbose_json` gives segments with their times in
+//! seconds from the start of the uploaded file.
 
 use std::path::Path;
 use std::process::Command;
@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 const PATH: &str = "/v1/audio/transcriptions";
-/// A chunk takes seconds on the GPU; this covers a model load or a queue.
+/// Leaves room for the server loading its model or queueing the request.
 const MAX_SECS: &str = "900";
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
