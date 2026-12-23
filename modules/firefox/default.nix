@@ -1,5 +1,80 @@
-{ self, ... }:
+{ self, inputs, ... }:
 let
+  orgCaptureAddonId = "org-capture-dev@binarin";
+
+  # Every extension the profiles get, by the name the other options use.
+  # Those with an amoSlug are installed from addons.mozilla.org by policy.
+  extensions = {
+    sidebery = {
+      id = "{3c078156-979c-498b-8990-85f7987dd929}";
+      amoSlug = "sidebery";
+    };
+    single-file = {
+      id = "{531906d3-e22f-4a6c-a102-8057b88a1a63}";
+      amoSlug = "single-file";
+    };
+    bitwarden = {
+      id = "{446900e4-71c2-419f-a6a7-df9c091e268b}";
+      amoSlug = "bitwarden-password-manager";
+    };
+    youtube-recommended-videos = {
+      id = "myallychou@gmail.com";
+      amoSlug = "youtube-recommended-videos";
+    };
+    tubearchivist-companion = {
+      id = "{08f0f80f-2b26-4809-9267-287a5bdda2da}";
+      amoSlug = "tubearchivist-companion";
+    };
+    org-capture.id = orgCaptureAddonId;
+  };
+
+  # null disables the command. Org Capture's Alt+C/Z/X repeat its manifest's
+  # suggested keys; they are declared so that a profile where they were
+  # changed by hand gets them back.
+  defaultShortcuts = {
+    bitwarden = {
+      _execute_browser_action = "Alt+Shift+V";
+      _execute_sidebar_action = "Alt+V";
+      autofill_login = "Alt+F";
+      generate_password = null;
+    };
+    sidebery._execute_sidebar_action = "Alt+E";
+    single-file.custom-command-0 = "Alt+K";
+    org-capture = {
+      _execute_browser_action = null;
+      capture-template-1 = "Alt+C";
+      capture-template-2 = "Alt+Z";
+      capture-template-3 = "Alt+X";
+      capture-template-4 = null;
+    };
+  };
+
+  firefoxProfileSetupFn =
+    {
+      stdenvNoCC,
+      python3,
+    }:
+    stdenvNoCC.mkDerivation {
+      pname = "firefox-profile-setup";
+      version = "0.1.0";
+      src = ../../tools/firefox-profile-setup;
+      nativeBuildInputs = [ python3 ];
+      buildInputs = [ python3 ];
+      dontBuild = true;
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        python3 -m unittest -v test_firefox_profile_setup
+        runHook postCheck
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 firefox_profile_setup.py $out/bin/firefox-profile-setup
+        runHook postInstall
+      '';
+      meta.mainProgram = "firefox-profile-setup";
+    };
+
   # The .xpi in home-manager's extensions.packages layout. The icon is the Org
   # mode unicorn from orgmode.org's sources (GNU FDL 1.3), fetched rather than
   # committed.
@@ -11,7 +86,7 @@ let
       zip,
     }:
     let
-      addonId = "org-capture-dev@binarin";
+      addonId = orgCaptureAddonId;
       manifest = lib.importJSON ./org-capture-extension/manifest.json;
       icon = fetchurl {
         url = "https://git.sr.ht/~bzg/orgweb/blob/25e338ad55149a2fc6b995c3ee4efa72bd6eb980/resources/img/org-mode-unicorn-borderless-icon.svg";
@@ -48,9 +123,22 @@ let
 in
 {
   perSystem =
-    { pkgs, ... }:
+    { config, pkgs, ... }:
     {
       packages.org-capture-extension = pkgs.callPackage orgCaptureExtensionFn { };
+      packages.firefox-profile-setup = pkgs.callPackage firefoxProfileSetupFn { };
+
+      ciMatrixSystems = [ "test-firefox-profile-setup" ];
+      tests.firefox-profile-setup = import ./_tests.nix {
+        inherit
+          pkgs
+          inputs
+          extensions
+          ;
+        module = self.homeModules.firefox;
+        firefoxProfileSetup = config.packages.firefox-profile-setup;
+        orgCaptureExtension = config.packages.org-capture-extension;
+      };
     };
 
   # Policies go here rather than into home-manager's programs.firefox.policies:
@@ -59,19 +147,10 @@ in
   # would be ignored.
   flake.nixosModules.firefox =
     {
+      lib,
       pkgs,
       ...
     }:
-    let
-      # Installed from addons.mozilla.org in every profile; Firefox updates them.
-      amoExtensions = {
-        "{3c078156-979c-498b-8990-85f7987dd929}" = "sidebery";
-        "{531906d3-e22f-4a6c-a102-8057b88a1a63}" = "single-file";
-        "{446900e4-71c2-419f-a6a7-df9c091e268b}" = "bitwarden-password-manager";
-        "myallychou@gmail.com" = "youtube-recommended-videos";
-        "{08f0f80f-2b26-4809-9267-287a5bdda2da}" = "tubearchivist-companion";
-      };
-    in
     {
       key = "swan-lake-common.modules.nixos.firefox";
 
@@ -87,10 +166,14 @@ in
             "es-ES"
           ];
           policies = {
-            ExtensionSettings = builtins.mapAttrs (_: slug: {
-              installation_mode = "force_installed";
-              install_url = "https://addons.mozilla.org/firefox/downloads/latest/${slug}/latest.xpi";
-            }) amoExtensions;
+            # Firefox updates them from addons.mozilla.org.
+            ExtensionSettings = lib.mapAttrs' (
+              _: ext:
+              lib.nameValuePair ext.id {
+                installation_mode = "force_installed";
+                install_url = "https://addons.mozilla.org/firefox/downloads/latest/${ext.amoSlug}/latest.xpi";
+              }
+            ) (lib.filterAttrs (_: ext: ext ? amoSlug) extensions);
             # Locks browser.shell.checkDefaultBrowser to false, which also gates
             # the default-browser screens of a new profile's onboarding.
             DontCheckDefaultBrowser = true;
@@ -111,6 +194,12 @@ in
     }:
     let
       inherit (config.stylix) fonts;
+      inherit (config.programs.firefox) profilesPath;
+      profilesDir =
+        if lib.hasPrefix "/" profilesPath then
+          profilesPath
+        else
+          "${config.home.homeDirectory}/${profilesPath}";
       baseSettings = {
         "xpinstall.signatures.required" = false;
         "browser.aboutConfig.showWarning" = false;
@@ -169,17 +258,56 @@ in
       options.programs.firefox.profiles = lib.mkOption {
         type = lib.types.attrsOf (
           lib.types.submodule {
-            userChrome = lib.mkDefault (builtins.readFile ./userChrome.css);
-            extensions.packages = [
-              self.packages.${pkgs.stdenv.hostPlatform.system}.org-capture-extension
-            ];
-            settings = lib.mapAttrs (_: lib.mkDefault) baseSettings;
+            options.extensionShortcuts = lib.mkOption {
+              type = lib.types.submodule {
+                options = lib.mapAttrs (
+                  name: _:
+                  lib.mkOption {
+                    type = lib.types.attrsOf (lib.types.nullOr lib.types.str);
+                    default = { };
+                    description = "Shortcuts of ${name}'s commands, by command name; null disables one.";
+                  }
+                ) extensions;
+              };
+              default = { };
+              description = ''
+                Extension keyboard shortcuts that `firefox-profile-setup <profile>`
+                writes into the profile. Commands left out keep what the profile has.
+              '';
+            };
+            config = {
+              userChrome = lib.mkDefault (builtins.readFile ./userChrome.css);
+              extensions.packages = [
+                self.packages.${pkgs.stdenv.hostPlatform.system}.org-capture-extension
+              ];
+              settings = lib.mapAttrs (_: lib.mkDefault) baseSettings;
+              extensionShortcuts = lib.mapAttrs (_: lib.mapAttrs (_: lib.mkDefault)) defaultShortcuts;
+            };
           }
         );
       };
 
+      options.programs.firefox.profileSetupSpec = lib.mkOption {
+        type = lib.types.package;
+        internal = true;
+        readOnly = true;
+        description = "The firefox-profile-setup spec of every profile.";
+      };
+
       config = {
         impermanence.local-directories = [ ".config/mozilla/firefox" ];
+
+        programs.firefox.profileSetupSpec = pkgs.writeText "firefox-profile-setup.json" (
+          builtins.toJSON {
+            profiles = lib.mapAttrs (_: profile: {
+              dir = "${profilesDir}/${profile.path}";
+              extensions = lib.mapAttrs (name: commands: {
+                inherit (extensions.${name}) id;
+                inherit commands;
+              }) (lib.filterAttrs (_: commands: commands != { }) profile.extensionShortcuts);
+            }) config.programs.firefox.profiles;
+          }
+        );
 
         home.packages = [
           (pkgs.writeShellScriptBin "firefox" ''
@@ -187,6 +315,11 @@ in
           '')
           (pkgs.writeShellScriptBin "x-www-browser" ''
             exec firefox-devedition "$@"
+          '')
+          (pkgs.writeShellScriptBin "firefox-profile-setup" ''
+            exec ${
+              lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.firefox-profile-setup
+            } --spec ${config.programs.firefox.profileSetupSpec} "$@"
           '')
         ];
 
