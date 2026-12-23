@@ -65,7 +65,8 @@ stub nix <<'EOF'
 echo "nix $*" >>"$LOG"
 case "$*" in
   'eval --no-write-lock-file --raw .#ciMatrixWarm.x86_64-linux.warm-common-next-m.drvPath')
-    [[ -z "${STUB_EVAL_FAIL:-}" ]] || { echo 'error: evaluation failed' >&2; exit 1; }
+    [[ "${STUB_EVAL_FAIL:-}" != silent ]] || exit 1
+    [[ -z "${STUB_EVAL_FAIL:-}" ]] || { printf '%s\n' 'evaluating...' 'error: evaluation failed' >&2; exit 1; }
     cat "$STORE/drv"
     ;;
   'eval --no-write-lock-file --json .#ciMatrixWarmLabels.x86_64-linux')
@@ -253,9 +254,24 @@ TOKEN='' run warm-build warm-common-next-m
 [[ $status != 0 ]] || fail "no token: exit 0: $out"
 ! grep -q '^niks3' "$LOG" || fail "no token: pushed"
 
+# An entry that fails to evaluate is reported, and the job succeeds.
 STUB_EVAL_FAIL=1 run warm-build warm-common-next-m
-[[ $status != 0 ]] || fail "evaluation failure: exit 0: $out"
+[[ $status == 0 ]] || fail "evaluation failure: exit $status: $out"
 ! grep -q '^nix build' "$LOG" || fail "evaluation failure: built"
+! grep -q '^niks3' "$LOG" || fail "evaluation failure: pushed"
+expected='### warm-common-next-m: evaluation failed, nothing built
+
+```
+error: evaluation failed
+```'
+[[ "$(<"$work/summary")" == "$expected" ]] || fail "evaluation failure summary: $(cat "$work/summary")"
+expected='==== warm-common-next-m: evaluation failed, nothing built ====
+error: evaluation failed'
+[[ "$(tail -n 2 <<<"$out")" == "$expected" ]] || fail "evaluation failure log: $out"
+
+# A failure without an evaluation error is ci-gcroot's own, and fails.
+STUB_EVAL_FAIL=silent run warm-build warm-common-next-m
+[[ $status != 0 ]] || fail "evaluation without an error: exit 0: $out"
 
 # A failure before anything built publishes nothing, and the job succeeds.
 scenario 1 sub-out tool-out

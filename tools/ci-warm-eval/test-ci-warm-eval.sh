@@ -22,6 +22,10 @@ if [[ "$1" == --version ]]; then
 fi
 echo "client $(basename "$0") NIX_REMOTE=$NIX_REMOTE $*" >>"$LOG"
 printf '%s\n' "$STUB_OUTPUT"
+if [[ -n "${STUB_ERROR:-}" ]]; then
+  echo 'evaluating derivation...' >&2
+  echo "$STUB_ERROR" >&2
+fi
 exit "${STUB_STATUS:-0}"
 EOF
 # ci-gcroot runs the nix on PATH: the alias of determinate-nix.
@@ -39,11 +43,15 @@ fail() {
 }
 
 run() {
-  rm -f "$LOG"
+  rm -f "$LOG" "$work/summary"
   set +e
-  out=$(PATH="$stubs:$PATH" "$tool" "$@" 2>&1)
+  out=$(PATH="$stubs:$PATH" FORGEJO_STEP_SUMMARY=$work/summary "$tool" "$@" 2>&1)
   status=$?
   set -e
+}
+
+summary() {
+  [[ ! -e "$work/summary" ]] || cat "$work/summary"
 }
 
 STUB_OUTPUT='{}' run
@@ -58,12 +66,39 @@ STUB_OUTPUT='{"warm-common-next-a":"/nix/store/a.drv","warm-common-next-b":"/nix
 [[ "$out" == *$'warm-common-next-a /nix/store/a.drv\nwarm-common-next-b /nix/store/b.drv'* ]] || fail "entries: $out"
 grep -q ' ./flake#ciMatrixWarm.aarch64-linux ' "$LOG" || fail "flake and system arguments"
 
-STUB_OUTPUT='' STUB_STATUS=1 run
-[[ $status == 1 ]] || fail "evaluation error: exit $status: $out"
+[[ ! -e "$work/summary" ]] || fail "entries: summary written: $(summary)"
+
+# An evaluation error is reported, and the job succeeds.
+error="error: The option \`services.new' does not exist."
+STUB_OUTPUT='' STUB_STATUS=1 STUB_ERROR=$error run
+[[ $status == 0 ]] || fail "evaluation error: exit $status: $out"
+[[ "$out" == *"$error"* ]] || fail "evaluation error log: $out"
+grep -q '^### Warm evaluation failed' "$work/summary" || fail "evaluation error summary: $(summary)"
+grep -q '^This does not fail the merge request' "$work/summary" || fail "evaluation error summary: $(summary)"
+grep -qxF "$error" "$work/summary" || fail "evaluation error summary: $(summary)"
+! grep -q 'evaluating derivation' "$work/summary" || fail "evaluation error summary has progress: $(summary)"
+
+# Without a summary file, the error is in the log only.
+set +e
+out=$(PATH="$stubs:$PATH" STUB_OUTPUT='' STUB_STATUS=1 STUB_ERROR=$error "$tool" 2>&1)
+status=$?
+set -e
+[[ $status == 0 && "$out" == *"$error"* ]] || fail "no summary file: exit $status: $out"
+
+# A failure without an evaluation error is the tool's, and fails.
+STUB_OUTPUT='' STUB_STATUS=2 run
+[[ $status == 2 ]] || fail "ci-gcroot failure: exit $status: $out"
+[[ ! -e "$work/summary" ]] || fail "ci-gcroot failure: summary written: $(summary)"
 
 STUB_VERSION='nix (Nix) 2.31.2' STUB_OUTPUT='{}' run
 [[ $status == 1 && "$out" == *'expected Determinate Nix'* ]] || fail "stock client: exit $status: $out"
 [[ ! -e "$LOG" ]] || fail "stock client was used"
+
+mv "$stubs/ci-gcroot" "$work/ci-gcroot"
+STUB_OUTPUT='{}' run
+[[ $status == 1 && "$out" == *'needs the runner-provided ci-gcroot'* ]] ||
+  fail "no ci-gcroot: exit $status: $out"
+mv "$work/ci-gcroot" "$stubs/ci-gcroot"
 
 rm "$stubs/determinate-nix"
 STUB_OUTPUT='{}' run
