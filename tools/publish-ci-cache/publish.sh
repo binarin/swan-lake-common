@@ -97,6 +97,8 @@ warm_build() {
     if ! ci-gcroot nix --name "$entry" -- eval --no-write-lock-file --raw \
         ".#ciMatrixWarm.x86_64-linux.$entry.drvPath" > "$work/drv" 2> "$work/trace"; then
         cat "$work/trace" >&2
+        # An evaluation error names itself; anything else is ci-gcroot's own.
+        grep -q '^error:' "$work/trace" || exit 1
         warm_eval_summary "$entry" >> "$summary_file" || true
         warm_eval_failed=1
         return 0
@@ -166,7 +168,7 @@ warm_build() {
 
 # The evaluation error, without the progress lines before it.
 eval_error() {
-    { sed -n '/^error:/,$p' "$work/trace" | grep . || tail -n 20 "$work/trace"; } | head -n 60 || true
+    sed -n '/^error:/,$p' "$work/trace" | head -n 60 || true
 }
 
 warm_eval_summary() {

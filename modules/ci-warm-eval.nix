@@ -11,7 +11,6 @@
         # determinate-nix and ci-gcroot are the runner's.
         runtimeInputs = [
           pkgs.coreutils
-          pkgs.git
           pkgs.gnugrep
           pkgs.gnused
           pkgs.jq
@@ -25,14 +24,11 @@
             nativeBuildInputs = [
               pkgs.bash
               pkgs.coreutils
-              pkgs.git
               pkgs.gnugrep
-              pkgs.jq
               pkgs.shellcheck
             ];
           }
           ''
-            export HOME=$TMPDIR
             shellcheck ${../tools/ci-warm-eval/test-ci-warm-eval.sh}
             bash ${../tools/ci-warm-eval/test-ci-warm-eval.sh} ${lib.getExe config.legacyPackages.ci-warm-eval}
             touch $out
