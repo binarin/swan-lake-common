@@ -65,7 +65,14 @@ pub fn may_remove(meta: &Meta) -> bool {
     !(meta.keep && meta.kept.is_none())
 }
 
-pub fn next_action(meta: &Meta, retry: Option<&Retry>, now: DateTime<FixedOffset>) -> Action {
+/// What to do with a recording now; `grace` is how long a stopped one is
+/// left alone before it is transcribed.
+pub fn next_action(
+    meta: &Meta,
+    retry: Option<&Retry>,
+    now: DateTime<FixedOffset>,
+    grace: TimeDelta,
+) -> Action {
     let due = retry.is_none_or(|r| r.due(now));
     match meta.state {
         State::Recording | State::Processing => Action::Wait,
@@ -73,9 +80,10 @@ pub fn next_action(meta: &Meta, retry: Option<&Retry>, now: DateTime<FixedOffset
         State::Transcribed => Action::Wait,
         State::Queued => {
             let expired = meta.ended_at.is_some_and(|e| now - e >= give_up_after());
+            let in_grace = meta.transcribe_after(grace).is_some_and(|at| now < at);
             if expired && may_remove(meta) {
                 Action::Expire
-            } else if due {
+            } else if due && !in_grace {
                 Action::Transcribe
             } else {
                 Action::Wait
@@ -167,8 +175,9 @@ impl Transcriber {
         };
         self.retries
             .retain(|id, _| metas.iter().any(|m| &m.id == id));
+        let grace = self.ctx.config.transcriber.grace();
         for meta in metas {
-            match next_action(&meta, self.retries.get(&meta.id), (self.clock)()) {
+            match next_action(&meta, self.retries.get(&meta.id), (self.clock)(), grace) {
                 Action::Wait => {}
                 Action::Transcribe => self.transcribe(&meta.id)?,
                 Action::Finish => self.finish(&meta.id)?,
@@ -458,7 +467,8 @@ mod tests {
             };
             let whisper = Rc::new(WhisperState::default());
             let notes = Rc::new(RefCell::new(Vec::new()));
-            let now = Rc::new(Cell::new(at("2026-12-22T15:00:00Z")));
+            // Past the grace period of a recording that ended at 15:00.
+            let now = Rc::new(Cell::new(at("2026-12-22T15:05:00Z")));
             let t = Transcriber::new(
                 ctx,
                 Box::new(FakeWhisper(Rc::clone(&whisper))),
@@ -540,7 +550,8 @@ mod tests {
     #[test]
     fn actions_by_state_retry_and_age() {
         use Action::*;
-        let soon = at("2026-12-22T15:01:00Z");
+        let in_grace = at("2026-12-22T15:04:59Z");
+        let soon = at("2026-12-22T15:06:00Z");
         let next_day = at("2026-12-23T15:00:00Z");
         let waiting = Retry {
             failures: 1,
@@ -550,7 +561,14 @@ mod tests {
         let cases = [
             (meta(State::Recording, false, false), None, next_day, Wait),
             (meta(State::Processing, false, false), None, soon, Wait),
+            (meta(State::Queued, false, false), None, in_grace, Wait),
             (meta(State::Queued, false, false), None, soon, Transcribe),
+            (
+                meta(State::Transcribed, true, false),
+                None,
+                in_grace,
+                Finish,
+            ),
             (
                 meta(State::Queued, false, false),
                 Some(&waiting),
@@ -570,8 +588,32 @@ mod tests {
             ),
         ];
         for (meta, retry, now, want) in cases {
-            assert_eq!(next_action(&meta, retry, now), want, "{meta:?} {retry:?}");
+            let got = next_action(&meta, retry, now, TimeDelta::minutes(5));
+            assert_eq!(got, want, "{meta:?} {retry:?} {now}");
         }
+    }
+
+    #[test]
+    fn a_stopped_recording_waits_out_the_grace_period() {
+        let mut f = Fixture::new();
+        f.now.set(at("2026-12-22T15:00:00Z"));
+        let id = f.recording(None, false);
+        f.t.tick().unwrap();
+        f.later(4);
+        f.t.tick().unwrap();
+        assert_eq!(f.whisper.calls.get(), 0);
+        assert_eq!(f.queue().read(&id).unwrap().state, State::Queued);
+
+        let (queue, store) = (f.queue().clone(), f.t.ctx.store.clone());
+        set_keep(&queue, &store, &queue.lock().unwrap(), &id, true).unwrap();
+        f.later(1);
+        f.t.tick().unwrap();
+        assert!(f.transcript(&id).is_some());
+        assert!(
+            f.t.ctx.store.audio_path(&id).exists(),
+            "kept during the wait"
+        );
+        assert!(!f.queue().dir(&id).exists());
     }
 
     #[test]
