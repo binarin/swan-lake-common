@@ -1,0 +1,164 @@
+# Allows or forbids the mic of Bluetooth headsets, for every application.
+#
+# Allowed is WirePlumber's default: a headset offers a mic source, and opening
+# it switches the headset to its call profile (HFP/HSP). Forbidden turns off
+# WirePlumber's bluetooth.autoswitch-to-headset-profile; WirePlumber then
+# offers the mic source only while a headset is in a call profile, so a
+# headset in a call profile is switched back to its best playback profile
+# without a mic. The default source falls to WirePlumber's next choice.
+#
+# The mode is kept in $XDG_STATE_HOME/bt-headset-mic/mode, and `apply` sets it
+# when WirePlumber starts. WirePlumber also saves the setting itself, which
+# overrides its configuration on its next start.
+#
+#   bt-headset-mic waybar           print the state for waybar's custom module
+#   bt-headset-mic toggle           allow if forbidden, else forbid
+#   bt-headset-mic allow | forbid
+#   bt-headset-mic apply            set the stored mode (allowed if none)
+#
+# Errors of the commands that change something are also desktop
+# notifications. With BT_HEADSET_MIC_WAYBAR_SIGNAL=N they end by sending
+# waybar SIGRTMIN+N, so that the module shows the change.
+
+key=bluetooth.autoswitch-to-headset-profile
+mode_file=${XDG_STATE_HOME:-$HOME/.local/state}/bt-headset-mic/mode
+
+fail() {
+  echo "bt-headset-mic: $*" >&2
+  notify-send --app-name=bt-headset-mic --urgency=critical \
+    "Bluetooth headset mic" "$*" || true
+  exit 1
+}
+
+refresh_waybar() {
+  if [[ -n ${BT_HEADSET_MIC_WAYBAR_SIGNAL:-} ]]; then
+    pkill "-RTMIN+$BT_HEADSET_MIC_WAYBAR_SIGNAL" -x waybar || true
+  fi
+}
+
+stored_mode() {
+  local mode=allowed
+  if [[ -r $mode_file ]]; then
+    mode=$(<"$mode_file")
+  fi
+  case $mode in
+    allowed | forbidden) echo "$mode" ;;
+    *) echo "unknown mode '$mode' in $mode_file" >&2; return 1 ;;
+  esac
+}
+
+# WirePlumber's current mode; fails when WirePlumber cannot be asked. wpctl
+# exits 0 on most failures, so its output decides.
+live_mode() {
+  local out
+  out=$(wpctl settings "$key" 2>&1) || { echo "$out" >&2; return 1; }
+  case $out in
+    "Value: true"*) echo allowed ;;
+    "Value: false"*) echo forbidden ;;
+    *) echo "$out" >&2; return 1 ;;
+  esac
+}
+
+# Bluetooth devices whose current profile has a mic, each as "ID INDEX NAME"
+# of its best playback profile without one.
+mic_profile_moves() {
+  pw-dump | jq -r '
+    .[]
+    | select(.type == "PipeWire:Interface:Device"
+             and .info.props."device.api" == "bluez5")
+    | . as $dev
+    | [.info.params.EnumRoute // [] | .[]
+       | select(.direction == "Input") | .profiles // [] | .[]] as $mic
+    | (.info.params.Profile // [] | .[0].index) as $current
+    | select($current != null and any($mic[]; . == $current))
+    | [.info.params.EnumProfile // [] | .[]
+       | select((.name | startswith("a2dp-")) and .available != "no")
+       | select(.index as $i | any($mic[]; . == $i) | not)]
+    | max_by(.priority)
+    | select(. != null)
+    | "\($dev.id) \(.index) \(.name)"'
+}
+
+restore_playback_profiles() {
+  local moves id index name
+  moves=$(mic_profile_moves) || fail "cannot read the Bluetooth devices from pw-dump"
+  [[ -n $moves ]] || return 0
+  while read -r id index name; do
+    wpctl set-profile "$id" "$index" ||
+      fail "cannot switch Bluetooth device $id to its profile $name"
+  done <<<"$moves"
+  # The switch takes effect asynchronously.
+  for _ in {1..30}; do
+    moves=$(mic_profile_moves) || moves=error
+    [[ -n $moves ]] || return 0
+    sleep 0.1
+  done
+  fail "a Bluetooth headset is still in its call profile"
+}
+
+set_mode() {
+  local mode=$1 value=false out
+  [[ $mode == allowed ]] && value=true
+  out=$(wpctl settings --save "$key" "$value" 2>&1) ||
+    fail "wpctl settings failed: $out"
+  [[ $(live_mode 2>/dev/null) == "$mode" ]] ||
+    fail "WirePlumber did not take $key = $value: $out"
+  if [[ $mode == forbidden ]]; then
+    restore_playback_profiles
+  fi
+  if ! { mkdir -p "${mode_file%/*}" && echo "$mode" >"$mode_file"; }; then
+    fail "cannot write $mode_file"
+  fi
+}
+
+waybar_status() {
+  local live stored
+  stored=$(stored_mode 2>/dev/null) || stored=unknown
+  if ! live=$(live_mode 2>/dev/null); then
+    jq -nc '{text: "🎙 ?", class: "error",
+             tooltip: "Bluetooth headset mic: WirePlumber cannot be asked"}'
+  elif [[ $live != "$stored" ]]; then
+    jq -nc --arg live "$live" --arg stored "$stored" \
+      '{text: "🎙 ?", class: "error",
+        tooltip: "Bluetooth headset mic: \($live) now, but \($stored) is stored. Click to toggle."}'
+  elif [[ $live == allowed ]]; then
+    jq -nc '{text: "🎙 BT", class: "allowed",
+             tooltip: "Bluetooth headset mic: allowed. Opening a mic switches the headset to its call profile. Click to forbid."}'
+  else
+    jq -nc '{text: "🎙 no BT", class: "forbidden",
+             tooltip: "Bluetooth headset mic: forbidden. The headset stays in its playback profile. Click to allow."}'
+  fi
+}
+
+case ${1:-} in
+  waybar)
+    waybar_status
+    ;;
+  toggle)
+    live=$(live_mode) || fail "WirePlumber cannot be asked for $key"
+    if [[ $live == allowed ]]; then set_mode forbidden; else set_mode allowed; fi
+    refresh_waybar
+    ;;
+  allow)
+    set_mode allowed
+    refresh_waybar
+    ;;
+  forbid)
+    set_mode forbidden
+    refresh_waybar
+    ;;
+  apply)
+    mode=$(stored_mode 2>&1) || fail "$mode"
+    # WirePlumber registers its settings shortly after it starts.
+    for _ in {1..50}; do
+      live_mode >/dev/null 2>&1 && break
+      sleep 0.2
+    done
+    set_mode "$mode"
+    refresh_waybar
+    ;;
+  *)
+    echo "usage: bt-headset-mic waybar|toggle|allow|forbid|apply" >&2
+    exit 2
+    ;;
+esac
