@@ -88,7 +88,7 @@ jobs:
             echo "superseded: $REF is at $head; not building $SHA" | tee -a "${FORGEJO_STEP_SUMMARY:-${GITHUB_STEP_SUMMARY:-/dev/null}}"
             echo superseded=true >> "${FORGEJO_OUTPUT:-$GITHUB_OUTPUT}"
           else
-            echo "not superseded: building $SHA"
+            echo "not superseded: $REF is at ${head:-unknown}; building $SHA"
           fi
       - if: ${{ !matrix.entry.gateResult && steps.current.outputs.superseded != 'true' }}
         uses: actions/checkout@v4
