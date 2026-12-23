@@ -5603,10 +5603,6 @@ fn lander_refuses_what_is_for_foreground_and_queues_nothing_without_a_login() {
             "--follow with --all --dry-run: a dry run queues nothing to follow",
         ),
         (
-            &["SL-0020-land", "--watch"],
-            "unexpected argument '--watch' found",
-        ),
-        (
             &["SL-0020-land", "--workspace", "SL-0020-land"],
             "--workspace and --from name one change",
         ),

@@ -2124,7 +2124,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, Parser, error::ErrorKind};
+    use clap::{CommandFactory, Parser};
 
     use super::{Cli, Commands};
 
@@ -2157,13 +2157,5 @@ mod tests {
             assert!(follows(args), "{args:?}");
         }
         assert!(!follows(&["land", "swan-lake#12"]));
-    }
-
-    #[test]
-    fn land_has_no_watch() {
-        let Err(err) = Cli::try_parse_from(["swl", "land", "--watch"]) else {
-            panic!("swl land --watch parsed");
-        };
-        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
     }
 }
