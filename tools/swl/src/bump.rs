@@ -1132,8 +1132,8 @@ pub(crate) fn promotion_target_of(
 /// common's head in the train, `rev`, as [`relock`] takes it: each root
 /// input of common (`common`), and each idle experiment input (declared at
 /// `promoted`, the branch common is promoted to, and locked at a rev of a
-/// `common` input), not at `rev` yet; a running experiment's input moves to
-/// its own leg ([`train_next_moves`]). Forward moves only, asked of `common_src`: an
+/// `common` input), not at `rev` yet; a running experiment's input is
+/// [`train_next_moves`]'s. Forward moves only, asked of `common_src`: an
 /// input that `rev` does not descend from stays, with a line in the log of
 /// why.
 pub(crate) fn train_moves(

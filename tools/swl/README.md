@@ -1443,8 +1443,9 @@ against <common> locked <rev>: unknown (<rev> is not in the local
 repo)`). So an experiment that common moved ahead of shows without any
 workspace: a running experiment that neither a merge train nor `swl bump`
 could keep level (left out or stopped, see [Merge trains](#merge-trains)
-and [Bump](#bump)), or an input that neither moves (declared at a rev). For this, `ls` fetches the base remote of every repo of the
-config (unless `--no-fetch`), also without workspaces or open MRs. A repo
+and [Bump](#bump)), or an input that neither moves (declared at a rev).
+For this, `ls` fetches the base remote of every repo of the config (unless
+`--no-fetch`), also without workspaces or open MRs. A repo
 that cannot be read (its base names no remote, its fetch fails, its base is
 not known) is a line `<repo>: unknown (<reason>)`, and the others are read;
 a repo that does not lock common is left out. The section is left out when
@@ -3018,7 +3019,7 @@ whose branch lacks common's head in the train, also when no MR of common
 is aboard (an experiment left behind by an earlier landing): an
 experiment already level has no leg. Its leg is the branch with common's
 head merged in, `Merge master (<rev>) into <branch>`, as `swl bump`
-levels it (see [Bump](#bump), step 3): never a rebase, its `flake.lock` a
+levels it (see [Bump](#bump)): never a rebase, its `flake.lock` a
 relock of the branch's own, each root input decided three ways, so that
 its `swan-lake-next/<X>` pins stay; or common's head itself when that has
 the branch. Its inputs are not moved: moving common's fork inputs or an
@@ -3027,14 +3028,11 @@ pushed as `swl-train-next/<branch>` (and waited for in its inputs'
 declared sources, as common's leg is) for the consumers' closing commits
 to relock to; the experiment's branch itself is not touched until the
 train lands. Nothing experimental gates the train: the leg has no CI of
-its own and no train MR, and a consumer's `warm-eval` never fails (a
-machine opted in to the experiment is built by its consumer's own CI
-entries, which gate as always). An experiment that does not come level
-by a merge is left out of the train, as it is, its inputs not relocked:
-its branch is gone, it does not contain a rev a consumer locks it at, the
+its own and no train MR. An experiment that does not come level by a
+merge is left out of the train, as it is, its inputs not relocked: its
+branch is gone, it does not contain a rev a consumer locks it at, the
 merge conflicts in a file other than `flake.lock`, or the locks do not
-merge so (both sides moved an input apart, both changed its declaration,
-nix cannot relock the merge). The owner is notified once per train
+merge as `swl bump` merges them. The owner is notified once per train
 (`swl land: train 3: experiment <branch> not levelled | <why>; … merge
 master into <branch> by hand and push it, then swl bump`), the train's
 row in `swl ls` has a sub-row `<branch>  not levelled`, and the train goes

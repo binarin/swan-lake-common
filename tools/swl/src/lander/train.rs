@@ -12,8 +12,8 @@
 //! head in the train ([`bump::train_moves`], as `swl check` relocks), each
 //! running experiment's input to its experiment leg's head (below,
 //! [`bump::train_next_moves`]), and deletes the `swl.toml` the merges
-//! brought in (in any leg). An add/add
-//! conflict on `swl.toml` is no conflict: the merge drops it. swl
+//! brought in (in any leg). An add/add conflict on `swl.toml` is no
+//! conflict: the merge drops it. swl
 //! force-pushes each leg and keeps one draft MR of it per repo, `WIP: swl:
 //! train <repo>`, opened when missing, its body listing the leg; that MR's
 //! CI is the leg's. A leg whose head has its base's tree (no MR aboard,
@@ -228,13 +228,10 @@ pub(crate) struct Train {
 }
 
 /// A running experiment's part of a train: its branch of common brought
-/// level with common's head in the train, as `swl bump` levels it (a merge,
-/// never a rebase, its `flake.lock` merged three ways so that its own
-/// `swan-lake-next…` pins stay), or fast-forwarded to it. Pushed as
-/// [`experiment_branch`] for the consumers' closing commits to relock its
-/// inputs to; its branch is pushed to its head in the atomic push of
-/// common's master. It has no CI of its own in the train: nothing
-/// experimental gates a landing.
+/// level with common's head in the train, as `swl bump` levels it, or
+/// fast-forwarded to it. Pushed as [`experiment_branch`] for the consumers'
+/// closing commits to relock its inputs to; its branch is pushed to its
+/// head in the atomic push of common's master.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExperimentLeg {
     /// The experiment's branch of common.
