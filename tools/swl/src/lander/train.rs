@@ -9,8 +9,10 @@
 //! order, `Merge <repo>#<n>: <title>`, then for a consumer the closing
 //! commit `swl: train <n>: relock …`, which relocks `common` and an idle
 //! `common-next…` (one declared at common's promotion branch) to common's
-//! head in the train ([`bump::train_moves`], as `swl check` relocks), and
-//! deletes the `swl.toml` the merges brought in (in any leg). An add/add
+//! head in the train ([`bump::train_moves`], as `swl check` relocks), each
+//! running experiment's input to its experiment leg's head (below,
+//! [`bump::train_next_moves`]), and deletes the `swl.toml` the merges
+//! brought in (in any leg). An add/add
 //! conflict on `swl.toml` is no conflict: the merge drops it. swl
 //! force-pushes each leg and keeps one draft MR of it per repo, `WIP: swl:
 //! train <repo>`, opened when missing, its body listing the leg; that MR's
@@ -22,6 +24,14 @@
 //! When a consumer's closing commit relocks common to a head that the
 //! declared source (common's GitHub mirror) does not have yet, the
 //! consumers' legs wait for it.
+//!
+//! Beside the repos' legs, each running experiment whose branch lacks
+//! common's head in the train has an [`ExperimentLeg`]: its branch with that
+//! head merged in as `swl bump` merges it, which the consumers relock to.
+//! It gates nothing: no CI of its own, and an experiment that does not
+//! merge so is left out (its inputs stay), the owner notified once, while
+//! the train goes on. Its branch moving rebuilds the train, as a master
+//! moving does.
 //!
 //! A change boards whole or not at all ([`changes`]): an entry with the
 //! common MRs its `swl.toml` names (as its MR's head has it now,
@@ -49,8 +59,9 @@
 //! naming the red repos.
 //!
 //! Green in every leg: common's master and its promotion branch
-//! (`swan-lake-current`) are pushed to common's head in one atomic push,
-//! then each other leg's master, fast-forward only. A master that moved
+//! (`swan-lake-current`) are pushed to common's head, and each levelled
+//! experiment's branch to its leg's head, in one atomic push, then each
+//! other leg's master, fast-forward only. A master that moved
 //! before common's push rebuilds the train, nothing pushed. A leg whose
 //! push meets a master moved after common's is rolled forward: rebuilt on
 //! that master, its CI run again, then pushed; the legs pushed stay
@@ -88,9 +99,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ancestry,
+    ancestry::{self, History},
     bump::{self, COMMON_REPO, PromotionTarget, Scratch},
     config::Config,
+    experiment::{ExperimentInput, RunningExperiments},
     follow::{
         ERRORS_TO_FAIL,
         display::{LineSink, TableRow, duration_text},
@@ -122,6 +134,13 @@ use super::{
 /// The branch of the train's leg in `repo`.
 pub(crate) fn branch(repo: &str) -> String {
     format!("swl-train/{repo}")
+}
+
+/// The branch of the train's leg of the running experiment whose branch of
+/// common is `experiment`: what a consumer's closing commit relocks that
+/// experiment's input to, which `swl check` reads.
+pub(crate) fn experiment_branch(experiment: &str) -> String {
+    format!("swl-train-next/{experiment}")
 }
 
 /// The train MR's title: a draft.
@@ -198,6 +217,51 @@ pub(crate) struct Train {
     /// epoch: common's as it begins landing, then each other leg's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pushed_at: Option<u64>,
+    /// A leg per running experiment that lacks common's head: its branch
+    /// with that head merged in, which lands with common's master.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) experiments: Vec<ExperimentLeg>,
+    /// The running experiments that do not come level by a merge, which the
+    /// train leaves as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) left_out: Vec<LeftOutExperiment>,
+}
+
+/// A running experiment's part of a train: its branch of common brought
+/// level with common's head in the train, as `swl bump` levels it (a merge,
+/// never a rebase, its `flake.lock` merged three ways so that its own
+/// `swan-lake-next…` pins stay), or fast-forwarded to it. Pushed as
+/// [`experiment_branch`] for the consumers' closing commits to relock its
+/// inputs to; its branch is pushed to its head in the atomic push of
+/// common's master. It has no CI of its own in the train: nothing
+/// experimental gates a landing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExperimentLeg {
+    /// The experiment's branch of common.
+    pub(crate) branch: String,
+    /// The branch's tip it is built on.
+    pub(crate) base: String,
+    /// Common's head in the train that it is level with.
+    pub(crate) level_with: String,
+    /// Its head: a merge of `level_with` into `base`, or `level_with`
+    /// itself when that has `base`.
+    pub(crate) head: String,
+    /// The consumers' inputs that run it: `common-next of swan-lake`.
+    pub(crate) inputs: Vec<String>,
+    /// The declared sources of those inputs (common's mirror), which must
+    /// have its head before a closing commit relocks to it.
+    #[serde(default)]
+    pub(crate) mirrors: BTreeSet<String>,
+    /// Its branch was pushed to its head.
+    #[serde(default)]
+    pub(crate) landed: bool,
+}
+
+/// A running experiment that the train does not level: its branch and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeftOutExperiment {
+    pub(crate) branch: String,
+    pub(crate) reason: String,
 }
 
 /// One repo's part of a train.
@@ -217,6 +281,10 @@ pub(crate) struct Leg {
     /// The rev its closing commit relocks common to.
     #[serde(default)]
     pub(crate) relock: Option<String>,
+    /// The running experiments' inputs its closing commit relocks to their
+    /// legs' heads, by input.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) relock_next: BTreeMap<String, String>,
     /// Its closing commit deletes the `swl.toml` that the merges brought.
     #[serde(default)]
     pub(crate) drops_manifest: bool,
@@ -269,7 +337,12 @@ pub(crate) struct Rider {
 impl Leg {
     /// Whether it has a closing commit.
     fn closes(&self) -> bool {
-        self.relock.is_some() || self.drops_manifest
+        self.relocks() || self.drops_manifest
+    }
+
+    /// Whether its closing commit relocks an input of common.
+    fn relocks(&self) -> bool {
+        self.relock.is_some() || !self.relock_next.is_empty()
     }
 
     /// Whether its CI runs on its own branch and MR, which are pushed and
@@ -313,6 +386,7 @@ impl Leg {
         self.base == other.base
             && heads(self) == heads(other)
             && self.relock == other.relock
+            && self.relock_next == other.relock_next
             && self.drops_manifest == other.drops_manifest
             && !other.head.is_empty()
     }
@@ -344,6 +418,9 @@ impl Leg {
         }
         if let Some(rev) = &self.relock {
             said.push(format!("relock to {}", short(rev)));
+        }
+        for (input, rev) in &self.relock_next {
+            said.push(format!("{input} to {}", short(rev)));
         }
         if self.ci == LegCi::Unbuilt {
             said.push("waits for the mirror".to_string());
@@ -415,7 +492,51 @@ impl Train {
             sub: false,
         }];
         out.extend(self.legs.iter().map(Leg::row));
+        out.extend(self.experiments.iter().map(ExperimentLeg::row));
+        out.extend(self.left_out.iter().map(|l| TableRow {
+            name: l.branch.clone(),
+            lane: String::new(),
+            stage: "not levelled".to_string(),
+            tone: Tone::Warn,
+            message: l.reason.clone(),
+            elapsed: None,
+            change: false,
+            sub: true,
+        }));
         out
+    }
+
+    /// The heads of its experiment legs, by branch.
+    fn experiment_heads(&self) -> BTreeMap<String, String> {
+        self.experiments
+            .iter()
+            .map(|e| (e.branch.clone(), e.head.clone()))
+            .collect()
+    }
+}
+
+impl ExperimentLeg {
+    /// Its sub-row in `swl ls` and `land --follow`, under the train's.
+    fn row(&self) -> TableRow {
+        let (stage, tone) = match self.landed {
+            true => ("landed", Tone::Good),
+            false => ("levelled", Tone::Plain),
+        };
+        TableRow {
+            name: self.branch.clone(),
+            lane: String::new(),
+            stage: stage.to_string(),
+            tone,
+            message: format!(
+                "at {}, level with {}; {}; no CI gate",
+                short(&self.head),
+                short(&self.level_with),
+                self.inputs.join(", ")
+            ),
+            elapsed: None,
+            change: false,
+            sub: true,
+        }
     }
 }
 
@@ -441,6 +562,9 @@ struct Work<'a> {
     cwd: &'a Path,
     reader: &'a dyn PrReader,
     writer: &'a dyn ForgeWriter,
+    /// Whether an input's rev descends from another, for an experiment's
+    /// lock merge.
+    history: &'a dyn History,
 }
 
 /// The lines a look says, each about an entry or the train (its tag).
@@ -486,6 +610,8 @@ struct Line {
     formed: u64,
     /// The trains that landed.
     landed: Vec<LandedTrain>,
+    /// What to notify the owner of that is no entry's: `(summary, body)`.
+    notices: Vec<(String, String)>,
 }
 
 impl Line {
@@ -520,11 +646,13 @@ pub(crate) struct Trains<'a> {
 }
 
 impl<'a> Trains<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: &'a Config,
         cwd: &'a Path,
         reader: &'a dyn PrReader,
         writer: &'a dyn ForgeWriter,
+        history: &'a dyn History,
         lock: RunLock,
         restart: &'a AtomicBool,
         sink: Box<dyn LineSink>,
@@ -535,6 +663,7 @@ impl<'a> Trains<'a> {
                 cwd,
                 reader,
                 writer,
+                history,
             },
             lock,
             restart,
@@ -699,7 +828,10 @@ impl<'a> Trains<'a> {
         for landed in std::mem::take(&mut line.landed) {
             q.train_landed(landed);
         }
-        let mut events = Vec::new();
+        let mut events: Vec<Event> = std::mem::take(&mut line.notices)
+            .into_iter()
+            .map(|(summary, body)| Event::Notice { summary, body })
+            .collect();
         let mut together: BTreeMap<(String, String), (Vec<String>, EntryState)> = BTreeMap::new();
         for (name, outcome) in std::mem::take(&mut line.outcomes) {
             let Some(i) = q.entries.iter().position(|e| e.name == name) else {
@@ -867,7 +999,8 @@ fn captured<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
 }
 
 /// The train's repos as one look reads them: each one's base branch
-/// fetched, common's consumers, and where common is promoted.
+/// fetched, common's consumers, where common is promoted, and the running
+/// experiments.
 struct Repos {
     bases: BTreeMap<String, FetchedBase>,
     /// The repos whose base locks common, by name.
@@ -875,6 +1008,20 @@ struct Repos {
     /// Common's promotion branch (`swan-lake-current`) and the declared
     /// sources (its GitHub mirror); none without a consumer.
     promotion: Option<PromotionTarget>,
+    /// The experiments that the consumers' bases run, by branch.
+    experiments: Vec<Running>,
+}
+
+/// A running experiment as one look reads it.
+struct Running {
+    /// Its branch of common.
+    branch: String,
+    /// The consumers' inputs that run it.
+    inputs: Vec<ExperimentInput>,
+    /// Their declared sources (common's mirror).
+    mirrors: BTreeSet<String>,
+    /// Its branch's tip, fetched; `None` when common's remote lacks it.
+    tip: Option<String>,
 }
 
 impl Repos {
@@ -885,8 +1032,14 @@ impl Repos {
             true => None,
             false => Some(bump::target_of(config, &consumers, "swl land")?),
         };
-        let consumers: Vec<String> = consumers.into_iter().map(|c| c.name).collect();
-        let mut names: BTreeSet<String> = consumers.iter().cloned().collect();
+        let running = match &promotion {
+            Some(p) => {
+                let bases = consumers.iter().map(|c| (c.name.as_str(), c.lock()));
+                RunningExperiments::of(config, bases, &p.branch)
+            }
+            None => RunningExperiments::default(),
+        };
+        let mut names: BTreeSet<String> = consumers.iter().map(|c| c.name.clone()).collect();
         names.insert(COMMON_REPO.to_string());
         names.extend(more);
         let mut bases = BTreeMap::new();
@@ -894,11 +1047,34 @@ impl Repos {
             let base = FetchedBase::fetch(config, &repo)?;
             bases.insert(repo, base);
         }
+        let common = &bases[COMMON_REPO];
+        let mut experiments = Vec::new();
+        for (branch, inputs) in running.iter() {
+            let mirrors = consumers
+                .iter()
+                .flat_map(|c| c.next_sources(branch))
+                .collect();
+            experiments.push(Running {
+                branch: branch.clone(),
+                inputs: inputs.clone(),
+                mirrors,
+                tip: experiment_tip(common, branch),
+            });
+        }
         Ok(Self {
             bases,
-            consumers,
+            consumers: consumers.into_iter().map(|c| c.name).collect(),
             promotion,
+            experiments,
         })
+    }
+
+    /// The tip of the running experiment `branch` as this look fetched it.
+    fn experiment_tip(&self, branch: &str) -> Option<&str> {
+        self.experiments
+            .iter()
+            .find(|e| e.branch == branch)
+            .and_then(|e| e.tip.as_deref())
     }
 
     fn base(&self, repo: &str) -> Result<&FetchedBase> {
@@ -913,6 +1089,15 @@ impl Repos {
         out.extend(self.bases.keys().filter(|r| *r != COMMON_REPO).cloned());
         out
     }
+}
+
+/// The tip of common's `branch`, fetched from common's remote into
+/// common's source `common`; `None` when the remote lacks it.
+fn experiment_tip(common: &FetchedBase, branch: &str) -> Option<String> {
+    let tracking = format!("refs/remotes/{}/{branch}", common.remote);
+    let refspec = format!("+refs/heads/{branch}:{tracking}");
+    git_ok(&common.src, &["fetch", "--quiet", &common.remote, &refspec])?;
+    bump::rev_parse(&common.src, &tracking)
 }
 
 /// The train goes on: built when there is none; else built again when it
@@ -958,6 +1143,10 @@ fn step(work: &Work, line: &mut Line, said: &mut Said) -> Result<bool> {
             return build(work, &repos, line, said);
         }
     }
+    if let Some(why) = experiment_moved(&repos, &train) {
+        again(said, why);
+        return build(work, &repos, line, said);
+    }
     if let Some(why) = mr_moved(work, &train)? {
         again(said, why);
         return build(work, &repos, line, said);
@@ -1000,6 +1189,27 @@ fn step(work: &Work, line: &mut Line, said: &mut Said) -> Result<bool> {
     );
     line.train = Some(train);
     land(work, &mut repos, line, said)
+}
+
+/// Why the train is built again: the branch of an experiment it levels
+/// moved, or is gone, or stopped running (a consumer's base moved, which
+/// rebuilds it anyway).
+fn experiment_moved(repos: &Repos, train: &Train) -> Option<String> {
+    train
+        .experiments
+        .iter()
+        .find_map(|e| match repos.experiment_tip(&e.branch) {
+            Some(tip) if tip == e.base => None,
+            Some(tip) => Some(format!(
+                "experiment {} of {COMMON_REPO} moved to {}",
+                e.branch,
+                short(tip)
+            )),
+            None => Some(format!(
+                "experiment {} of {COMMON_REPO} is gone or no longer runs",
+                e.branch
+            )),
+        })
 }
 
 /// Why the train is built again: an MR aboard whose head moved, or that
@@ -1223,13 +1433,40 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
             .as_ref()
             .map_or_else(super::log::now_secs, |t| t.began_at),
         pushed_at: None,
+        experiments: Vec::new(),
+        left_out: Vec::new(),
     };
-    train.legs = legs(work, repos, &train, &heads, &mut riders, before.as_ref())?;
+    let built = legs(work, repos, &train, &heads, &mut riders, before.as_ref())?;
+    train.legs = built.legs;
+    train.experiments = built.experiments;
+    train.left_out = built.left_out;
     train.common_head = train
         .leg(COMMON_REPO)
         .map(|l| l.head.clone())
         .context("the train has no leg of common")?;
     line.formed = line.formed.max(number);
+    for l in &train.left_out {
+        let told = before.as_ref().is_some_and(|t| t.left_out.contains(l));
+        if !told {
+            said.train(
+                Tone::Warn,
+                format!(
+                    "{}: experiment {} is not levelled: {}",
+                    train.label(),
+                    l.branch,
+                    l.reason
+                ),
+            );
+            line.notices.push((
+                format!(
+                    "swl land: {}: experiment {} not levelled",
+                    train.label(),
+                    l.branch
+                ),
+                l.reason.clone(),
+            ));
+        }
+    }
     if let Some(t) = &before {
         cancel_old_heads(work, t, Some(&train), said);
     }
@@ -1267,13 +1504,21 @@ fn build(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result
     Ok(true)
 }
 
+/// What [`legs`] builds.
+struct Built {
+    legs: Vec<Leg>,
+    experiments: Vec<ExperimentLeg>,
+    left_out: Vec<LeftOutExperiment>,
+}
+
 /// The legs of `train`: common's first, its head settled (its closing
-/// commit made, when the merges brought a `swl.toml`), then each consumer's
-/// and each other repo's with MRs aboard, its closing commit to come
-/// ([`finish`]): a consumer's relocks
-/// common to common's head when its lock is behind it, any one's deletes
-/// the merges' `swl.toml`. A leg that comes out as in the train `before`
-/// keeps its head, MR and CI.
+/// commit made, when the merges brought a `swl.toml`); then a leg of each
+/// running experiment that lacks that head ([`experiment_legs`]); then
+/// each consumer's and each other repo's with MRs aboard, its closing
+/// commit to come ([`finish`]): a consumer's relocks common to common's
+/// head when its lock is behind it, and each running experiment's input
+/// to its leg's head; any one's deletes the merges' `swl.toml`. A leg that
+/// comes out as in the train `before` keeps its head, MR and CI.
 fn legs(
     work: &Work,
     repos: &Repos,
@@ -1281,9 +1526,12 @@ fn legs(
     heads: &BTreeMap<String, String>,
     riders: &mut BTreeMap<String, Vec<Rider>>,
     before: Option<&Train>,
-) -> Result<Vec<Leg>> {
+) -> Result<Built> {
     let mut out = Vec::new();
     let mut common_head = String::new();
+    let mut experiments = Vec::new();
+    let mut left_out = Vec::new();
+    let mut next_heads = BTreeMap::new();
     for repo in repos.order() {
         let aboard = riders.get(&repo).is_some_and(|r| !r.is_empty());
         if repo != COMMON_REPO && !repos.consumers.contains(&repo) && !aboard {
@@ -1294,7 +1542,7 @@ fn legs(
             .get(&repo)
             .cloned()
             .unwrap_or_else(|| base.tip.clone());
-        let relock = match repos.consumers.contains(&repo) {
+        let (relock, relock_next) = match repos.consumers.contains(&repo) {
             true => {
                 let lock = crate::check::lock_at(&base.src, &merged)?;
                 let promoted = repos.promotion.as_ref().map(|p| p.branch.as_str());
@@ -1308,12 +1556,17 @@ fn legs(
                             promoted,
                             common_src,
                         )?;
-                        (!moves.is_empty()).then(|| common_head.clone())
+                        let next =
+                            bump::train_next_moves(work.config, &lock, &next_heads, common_src)?;
+                        (
+                            (!moves.is_empty()).then(|| common_head.clone()),
+                            next.into_iter().map(|(n, _, rev)| (n, rev)).collect(),
+                        )
                     }
-                    _ => None,
+                    _ => (None, BTreeMap::new()),
                 }
             }
-            false => None,
+            false => (None, BTreeMap::new()),
         };
         let mut leg = Leg {
             repo: repo.clone(),
@@ -1322,6 +1575,7 @@ fn legs(
             head: String::new(),
             riders: riders.remove(&repo).unwrap_or_default(),
             relock,
+            relock_next,
             drops_manifest: has_manifest(&base.src, &merged),
             mr: 0,
             ci: LegCi::Unbuilt,
@@ -1348,10 +1602,179 @@ fn legs(
                 close(work, repos, train, &mut leg)?;
             }
             common_head = leg.head.clone();
+            (experiments, left_out) = experiment_legs(work, repos, train, &common_head, before)?;
+            next_heads = experiments
+                .iter()
+                .map(|e: &ExperimentLeg| (e.branch.clone(), e.head.clone()))
+                .collect();
         }
         out.push(leg);
     }
-    Ok(out)
+    Ok(Built {
+        legs: out,
+        experiments,
+        left_out,
+    })
+}
+
+/// A leg of each running experiment whose branch lacks `common_head`,
+/// common's head in `train`: the branch fast-forwarded to it when it has
+/// the branch, else merged with it in a scratch worktree of common's
+/// source, its `flake.lock` merged as `swl bump` merges it
+/// ([`bump::levelling`], [`bump::merge_level`]). One whose branch is gone,
+/// does not contain a rev a consumer locks it at, or does not merge so
+/// (a conflict outside `flake.lock`, locks that do not merge) is left out,
+/// with why. A leg as in the train `before` (the same tip, level with the
+/// same head) keeps its head: a merge made again would be another commit,
+/// and the consumers' relocks to it would change.
+fn experiment_legs(
+    work: &Work,
+    repos: &Repos,
+    train: &Train,
+    common_head: &str,
+    before: Option<&Train>,
+) -> Result<(Vec<ExperimentLeg>, Vec<LeftOutExperiment>)> {
+    let common = repos.base(COMMON_REPO)?;
+    let src = &common.src;
+    let master = &common.branch;
+    let t = short(common_head);
+    let common_leg = branch(COMMON_REPO);
+    let mut legs = Vec::new();
+    let mut left_out = Vec::new();
+    let by_hand = |branch: &str| {
+        format!(
+            "it stays as it is, and so do the consumers' inputs of it: once {} has landed, merge \
+             {master} into {branch} by hand and push it, then swl bump",
+            train.label()
+        )
+    };
+    for running in &repos.experiments {
+        let branch = &running.branch;
+        let inputs: Vec<String> = running.inputs.iter().map(ToString::to_string).collect();
+        let mut leave = |reason: String| {
+            left_out.push(LeftOutExperiment {
+                branch: branch.clone(),
+                reason,
+            })
+        };
+        let Some(tip) = running.tip.clone() else {
+            leave(format!(
+                "{branch} is not on {}'s {}, but {} lock it",
+                COMMON_REPO,
+                common.remote,
+                inputs.join(", ")
+            ));
+            continue;
+        };
+        let h = short(&tip);
+        if let Some(i) = running.inputs.iter().find(|i| {
+            i.rev
+                .as_ref()
+                .is_some_and(|r| !bump::is_ancestor(src, r, &tip))
+        }) {
+            let rev = i.rev.as_deref().unwrap_or_default();
+            leave(format!(
+                "{branch} at {h} does not contain {}, which {i} locks: a train levels an \
+                 experiment by merging only",
+                short(rev)
+            ));
+            continue;
+        }
+        let kept = before
+            .into_iter()
+            .flat_map(|t| &t.experiments)
+            .find(|e| e.branch == *branch && e.base == tip && e.level_with == common_head);
+        if let Some(e) = kept {
+            legs.push(ExperimentLeg {
+                inputs,
+                mirrors: running.mirrors.clone(),
+                landed: false,
+                ..e.clone()
+            });
+            continue;
+        }
+        let Some(ours) = crate::check::lock_at(src, &tip)? else {
+            leave(format!("{branch} has no flake.lock at {h}"));
+            continue;
+        };
+        let head = match bump::levelling(src, &tip, &ours, common_head, work.history)? {
+            Ok(bump::Levelling::Level) => continue,
+            Ok(bump::Levelling::FastForward) => common_head.to_string(),
+            Ok(bump::Levelling::Merge(merge)) => {
+                let scratch = Scratch::new(src, COMMON_REPO, &tip)?;
+                let subject = format!("Merge {master} ({t}) into {branch}");
+                let mut body = format!(
+                    "Keeps {branch} level with {COMMON_REPO}'s {master}: {t} is the head of {} in \
+                     {}, which lands as {master} with this merge. A merge, not a rebase: the \
+                     consumers' locks pin revs of {branch}, which must stay on it.",
+                    common_leg,
+                    train.label()
+                );
+                let lines = bump::merge_lines(&ours, &merge, master);
+                if !lines.is_empty() {
+                    body.push_str("\n\n");
+                    body.push_str(&lines.join("\n"));
+                }
+                let nix = Nix::find()?;
+                let message = [subject.as_str(), body.as_str()];
+                match bump::merge_level(
+                    &nix,
+                    &scratch.dir,
+                    &ours,
+                    common_head,
+                    &merge,
+                    false,
+                    &message,
+                )? {
+                    Ok(sha) => sha,
+                    Err(why) => {
+                        leave(format!(
+                            "{}; {}",
+                            not_level(branch, &why, t, h),
+                            by_hand(branch)
+                        ));
+                        continue;
+                    }
+                }
+            }
+            Err(why) => {
+                leave(format!(
+                    "{}; {}",
+                    not_level(branch, &why, t, h),
+                    by_hand(branch)
+                ));
+                continue;
+            }
+        };
+        legs.push(ExperimentLeg {
+            branch: branch.clone(),
+            base: tip,
+            level_with: common_head.to_string(),
+            head,
+            inputs,
+            mirrors: running.mirrors.clone(),
+            landed: false,
+        });
+    }
+    Ok((legs, left_out))
+}
+
+/// Why the experiment `branch` at `h` does not come level with common's
+/// head `t` by a merge.
+fn not_level(branch: &str, why: &bump::NotLevel, t: &str, h: &str) -> String {
+    match why {
+        bump::NotLevel::Conflicts(files) => format!(
+            "merging common's head {t} into {branch} at {h} conflicts in {}, beside flake.lock",
+            files.join(", ")
+        ),
+        bump::NotLevel::Locks(why) => format!(
+            "the flake.lock of common's head {t} and of {branch} at {h} do not merge: {why}"
+        ),
+        bump::NotLevel::Relock(e) => format!(
+            "the merge of common's head {t} into {branch} at {h} does not relock with common's \
+             inputs and the branch's own: {e}"
+        ),
+    }
 }
 
 /// Cancels the unfinished CI runs of each leg of `before` that `after`,
@@ -1446,25 +1869,60 @@ fn tested(src: &Path, leg: &mut Leg) -> Result<()> {
 
 /// Makes `leg`'s closing commit on its merges, in a scratch worktree of
 /// its repo's source: `flake.lock` relocked as [`bump::relock`] does (the
-/// moves of [`bump::train_moves`]), `swl.toml` deleted; its head set, and
-/// whether it needs CI.
+/// moves of [`bump::train_moves`] and [`bump::train_next_moves`]),
+/// `swl.toml` deleted; its head set, and whether it needs CI.
 fn close(work: &Work, repos: &Repos, train: &Train, leg: &mut Leg) -> Result<()> {
     let src = &repos.base(&leg.repo)?.src;
     let scratch = Scratch::new(src, &leg.repo, &leg.merged)?;
     let dir = &scratch.dir;
     let mut said = Vec::new();
-    if let (Some(rev), Some(promotion)) = (&leg.relock, &repos.promotion) {
+    let mut body = Vec::new();
+    if let (true, Some(promotion)) = (leg.relocks(), &repos.promotion) {
         let lock = crate::check::lock_at(dir, "HEAD")?.context("no flake.lock to relock")?;
         let common_src = &repos.base(COMMON_REPO)?.src;
-        let moves = bump::train_moves(work.config, &lock, rev, &promotion.branch, common_src)?;
+        let mut moves = match &leg.relock {
+            Some(rev) => bump::train_moves(work.config, &lock, rev, &promotion.branch, common_src)?,
+            None => Vec::new(),
+        };
+        let mut relocked = Vec::new();
+        if let (Some(rev), false) = (&leg.relock, moves.is_empty()) {
+            let names: Vec<&str> = moves.iter().map(|(n, _, _)| n.as_str()).collect();
+            relocked.push(format!("{} to {}", names.join(", "), short(rev)));
+            body.push(format!(
+                "{rev} is the head of {} in {}, which lands with it.",
+                branch(COMMON_REPO),
+                train.label()
+            ));
+        }
+        if !leg.relock_next.is_empty() {
+            let heads = train.experiment_heads();
+            for (input, locked, rev) in
+                bump::train_next_moves(work.config, &lock, &heads, common_src)?
+            {
+                let declared = bump::locked_branch(work.config, &lock, &input);
+                let Some(e) = train
+                    .experiments
+                    .iter()
+                    .find(|e| Some(&e.branch) == declared.as_ref())
+                else {
+                    continue;
+                };
+                relocked.push(format!("{input} to {}", short(&rev)));
+                body.push(format!(
+                    "{rev} is the head of {}: {} level with it, which lands with it.",
+                    experiment_branch(&e.branch),
+                    e.branch
+                ));
+                moves.push((input, locked, rev));
+            }
+        }
         if !moves.is_empty() {
             let nix = Nix::find()?;
             let bytes = bump::relock(&nix, dir, &lock, &moves)
                 .with_context(|| format!("relocking {}", leg.repo))?;
             std::fs::write(dir.join("flake.lock"), bytes).context("writing flake.lock")?;
             git(dir, &["add", "flake.lock"])?;
-            let names: Vec<&str> = moves.iter().map(|(n, _, _)| n.as_str()).collect();
-            said.push(format!("relock {} to {}", names.join(", "), short(rev)));
+            said.push(format!("relock {}", relocked.join(", ")));
         }
     }
     if leg.drops_manifest {
@@ -1477,13 +1935,9 @@ fn close(work: &Work, repos: &Repos, train: &Train, leg: &mut Leg) -> Result<()>
         return Ok(());
     }
     let subject = format!("swl: {}: {}", train.label(), said.join("; "));
-    let body = match &leg.relock {
-        Some(rev) => format!(
-            "{rev} is the head of {} in {}, which lands with it.",
-            branch(COMMON_REPO),
-            train.label()
-        ),
-        None => format!("The merges of {} brought {MANIFEST_FILE}.", train.label()),
+    let body = match body.is_empty() {
+        false => body.join("\n"),
+        true => format!("The merges of {} brought {MANIFEST_FILE}.", train.label()),
     };
     git(
         dir,
@@ -1523,12 +1977,28 @@ fn finish(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Resul
     let unbuilt: Vec<usize> = (0..train.legs.len())
         .filter(|&i| train.legs[i].ci == LegCi::Unbuilt)
         .collect();
-    if unbuilt.iter().any(|&i| train.legs[i].relock.is_some()) {
+    if unbuilt.iter().any(|&i| train.legs[i].relocks()) {
+        let base = repos.base(COMMON_REPO)?;
+        let mut refspecs = Vec::new();
         if !train.legs[common].train_ci() {
-            let base = repos.base(COMMON_REPO)?;
-            let refspec = format!("+{}:refs/heads/{}", train.common_head, branch(COMMON_REPO));
-            git(&base.src, &["push", "--quiet", &base.remote, &refspec])
-                .with_context(|| format!("pushing {}", branch(COMMON_REPO)))?;
+            refspecs.push(format!(
+                "+{}:refs/heads/{}",
+                train.common_head,
+                branch(COMMON_REPO)
+            ));
+        }
+        for e in &train.experiments {
+            refspecs.push(format!(
+                "+{}:refs/heads/{}",
+                e.head,
+                experiment_branch(&e.branch)
+            ));
+        }
+        if !refspecs.is_empty() {
+            let mut args = vec!["push", "--quiet", base.remote.as_str()];
+            args.extend(refspecs.iter().map(String::as_str));
+            git(&base.src, &args)
+                .with_context(|| format!("pushing {}'s legs of {}", COMMON_REPO, train.label()))?;
         }
         if let Some(why) = mirror_lacks(repos, &train) {
             let message = format!("waits for {why}");
@@ -1578,6 +2048,17 @@ fn finish(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Resul
     if !quiet.is_empty() {
         text.push_str(&format!("; nothing to test in {}", quiet.join(", ")));
     }
+    let levelled: Vec<String> = train
+        .experiments
+        .iter()
+        .map(|e| format!("{} at {}", e.branch, short(&e.head)))
+        .collect();
+    if !levelled.is_empty() {
+        text.push_str(&format!(
+            "; experiments levelled, without a CI gate: {}",
+            levelled.join(", ")
+        ));
+    }
     let own: Vec<String> = train
         .legs
         .iter()
@@ -1613,18 +2094,24 @@ fn push_leg(work: &Work, repos: &Repos, train: &mut Train, i: usize) -> Result<S
 }
 
 /// What a declared source of common (its mirror) lacks of the train's
-/// common head, which a consumer's closing commit relocks to: common's leg
-/// ([`branch`]) at that head exactly, as `swl check` wants it (a tip that
-/// has it, left by an earlier train, is not it): `<url> to have <rev>`;
-/// `None` when each has it.
+/// common head, or of an experiment leg's head, which a consumer's closing
+/// commit relocks to: common's leg ([`branch`]) or the experiment's
+/// ([`experiment_branch`]) at that head exactly, as `swl check` wants it (a
+/// tip that has it, left by an earlier train, is not it): `<url> to have
+/// <rev>`; `None` when each has it.
 fn mirror_lacks(repos: &Repos, train: &Train) -> Option<String> {
     let promotion = repos.promotion.as_ref()?;
-    let rev = &train.common_head;
-    let on = branch(COMMON_REPO);
-    let refname = format!("refs/heads/{on}");
-    promotion.mirrors.iter().find_map(|url| {
-        let tip = ancestry::remote_head(url, &refname);
-        (tip.as_ref() != Ok(rev)).then(|| format!("{url} to have {} on {on}", short(rev)))
+    let mut wanted: Vec<(&BTreeSet<String>, &str, String)> =
+        vec![(&promotion.mirrors, &train.common_head, branch(COMMON_REPO))];
+    for e in &train.experiments {
+        wanted.push((&e.mirrors, &e.head, experiment_branch(&e.branch)));
+    }
+    wanted.into_iter().find_map(|(mirrors, rev, on)| {
+        let refname = format!("refs/heads/{on}");
+        mirrors.iter().find_map(|url| {
+            let tip = ancestry::remote_head(url, &refname);
+            (tip.as_deref() != Ok(rev)).then(|| format!("{url} to have {} on {on}", short(rev)))
+        })
     })
 }
 
@@ -2035,6 +2522,16 @@ fn mr_body(train: &Train, leg: &Leg, base_branch: &str) -> String {
                 branch(COMMON_REPO)
             ));
         }
+        for (input, rev) in &leg.relock_next {
+            let leg_branch = train
+                .experiments
+                .iter()
+                .find(|e| e.head == *rev)
+                .map_or_else(String::new, |e| {
+                    format!(", the head of {}", experiment_branch(&e.branch))
+                });
+            does.push(format!("relocks {input} to {}{leg_branch}", short(rev)));
+        }
         if leg.drops_manifest {
             does.push(format!("deletes {MANIFEST_FILE}"));
         }
@@ -2135,6 +2632,18 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
             }
             repos.bases.insert(leg.repo.clone(), now);
         }
+        let common = repos.base(COMMON_REPO)?;
+        for e in &train.experiments {
+            let tip = experiment_tip(common, &e.branch);
+            if tip.as_deref() != Some(e.base.as_str()) {
+                line.stale = Some(format!(
+                    "experiment {} of {COMMON_REPO} moved to {} before the train landed",
+                    e.branch,
+                    tip.as_deref().map_or("nothing", short)
+                ));
+                return Ok(true);
+            }
+        }
     }
     if let Some(reason) = train_hold(work.reader, &train)? {
         let state = EntryState::Stopped {
@@ -2172,6 +2681,9 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
         train.pushed_at = Some(super::log::now_secs());
         if let Some(leg) = train.legs.iter_mut().find(|l| l.repo == COMMON_REPO) {
             leg.landed = true;
+        }
+        for e in &mut train.experiments {
+            e.landed = true;
         }
         line.train = Some(train.clone());
     }
@@ -2278,14 +2790,16 @@ enum Pushed {
     Refused(String),
 }
 
-/// Pushes common's master and its promotion branch to common's head in
-/// one atomic push, each a fast-forward, when either is not there yet.
+/// Pushes common's master and its promotion branch to common's head, and
+/// each levelled experiment's branch to its leg's head, in one atomic push,
+/// each a fast-forward, when not there yet: the consumers' legs lock them
+/// all, so they land together or not at all.
 fn land_common(repos: &Repos, train: &Train, said: &mut Said) -> Result<Result<(), Pushed>> {
     let base = repos.base(COMMON_REPO)?;
     let rev = &train.common_head;
-    let mut refspecs = Vec::new();
+    let mut at_head = Vec::new();
     if base.tip != *rev {
-        refspecs.push(format!("{rev}:refs/heads/{}", base.branch));
+        at_head.push(base.branch.clone());
     }
     if let Some(p) = &repos.promotion {
         let tracking = format!("refs/remotes/{}/{}", base.remote, p.branch);
@@ -2302,23 +2816,30 @@ fn land_common(repos: &Repos, train: &Train, said: &mut Said) -> Result<Result<(
                     short(rev)
                 ))));
             }
-            refspecs.push(format!("{rev}:refs/heads/{}", p.branch));
+            at_head.push(p.branch.clone());
         }
+    }
+    let mut refspecs: Vec<String> = at_head
+        .iter()
+        .map(|b| format!("{rev}:refs/heads/{b}"))
+        .collect();
+    let mut names = Vec::new();
+    if !at_head.is_empty() {
+        names.push(format!("{} to {}", at_head.join(" and "), short(rev)));
+    }
+    for e in train.experiments.iter().filter(|e| e.head != e.base) {
+        refspecs.push(format!("{}:refs/heads/{}", e.head, e.branch));
+        names.push(format!("{} to {}", e.branch, short(&e.head)));
     }
     if refspecs.is_empty() {
         return Ok(Ok(()));
     }
-    let names: Vec<&str> = refspecs
-        .iter()
-        .map(|r| r.rsplit_once("refs/heads/").map_or(r.as_str(), |(_, b)| b))
-        .collect();
     said.train(
         Tone::Plain,
         format!(
-            "push {}'s {} to {} (atomic, fast-forward)",
+            "push {}'s {} (atomic, fast-forward)",
             COMMON_REPO,
-            names.join(" and "),
-            short(rev)
+            names.join(", ")
         ),
     );
     let mut args = vec!["push", "--quiet", "--atomic", base.remote.as_str()];
@@ -2326,10 +2847,14 @@ fn land_common(repos: &Repos, train: &Train, said: &mut Said) -> Result<Result<(
     match git(&base.src, &args) {
         Ok(_) => Ok(Ok(())),
         Err(e) => match push_rejection(&format!("{e:#}")) {
-            Some(Rejection::Moved) => Ok(Err(Pushed::Moved(format!(
-                "{COMMON_REPO}'s {} moved as it was pushed",
-                names.join(" or ")
-            )))),
+            Some(Rejection::Moved) => {
+                let mut moved = at_head.clone();
+                moved.extend(train.experiments.iter().map(|e| e.branch.clone()));
+                Ok(Err(Pushed::Moved(format!(
+                    "{COMMON_REPO}'s {} moved as it was pushed",
+                    moved.join(" or ")
+                ))))
+            }
             Some(Rejection::Refused(reason)) => Ok(Err(Pushed::Refused(reason))),
             None => Err(e.context(format!("pushing {COMMON_REPO}"))),
         },
@@ -2944,6 +3469,8 @@ mod tests {
             message: "CI pending".into(),
             began_at: 1,
             pushed_at: None,
+            experiments: Vec::new(),
+            left_out: Vec::new(),
         };
         let in_train = EntryState::InTrain {
             message: "train 3: CI pending".into(),
@@ -3050,6 +3577,7 @@ mod tests {
             merged: "m".into(),
             head: "h".into(),
             riders: vec![rider(1, "a")],
+            relock_next: BTreeMap::new(),
             relock: None,
             drops_manifest: false,
             mr,
@@ -3120,6 +3648,8 @@ mod tests {
             message: String::new(),
             began_at: 0,
             pushed_at: None,
+            experiments: Vec::new(),
+            left_out: Vec::new(),
         };
         assert!(train.only_mr_of("x#1"));
         assert!(!train.only_mr_of("x#2"));
@@ -3144,6 +3674,8 @@ mod tests {
             message: "CI pending in nixos-config".into(),
             began_at: 100,
             pushed_at: None,
+            experiments: Vec::new(),
+            left_out: Vec::new(),
         };
         let rows = train.rows(162);
         assert_eq!(rows[0].name, "train 3");

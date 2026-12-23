@@ -33,6 +33,10 @@ swl experiment abandon [<experiment>] --dry-run
   refused, naming `--input common-next-<label>`.
 - `opt-in`/`opt-out` move machines onto the running experiment or back to
   common, by an MR of `common-sets.toml` alone.
+- Each owner's merge train merges what lands into every running
+  experiment's branch and relocks the consumers' inputs of it; the branch
+  moves then, so fetch before more work on it. `swl bump` levels it too
+  and moves its `swan-lake-next` inputs.
 - `promote` lands a running experiment: its branch brought level, its fork
   branches promoted, its common MR landed, each consumer back on common.
 - `abandon` closes common's MR and puts the consumers' slots back to idle.
