@@ -71,10 +71,13 @@ in
           {
             home.packages = [ cfg.package ];
 
-            # PartOf: a restart of WirePlumber runs it again.
+            # Runs on each WirePlumber start and restart. The session target
+            # starts it at login and on a home-manager switch, which starts
+            # only new units wanted by targets.
             systemd.user.services.bt-headset-mic = {
               Unit = {
                 Description = "Allow or forbid Bluetooth headset mics as last chosen";
+                Wants = [ "wireplumber.service" ];
                 After = [ "wireplumber.service" ];
                 PartOf = [ "wireplumber.service" ];
               };
@@ -84,7 +87,10 @@ in
                 Environment = [ "BT_HEADSET_MIC_WAYBAR_SIGNAL=${signal}" ];
                 ExecStart = "${exe} apply";
               };
-              Install.WantedBy = [ "wireplumber.service" ];
+              Install.WantedBy = [
+                "wireplumber.service"
+                config.wayland.systemd.target
+              ];
             };
 
             programs.waybar.settings.mainBar = {

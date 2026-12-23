@@ -8,17 +8,16 @@
 # without a mic. The default source falls to WirePlumber's next choice.
 #
 # The mode is kept in $XDG_STATE_HOME/bt-headset-mic/mode, and `apply` sets it
-# when WirePlumber starts. WirePlumber also saves the setting itself, which
-# overrides its configuration on its next start.
+# when WirePlumber starts.
 #
 #   bt-headset-mic waybar           print the state for waybar's custom module
 #   bt-headset-mic toggle           allow if forbidden, else forbid
 #   bt-headset-mic allow | forbid
 #   bt-headset-mic apply            set the stored mode (allowed if none)
 #
-# Errors of the commands that change something are also desktop
-# notifications. With BT_HEADSET_MIC_WAYBAR_SIGNAL=N they end by sending
-# waybar SIGRTMIN+N, so that the module shows the change.
+# Errors of toggle, allow, forbid and apply are also desktop notifications.
+# With BT_HEADSET_MIC_WAYBAR_SIGNAL=N these commands end by sending waybar
+# SIGRTMIN+N, so that the module shows the change.
 
 key=bluetooth.autoswitch-to-headset-profile
 mode_file=${XDG_STATE_HOME:-$HOME/.local/state}/bt-headset-mic/mode
@@ -99,6 +98,7 @@ restore_playback_profiles() {
 set_mode() {
   local mode=$1 value=false out
   [[ $mode == allowed ]] && value=true
+  # --save keeps it in WirePlumber's state too, which overrides its configuration.
   out=$(wpctl settings --save "$key" "$value" 2>&1) ||
     fail "wpctl settings failed: $out"
   [[ $(live_mode 2>/dev/null) == "$mode" ]] ||
