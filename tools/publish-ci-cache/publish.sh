@@ -87,10 +87,24 @@ to_build() {
 # build may fail without failing the job: the outputs it built are
 # published, so a toplevel that fails late keeps the dependencies it built,
 # and the derivations that failed are listed (ADR-0035). Build-time inputs
-# that were fetched are left out: they are in a cache already.
+# that were fetched are left out: they are in a cache already. Its
+# evaluation may fail too, as the experiment gets master's common changes
+# only from the next bump (ADR-0037): that is reported, nothing is built,
+# and warm_eval_failed is set.
+warm_eval_failed=
 warm_build() {
     local entry=$1 drv status=0
-    traced_eval "$work/drv" "$entry" --raw ".#ciMatrixWarm.x86_64-linux.$entry.drvPath"
+    if ! ci-gcroot nix --name "$entry" -- eval --no-write-lock-file --raw \
+        ".#ciMatrixWarm.x86_64-linux.$entry.drvPath" > "$work/drv" 2> "$work/trace"; then
+        cat "$work/trace" >&2
+        # An evaluation error names itself; anything else is ci-gcroot's own.
+        grep -q '^error:' "$work/trace" || exit 1
+        warm_eval_summary "$entry" >> "$summary_file" || true
+        warm_eval_failed=1
+        return 0
+    fi
+    cat "$work/trace" >&2
+    check_trace
     drv=$(<"$work/drv")
     if [[ ! "$drv" =~ ^/nix/store/[^/]+\.drv$ ]]; then
         printf 'Not a derivation: %s\n' "$drv" >&2
@@ -149,7 +163,19 @@ warm_build() {
         (( ${#outputs[@]} > 0 ))
         trace nix --name closure-check -- run --no-write-lock-file .#check-no-flake-source-leak -- --entry "$entry" "${outputs[@]}"
     fi
-    warm_summary "$entry" >> "${FORGEJO_STEP_SUMMARY:-/dev/null}"
+    warm_summary "$entry" >> "$summary_file"
+}
+
+# The evaluation error, without the progress lines before it.
+eval_error() {
+    sed -n '/^error:/,$p' "$work/trace" | head -n 60 || true
+}
+
+warm_eval_summary() {
+    local entry=$1
+    printf '### %s: evaluation failed, nothing built\n\n```\n' "$entry"
+    eval_error
+    printf '```\n'
 }
 
 # Markdown for the job's summary, shown above the job's log.
@@ -186,6 +212,7 @@ warm_report() {
 }
 
 mode=${1:?expected inputs, build, warm-inputs, warm-build or probe}
+summary_file=${FORGEJO_STEP_SUMMARY:-${GITHUB_STEP_SUMMARY:-/dev/null}}
 if [[ "$mode" == probe ]]; then
     [[ "${GITHUB_REF:?}" != refs/heads/master ]]
     get_token
@@ -252,6 +279,11 @@ case "$mode" in
             exit 1
         fi
         warm_build "$entry"
+        if [[ -n "$warm_eval_failed" ]]; then
+            printf '==== %s: evaluation failed, nothing built ====\n' "$entry"
+            eval_error
+            exit 0
+        fi
         if [[ -n "$(find "$CI_GCROOT_DIR" -type l -print -quit 2> /dev/null)" ]]; then
             push_roots
         else

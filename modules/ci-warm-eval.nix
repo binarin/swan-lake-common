@@ -11,6 +11,8 @@
         # determinate-nix and ci-gcroot are the runner's.
         runtimeInputs = [
           pkgs.coreutils
+          pkgs.gnugrep
+          pkgs.gnused
           pkgs.jq
         ];
         text = builtins.readFile ../tools/ci-warm-eval/ci-warm-eval.sh;
