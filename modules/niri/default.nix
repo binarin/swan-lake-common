@@ -91,6 +91,10 @@
   # configuration provides, and meeting-recorder.kdl, which the
   # meeting-recorder module writes. Mod+Semicolon runs `sshmenu`, which the
   # configuration provides too.
+  #
+  # niri refuses a config whose plain include is missing, and the live checkout
+  # can move ahead of the home-manager generation: include files that may be
+  # absent with `include optional=true`.
   flake.homeModules.niri =
     {
       config,

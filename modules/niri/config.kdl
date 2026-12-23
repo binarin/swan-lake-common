@@ -796,4 +796,4 @@ workspace "home/3"
 workspace "home/4"
 
 // Last, so that its keys win over the binds above.
-include "meeting-recorder.kdl"
+include optional=true "meeting-recorder.kdl"
