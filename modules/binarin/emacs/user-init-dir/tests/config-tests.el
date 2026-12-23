@@ -914,6 +914,9 @@ returned, so seat-level idle was never reported."
 
 (defvar direnv--active-directory)
 (defvar direnv-mode)
+(declare-function direnv--maybe-update-environment "direnv")
+(declare-function direnv-mode "direnv")
+(declare-function binarin/direnv--window-changed "b-direnv")
 (ert-deftest b-direnv-test-checks-on-window-change-and-save ()
   "direnv checks on window buffer changes and saves, not on every command."
   (require 'b-direnv)
