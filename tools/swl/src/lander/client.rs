@@ -263,7 +263,7 @@ fn items(
 ) -> Result<Vec<Item>> {
     let mut items: Vec<Item> = Vec::new();
     for target in targets {
-        let mut item = plan::item(config, target, fetcher)?;
+        let mut item = plan::item(config, target, fetcher, reader)?;
         check_titles(config, &item, fetcher, reader)?;
         item.flags = flags;
         if let Some(same) = items.iter().find(|i| i.target == item.target) {

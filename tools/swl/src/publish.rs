@@ -10,6 +10,12 @@
 //! the consumers lock the experiment at: no MR is looked up or opened and
 //! no entry written, since the consumers lock the branch itself, and `swl
 //! land` refuses an entry of it.
+//!
+//! A user who may not push branches (a bot's read-only account) publishes
+//! through Forgejo's AGit flow: when the forge refuses the push of a
+//! branch, a push to `refs/for/<base>/<branch>` opens its MR, titled and
+//! described with push options. A branch with an open AGit MR (its topic
+//! the branch) is pushed to that MR's pull ref, fast-forward only.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +25,10 @@ use crate::{
     bump::{COMMON_REPO, running_experiments},
     config::Config,
     experiment::{ExperimentInput, RunningExperiments},
-    forge::{ForgeWriter, PrExists, PrInfo, PrReader, PrState},
+    forge::{
+        ForgeWriter, PrExists, PrInfo, PrReader, PrState, agit_mr_of, agit_mrs_of, agit_ref,
+        pull_ref, push_not_allowed,
+    },
     git::{git, git_ok, record_push, short},
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
@@ -43,6 +52,9 @@ pub(crate) struct Branch {
     pub(crate) pushed: bool,
     /// The branch is on origin.
     on_origin: bool,
+    /// The open AGit MR of the branch, its topic the branch: pushed to by
+    /// its pull ref ([`agit_of_branch`]).
+    agit: Option<PrInfo>,
 }
 
 /// The base branch name for MRs from a base revision such as `origin/master`.
@@ -110,7 +122,78 @@ pub(crate) fn publishable(c: &Checkout, base: &str) -> Result<Branch> {
         base_ref: base.to_string(),
         pushed,
         on_origin: remote.is_some(),
+        agit: None,
     })
+}
+
+/// Finds the open AGit MR of a branch that is not on origin, its topic the
+/// branch ([`agit_mr_of`]; of several, the user's own), for a push to its
+/// pull ref. Refuses one at a head that HEAD does not contain: the push
+/// would not be a fast-forward. A forge that cannot be asked is an error:
+/// a push to the branch could open a second MR.
+fn agit_of_branch(
+    c: &Checkout,
+    repo: &str,
+    b: &mut Branch,
+    reader: &dyn PrReader,
+    writer: &dyn ForgeWriter,
+) -> Result<()> {
+    if b.on_origin {
+        return Ok(());
+    }
+    let open = reader
+        .open_prs(repo)
+        .with_context(|| format!("{}: cannot list the open MRs of {repo}", c.name))?
+        .unwrap_or_default();
+    let login = match agit_mrs_of(&open, &b.base_branch, &b.name).len() {
+        0 | 1 => None,
+        _ => writer.login().ok().flatten(),
+    };
+    let Some(info) = agit_mr_of(&open, &b.base_branch, &b.name, login.as_deref()).cloned() else {
+        return Ok(());
+    };
+    let which = MrRef::new(repo, info.number).mention();
+    let known = |sha: &str| git_ok(&c.dir, &["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+    if known(&info.head_sha).is_none() {
+        let _ = git(
+            &c.dir,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                &pull_ref(info.number),
+            ],
+        );
+    }
+    if known(&info.head_sha).is_none() {
+        bail!(
+            "{}: {which}, the MR of {}, is at {}, which cannot be fetched from origin",
+            c.name,
+            b.name,
+            short(&info.head_sha)
+        );
+    }
+    if git_ok(
+        &c.dir,
+        &["merge-base", "--is-ancestor", &info.head_sha, "HEAD"],
+    )
+    .is_none()
+    {
+        bail!(
+            "{}: {which}, the MR of {}, is at {}, which HEAD does not contain; a push would not \
+             be a fast-forward (swl publish never force-pushes): git -C {} fetch origin {} and \
+             rebase or merge onto FETCH_HEAD first",
+            c.name,
+            b.name,
+            short(&info.head_sha),
+            c.dir.display(),
+            pull_ref(info.number)
+        );
+    }
+    b.pushed = info.head_sha == b.head;
+    b.agit = Some(info);
+    Ok(())
 }
 
 /// Refuses a branch that is not on origin, with commits outside the base,
@@ -256,6 +339,173 @@ fn has_locked_rev(c: &Checkout, branch: &str, input: &ExperimentInput) -> Result
     Ok(())
 }
 
+/// Pushes the branch and finds or opens its MR ([`find_or_open`]): through
+/// its open AGit MR's pull ref when it has one; through AGit
+/// ([`open_agit`]) when the forge refuses the push of the branch.
+#[allow(clippy::too_many_arguments)]
+fn publish_branch(
+    report: &Report,
+    writer: &dyn ForgeWriter,
+    reader: &dyn PrReader,
+    repo: &str,
+    c: &Checkout,
+    b: &Branch,
+    draft: bool,
+    extra: &str,
+    last: bool,
+) -> Result<u64> {
+    if let Some(info) = &b.agit {
+        push_to_pull_ref(report, repo, c, b, info.number)?;
+        say_open(report, repo, c, b, info.number, last);
+        return Ok(info.number);
+    }
+    match push(report, c, b) {
+        Ok(()) => find_or_open(report, writer, reader, repo, c, b, draft, extra, last),
+        Err(e) if push_not_allowed(&format!("{e:#}")) => {
+            report.step(format!(
+                "{}: origin refuses a push of {} (no write access): opening its MR through \
+                 AGit",
+                c.name, b.name
+            ));
+            open_agit(report, writer, reader, repo, c, b, draft, extra, last)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Pushes HEAD to the pull ref of the branch's AGit MR `number`,
+/// fast-forward only (git refuses another push without force).
+fn push_to_pull_ref(report: &Report, repo: &str, c: &Checkout, b: &Branch, n: u64) -> Result<()> {
+    report.section(&c.name);
+    let which = MrRef::new(repo, n).mention();
+    if b.pushed {
+        record_push(&c.dir, &b.name, &b.head)?;
+        report.step(format!("{}: {} is pushed to {which}", c.name, b.name));
+        return Ok(());
+    }
+    let refspec = format!("{}:{}", b.head, pull_ref(n));
+    git(&c.dir, &["push", "--quiet", "origin", &refspec])?;
+    record_push(&c.dir, &b.name, &b.head)?;
+    report.outcome(
+        Tone::Good,
+        format!(
+            "{}: pushed {} ({}) to {which}",
+            c.name,
+            b.name,
+            short(&b.head)
+        ),
+    );
+    Ok(())
+}
+
+/// `s` encoded as base64 (RFC 4648, padded), for a push option.
+fn base64(s: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in s.as_bytes().chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            match i <= chunk.len() {
+                true => out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
+/// Opens the branch's MR through Forgejo's AGit flow: HEAD pushed to
+/// `refs/for/<base>/<branch>`, titled and described by push options (the
+/// description base64-encoded, as push options have no newlines), then
+/// the MR found among the open AGit MRs of the branch at HEAD.
+#[allow(clippy::too_many_arguments)]
+fn open_agit(
+    report: &Report,
+    writer: &dyn ForgeWriter,
+    reader: &dyn PrReader,
+    repo: &str,
+    c: &Checkout,
+    b: &Branch,
+    draft: bool,
+    extra: &str,
+    last: bool,
+) -> Result<u64> {
+    let (title, body) = title_and_body(c, b, extra, "swl publish")?;
+    let title = if draft {
+        format!("WIP: {title}")
+    } else {
+        title
+    };
+    let refspec = format!("{}:{}", b.head, agit_ref(&b.base_branch, &b.name));
+    let title_option = format!("title={title}");
+    let description = format!("description={{base64}}{}", base64(&body));
+    git(
+        &c.dir,
+        &[
+            "push",
+            "--quiet",
+            "-o",
+            &title_option,
+            "-o",
+            &description,
+            "origin",
+            &refspec,
+        ],
+    )?;
+    record_push(&c.dir, &b.name, &b.head)?;
+    let open = reader
+        .open_prs(repo)
+        .with_context(|| format!("{}: cannot list the open MRs of {repo}", c.name))?
+        .unwrap_or_default();
+    let mrs = agit_mrs_of(&open, &b.base_branch, &b.name);
+    let at_head: Vec<PrInfo> = mrs
+        .into_iter()
+        .filter(|p| p.head_sha == b.head)
+        .cloned()
+        .collect();
+    let login = match at_head.len() {
+        0 | 1 => None,
+        _ => writer.login().ok().flatten(),
+    };
+    let Some(info) = agit_mr_of(&at_head, &b.base_branch, &b.name, login.as_deref()) else {
+        bail!(
+            "{}: pushed {} to {} on origin, but the forge lists no open AGit MR of it at {}",
+            c.name,
+            b.name,
+            agit_ref(&b.base_branch, &b.name),
+            short(&b.head)
+        );
+    };
+    let msg = format!(
+        "{}: opened MR {} through AGit: {title}",
+        c.name,
+        MrRef::new(repo, info.number).mention()
+    );
+    match last {
+        true => report.end(Tone::Good, msg),
+        false => report.outcome(Tone::Good, msg),
+    }
+    Ok(info.number)
+}
+
+/// Says that the MR `n` is open for the branch, as the end of `c`'s
+/// section when it is `last`.
+fn say_open(report: &Report, repo: &str, c: &Checkout, b: &Branch, n: u64, last: bool) {
+    let msg = format!(
+        "{}: MR {} is open for {}",
+        c.name,
+        MrRef::new(repo, n).mention(),
+        b.name
+    );
+    match last {
+        true => report.end(Tone::Plain, msg),
+        false => report.step(msg),
+    }
+}
+
 fn push(report: &Report, c: &Checkout, b: &Branch) -> Result<()> {
     report.section(&c.name);
     if b.pushed {
@@ -377,16 +627,7 @@ fn find_or_open(
     report.section(&c.name);
     let lookup = || reader.open_pr_from(repo, &b.base_branch, &b.name);
     let found = |info: PrInfo| {
-        let msg = format!(
-            "{}: MR {} is open for {}",
-            c.name,
-            MrRef::new(repo, info.number).mention(),
-            b.name
-        );
-        match last {
-            true => report.end(Tone::Plain, msg),
-            false => report.step(msg),
-        }
+        say_open(report, repo, c, b, info.number, last);
         info.number
     };
     if let Some(info) = lookup()? {
@@ -484,7 +725,7 @@ pub fn run(
             );
             continue;
         }
-        let branch = publishable(checkout, base)?;
+        let mut branch = publishable(checkout, base)?;
         refuse_merged(checkout, repo, &branch, reader)?;
         refuse_stacked(checkout, repo, &branch, reader)?;
         if let Some(w) = behind_warning(&branch.name, &checkout.dir, base) {
@@ -511,12 +752,17 @@ pub fn run(
         for input in &experiment {
             has_locked_rev(checkout, &branch.name, input)?;
         }
+        if experiment.is_empty() {
+            agit_of_branch(checkout, repo, &mut branch, reader, writer)?;
+        }
         shared.push((checkout, repo.as_str(), paths, branch, experiment));
     }
     fetch_base(target, config.base_for(consumer))?;
-    let consumer_branch = publishable(target, config.base_for(consumer))?;
+    let mut consumer_branch = publishable(target, config.base_for(consumer))?;
     refuse_merged(target, consumer, &consumer_branch, reader)?;
     refuse_stacked(target, consumer, &consumer_branch, reader)?;
+    agit_of_branch(target, consumer, &mut consumer_branch, reader, writer)?;
+    let consumer_agit = consumer_branch.agit.take();
     if let Some(e) = crate::check::lock_change(&target.dir, config.base_for(consumer))? {
         bail!("{consumer}: {e}");
     }
@@ -525,8 +771,8 @@ pub fn run(
     let mut depends = String::new();
     let mut entries = false;
     for (checkout, repo, paths, branch, experiment) in &shared {
-        push(report, checkout, branch)?;
         if !experiment.is_empty() {
+            push(report, checkout, branch)?;
             let inputs: Vec<String> = experiment.iter().map(ToString::to_string).collect();
             let lock = match inputs.len() {
                 1 => "locks",
@@ -548,7 +794,7 @@ pub fn run(
         }
         entries = true;
         let extra = format!("\nUsed by {consumer} as {}.\n", paths.join(", "));
-        let mr = find_or_open(
+        let mr = publish_branch(
             report, writer, reader, repo, checkout, branch, true, &extra, false,
         )?;
         for p in paths {
@@ -612,7 +858,11 @@ pub fn run(
     }
 
     // Again, now that the manifest commit may be on top.
-    let consumer_branch = publishable(target, config.base_for(consumer))?;
+    let mut consumer_branch = publishable(target, config.base_for(consumer))?;
+    if let Some(info) = consumer_agit {
+        consumer_branch.pushed = info.head_sha == consumer_branch.head;
+        consumer_branch.agit = Some(info);
+    }
     if git_ok(
         &target.dir,
         &[
@@ -634,13 +884,12 @@ pub fn run(
         );
         return Ok(());
     }
-    push(report, target, &consumer_branch)?;
     let extra = if depends.is_empty() {
         String::new()
     } else {
         format!("\nDepends on (see {MANIFEST_FILE}):\n{depends}")
     };
-    find_or_open(
+    publish_branch(
         report,
         writer,
         reader,
@@ -657,6 +906,20 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_is_padded_rfc_4648() {
+        for (s, want) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("a\nb", "YQpi"),
+        ] {
+            assert_eq!(base64(s), want, "{s:?}");
+        }
+    }
 
     #[test]
     fn title_and_body_name_the_branch_ticket_without_zero_padding() {

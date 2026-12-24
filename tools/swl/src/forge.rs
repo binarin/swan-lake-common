@@ -83,6 +83,67 @@ pub struct PrInfo {
     /// The merge base of its head and base as the forge last computed it
     /// (on a push to either); for a merged MR, as it was when it merged.
     pub merge_base: Option<String>,
+    /// Opened by a push to `refs/for/<base>/<topic>` (Forgejo's AGit flow,
+    /// the API's `flow: 1`): no branch has its head, only its pull ref.
+    pub agit: Option<AgitHead>,
+}
+
+/// The head of an AGit MR, from the API's `head.label`,
+/// `<pusher>/<topic>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgitHead {
+    /// The pusher's login, lower-cased, as Forgejo puts it in the label.
+    pub pusher: String,
+    /// The topic it was pushed with: swl's is the workspace's branch.
+    pub topic: String,
+}
+
+/// The pull ref of MR `number`, which has its head whatever its flow.
+pub fn pull_ref(number: u64) -> String {
+    format!("refs/pull/{number}/head")
+}
+
+/// The ref that opens an AGit MR from `topic` into `base`, or adds to the
+/// open one of the pusher's: `refs/for/<base>/<topic>`.
+pub fn agit_ref(base: &str, topic: &str) -> String {
+    format!("refs/for/{base}/{topic}")
+}
+
+/// Whether a refused push to a branch is the forge's refusal of a user
+/// without write access, who can still open an MR through AGit.
+pub fn push_not_allowed(error: &str) -> bool {
+    error.contains("is not allowed to push to branch")
+}
+
+/// The open AGit MRs into `base` from `topic` among `open`, any user's,
+/// lowest-numbered first.
+pub fn agit_mrs_of<'a>(open: &'a [PrInfo], base: &str, topic: &str) -> Vec<&'a PrInfo> {
+    let mut mrs: Vec<&PrInfo> = open
+        .iter()
+        .filter(|p| p.state == PrState::Open && p.base_ref.as_deref() == Some(base))
+        .filter(|p| p.agit.as_ref().is_some_and(|a| a.topic == topic))
+        .collect();
+    mrs.sort_by_key(|p| p.number);
+    mrs
+}
+
+/// The open AGit MR into `base` from `topic` among `open`: of several, the
+/// first of `login` (Forgejo labels it lower-cased), else the first.
+pub fn agit_mr_of<'a>(
+    open: &'a [PrInfo],
+    base: &str,
+    topic: &str,
+    login: Option<&str>,
+) -> Option<&'a PrInfo> {
+    let mrs = agit_mrs_of(open, base, topic);
+    let own = login.and_then(|l| {
+        mrs.iter().find(|p| {
+            p.agit
+                .as_ref()
+                .is_some_and(|a| a.pusher == l.to_lowercase())
+        })
+    });
+    own.or(mrs.first()).copied()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +174,15 @@ impl PrInfo {
     pub(crate) fn do_not_land(&self) -> bool {
         !matches!(self.state, PrState::Merged { .. })
             && self.title.to_ascii_uppercase().contains("DO NOT LAND")
+    }
+
+    /// The branch it is the MR of: its head branch, an AGit MR's topic.
+    /// `refs/pull/N/head` for a merged MR whose branch is gone.
+    pub fn branch(&self) -> &str {
+        match &self.agit {
+            Some(a) => &a.topic,
+            None => &self.head_ref,
+        }
     }
 
     pub(crate) fn landing_hold(&self, which: &str) -> Option<String> {
@@ -159,6 +229,17 @@ impl PrInfo {
             merge_base: s("/merge_base")
                 .filter(|r| crate::git::is_rev(r))
                 .map(str::to_string),
+            agit: match v.get("flow").and_then(Value::as_u64) {
+                Some(1) => {
+                    s("/head/label")
+                        .and_then(|l| l.split_once('/'))
+                        .map(|(pusher, topic)| AgitHead {
+                            pusher: pusher.to_string(),
+                            topic: topic.to_string(),
+                        })
+                }
+                _ => None,
+            },
         })
     }
 }
@@ -1512,6 +1593,10 @@ pub trait ForgeWriter {
     fn mark_merged(&self, repo: &str, number: u64, commit: &str) -> Result<MarkOutcome>;
     /// Cancels the Actions run `run` (also a finished one: nothing to do).
     fn cancel_run(&self, repo: &str, run: u64) -> Result<()>;
+    /// The login of the user it writes as; `None` when not known.
+    fn login(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// The MR's page on the forge, where it can be closed by hand.
@@ -1708,6 +1793,17 @@ impl ForgeWriter for FjWriter {
             (200 | 204, _) => Ok(()),
             (401, _) => bail!(LOGIN_REJECTED),
             (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
+        }
+    }
+
+    /// `GET /user`.
+    fn login(&self) -> Result<Option<String>> {
+        match self.send("GET", "user", None)? {
+            (200, text) => Ok(serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("login")?.as_str().map(str::to_string))),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (code, text) => bail!("GET user: {}", api_why(code, &text)),
         }
     }
 }

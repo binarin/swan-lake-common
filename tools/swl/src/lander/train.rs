@@ -2160,7 +2160,7 @@ fn board(
             None => {
                 let info = work.reader.pr(&repo, number)?;
                 info.and_then(|i| {
-                    workspace_location::for_land_from(work.config, work.cwd, &i.head_ref, None)
+                    workspace_location::for_land_from(work.config, work.cwd, i.branch(), None)
                         .ok()
                         .filter(|w| w.is_dir())
                 })
@@ -2289,7 +2289,7 @@ fn board(
                 entry: entry.clone(),
                 mr: info.number,
                 head: info.head_sha.clone(),
-                branch: info.head_ref.clone(),
+                branch: info.branch().to_string(),
                 title,
                 done: false,
             },

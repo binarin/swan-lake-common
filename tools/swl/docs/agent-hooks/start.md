@@ -63,6 +63,9 @@ swl start swan-lake#12
   A checkout that is dirty or has commits of its own stops the run,
   nothing changed, naming the commits and how to keep (rebase, then
   `swl publish`) or drop them.
+- An AGit MR's checkout (the consumer's or an entry's) goes on a local
+  branch named after its topic, at the MR head, without an upstream:
+  `swl publish` pushes to the MR again.
 - It refuses an MR whose branch is gone (merged and deleted) or ambiguous.
 
 Joining needs the forge for MR state; private consumer repos need fj's

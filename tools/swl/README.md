@@ -258,13 +258,19 @@ just removed.
   are private), it reads `refs/pull/MR/head` from the consumer source's
   remote and the one branch at that head, other than the base branch; with
   none (the MR was merged, its branch deleted, or the branch moved on) or
-  several, it refuses. It
+  several, it refuses, unless the forge says the MR is an open AGit MR at
+  that head (see [publish](#without-write-access-agit)): its topic is then
+  the branch. It
   fetches that head and reads its `swl.toml`. The workspace is `DIR`
   (default `<workspaces>/<consumer branch>`): the consumer on its branch, tracking the
   remote's, and for each entry `[inputs.<path>] repo, mr` the checkout
   `<repo>@<last segment of path>` (`common/zwanenzang` gives
   `zwanenzang@zwanenzang`): on an open MR's head branch, or detached at a
-  merged MR's merge commit. A closed or unknown MR is an error, before
+  merged MR's merge commit. A checkout of an AGit MR (the consumer's or an
+  entry's) goes on a local branch named after its topic, at the MR head
+  (fetched by its pull ref), without an upstream, so that `publish` pushes
+  to the MR again; a rerun moves it to the MR's current head as for a
+  branch. A closed or unknown MR is an error, before
   anything is added. A nested entry's override passes through its parent's
   checkout ([hop derivation](#overrides-hop-derivation)): for each input
   path above an entry (`common` above `common/zwanenzang`, and so on up)
@@ -1010,6 +1016,12 @@ below it are the local facts:
   inputs.
 - Under a consumer, its `swl.toml` entries, and the overridden inputs that
   are changed without an entry.
+- An AGit MR (see [publish](#without-write-access-agit)) has no remote
+  branch: for a checkout on its topic branch, its head stands for the
+  remote branch's (`<repo>#N is at <rev>` when it differs from HEAD),
+  fetched by its pull ref; a consumer's is found among the forge's open
+  MRs by its topic. Its MR line names it `AGit <login>/<topic>`, and
+  `status <consumer>#<MR>` reads its topic as the MR's branch.
 - Under a consumer whose `flake.lock` locks an experiment input of common
   and common itself (as the root inputs whose sources both name
   swan-lake-common), whatever its branch: when the locked common has
@@ -1521,7 +1533,8 @@ line waits for them through the consumer's verdict only. The exit status is
 `--local` (`-l`) is quicker still: for each workspace, from local git only
 (no forge, no fetch or `ls-remote`, no stage), a line with its checkouts,
 each `<repo> <branch>` (`(detached)` without one), then `+N` for its commits
-on no remote-tracking branch of its base's remote, and `dirty` with
+on no remote-tracking branch of its base's remote, nor in the remote commit
+it was recorded at (an AGit MR's head, which no branch has), and `dirty` with
 uncommitted changes or untracked files (swl's generated `.envrc.local`
 aside), the columns aligned:
 
@@ -1982,6 +1995,31 @@ rerun swl publish` (without an open MR of the parent branch, `stacked onto
 hand, on the forge, once the parent landed. Rerunning finds the existing MRs,
 leaves a current manifest alone and pushes only new commits. Entries are
 added or updated, never removed by `publish`.
+
+#### Without write access: AGit
+
+A user who may not push branches (a bot's read-only account) publishes
+through Forgejo's AGit flow. When the forge refuses the push of a branch
+(`User '<login>' is not allowed to push to branch ...`), publish pushes
+HEAD to `refs/for/<base branch>/<branch>` instead, with the title and
+body it would have given a new MR as push options (`-o title=...`, `-o
+description={base64}...`); the forge opens the MR, whose head is its pull
+ref `refs/pull/N/head` alone, labelled `<login lower-cased>/<branch>`,
+and publish finds it among the open MRs
+(`<checkout>: opened MR <repo>#N through AGit: <title>`). A draft is a
+`WIP:` title, as for any MR.
+
+A branch that is not on `origin` and has an open AGit MR into the base
+whose topic is the branch (any user's; of several, the user's own, by `GET
+/user`) is published to that MR: HEAD is pushed to its pull ref, which git
+takes only as a fast-forward, and nothing when the MR is at HEAD already
+(`<branch> is pushed to <repo>#N`). An MR head that HEAD does not contain
+is refused before anything is pushed, as a diverged branch is: fetch
+`refs/pull/N/head` and rebase or merge onto it. Forgejo takes a push to an
+AGit MR's pull ref from its author or a user with write access. The pushed
+head is recorded for the local branch ([Where a checkout came
+from](#where-a-checkout-came-from)), so `ws remove`, `ws prune` and `ls
+--local` count those commits as pushed.
 
 `publish` pushes with git and reads and writes the forge through its REST
 API with fj's login (see [Forge access](#forge-access)); it never runs
@@ -3358,7 +3396,9 @@ consumers' locks pin its revs; swl experiment promote lands it`. Per MR:
    nothing left after the rebase (all of it in the base) waits for anyone:
    close the MR.
 5. `git push --force-with-lease=refs/heads/<branch>:<head read> <remote>
-   <new head>:refs/heads/<branch>`. A lease that no longer holds (someone
+   <new head>:refs/heads/<branch>`; for an AGit MR, whose topic stands for
+   the branch and whose head is read from its pull ref, the same to
+   `refs/pull/N/head`. A lease that no longer holds (someone
    pushed meanwhile) waits for nobody: nothing was changed, rerun (which
    then stops for the checkout that lacks the new commits). A push that the
    forge refuses (a protected branch) waits for the owner. The scratch

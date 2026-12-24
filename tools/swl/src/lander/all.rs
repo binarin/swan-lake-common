@@ -299,7 +299,7 @@ fn status_reason(
     if let Some(why) = publish_wait(&rows) {
         return Err(why);
     }
-    let workspace = workspace_location::for_land_from(config, cwd, &mr.info.head_ref, None)
+    let workspace = workspace_location::for_land_from(config, cwd, mr.info.branch(), None)
         .ok()
         .filter(|w| w.is_dir());
     if let Some(dir) = workspace {
@@ -369,7 +369,7 @@ pub(crate) fn read(config: &Config, cwd: &Path, reader: &(dyn PrReader + Sync)) 
         if mr.is_train() || mr.is_bump() {
             return Ok(Vec::new());
         }
-        start::read_consumer_mr(config, &mr.repo, mr.info.number, &fetcher)
+        start::read_consumer_mr(config, &mr.repo, mr.info.number, &fetcher, reader)
             .map(|c| {
                 c.manifest
                     .inputs
@@ -521,6 +521,7 @@ mod tests {
         OpenMr {
             repo: repo.into(),
             info: PrInfo {
+                agit: None,
                 number,
                 state: PrState::Open,
                 head_sha: format!("{number:040}"),

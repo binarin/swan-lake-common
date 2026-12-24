@@ -732,6 +732,7 @@ mod tests {
 
     fn pr(state: PrState) -> Result<Option<PrInfo>> {
         Ok(Some(PrInfo {
+            agit: None,
             number: 24,
             state,
             head_sha: "abc".into(),

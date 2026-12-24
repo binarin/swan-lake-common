@@ -21,7 +21,7 @@ use crate::{
     bump::{BUMP_BRANCH, Scratch},
     config::Config,
     env, finalize,
-    forge::{PrInfo, PrReader, PrState, slug},
+    forge::{PrInfo, PrReader, PrState, pull_ref, slug},
     git::{base_lock_moved, git, git_no_editor, git_ok, record_push, short, valid_branch},
     land::{
         DryRunWriter, Lander, Options, Rejection, Step, experiment_refusal, naming_entries,
@@ -341,7 +341,10 @@ fn refinalize(
 /// [`Step::Progress`] once pushed and the forge shows the new head.
 pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
     let which = &part.which;
-    let branch = part.info.head_ref.as_str();
+    // An AGit MR's topic stands for its branch; its pull ref is its head.
+    let branch = part.info.branch();
+    let agit = part.info.agit.is_some();
+    let pull = pull_ref(part.info.number);
     let rc = l.config.repo(part.repo)?;
     let source = &rc.source;
     let base = rc.base();
@@ -363,7 +366,7 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
     // or repo it comes from.
     let head_sha = part.info.head_sha.as_str();
     if rev(source, head_sha).is_err() {
-        let _ = fetch(&format!("refs/pull/{}/head", part.info.number));
+        let _ = fetch(&pull);
     }
     if rev(source, head_sha).is_err() {
         return stop(
@@ -416,18 +419,35 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
             format!("{which}: its head branch {branch:?} is not a branch name"),
         );
     }
-    let tracking = format!("{remote}/{branch}");
-    let branch_ref = format!("refs/remotes/{tracking}");
-    if let Err(e) = fetch(&format!("+refs/heads/{branch}:{branch_ref}")) {
-        return stop(
-            Waits::Anyone,
-            format!(
-                "{which}: its head branch {branch} cannot be fetched from {remote} ({e:#}); check \
-                 {which} on the forge"
-            ),
-        );
-    }
-    let observed = rev(source, &branch_ref)?;
+    let (tracking, observed) = match agit {
+        true => match agit_head(source, &remote, &pull) {
+            Ok(observed) => (pull.clone(), observed),
+            Err(e) => {
+                return stop(
+                    Waits::Anyone,
+                    format!(
+                        "{which}: its head {pull} cannot be fetched from {remote} ({e:#}); check \
+                         {which} on the forge"
+                    ),
+                );
+            }
+        },
+        false => {
+            let tracking = format!("{remote}/{branch}");
+            let branch_ref = format!("refs/remotes/{tracking}");
+            if let Err(e) = fetch(&format!("+refs/heads/{branch}:{branch_ref}")) {
+                return stop(
+                    Waits::Anyone,
+                    format!(
+                        "{which}: its head branch {branch} cannot be fetched from {remote} \
+                         ({e:#}); check {which} on the forge"
+                    ),
+                );
+            }
+            let observed = rev(source, &branch_ref)?;
+            (tracking, observed)
+        }
+    };
     if observed != head_sha {
         return stop(
             Waits::Nobody,
@@ -483,10 +503,16 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         );
     }
     let count = git(source, &["rev-list", "--count", &range])?;
-    let lease = format!("--force-with-lease=refs/heads/{branch}:{observed}");
+    // Forgejo takes a push to an AGit MR's pull ref from its author or a
+    // writer; it is leased as a branch is.
+    let dest = match agit {
+        true => pull.clone(),
+        false => format!("refs/heads/{branch}"),
+    };
+    let lease = format!("--force-with-lease={dest}:{observed}");
     let what = format!(
         "rebase {branch} of {which} ({count} commit{}{}) onto {base} at {}{}, and push it with \
-         --force-with-lease=refs/heads/{branch}:{}",
+         --force-with-lease={dest}:{}",
         if count == "1" { "" } else { "s" },
         match drop_landing {
             true => format!(
@@ -569,7 +595,7 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
             }
         }
     }
-    let refspec = format!("{head}:refs/heads/{branch}");
+    let refspec = format!("{head}:{dest}");
     let push = [
         "-c",
         "core.hooksPath=/dev/null",
@@ -630,6 +656,19 @@ pub(crate) fn refresh(l: &Lander, part: &Part) -> Result<Step> {
         record_push(source, branch, &head)?;
     }
     l.await_pull_at(source, &remote, which, part.info.number, &head)
+}
+
+/// The head of the pull ref `pull` on `remote`, read with `ls-remote` and
+/// fetched into `source`.
+fn agit_head(source: &Path, remote: &str, pull: &str) -> Result<String> {
+    let listed = git(source, &["ls-remote", remote, pull])?;
+    let head = listed
+        .split_whitespace()
+        .next()
+        .with_context(|| format!("{remote} has no {pull}"))?
+        .to_string();
+    git(source, &["fetch", "--quiet", "--no-tags", remote, pull])?;
+    rev(source, &head)
 }
 
 /// Without a checkout, moves the source's own local `branch` to the pushed
@@ -859,7 +898,8 @@ pub fn run(
                     Tone::Plain,
                     format!(
                         "{}: {} {state} {base} already: nothing to rebase",
-                        part.which, part.info.head_ref
+                        part.which,
+                        part.info.branch()
                     ),
                 )
             }

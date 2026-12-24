@@ -1609,7 +1609,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                                 .expect("resolved above without a consumer MR"),
                         ),
                     };
-                    let item = follow::plan::item(&config, target, &fetcher)?;
+                    let item = follow::plan::item(&config, target, &fetcher, &reader)?;
                     driver.lock = Some(run_lock::acquire(
                         &config,
                         &follow::repos(std::slice::from_ref(&item)),

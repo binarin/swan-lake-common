@@ -179,6 +179,64 @@ pub struct FakeApi {
     pub delays: Arc<Mutex<BTreeMap<String, std::time::Duration>>>,
     /// The path of each delayed GET, when it came, and its delay.
     pub delayed: Arc<Mutex<Vec<(String, std::time::Instant, std::time::Duration)>>>,
+    /// The login that `GET /user` answers for the token, if any.
+    pub user: Arc<Mutex<Option<String>>>,
+}
+
+/// A pre-receive hook of a forge repo that takes AGit pushes as Forgejo
+/// does ([`Forge::agit`]): a push as `FAKE_FORGE_USER` (a user without
+/// write access) to a branch is refused with Forgejo's message; a push to
+/// `refs/for/<base>/<topic>` of a commit the base has is refused, any other
+/// is noted with its pusher and push options in `agit/`, for the fake API
+/// to open or update the MR of ([`FakeApi::sync_agit`]).
+const AGIT_PRE_RECEIVE: &str = r#"#!/bin/sh
+while read old new ref; do
+  case "$ref" in
+  refs/heads/*)
+    if [ -n "$FAKE_FORGE_USER" ]; then
+      echo "Forgejo: User '$FAKE_FORGE_USER' is not allowed to push to branch '${ref#refs/heads/}' in 'binarin/repo'." >&2
+      exit 1
+    fi
+    ;;
+  refs/for/*)
+    rest=${ref#refs/for/}
+    base=${rest%%/*}
+    if git merge-base --is-ancestor "$new" "refs/heads/$base"; then
+      echo "Forgejo: The target branch already contains this commit" >&2
+      exit 1
+    fi
+    mkdir -p agit
+    {
+      echo "pusher=${FAKE_FORGE_USER:-binarin}"
+      echo "ref=$ref"
+      echo "new=$new"
+      i=0
+      while [ "$i" -lt "${GIT_PUSH_OPTION_COUNT:-0}" ]; do
+        eval "echo \"\$GIT_PUSH_OPTION_$i\""
+        i=$((i + 1))
+      done
+    } > "agit/$new"
+    ;;
+  esac
+done
+"#;
+
+/// `s` decoded from base64 (RFC 4648); `None` when it is not.
+pub fn base64_decode(s: &str) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bits = 0u32;
+    let mut n = 0;
+    let mut out = Vec::new();
+    for c in s.trim_end_matches('=').bytes() {
+        bits = bits << 6 | ALPHABET.iter().position(|a| *a == c)? as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+            bits &= (1 << n) - 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A run of `workflow` for MR `n` at `sha` (event `pull_request`), as
@@ -401,6 +459,17 @@ impl FakeApi {
                 r#"{"message":"invalid token"}"#.into(),
             );
         }
+        self.sync_agit();
+        if method == "GET" && path == "/api/v1/user" {
+            return match (good, self.user.lock().unwrap().clone()) {
+                (true, Some(login)) => (
+                    "200 OK".into(),
+                    serde_json::json!({ "login": login }).to_string(),
+                ),
+                (false, _) => status(401, "Unauthorized"),
+                (true, None) => status(404, "Not Found"),
+            };
+        }
         if method != "GET" {
             if !good {
                 return status(401, "Unauthorized");
@@ -468,6 +537,123 @@ impl FakeApi {
                 r#"{"message":"not found"}"#.to_string(),
             ),
         }
+    }
+
+    /// The AGit pushes that the forge repos noted ([`AGIT_PRE_RECEIVE`]),
+    /// taken as Forgejo's `proc-receive` takes them: a push to
+    /// `refs/for/<base>/<topic>` updates the pusher's open AGit MR of that
+    /// topic and base, or opens one (`flow: 1`, `head.ref`
+    /// `refs/pull/N/head`, `head.label` `<pusher>/<topic>`) titled and
+    /// described by its push options (`{base64}` decoded), the title else
+    /// the commit's subject. The `refs/for/…` ref goes, as Forgejo never
+    /// stores it.
+    fn sync_agit(&self) {
+        let Some(forge) = self.forge.lock().unwrap().clone() else {
+            return;
+        };
+        let Ok(repos) = fs::read_dir(forge.join("binarin")) else {
+            return;
+        };
+        for dir in repos.flatten().map(|e| e.path()) {
+            let repo = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let Ok(pushes) = fs::read_dir(dir.join("agit")) else {
+                continue;
+            };
+            for push in pushes.flatten().map(|e| e.path()) {
+                let text = fs::read_to_string(&push).unwrap_or_default();
+                let _ = fs::remove_file(&push);
+                let field = |k: &str| {
+                    text.lines()
+                        .find_map(|l| l.strip_prefix(&format!("{k}=")))
+                        .map(|v| match v.strip_prefix("{base64}") {
+                            Some(b) => base64_decode(b).unwrap_or_else(|| v.to_string()),
+                            None => v.to_string(),
+                        })
+                };
+                let (Some(pusher), Some(r), Some(new)) =
+                    (field("pusher"), field("ref"), field("new"))
+                else {
+                    continue;
+                };
+                git_in(&dir, &["update-ref", "-d", &r]);
+                let Some((base, topic)) =
+                    r.strip_prefix("refs/for/").and_then(|r| r.split_once('/'))
+                else {
+                    continue;
+                };
+                let label = format!("{}/{topic}", pusher.to_lowercase());
+                self.agit_push(
+                    &repo,
+                    &dir,
+                    base,
+                    &label,
+                    &new,
+                    field("title"),
+                    field("description"),
+                );
+            }
+        }
+    }
+
+    /// An AGit push of `new` for the head label `label` into `base`.
+    #[allow(clippy::too_many_arguments)]
+    fn agit_push(
+        &self,
+        repo: &str,
+        dir: &Path,
+        base: &str,
+        label: &str,
+        new: &str,
+        title: Option<String>,
+        description: Option<String>,
+    ) {
+        let prefix = format!("/api/v1/repos/binarin/{repo}/pulls/");
+        let mut responses = self.responses.lock().unwrap();
+        let mut last = 0;
+        for (path, body) in responses.iter_mut() {
+            let Some(n) = path
+                .strip_prefix(&prefix)
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            last = last.max(n);
+            let mut v: serde_json::Value = serde_json::from_str(body).unwrap();
+            if v["state"] == "open"
+                && v["flow"] == 1
+                && v["head"]["label"] == label
+                && v["base"]["ref"] == base
+            {
+                git_in(dir, &["update-ref", &format!("refs/pull/{n}/head"), new]).unwrap();
+                v["head"]["sha"] = new.into();
+                *body = v.to_string();
+                return;
+            }
+        }
+        let n = last + 1;
+        git_in(dir, &["update-ref", &format!("refs/pull/{n}/head"), new]).unwrap();
+        let subject = git_in(dir, &["log", "-1", "--format=%s", new]).unwrap_or_default();
+        let title = title.filter(|t| !t.is_empty()).unwrap_or(subject);
+        let (pusher, _) = label.split_once('/').unwrap();
+        let body = serde_json::json!({
+            "number": n,
+            "state": "open",
+            "merged": false,
+            "draft": title.to_ascii_uppercase().starts_with("WIP:"),
+            "title": title,
+            "body": description.unwrap_or_default(),
+            "flow": 1,
+            "user": { "login": pusher },
+            "head": {
+                "sha": new,
+                "ref": format!("refs/pull/{n}/head"),
+                "label": label,
+                "repo": { "full_name": format!("binarin/{repo}") },
+            },
+            "base": { "ref": base },
+            "merge_commit_sha": null,
+        });
+        responses.insert(format!("{prefix}{n}"), body.to_string());
     }
 
     /// `GET .../pulls?state=open&limit=L&page=P`: the open MRs by number, as
@@ -1847,6 +2033,18 @@ impl Forge {
     pub fn follow_pull_refs(&self, repo: &str) {
         self.hook(repo, "post-receive", FOLLOW_PULL_REFS);
         *self.api.follow_pull_refs.lock().unwrap() = true;
+    }
+
+    /// Makes the forge repo of `repo` take AGit pushes as Forgejo does
+    /// ([`AGIT_PRE_RECEIVE`]), refusing branch pushes of a user without
+    /// write access (`FAKE_FORGE_USER`), with pull refs followed
+    /// ([`Forge::follow_pull_refs`]): a push to an AGit MR's pull ref moves
+    /// its head.
+    pub fn agit(&self, repo: &str) {
+        self.hook(repo, "pre-receive", AGIT_PRE_RECEIVE);
+        let dir = self.forge_repo(repo);
+        self.git(&dir, &["config", "receive.advertisePushOptions", "true"]);
+        self.follow_pull_refs(repo);
     }
 
     /// Installs (or with `None` removes) a hook in the forge repo.
