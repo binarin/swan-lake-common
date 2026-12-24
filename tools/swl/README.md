@@ -2293,8 +2293,8 @@ The runs it reads:
   the log of that attempt (`GET .../actions/jobs/{id}/logs?attempt=<m>`),
   also when the job has been rerun since; without it, the latest.
 - `<repo> --run <id>`: one run by its API id (`GET .../actions/runs/{id}`),
-  as `swl ci log` lists it (`.../actions/runs/1480` is the run with id
-  13193, say).
+  as `swl ci log` lists it, not the number in the run's web URL (the URL
+  form above takes that).
 
 Without JOB it prints a line per run (id, workflow, event and ref,
 status, web page) with a line per job below it (`GET

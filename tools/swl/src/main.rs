@@ -976,7 +976,7 @@ Exit status:
     Log {
         #[arg(
             value_name = "REPO#MR|REPO@COMMIT|URL|REPO",
-            help = "MR (runs at its head), commit or branch, a run's or job's web URL, or a repo with --run"
+            help = "MR (runs at its head), commit or branch, run/job web URL, or a repo with --run"
         )]
         target: String,
         #[arg(help = "Job whose log to print: id, name or part of it [default: every failed job]")]

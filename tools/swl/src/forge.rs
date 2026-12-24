@@ -814,7 +814,8 @@ fn read_action_run(get: Get, repo: &str, id: u64) -> Result<Option<ActionRun>> {
 
 /// The run of `repo` whose number in the repo is `number` (as its web page
 /// names it), from `GET /repos/{owner}/{repo}/actions/runs?run_number=`,
-/// checked here against each run's `index_in_repo`.
+/// checked against each run's `index_in_repo` in case the forge ignores the
+/// filter.
 fn read_run_by_number(get: Get, repo: &str, number: u64) -> Result<Option<ActionRun>> {
     let path = format!(
         "repos/{}/actions/runs?run_number={number}&limit={RUNS_PAGE_LIMIT}",

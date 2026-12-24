@@ -228,9 +228,8 @@ pub fn run(
         [run],
     ) = (target, runs.as_slice())
     {
-        // The web URL counts the run's jobs from 0 in the order the API
-        // lists them, every job once; a rerun is a later attempt of the
-        // same job.
+        // A rerun raises a job's attempt instead of adding a job, so the
+        // URL's job index stays valid.
         let jobs = reader
             .run_jobs(repo, run.id)?
             .ok_or_else(|| anyhow!(reader.missing(repo, &format!("run {}", run.id))))?;
