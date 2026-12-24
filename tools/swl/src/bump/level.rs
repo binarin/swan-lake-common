@@ -72,11 +72,11 @@ fn names(inputs: &[ExperimentInput]) -> String {
 /// side alone takes that side's (the branch's own, such as a
 /// `swan-lake-next…` fork branch, stays). Those master added are added at
 /// its rev; those master removed (and the branch left) go.
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct LockMerge {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LockMerge {
     /// `(name, master's locked source, its rev)`.
-    pub(super) moves: Vec<(String, Value, String)>,
-    pub(super) dropped: Vec<String>,
+    pub(crate) moves: Vec<(String, Value, String)>,
+    pub(crate) dropped: Vec<String>,
 }
 
 /// The root inputs of `lock`: a direct one's node, a `follows` one as
@@ -239,6 +239,167 @@ fn merge_conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<Vec<String>> 
             String::from_utf8_lossy(&out.stderr).trim()
         ),
     }
+}
+
+/// How an experiment branch comes level with a rev of common's master
+/// ([`levelling`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Levelling {
+    /// The branch has it already.
+    Level,
+    /// It has the branch: the branch moves to it.
+    FastForward,
+    /// It is merged into the branch, whose `flake.lock` is merged so.
+    Merge(LockMerge),
+}
+
+/// Why an experiment branch does not come level by a merge alone.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NotLevel {
+    /// The merge conflicts in these files, `flake.lock` aside.
+    Conflicts(Vec<String>),
+    /// The two `flake.lock`s do not merge three ways: why.
+    Locks(String),
+    /// The merged lock does not relock with nix: the error.
+    Relock(String),
+}
+
+/// How the experiment branch at `head` (its lock `ours`) comes level with
+/// `target`, in common's source `src`: by nothing, a fast-forward, or a
+/// merge whose lock is [`merge_locks`]'s, asking `history` when both sides
+/// moved an input; or why a merge does not do. Never a rebase: the
+/// consumers' locks pin the branch's revs.
+pub(crate) fn levelling(
+    src: &Path,
+    head: &str,
+    ours: &Value,
+    target: &str,
+    history: &dyn crate::ancestry::History,
+) -> Result<Result<Levelling, NotLevel>> {
+    if is_ancestor(src, target, head) {
+        return Ok(Ok(Levelling::Level));
+    }
+    if is_ancestor(src, head, target) {
+        return Ok(Ok(Levelling::FastForward));
+    }
+    let other: Vec<String> = merge_conflicts(src, head, target)?
+        .into_iter()
+        .filter(|f| f != "flake.lock")
+        .collect();
+    if !other.is_empty() {
+        return Ok(Err(NotLevel::Conflicts(other)));
+    }
+    let mb = git(src, &["merge-base", head, target])?;
+    let base_lock = check::lock_at(src, &mb)?;
+    let theirs = check::lock_at(src, target)?
+        .ok_or_else(|| anyhow!("{COMMON_REPO} has no flake.lock at {}", short(target)))?;
+    let descends =
+        |locked: &Value, old: &str, new: &str| history.contains(&Source::of(locked)?, old, new);
+    Ok(merge_locks(base_lock.as_ref(), ours, &theirs, &descends)?
+        .map(Levelling::Merge)
+        .map_err(NotLevel::Locks))
+}
+
+/// Merges `target` into the scratch worktree `dir`, checked out at an
+/// experiment branch's head (its lock `ours`): a merge commit with the
+/// paragraphs `message`, whose `flake.lock` is the branch's relocked with
+/// `merge`'s moves, nothing else in it changed, checked with `nix flake
+/// check --no-build` when `check`; its sha, or why it does not merge so.
+pub(crate) fn merge_level(
+    nix: &crate::nix::Nix,
+    dir: &Path,
+    ours: &Value,
+    target: &str,
+    merge: &LockMerge,
+    check: bool,
+    message: &[&str],
+) -> Result<Result<String, NotLevel>> {
+    // `tools/swl/version.nix` merges with swl's driver, by the
+    // `.gitattributes` of `target`, as in [`merge_conflicts`].
+    let mut args = crate::merge_driver::git_args_with_attr_source(target)?;
+    args.extend(
+        [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-commit",
+            target,
+        ]
+        .map(String::from),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let merged = git(dir, &args);
+    let conflicted = git(dir, &["diff", "--name-only", "--diff-filter=U"])?;
+    let other: Vec<String> = conflicted
+        .lines()
+        .filter(|f| *f != "flake.lock")
+        .map(str::to_string)
+        .collect();
+    if !other.is_empty() {
+        return Ok(Err(NotLevel::Conflicts(other)));
+    }
+    if let Err(e) = merged
+        && conflicted.is_empty()
+    {
+        return Err(e.context(format!("merging {}", short(target))));
+    }
+    // nix reads the worktree's flake: the branch's lock, not git's merge
+    // of it, until the relock replaces it.
+    let path = dir.join("flake.lock");
+    fs::write(&path, serde_json::to_vec_pretty(ours)?).context("writing flake.lock")?;
+    let mut old = ours.clone();
+    let root = ours["root"].as_str().unwrap_or("root").to_string();
+    if let Some(inputs) = old["nodes"][&root]["inputs"].as_object_mut() {
+        for name in &merge.dropped {
+            inputs.remove(name);
+        }
+    }
+    let bytes = match relock(nix, dir, &old, &merge.moves) {
+        Ok(bytes) => bytes,
+        Err(e) => return Ok(Err(NotLevel::Relock(format!("{e:#}")))),
+    };
+    fs::write(&path, &bytes).context("writing flake.lock")?;
+    git(dir, &["add", "flake.lock"])?;
+    if check {
+        check_flake(nix, dir)?;
+    }
+    let mut args = vec![
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--quiet",
+        "--no-verify",
+    ];
+    for m in message {
+        args.extend(["-m", m]);
+    }
+    git(dir, &args)?;
+    Ok(Ok(git(dir, &["rev-parse", "HEAD"])?))
+}
+
+/// The lines of a levelling merge's message that say what `merge` did to
+/// the branch's lock `ours`: each input taken from `master` (named so),
+/// each dropped as there.
+pub(crate) fn merge_lines(ours: &Value, merge: &LockMerge, master: &str) -> Vec<String> {
+    merge
+        .moves
+        .iter()
+        .map(|(name, _, rev)| {
+            let old = locked_rev(ours, name).unwrap_or_default();
+            match old.is_empty() {
+                true => format!("{name}: {} ({master}'s)", short(rev)),
+                false => format!("{name}: {} -> {} ({master}'s)", short(&old), short(rev)),
+            }
+        })
+        .chain(
+            merge
+                .dropped
+                .iter()
+                .map(|name| format!("{name}: removed (as on {master})")),
+        )
+        .collect()
 }
 
 /// The plan of [`Bumper::level`] for an experiment branch at `head`.
@@ -464,23 +625,31 @@ impl Bumper<'_> {
         let mut theirs = None;
         let mut fast_forward = false;
         let mut nodes: BTreeMap<String, Value> = roots(Some(ours))?;
-        if is_ancestor(src, target, head) {
-        } else if is_ancestor(src, head, target) {
-            self.report().step(format!(
-                "{branch}: {master} ({t}) has it at {h}: fast-forward it"
-            ));
-            let m = check::lock_at(src, target)?
-                .ok_or_else(|| anyhow!("{COMMON_REPO} has no flake.lock at {t}"))?;
-            nodes = roots(Some(&m))?;
-            fast_forward = true;
-        } else {
-            let conflicts = merge_conflicts(src, head, target)?;
-            let other: Vec<&str> = conflicts
-                .iter()
-                .map(String::as_str)
-                .filter(|f| *f != "flake.lock")
-                .collect();
-            if !other.is_empty() {
+        match levelling(src, head, ours, target, self.history)? {
+            Ok(Levelling::Level) => {}
+            Ok(Levelling::FastForward) => {
+                self.report().step(format!(
+                    "{branch}: {master} ({t}) has it at {h}: fast-forward it"
+                ));
+                let m = check::lock_at(src, target)?
+                    .ok_or_else(|| anyhow!("{COMMON_REPO} has no flake.lock at {t}"))?;
+                nodes = roots(Some(&m))?;
+                fast_forward = true;
+            }
+            Ok(Levelling::Merge(planned)) => {
+                let taken: Vec<&str> = planned.moves.iter().map(|(n, _, _)| n.as_str()).collect();
+                let mut said = format!("{branch}: {master} ({t}) is not in it at {h}: merge it");
+                if !taken.is_empty() {
+                    said.push_str(&format!(", with {master}'s {}", taken.join(", ")));
+                }
+                if !planned.dropped.is_empty() {
+                    said.push_str(&format!(", without {}", planned.dropped.join(", ")));
+                }
+                self.report().step(said);
+                merge = Some(planned);
+                theirs = check::lock_at(src, target)?;
+            }
+            Err(NotLevel::Conflicts(other)) => {
                 return Ok(Err(stop(
                     Waits::Anyone,
                     format!(
@@ -492,37 +661,16 @@ impl Bumper<'_> {
                     ),
                 )?));
             }
-            let mb = git(src, &["merge-base", head, target])?;
-            let base_lock = check::lock_at(src, &mb)?;
-            let m = check::lock_at(src, target)?
-                .ok_or_else(|| anyhow!("{COMMON_REPO} has no flake.lock at {t}"))?;
-            let descends = |locked: &Value, old: &str, new: &str| {
-                self.history.contains(&Source::of(locked)?, old, new)
-            };
-            let planned = match merge_locks(base_lock.as_ref(), ours, &m, &descends)? {
-                Ok(planned) => planned,
-                Err(why) => {
-                    return Ok(Err(stop(
-                        Waits::Anyone,
-                        format!(
-                            "{branch}: the flake.lock of {master} ({t}) and of the branch ({h}) \
-                             do not merge: {why}; merge {t} into {branch} by hand, push it{}",
-                            self.lander.rerun_tail(", then")
-                        ),
-                    )?));
-                }
-            };
-            let taken: Vec<&str> = planned.moves.iter().map(|(n, _, _)| n.as_str()).collect();
-            let mut said = format!("{branch}: {master} ({t}) is not in it at {h}: merge it");
-            if !taken.is_empty() {
-                said.push_str(&format!(", with {master}'s {}", taken.join(", ")));
+            Err(NotLevel::Locks(why) | NotLevel::Relock(why)) => {
+                return Ok(Err(stop(
+                    Waits::Anyone,
+                    format!(
+                        "{branch}: the flake.lock of {master} ({t}) and of the branch ({h}) \
+                         do not merge: {why}; merge {t} into {branch} by hand, push it{}",
+                        self.lander.rerun_tail(", then")
+                    ),
+                )?));
             }
-            if !planned.dropped.is_empty() {
-                said.push_str(&format!(", without {}", planned.dropped.join(", ")));
-            }
-            self.report().step(said);
-            merge = Some(planned);
-            theirs = Some(m);
         }
         let moved_by_merge = |name: &str| {
             merge
@@ -621,110 +769,40 @@ impl Bumper<'_> {
             "merge {t} into {branch} by hand, push it{}",
             self.lander.rerun_tail(", then")
         );
-        // `tools/swl/version.nix` merges with swl's driver, by the
-        // `.gitattributes` of `target`, as in [`merge_conflicts`].
-        let mut args = crate::merge_driver::git_args_with_attr_source(target)?;
-        args.extend(
-            [
-                "-c",
-                "core.hooksPath=/dev/null",
-                "merge",
-                "--quiet",
-                "--no-ff",
-                "--no-commit",
-                target,
-            ]
-            .map(String::from),
-        );
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let merged = git(dir, &args);
-        let conflicted = git(dir, &["diff", "--name-only", "--diff-filter=U"])?;
-        let other: Vec<&str> = conflicted.lines().filter(|f| *f != "flake.lock").collect();
-        if !other.is_empty() {
-            return Ok(Err(stop(
-                Waits::Anyone,
-                format!(
-                    "{branch}: merging {t} into it at {} conflicts in {}: {by_hand}",
-                    short(head),
-                    other.join(", ")
-                ),
-            )?));
-        }
-        if let Err(e) = merged
-            && conflicted.is_empty()
-        {
-            return Err(e.context(format!("merging {t} into {branch}")));
-        }
-        // nix reads the worktree's flake: the branch's lock, not git's merge
-        // of it, until the relock replaces it.
-        let path = dir.join("flake.lock");
-        fs::write(&path, serde_json::to_vec_pretty(ours)?).context("writing flake.lock")?;
-        let mut old = ours.clone();
-        let root = ours["root"].as_str().unwrap_or("root").to_string();
-        if let Some(inputs) = old["nodes"][&root]["inputs"].as_object_mut() {
-            for name in &merge.dropped {
-                inputs.remove(name);
-            }
-        }
-        let bytes = match relock(nix, dir, &old, &merge.moves) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return Ok(Err(stop(
-                    Waits::Anyone,
-                    format!(
-                        "{branch}: the merge of {t} into it at {} does not relock with {master}'s \
-                         inputs and the branch's own: {e:#}; {by_hand}",
-                        short(head)
-                    ),
-                )?));
-            }
-        };
-        fs::write(&path, &bytes).context("writing flake.lock")?;
-        git(dir, &["add", "flake.lock"])?;
-        if self.opts.check {
-            check_flake(nix, dir)?;
-        }
         let subject = format!("Merge {master} ({t}) into {branch}");
         let mut body = format!(
             "Keeps {branch} level with {COMMON_REPO}'s promoted {master}. A merge, not a rebase: \
              the consumers' locks pin revs of {branch}, which must stay on it."
         );
-        let lines: Vec<String> = merge
-            .moves
-            .iter()
-            .map(|(name, _, rev)| {
-                let old = locked_rev(ours, name).unwrap_or_default();
-                match old.is_empty() {
-                    true => format!("{name}: {} ({master}'s)", short(rev)),
-                    false => format!("{name}: {} -> {} ({master}'s)", short(&old), short(rev)),
-                }
-            })
-            .chain(
-                merge
-                    .dropped
-                    .iter()
-                    .map(|name| format!("{name}: removed (as on {master})")),
-            )
-            .collect();
+        let lines = merge_lines(ours, merge, master);
         if !lines.is_empty() {
             body.push_str("\n\n");
             body.push_str(&lines.join("\n"));
         }
-        git(
-            dir,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "commit",
-                "--quiet",
-                "--no-verify",
-                "-m",
-                &subject,
-                "-m",
-                &body,
-            ],
-        )?;
-        let sha = git(dir, &["rev-parse", "HEAD"])?;
+        let message = [subject.as_str(), body.as_str()];
+        let sha = match merge_level(nix, dir, ours, target, merge, self.opts.check, &message)? {
+            Ok(sha) => sha,
+            Err(NotLevel::Conflicts(other)) => {
+                return Ok(Err(stop(
+                    Waits::Anyone,
+                    format!(
+                        "{branch}: merging {t} into it at {} conflicts in {}: {by_hand}",
+                        short(head),
+                        other.join(", ")
+                    ),
+                )?));
+            }
+            Err(NotLevel::Locks(e) | NotLevel::Relock(e)) => {
+                return Ok(Err(stop(
+                    Waits::Anyone,
+                    format!(
+                        "{branch}: the merge of {t} into it at {} does not relock with {master}'s \
+                         inputs and the branch's own: {e}; {by_hand}",
+                        short(head)
+                    ),
+                )?));
+            }
+        };
         self.report()
             .step(format!("{branch}: merged {t}: {}", short(&sha)));
         Ok(Ok(sha))
