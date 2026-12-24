@@ -63,8 +63,9 @@
                 "custom/org-clock"
                 "tray"
                 "idle_inhibitor"
-                "pulseaudio"
               ]
+              ++ lib.optionals (config.services.bt-headset-mic.enable or false) [ "custom/bt-headset-mic" ]
+              ++ [ "pulseaudio" ]
               ++ lib.optionals config.programs.waybar.battery.enable [ "battery" ]
               ++ [
                 "clock"
