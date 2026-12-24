@@ -231,8 +231,10 @@ pub struct ActionRun {
     /// `#N` for a run of MR N.
     pub prettyref: Option<String>,
     pub commit_sha: String,
-    /// The run's web page, which names it by its number in the repo, not
-    /// by `id`; empty when the API gives none.
+    /// The run's number in the repo, which its web page names it by (the
+    /// API's `index_in_repo`); 0 when the API gives none.
+    pub number: u64,
+    /// The run's web page; empty when the API gives none.
     pub html_url: String,
 }
 
@@ -250,6 +252,7 @@ impl ActionRun {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             commit_sha: s("commit_sha").to_string(),
+            number: v.get("index_in_repo").and_then(Value::as_u64).unwrap_or(0),
             html_url: s("html_url").to_string(),
         })
     }
@@ -809,6 +812,32 @@ fn read_action_run(get: Get, repo: &str, id: u64) -> Result<Option<ActionRun>> {
     }
 }
 
+/// The run of `repo` whose number in the repo is `number` (as its web page
+/// names it), from `GET /repos/{owner}/{repo}/actions/runs?run_number=`,
+/// checked here against each run's `index_in_repo`.
+fn read_run_by_number(get: Get, repo: &str, number: u64) -> Result<Option<ActionRun>> {
+    let path = format!(
+        "repos/{}/actions/runs?run_number={number}&limit={RUNS_PAGE_LIMIT}",
+        slug(repo)
+    );
+    let answer = get(&path)?;
+    let body = match answer.code {
+        200 => answer.body,
+        404 => return Ok(None),
+        _ => return Err(http_error(&path, &answer)),
+    };
+    let v: Value = serde_json::from_str(&body).with_context(|| format!("GET {path}: not JSON"))?;
+    let runs = match v.get("workflow_runs") {
+        Some(Value::Array(runs)) => runs.as_slice(),
+        Some(Value::Null) | None => &[],
+        Some(_) => bail!("GET {path}: workflow_runs is not a list"),
+    };
+    Ok(runs
+        .iter()
+        .filter_map(ActionRun::from_api)
+        .find(|r| r.number == number))
+}
+
 /// The jobs of the run `run` of `repo`, from `GET
 /// /repos/{owner}/{repo}/actions/runs/{run}/jobs`: Forgejo 17 answers a
 /// list of every job, unpaged; a `jobs` field holding it is read too.
@@ -832,9 +861,13 @@ fn read_run_jobs(get: Get, repo: &str, run: u64) -> Result<Option<Vec<ActionJob>
 }
 
 /// The log of the job `job` of `repo`, as text, from `GET
-/// /repos/{owner}/{repo}/actions/jobs/{job}/logs`.
-fn read_job_log(get: Get, repo: &str, job: u64) -> Result<Option<String>> {
-    let path = format!("repos/{}/actions/jobs/{job}/logs", slug(repo));
+/// /repos/{owner}/{repo}/actions/jobs/{job}/logs`: of its `attempt`
+/// (1-based, as the job list's `attempt`), else of its latest.
+fn read_job_log(get: Get, repo: &str, job: u64, attempt: Option<u64>) -> Result<Option<String>> {
+    let mut path = format!("repos/{}/actions/jobs/{job}/logs", slug(repo));
+    if let Some(a) = attempt {
+        path.push_str(&format!("?attempt={a}"));
+    }
     let answer = get(&path)?;
     match answer.code {
         200 => Ok(Some(answer.body)),
@@ -1285,12 +1318,16 @@ impl ForgeReader {
         self.found(read_action_run(&|p| self.get(p), repo, id))
     }
 
+    pub fn run_by_number(&self, repo: &str, number: u64) -> Result<Option<ActionRun>> {
+        self.found(read_run_by_number(&|p| self.get(p), repo, number))
+    }
+
     pub fn run_jobs(&self, repo: &str, run: u64) -> Result<Option<Vec<ActionJob>>> {
         self.found(read_run_jobs(&|p| self.get(p), repo, run))
     }
 
-    pub fn job_log(&self, repo: &str, job: u64) -> Result<Option<String>> {
-        self.found(read_job_log(&|p| self.get(p), repo, job))
+    pub fn job_log(&self, repo: &str, job: u64, attempt: Option<u64>) -> Result<Option<String>> {
+        self.found(read_job_log(&|p| self.get(p), repo, job, attempt))
     }
 
     pub fn commit_sha(&self, repo: &str, rev: &str) -> Result<Option<String>> {

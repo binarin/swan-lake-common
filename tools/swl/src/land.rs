@@ -3376,6 +3376,7 @@ mod tests {
                     status: "running".into(),
                     prettyref: Some("#7".into()),
                     commit_sha: head.into(),
+                    number: 0,
                     html_url: String::new(),
                 })
                 .into_iter()

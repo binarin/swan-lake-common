@@ -32,7 +32,9 @@ yourself.
 - `swl ci log swan-lake#12 <job>`: that job's log; a job id, its name, or
   a part of the name that only it has.
 - `<repo>@<commit>` reads a commit's runs, `<repo> --run <id>` one run, by
-  the API id that `swl ci log` lists (not the number in its web URL).
+  the API id that `swl ci log` lists.
+- A run's web URL (`.../actions/runs/R`) reads that run; with `/jobs/N`,
+  that job's log; with `/attempt/M` too, that attempt's.
 
 ## Writing
 
