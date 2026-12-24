@@ -19,11 +19,12 @@
   #   md RAID1 /dev/md/root over /dev/mapper/cryptroot0 and cryptroot1, with
   #   a write-intent bitmap; btrfs on /dev/md/root.
   #
-  # The LUKS devices share the passphrase and the JWE and are unlocked as common's
-  # encrypted-root module describes: by the TPM 2.0 through clevis, or by the
-  # passphrase typed over SSH in the initrd as a fallback. systemd-cryptsetup
-  # keeps a typed passphrase in the kernel keyring for a while and tries it on
-  # the devices still waiting, so one that opens them all is typed once.
+  # The LUKS devices share the passphrase and the JWE and are unlocked as
+  # common's encrypted-root module describes: by the TPM 2.0 through clevis,
+  # or by the passphrase typed over SSH in the initrd as a fallback.
+  # systemd-cryptsetup keeps a typed passphrase in the kernel keyring for a
+  # while and tries it on the devices still waiting, so one that opens them
+  # all is typed once.
   #
   # A machine may add LUKS devices of its own on other disks, such as a data
   # pool's, to `swanLake.encryptedRoot.luksDevices`, formatted with the same
@@ -65,9 +66,9 @@
   # mounted lands in its empty mount point on the root, hidden once the disk
   # is back. To install GRUB on both again by hand:
   #   NIXOS_INSTALL_BOOTLOADER=1 install-grub-on-disks
-  # GRUB's menu lets the console edit the kernel command line, which "uefi"
-  # mode keeps systemd-boot's editor from: once clevis unlocks unattended,
-  # such as init=/bin/sh is a root shell for anyone at the console.
+  # GRUB's menu lets anyone at the console edit the kernel command line,
+  # which "uefi" mode keeps systemd-boot's editor from: once clevis unlocks
+  # unattended, adding init=/bin/sh there gives them a root shell.
   #
   # Either disk may be missing at boot. Both LUKS devices are `nofail` in the
   # initrd's crypttab, so the boot waits for neither. udev assembles the array
