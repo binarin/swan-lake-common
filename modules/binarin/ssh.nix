@@ -18,7 +18,7 @@
             options = {
               remoteShell = lib.mkOption {
                 type = lib.types.str;
-                default = "mosh";
+                default = "ssh -t";
                 description = "Command that logs in to the host, given the host name.";
               };
               overrides = lib.mkOption {
