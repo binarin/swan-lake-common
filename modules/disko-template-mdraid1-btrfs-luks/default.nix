@@ -1,36 +1,73 @@
 { self, inputs, ... }:
 {
   # Two disks mirrored by md RAID1, under one btrfs with the subvolumes of
-  # disko-template-single-btrfs. Each disk holds an ESP and a LUKS partition;
-  # the two LUKS devices are the members of the md array `root`:
+  # disko-template-single-btrfs. Each disk holds what it boots from and a
+  # LUKS partition; the two LUKS devices are the members of the md array
+  # `root`. `swanLake.mdraid1.boot` chooses the boot:
   #
-  #   disk0: 1G ESP on /boot  (partition label disk-disk0-ESP),
-  #          LUKS `cryptroot0` (partition label disk-disk0-luks)
-  #   disk1: 1G ESP on /boot1 (partition label disk-disk1-ESP),
-  #          LUKS `cryptroot1` (partition label disk-disk1-luks)
+  #   "uefi" (the default), systemd-boot:
+  #     disk0: 1G ESP on /boot  (partition label disk-disk0-ESP),
+  #            LUKS `cryptroot0` (partition label disk-disk0-luks)
+  #     disk1: 1G ESP on /boot1 (partition label disk-disk1-ESP),
+  #            LUKS `cryptroot1` (partition label disk-disk1-luks)
+  #   "bios", GRUB from a legacy BIOS:
+  #     disk0: 1M BIOS boot partition (disk-disk0-bios),
+  #            1G vfat on /boot (disk-disk0-boot),
+  #            LUKS `cryptroot0` (disk-disk0-luks)
+  #     disk1: the same as disk-disk1-bios, disk-disk1-boot on /boot1 and
+  #            LUKS `cryptroot1` (disk-disk1-luks)
   #   md RAID1 /dev/md/root over /dev/mapper/cryptroot0 and cryptroot1, with
   #   a write-intent bitmap; btrfs on /dev/md/root.
   #
-  # UEFI only, no BIOS boot partition. The LUKS devices share the passphrase
-  # and the JWE and are unlocked as common's encrypted-root module describes:
-  # by the TPM 2.0 through clevis, or by the passphrase typed over SSH in the
-  # initrd as a fallback, where the agent asks once for each device.
+  # The LUKS devices share the passphrase and the JWE and are unlocked as common's
+  # encrypted-root module describes: by the TPM 2.0 through clevis, or by the
+  # passphrase typed over SSH in the initrd as a fallback. systemd-cryptsetup
+  # keeps a typed passphrase in the kernel keyring for a while and tries it on
+  # the devices still waiting, so one that opens them all is typed once.
   #
-  # A machine imports this module, enables systemd-boot and sets
-  # `disko.devices.disk.disk0.device`, `disko.devices.disk.disk1.device` and
+  # A machine may add LUKS devices of its own on other disks, such as a data
+  # pool's, to `swanLake.encryptedRoot.luksDevices`, formatted with the same
+  # passphrase (`swanLake.encryptedRoot.installPassphraseFile`). The initrd
+  # opens them with the root's, by the same JWE or typed passphrase, and they
+  # are `nofail` too: the root waits for none of them, and a missing one only
+  # stays closed.
+  #
+  # A machine imports this module and sets `disko.devices.disk.disk0.device`,
+  # `disko.devices.disk.disk1.device` and
   # `swanLake.encryptedRoot.initrdSsh.authorizedKeys`; it adds the drivers of
-  # its network cards to `boot.initrd.availableKernelModules`.
+  # its network cards to `boot.initrd.availableKernelModules`. In "uefi" mode
+  # it enables systemd-boot; in "bios" mode the template enables GRUB, and
+  # the devices must be stable names such as /dev/disk/by-id paths, as GRUB
+  # is installed on them.
   #
-  # systemd-boot is installed on disk0's ESP. After every bootloader install
-  # (`switch-to-configuration switch` or `boot`) the ESP on /boot is copied to
-  # the one on /boot1, files that /boot no longer has removed, so that disk1
-  # boots the same entries, through the firmware's fallback
+  # "uefi": systemd-boot is installed on disk0's ESP. After every bootloader
+  # install (`switch-to-configuration switch` or `boot`) the ESP on /boot is
+  # copied to the one on /boot1, files that /boot no longer has removed, so
+  # that disk1 boots the same entries, through the firmware's fallback
   # EFI/BOOT/BOOTX64.EFI as well. With `boot.loader.efi.canTouchEfiVariables`
   # the install also adds a UEFI boot entry "Linux Boot Manager (disk1)" for
   # systemd-boot on disk1's ESP when there is none, right after disk0's entry
   # in the boot order (or last); it never removes or reorders other entries.
   # When /boot1 is not mounted, the copy fails or the UEFI variables cannot be
   # read or written, the install warns and goes on; without /boot it fails.
+  #
+  # "bios": every bootloader install writes GRUB's menu, kernels and initrds
+  # to both /boot and /boot1 (`boot.loader.grub.mirroredBoots`), each menu
+  # finding its own filesystem, and then installs GRUB on each disk whose
+  # boot filesystem is mounted, into its BIOS boot partition with that
+  # filesystem as GRUB's directory: on a first install
+  # (NIXOS_INSTALL_BOOTLOADER=1), and later only when the GRUB package or the
+  # disk's device changed (recorded in grub/installed-on there). So the BIOS
+  # boots either disk alone; put both in its boot order. A disk whose boot
+  # filesystem is not mounted or whose device is missing is skipped with a
+  # warning, as is a failed GRUB install on one; the install fails only when
+  # neither disk has GRUB. What is written for a boot filesystem that is not
+  # mounted lands in its empty mount point on the root, hidden once the disk
+  # is back. To install GRUB on both again by hand:
+  #   NIXOS_INSTALL_BOOTLOADER=1 install-grub-on-disks
+  # GRUB's menu lets the console edit the kernel command line, which "uefi"
+  # mode keeps systemd-boot's editor from: once clevis unlocks unattended,
+  # such as init=/bin/sh is a root shell for anyone at the console.
   #
   # Either disk may be missing at boot. Both LUKS devices are `nofail` in the
   # initrd's crypttab, so the boot waits for neither. udev assembles the array
@@ -57,22 +94,33 @@
   #        mdadm /dev/md/root --fail /dev/mapper/cryptroot1 --remove /dev/mapper/cryptroot1
   #        cryptsetup close cryptroot1
   #   1. Copy the partition table of the surviving disk OTHER to it, give it
-  #      its own GUIDs and labels, and make its ESP:
+  #      its own GUIDs and labels, and make its ESP ("uefi"):
   #        sgdisk --replicate=/dev/NEW /dev/OTHER
   #        sgdisk --randomize-guids /dev/NEW
   #        sgdisk --change-name=1:disk-disk1-ESP --change-name=2:disk-disk1-luks /dev/NEW
   #        udevadm settle
   #        mkfs.vfat /dev/disk/by-partlabel/disk-disk1-ESP
+  #      or its boot filesystem ("bios"):
+  #        sgdisk --replicate=/dev/NEW /dev/OTHER
+  #        sgdisk --randomize-guids /dev/NEW
+  #        sgdisk --change-name=1:disk-disk1-bios --change-name=2:disk-disk1-boot --change-name=3:disk-disk1-luks /dev/NEW
+  #        udevadm settle
+  #        mkfs.vfat /dev/disk/by-partlabel/disk-disk1-boot
   #   2. Format its LUKS partition with the machine's passphrase, open it and
   #      add it to the array, which then rebuilds (see /proc/mdstat):
   #        cryptsetup luksFormat /dev/disk/by-partlabel/disk-disk1-luks
   #        cryptsetup open --allow-discards /dev/disk/by-partlabel/disk-disk1-luks cryptroot1
   #        mdadm /dev/md/root --add /dev/mapper/cryptroot1
-  #   3. Mount its ESP (boot.mount for disk0) and reinstall the bootloader,
-  #      which copies the ESP again (and, for disk0, puts systemd-boot back on
-  #      it):
+  #   3. "uefi": mount its ESP (boot.mount for disk0) and reinstall the
+  #      bootloader, which copies the ESP again (and, for disk0, puts
+  #      systemd-boot back on it):
   #        systemctl start boot1.mount
   #        NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot
+  #      "bios": set the machine's disko.devices.disk.disk1.device to the new
+  #      disk's /dev/disk/by-id path, mount its boot filesystem (boot.mount
+  #      for disk0) and deploy: the install writes the menu to it and puts
+  #      GRUB on the new device.
+  #        systemctl start boot1.mount
   #   The JWE stays valid, as the passphrase is the same. A UEFI boot entry
   #   left for the dead disk goes by hand (efibootmgr --bootnum NUM
   #   --delete-bootnum). The machine's disko.devices.disk.disk1.device names
@@ -85,27 +133,46 @@
       ...
     }:
     let
+      bootMode = config.swanLake.mdraid1.boot;
+      bios = bootMode == "bios";
       passwordFile = config.swanLake.encryptedRoot.installPassphraseFile;
-      espMountOptions = [
+      bootMountOptions = [
         "umask=0077"
         "nofail"
         "x-systemd.device-timeout=10s"
       ];
-      disk = luksName: espMountpoint: {
-        type = "disk";
-        content = {
-          type = "gpt";
-          partitions = {
+      bootFilesystem = mountpoint: {
+        type = "filesystem";
+        format = "vfat";
+        inherit mountpoint;
+        mountOptions = bootMountOptions;
+      };
+      bootPartitions =
+        mountpoint:
+        if bios then
+          {
+            bios = {
+              size = "1M";
+              type = "EF02";
+            };
+            boot = {
+              size = "1G";
+              content = bootFilesystem mountpoint;
+            };
+          }
+        else
+          {
             ESP = {
               size = "1G";
               type = "EF00";
-              content = {
-                type = "filesystem";
-                format = "vfat";
-                mountpoint = espMountpoint;
-                mountOptions = espMountOptions;
-              };
+              content = bootFilesystem mountpoint;
             };
+          };
+      disk = luksName: bootMountpoint: {
+        type = "disk";
+        content = {
+          type = "gpt";
+          partitions = bootPartitions bootMountpoint // {
             luks = {
               size = "100%";
               content = {
@@ -137,7 +204,60 @@
         '';
       };
 
-      # Run after every bootloader install: see the comment above.
+      # "bios": run after GRUB's menus are written, see the comment above.
+      grubTargets = [
+        {
+          path = "/boot";
+          inherit (config.disko.devices.disk.disk0) device;
+        }
+        {
+          path = "/boot1";
+          inherit (config.disko.devices.disk.disk1) device;
+        }
+      ];
+      installGrubOnDisks = pkgs.writeShellApplication {
+        name = "install-grub-on-disks";
+        runtimeInputs = [
+          pkgs.coreutils
+          pkgs.util-linux
+        ];
+        text = ''
+          grub=${config.system.build.grub}
+          installed=0
+          if [ "$(findmnt -n -o MAJ:MIN /boot || true)" = "$(findmnt -n -o MAJ:MIN /boot1 || echo none)" ]; then
+            echo "error: /boot and /boot1 are the same partition" >&2
+            exit 1
+          fi
+          while read -r path device; do
+            if ! mountpoint -q "$path"; then
+              echo "warning: $path is not mounted: GRUB on $device is not updated" >&2
+              continue
+            fi
+            if [ ! -b "$device" ]; then
+              echo "warning: no disk $device: GRUB is not installed on it" >&2
+              continue
+            fi
+            want="$grub $device"
+            if [ "''${NIXOS_INSTALL_BOOTLOADER:-}" = 1 ] || [ "$(cat "$path/grub/installed-on" 2>/dev/null || true)" != "$want" ]; then
+              echo "installing GRUB on $device for $path..." >&2
+              if ! "$grub/bin/grub-install" --target=i386-pc --boot-directory="$path" "$device"; then
+                echo "warning: installing GRUB on $device failed: it may not boot this generation" >&2
+                continue
+              fi
+              printf '%s\n' "$want" >"$path/grub/installed-on"
+              sync --file-system "$path"
+            fi
+            installed=$((installed + 1))
+          done <<'EOF'
+          ${lib.concatMapStrings (t: "${t.path} ${t.device}\n") grubTargets}EOF
+          if [ "$installed" = 0 ]; then
+            echo "error: GRUB is on neither disk" >&2
+            exit 1
+          fi
+        '';
+      };
+
+      # "uefi": run after every bootloader install, see the comment above.
       copyEspToBoot1 = pkgs.writeShellApplication {
         name = "copy-esp-to-boot1";
         runtimeInputs = [
@@ -233,63 +353,106 @@
       key = "swan-lake-common.modules.nixos.disko-template-mdraid1-btrfs-luks";
       imports = [ self.nixosModules.encrypted-root ];
 
-      assertions = [
-        {
-          assertion = config.boot.loader.systemd-boot.enable;
-          message = "disko-template-mdraid1-btrfs-luks copies the ESP to /boot1 on systemd-boot installs only: enable boot.loader.systemd-boot";
-        }
-      ];
-
-      swanLake.encryptedRoot.luksDevices = [
-        "cryptroot0"
-        "cryptroot1"
-      ];
-
-      disko.devices.disk.disk0 = disk "cryptroot0" "/boot";
-      disko.devices.disk.disk1 = disk "cryptroot1" "/boot1";
-
-      disko.devices.mdadm.root = {
-        type = "mdadm";
-        level = 1;
-        # mdadm --create asks whether to add one otherwise.
-        extraArgs = [ "--bitmap=internal" ];
-        content = {
-          type = "btrfs";
-          # The subvolumes of disko-template-single-btrfs.
-          subvolumes = {
-            "/root" = {
-              mountpoint = "/";
-              # The initrd's default device timeout would give up on the
-              # array while the passphrase is still being typed.
-              mountOptions = [
-                "compress=zstd"
-                "x-systemd.device-timeout=0"
-              ];
-            };
-            "/nix" = {
-              mountpoint = "/nix";
-              mountOptions = [
-                "compress=zstd"
-                "noatime"
-              ];
-            };
-            "/var/lib/docker" = {
-              mountpoint = "/var/lib/docker";
-              mountOptions = [ "compress=zstd" ];
-            };
-          };
-        };
+      options.swanLake.mdraid1.boot = lib.mkOption {
+        type = lib.types.enum [
+          "uefi"
+          "bios"
+        ];
+        default = "uefi";
+        description = ''
+          How the machine boots: "uefi", systemd-boot on an ESP per disk,
+          which the machine enables; or "bios", GRUB from a legacy BIOS, a
+          BIOS boot partition and a boot filesystem per disk, which the
+          template enables.
+        '';
       };
 
-      boot.initrd.luks.devices = lib.genAttrs config.swanLake.encryptedRoot.luksDevices (_: {
-        crypttabExtraOpts = [ "nofail" ];
-      });
+      config = lib.mkMerge [
+        {
+          swanLake.encryptedRoot.luksDevices = [
+            "cryptroot0"
+            "cryptroot1"
+          ];
 
-      boot.swraid.mdadmConf = "PROGRAM ${lib.getExe logMdEvent}";
+          disko.devices.disk.disk0 = disk "cryptroot0" "/boot";
+          disko.devices.disk.disk1 = disk "cryptroot1" "/boot1";
 
-      boot.loader.systemd-boot.extraInstallCommands = lib.getExe copyEspToBoot1;
-      # To copy the ESP again by hand.
-      environment.systemPackages = [ copyEspToBoot1 ];
+          disko.devices.mdadm.root = {
+            type = "mdadm";
+            level = 1;
+            # mdadm --create asks whether to add one otherwise.
+            extraArgs = [ "--bitmap=internal" ];
+            content = {
+              type = "btrfs";
+              # The subvolumes of disko-template-single-btrfs.
+              subvolumes = {
+                "/root" = {
+                  mountpoint = "/";
+                  # The initrd's default device timeout would give up on the
+                  # array while the passphrase is still being typed.
+                  mountOptions = [
+                    "compress=zstd"
+                    "x-systemd.device-timeout=0"
+                  ];
+                };
+                "/nix" = {
+                  mountpoint = "/nix";
+                  mountOptions = [
+                    "compress=zstd"
+                    "noatime"
+                  ];
+                };
+                "/var/lib/docker" = {
+                  mountpoint = "/var/lib/docker";
+                  mountOptions = [ "compress=zstd" ];
+                };
+              };
+            };
+          };
+
+          boot.initrd.luks.devices = lib.genAttrs config.swanLake.encryptedRoot.luksDevices (_: {
+            crypttabExtraOpts = [ "nofail" ];
+          });
+
+          boot.swraid.mdadmConf = "PROGRAM ${lib.getExe logMdEvent}";
+        }
+
+        (lib.mkIf (!bios) {
+          assertions = [
+            {
+              assertion = config.boot.loader.systemd-boot.enable;
+              message = "disko-template-mdraid1-btrfs-luks copies the ESP to /boot1 on systemd-boot installs only: enable boot.loader.systemd-boot";
+            }
+          ];
+
+          boot.loader.systemd-boot.extraInstallCommands = lib.getExe copyEspToBoot1;
+          # To copy the ESP again by hand.
+          environment.systemPackages = [ copyEspToBoot1 ];
+        })
+
+        (lib.mkIf bios {
+          assertions = [
+            {
+              assertion = !config.boot.loader.systemd-boot.enable;
+              message = "disko-template-mdraid1-btrfs-luks boots with GRUB in swanLake.mdraid1.boot = \"bios\": disable boot.loader.systemd-boot";
+            }
+          ];
+
+          boot.loader.grub = {
+            enable = true;
+            # disko names each disk with a BIOS boot partition here, which
+            # would make one boot path of both.
+            devices = lib.mkForce [ ];
+            # The menus only: install-grub-on-disks installs GRUB itself.
+            mirroredBoots = map (t: {
+              inherit (t) path;
+              devices = [ "nodev" ];
+            }) grubTargets;
+            extraInstallCommands = lib.getExe installGrubOnDisks;
+          };
+          environment.systemPackages = [ installGrubOnDisks ];
+        })
+      ];
     };
 
   perSystem =
@@ -506,7 +669,93 @@
           actual = summarize (evalWith [ { swanLake.encryptedRoot.clevisSecretFile = jwe; } ]);
           expected = expectedWith true;
         };
+        bios = {
+          actual = summarizeBios (evalWith [ biosModule ]);
+          expected = expectedBiosWith false;
+        };
+        bios-with-clevis = {
+          actual = summarizeBios (evalWith [
+            biosModule
+            { swanLake.encryptedRoot.clevisSecretFile = jwe; }
+          ]);
+          expected = expectedBiosWith true;
+        };
       };
+
+      biosModule = {
+        swanLake.mdraid1.boot = "bios";
+        boot.loader.systemd-boot.enable = lib.mkForce false;
+      };
+      summarizeBios =
+        config:
+        summarize config
+        // {
+          grub = {
+            inherit (config.boot.loader.grub) enable;
+            mirroredBoots = map (b: { inherit (b) path devices; }) config.boot.loader.grub.mirroredBoots;
+            extraInstallCommands =
+              builtins.match (storePathOf "install-grub-on-disks") config.boot.loader.grub.extraInstallCommands
+              != null;
+          };
+        };
+      expectedBiosWith =
+        clevis:
+        let
+          uefi = expectedWith clevis;
+          boot = partLabel: uefi.fileSystems."/boot" // { device = "/dev/disk/by-partlabel/${partLabel}"; };
+          partitions = disk: {
+            bios = {
+              size = "1M";
+              type = "EF02";
+              label = "disk-${disk}-bios";
+            };
+            boot = {
+              size = "1G";
+              type = "8300";
+              label = "disk-${disk}-boot";
+            };
+            inherit (uefi.partitions.${disk}) luks;
+          };
+        in
+        uefi
+        // {
+          fileSystems = uefi.fileSystems // {
+            "/boot" = boot "disk-disk0-boot";
+            "/boot1" = boot "disk-disk1-boot";
+          };
+          partitions = {
+            disk0 = partitions "disk0";
+            disk1 = partitions "disk1";
+          };
+          extraInstallCommands = false;
+          grub = {
+            enable = true;
+            mirroredBoots = [
+              {
+                path = "/boot";
+                devices = [ "nodev" ];
+              }
+              {
+                path = "/boot1";
+                devices = [ "nodev" ];
+              }
+            ];
+            extraInstallCommands = true;
+          };
+        };
+      biosConfig = evalWith [ biosModule ];
+      biosFailedAssertions = failedAssertions biosConfig;
+      biosWithSystemdBootRejected = lib.any (lib.hasInfix "disable boot.loader.systemd-boot") (
+        failedAssertions (evalWith [ { swanLake.mdraid1.boot = "bios"; } ])
+      );
+      # A machine's own LUKS device beside the root's, as for a data pool.
+      extraDevice =
+        (evalWith [
+          {
+            swanLake.encryptedRoot.luksDevices = [ "cryptdata0" ];
+            boot.initrd.luks.devices.cryptdata0.device = "/dev/disk/by-partlabel/disk-data0-luks";
+          }
+        ]).boot.initrd.luks.devices.cryptdata0.crypttabExtraOpts;
 
       failures = lib.filterAttrs (_: c: c.actual != c.expected) cases;
       failedAssertions = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
@@ -551,6 +800,21 @@
         ) "disko-template-mdraid1-btrfs-luks: warnings: ${builtins.toJSON baseConfig.warnings}";
         assert lib.assertMsg withoutSystemdBootRejected
           "disko-template-mdraid1-btrfs-luks: a machine without systemd-boot is not rejected";
+        assert lib.assertMsg (biosFailedAssertions == [ ] && biosConfig.warnings == [ ])
+          "disko-template-mdraid1-btrfs-luks: bios: ${
+            builtins.toJSON [
+              biosFailedAssertions
+              biosConfig.warnings
+            ]
+          }";
+        assert lib.assertMsg biosWithSystemdBootRejected
+          "disko-template-mdraid1-btrfs-luks: bios with systemd-boot is not rejected";
+        assert lib.assertMsg (
+          lib.sort lib.lessThan extraDevice == [
+            "nofail"
+            "tries=0"
+          ]
+        ) "disko-template-mdraid1-btrfs-luks: a machine's own LUKS device: ${builtins.toJSON extraDevice}";
         pkgs.writeText "disko-template-mdraid1-btrfs-luks-check.json" (
           builtins.toJSON (lib.mapAttrs (_: c: c.actual) cases)
         );
