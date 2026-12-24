@@ -71,6 +71,7 @@ mod opt;
 mod owned;
 
 pub(crate) use end::{SETS_FILE, machines_on};
+pub(crate) use level::{Levelling, NotLevel, levelling, merge_level, merge_lines};
 pub(crate) use opt::{Opt, set_machines};
 
 use level::Level;
@@ -610,6 +611,16 @@ impl Consumer {
         Ok(out)
     }
 
+    /// The declared sources (common's GitHub mirror) of its experiment
+    /// inputs declared at common's `branch`.
+    pub(crate) fn next_sources(&self, branch: &str) -> BTreeSet<String> {
+        self.next
+            .iter()
+            .filter(|i| i.branch.as_deref() == Some(branch))
+            .filter_map(|i| i.declared_source.clone())
+            .collect()
+    }
+
     /// Its experiment inputs (`common-next…`) that `flake.nix` declares at
     /// common's `branch`, as its base locks them.
     pub(crate) fn inputs_at(&self, branch: &str) -> Vec<String> {
@@ -1121,8 +1132,8 @@ pub(crate) fn promotion_target_of(
 /// common's head in the train, `rev`, as [`relock`] takes it: each root
 /// input of common (`common`), and each idle experiment input (declared at
 /// `promoted`, the branch common is promoted to, and locked at a rev of a
-/// `common` input), not at `rev` yet; a running experiment's input stays,
-/// as `swl check` wants it. Forward moves only, asked of `common_src`: an
+/// `common` input), not at `rev` yet; a running experiment's input is
+/// [`train_next_moves`]'s. Forward moves only, asked of `common_src`: an
 /// input that `rev` does not descend from stays, with a line in the log of
 /// why.
 pub(crate) fn train_moves(
@@ -1153,6 +1164,39 @@ pub(crate) fn train_moves(
             continue;
         }
         moves.push((i.name, i.locked, rev.to_string()));
+    }
+    Ok(moves)
+}
+
+/// What a merge train's closing commit moves in the consumer lock `lock` to
+/// the train's experiment legs, `heads` (each running experiment's branch
+/// of common, with its head in the train), as [`relock`] takes it: each
+/// experiment input (`common-next…`) declared at one of those branches and
+/// not at its head yet. Forward moves only, as [`train_moves`].
+pub(crate) fn train_next_moves(
+    config: &Config,
+    lock: &Value,
+    heads: &BTreeMap<String, String>,
+    common_src: &Path,
+) -> Result<Vec<(String, Value, String)>> {
+    let mut moves = Vec::new();
+    for i in next_inputs(config, lock) {
+        let Some(head) = i.branch.as_ref().and_then(|b| heads.get(b)) else {
+            continue;
+        };
+        if i.rev == *head {
+            continue;
+        }
+        if !is_ancestor(common_src, &i.rev, head) {
+            tracing::warn!(
+                input = %i.name,
+                locked = %i.rev,
+                %head,
+                "not relocked to the experiment's leg: not a forward move"
+            );
+            continue;
+        }
+        moves.push((i.name, i.locked, head.clone()));
     }
     Ok(moves)
 }

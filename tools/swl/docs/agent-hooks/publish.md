@@ -70,7 +70,7 @@ mr = 7
   every change that waits only on the owner or CI (`WIP:` drafts too):
   publish only what is meant to land. The lander moves the views to
   master after each landing. Not for agents: report the MRs and stop;
-  never push `swl-train/*` or touch the train MRs.
+  never push `swl-train*/*` or touch the train MRs.
 
 ## After publishing
 

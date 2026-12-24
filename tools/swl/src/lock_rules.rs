@@ -22,7 +22,11 @@
 //!   locked at the merge base as `common` is) moved as in (ii), but to the
 //!   head of common's leg (`swl-train/swan-lake-common`) instead of a rev in
 //!   its declared branch: the closing commit of the train, which lands
-//!   common with it. On the leg, another rev is refused.
+//!   common with it. On the leg, another rev is refused. A running
+//!   experiment's input (`common-next…` declared at another branch of
+//!   common) may move so to the head of that experiment's leg in the train
+//!   (`swl-train-next/<branch>`), which lands on its branch with common;
+//!   another rev of it is judged as in (ii).
 //!
 //! Besides: no other root input was removed, only a landing or a retarget
 //! adds one, nothing else in the lock changed (`lock_change::verify`), and
@@ -720,7 +724,45 @@ impl Rules<'_> {
             self.train_relock(root, leg, &new_rev, &source, out);
             return;
         }
+        if old_rev != new_rev
+            && let Some(leg) = self.train_leg
+            && pin_policy::is_next_name(root)
+            && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
+            && let Ok(Some(d)) = &decl
+            && !d.changed
+            && let Some(experiment) = d.branch.as_deref()
+            && self.train_next_relock(root, leg, experiment, &new_rev, &source, out)
+        {
+            return;
+        }
         self.declared_branch(root, decl, &new_rev, &source, out);
+    }
+
+    /// Rule (iv) for a running experiment's input `root`, declared at
+    /// common's `experiment` branch: whether `rev` is the head of that
+    /// experiment's leg in the train, noted so.
+    fn train_next_relock(
+        &self,
+        root: &str,
+        leg: &str,
+        experiment: &str,
+        rev: &str,
+        source: &Source,
+        out: &mut Judgement,
+    ) -> bool {
+        let on = train::experiment_branch(experiment);
+        let at_head = self
+            .history
+            .branch_head(source, &on)
+            .is_ok_and(|head| head == rev);
+        if at_head {
+            out.notes.push(format!(
+                "{root}: {} is the head of {on} of {source}: the train's relock on {leg}, \
+                 {experiment} level with common",
+                short(rev)
+            ));
+        }
+        at_head
     }
 
     /// Whether the input `root` of common, declared as `decl`, moves with
@@ -1302,6 +1344,71 @@ mod tests {
         fails(
             &judge_on(&lock(), &nixpkgs, Some("swl-train/swan-lake"), &h2),
             "is not in nixos-unstable of github:NixOS/nixpkgs",
+        );
+    }
+
+    #[test]
+    fn a_train_leg_relocks_a_running_experiment_to_the_head_of_its_leg() {
+        // common at a; common-next runs the experiment sl-1-exp at c, whose
+        // leg in the train is at e, a merge ahead of c not on sl-1-exp yet.
+        let mut old = lock();
+        old["nodes"]["root"]["inputs"]["common-next"] = json!("next");
+        old["nodes"]["next"] = old["nodes"]["common"].clone();
+        old["nodes"]["next"]["original"]["ref"] = json!("sl-1-exp");
+        set_rev(&mut old, "next", 'c');
+        let mut new = old.clone();
+        set_rev(&mut new, "next", 'e');
+        let mut h = history();
+        h.pairs.push((rev('c'), rev('e')));
+        let common = "github:binarin/swan-lake-common".to_string();
+        h.tips.insert((common.clone(), "sl-1-exp".into()), rev('c'));
+        let leg = (common, "swl-train-next/sl-1-exp".to_string());
+        h.tips.insert(leg.clone(), rev('e'));
+        let declared = |name: &str, new: bool| match name {
+            "common-next" => Ok(Some(Declaration {
+                branch: Some("sl-1-exp".into()),
+                changed: false,
+                plain_original: None,
+            })),
+            other => declared(other, new),
+        };
+        let judge = |train_leg: Option<&str>, h: &FakeHistory| {
+            let api = Api(BTreeMap::new());
+            let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
+            Rules {
+                old: &old,
+                new: &new,
+                removed: &BTreeMap::new(),
+                declared: &declared,
+                api: &api,
+                history: h,
+                names_repo: &names_repo,
+                relock: &relock,
+                train_leg,
+            }
+            .judge()
+            .unwrap()
+        };
+        let j = judge(Some("swl-train/swan-lake"), &h);
+        ok(&j);
+        assert!(
+            j.notes.iter().any(|n| n
+                == "common-next: eeeeeeeeeeee is the head of swl-train-next/sl-1-exp of \
+                    github:binarin/swan-lake-common: the train's relock on swl-train/swan-lake, \
+                    sl-1-exp level with common"),
+            "{:?}",
+            j.notes
+        );
+        // Off this repo's own leg the rev must be in the experiment's branch.
+        fails(
+            &judge(None, &h),
+            "common-next: eeeeeeeeeeee is not in sl-1-exp of github:binarin/swan-lake-common",
+        );
+        // Another rev than its leg's head: judged as a forward move alone.
+        h.tips.insert(leg, rev('c'));
+        fails(
+            &judge(Some("swl-train/swan-lake"), &h),
+            "common-next: eeeeeeeeeeee is not in sl-1-exp of github:binarin/swan-lake-common",
         );
     }
 

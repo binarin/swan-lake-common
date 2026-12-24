@@ -58,7 +58,7 @@ const FINISHED_KEPT: usize = 50;
 /// queue that this swl writes would not read right in a swl of the format
 /// before (a new kind of state, a field whose meaning changes), so that
 /// such a swl says to update instead of misreading it.
-pub(crate) const FORMAT: u32 = 2;
+pub(crate) const FORMAT: u32 = 3;
 
 /// The queue file is from a newer swl, of format `format`, which this one
 /// cannot read.

@@ -277,6 +277,7 @@ fn serve(
         &paths.umbrella,
         &reader,
         writer,
+        &history,
         trains_lock,
         restart,
         log.sink(),
@@ -413,6 +414,10 @@ fn report(log: &Log, event: Event) {
             Some(&name),
             "queued again: swl land changed it while its run was in flight",
         ),
+        Event::Notice { summary, body } => {
+            log.line(Some("train"), &format!("notified: {summary}: {body}"));
+            notify(log, &summary, &body);
+        }
     }
 }
 

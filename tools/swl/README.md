@@ -88,7 +88,7 @@ swl check                                 # CI: the MR or master gate
 swl ci env                                # CI: nix wrapper with the MR overrides
 swl ci log swan-lake#12 [JOB] [--full]    # CI's runs and jobs at the MR's head, the failed jobs' logs (or JOB's); with fj's login, read-only
 swl finalize [--wait]                     # landed entries -> one lock commit
-swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander's merge train: a leg per repo, one CI round each, merge commits on master, consumers relocked, common promoted, no bump MRs; returns at once
+swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander's merge train: a leg per repo, one CI round each, merge commits on master, consumers relocked, common promoted, running experiments levelled, no bump MRs; returns at once
 swl land swan-lake#12 nixos-config#20     # a shared change (swan-lake#12 names swan-lake-common#5) and an unrelated MR: one train
 swl land --direct [--force] swan-lake#12  # on its own: merges, promotes, finalizes, the owner pushing each MR to its base, first in its lane; --force implies --direct; cancels a running train not yet landing
 swl land [swan-lake#12] --follow          # queued, then the lander's queue live until it has no work; -f for short; Ctrl-C ends only the view
@@ -1441,10 +1441,11 @@ locked <rev> by N`, compared in common's source as `status` compares (see
 [Status](#status); with a rev not there, `<experiment> locked <rev>
 against <common> locked <rev>: unknown (<rev> is not in the local
 repo)`). So an experiment that common moved ahead of shows without any
-workspace: a running experiment that `swl bump` could not keep level (it
-stopped, see [Bump](#bump)), or an input that bump does not move (declared
-at a rev). For this, `ls` fetches the base remote of every repo of the
-config (unless `--no-fetch`), also without workspaces or open MRs. A repo
+workspace: a running experiment that neither a merge train nor `swl bump`
+could keep level (left out or stopped, see [Merge trains](#merge-trains)
+and [Bump](#bump)), or an input that neither moves (declared at a rev).
+For this, `ls` fetches the base remote of every repo of the config (unless
+`--no-fetch`), also without workspaces or open MRs. A repo
 that cannot be read (its base names no remote, its fetch fails, its base is
 not known) is a line `<repo>: unknown (<reason>)`, and the others are read;
 a repo that does not lock common is left out. The section is left out when
@@ -2066,11 +2067,15 @@ Exit status 1 with one line per problem.
       branch: the train's closing commit, which lands common with it. The
       input is `common`, or an idle `common-next…`: declared at the branch a
       `common` input is declared at, and locked at the merge base at that
-      input's rev (a running experiment's keeps (ii) and (iii)). On that
-      leg, a rev other than that head is refused. On any other branch,
-      another repo's leg or another `swl-train/…` included, the move needs
-      (ii). On master, after the train landed, the rev is in
-      `swan-lake-current`.
+      input's rev. On that leg, a rev other than that head is refused. A
+      running experiment's input (a `common-next…` declared at another
+      branch of common) may move so too, its declaration unchanged, to the
+      head of `swl-train-next/<branch>`, the experiment's leg in the train,
+      which lands on `<branch>` with common; any other rev of it keeps
+      (ii) and (iii). On any other branch, another repo's leg or another
+      `swl-train/…` included, the move needs (ii). On master, after the
+      train landed, the rev is in `swan-lake-current` (and an experiment's
+      in its branch).
 
     Besides, no other root input was removed, only a landing or a retarget
     adds one, a reformatted lock is not a change, nothing else in the lock
@@ -2789,10 +2794,10 @@ executable) makes the lander restart: it lets the run in flight end,
 writes the queue and exits, and the client starts its own swl as the next
 lander, which waits for the old one's lock.
 
-`queue.json` names its format (`"format": 2`; a file without one is of
+`queue.json` names its format (`"format": 3`; a file without one is of
 the running swl's). A swl that finds a newer format than its own reads
 nothing and changes nothing: `swl land` (also `--drop` and `--follow`)
-fails with `the lander queue is from a newer swl (format 3): update swl`,
+fails with `the lander queue is from a newer swl (format 4): update swl`,
 without saying hello to the lander (which would restart it as the older
 swl), and `swl ls` says so in place of the queue. A lander that finds it
 leaves it be, without work, until the newer swl's hello restarts it.
@@ -2967,13 +2972,14 @@ locks common), and any other repo with an MR aboard. A leg is the branch
 in queue order, `Merge <repo>#<n>: <title>` (the MR's URL as the body),
 common's MRs in common's leg. MR branches are never rebased: an MR need
 not be on its base to land. A consumer's leg ends in swl's closing
-commit, `swl: train <n>: relock <inputs> to <rev>` (`; remove swl.toml`):
-it relocks `common`, and an idle `common-next…` (one locked like `common`,
-declared at `swan-lake-current`), to common's head in the train, as
-`swl check` relocks (`nix flake lock` from the lock, the moved inputs
-overridden to their new rev, nothing else changed; a running experiment
-is left as it is, to `swl bump` or `swl experiment`), and it deletes the
-`swl.toml` the merges brought (a leg of another repo deletes it too). An
+commit, `swl: train <n>: relock <inputs> to <rev>[, <input> to <rev>]`
+(`; remove swl.toml`): it relocks `common`, and an idle `common-next…`
+(one locked like `common`, declared at `swan-lake-current`), to common's
+head in the train, and each running experiment's input to the head of
+that experiment's leg (below), as `swl check` relocks (`nix flake lock`
+from the lock, the moved inputs overridden to their new rev, nothing else
+changed), and it deletes the `swl.toml` the merges brought (a leg of
+another repo deletes it too). An
 add/add conflict on `swl.toml` (two MRs that each add one) is no
 conflict: the merge drops it. Nor is a bump of `tools/swl/version.nix` on
 both sides: swl's merge driver merges it (see [Version](#version)). A merely lagging consumer, with no MR
@@ -3007,6 +3013,32 @@ head on `swl-train/swan-lake-common` (`waits for <url> to have <rev>`).
 Trains are numbered (`train 3`) and logged as `[train]`, each change's
 lines under its own name.
 
+Every train levels each running experiment (a branch of common that a
+consumer's master locks as `common-next…`, see [Experiment](#experiment))
+whose branch lacks common's head in the train, also when no MR of common
+is aboard (an experiment left behind by an earlier landing): an
+experiment already level has no leg. Its leg is the branch with common's
+head merged in, `Merge master (<rev>) into <branch>`, as `swl bump`
+levels it (see [Bump](#bump)): never a rebase, its `flake.lock` a
+relock of the branch's own, each root input decided three ways, so that
+its `swan-lake-next/<X>` pins stay; or common's head itself when that has
+the branch. Its inputs are not moved: moving common's fork inputs or an
+experiment's `swan-lake-next…` inputs stays `swl bump`'s. The leg is
+pushed as `swl-train-next/<branch>` (and waited for in its inputs'
+declared sources, as common's leg is) for the consumers' closing commits
+to relock to; the experiment's branch itself is not touched until the
+train lands. Nothing experimental gates the train: the leg has no CI of
+its own and no train MR. An experiment that does not come level by a
+merge is left out of the train, as it is, its inputs not relocked: its
+branch is gone, it does not contain a rev a consumer locks it at, the
+merge conflicts in a file other than `flake.lock`, or the locks do not
+merge as `swl bump` merges them. The owner is notified once per train
+(`swl land: train 3: experiment <branch> not levelled | <why>; … merge
+master into <branch> by hand and push it, then swl bump`), the train's
+row in `swl ls` has a sub-row `<branch>  not levelled`, and the train goes
+on to land. A levelled experiment's sub-row is `<branch>  levelled  at
+<rev>, level with <rev>; common-next of swan-lake; no CI gate`.
+
 A change boards whole or not at all: the entries that share an MR (their
 own, or one their `swl.toml` names, read from the MR's head as the train
 is built, so that a republished `swl.toml` counts) or land with one another, and the
@@ -3034,7 +3066,10 @@ While its CI runs, each look fetches every repo's master and reads the
 train's MRs. When a master moved (a landing, `--direct`, any push), an
 MR's head moved or it closed, or an entry left the queue (dropped, or
 queued again with `--direct`), the train is built again with its entries
-and whatever was queued meanwhile; nothing is notified. A leg that comes
+and whatever was queued meanwhile; nothing is notified. So it is when the
+branch of an experiment the train levels moves (a commit pushed to it):
+its leg is made again from the new tip, and the consumers relocked to
+that. A leg that comes
 out as it was (its master, MRs and relock unchanged) keeps its head and
 its CI result: common's master moved, every leg is built again and every
 CI runs again (the consumers relock to the new head); only a consumer's
@@ -3053,9 +3088,12 @@ owner queues them again for another train, or each alone.
 
 Green in every leg (the combined status of each head): every master is
 fetched again, and one that moved pushes nothing: the train is built
-again. Then common's master and `swan-lake-current` are pushed to
-common's head in one `git push --atomic` (so common never lands
-unpromoted; a refusal parks the train's changes for the owner), then each
+again, as when a levelled experiment's branch moved. Then common's master
+and `swan-lake-current` are pushed to common's head, and each levelled
+experiment's branch to its leg's head, in one `git push --atomic`, each a
+fast-forward (so common never lands unpromoted, and a consumer never
+locks an experiment rev its branch lacks; a refusal parks the train's
+changes for the owner), then each
 other leg's master, fast-forward, never forced: the owner's pushes, as
 `--direct` pushes. A leg whose push meets a master that moved since rolls
 forward: the legs pushed stay landed, that leg is rebuilt on its new
@@ -3945,7 +3983,11 @@ An experiment is a branch of common that a consumer's base locks as a
 `common-next…` input (swan-lake's `common-next`), other than the promotion
 branch and master (see [Landing](#landing)), with its common MR into master;
 its own inputs may point at forks' `swan-lake-next/<X>` branches (see
-[Fork](#fork)). `swl bump` keeps it level with common (see [Bump](#bump)).
+[Fork](#fork)). Every merge train levels it with what lands, in the same
+CI round, and relocks its consumers' inputs (see [Merge
+trains](#merge-trains)); `swl bump` levels it too, and moves its
+`swan-lake-next/<X>` inputs forward (see [Bump](#bump)). Since the train
+pushes its branch, fetch before more work on it.
 `swl experiment start` starts it, `opt-in` and `opt-out` move machines
 onto it and off it, `promote` ends it with its promotion, `abandon` without
 one. Each is stateless and rerunnable as `land` is: each run reads the

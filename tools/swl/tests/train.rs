@@ -13,7 +13,11 @@
 //! long the train and each MR took; two bumps of swl's version merge with
 //! swl's driver into one past both;
 //! `swl land --all` takes what is ready and says why the rest is left out,
-//! and the lander moves the views after a train lands.
+//! and the lander moves the views after a train lands; a running experiment
+//! is levelled in the train (also without a change of common), its consumer
+//! input relocked to its leg, which `swl check` accepts, its branch pushed
+//! with common's master and the train rebuilt when it moves; one that
+//! conflicts is left out, notified, and the train lands without it.
 
 mod support;
 
@@ -71,10 +75,15 @@ impl Trains {
     /// then the commit of its `swl.toml`, which names common's MR `common`
     /// as `lib`. Returns its head.
     fn shared_mr(&self, repo: &str, n: u64, common: u64, file: &str) -> String {
+        self.shared_mr_as(repo, n, common, file, "lib")
+    }
+
+    /// [`Trains::shared_mr`] whose `swl.toml` names common's MR as `input`.
+    fn shared_mr_as(&self, repo: &str, n: u64, common: u64, file: &str, input: &str) -> String {
         let branch = format!("sl-{n}");
         self.f
             .commit_file_on_forge(repo, &branch, file, &format!("{repo} {n}"));
-        let manifest = format!("[inputs.lib]\nrepo = \"{COMMON}\"\nmr = {common}\n");
+        let manifest = format!("[inputs.{input}]\nrepo = \"{COMMON}\"\nmr = {common}\n");
         let head = self
             .f
             .commit_file_on_forge(repo, &branch, "swl.toml", &manifest);
@@ -225,14 +234,44 @@ impl Trains {
 
     /// The rev that `repo`'s `flake.lock` at `rev` locks `lib` at.
     fn locked_lib(&self, repo: &str, rev: &str) -> String {
+        self.locked(repo, rev, "lib")
+    }
+
+    /// The rev that `repo`'s `flake.lock` at `rev` locks the root input
+    /// `input` at.
+    fn locked(&self, repo: &str, rev: &str, input: &str) -> String {
         let lock = self
             .f
             .git(&self.forge(repo), &["show", &format!("{rev}:flake.lock")]);
         let lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
-        lock["nodes"]["lib"]["locked"]["rev"]
+        let key = lock["nodes"]["root"]["inputs"][input].as_str().unwrap();
+        lock["nodes"][key]["locked"]["rev"]
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    /// `swl check --event mr` of `repo`'s train leg, as its CI runs it on
+    /// the leg's MR: its output.
+    fn check_leg(&self, repo: &str) -> Output {
+        let leg = self.f.clone_elsewhere(repo, &format!("check-leg-{repo}"));
+        let head_ref = format!("swl-train/{repo}");
+        self.f.git(&leg, &["checkout", "-q", &head_ref]);
+        let out = self.f.swl_env(
+            &leg,
+            &[
+                "check",
+                "--event",
+                "mr",
+                "--base",
+                "origin/master",
+                "--head-ref",
+                &head_ref,
+            ],
+            &[("SWL_ALLOW_FILE_URLS", "1")],
+        );
+        fs::remove_dir_all(leg).unwrap();
+        out
     }
 
     /// Waits up to two minutes for `cond`; else fails with the lander's
@@ -2146,4 +2185,275 @@ fn land_all_follow_queues_lands_and_the_lander_moves_the_views_warning_of_a_dirt
             .any(|f| f["name"] == "swan-lake#1" && f["outcome"] == "landed"),
         "{finished}"
     );
+}
+
+/// Swan-lake with common as `common`, as the pin policy wants it beside an
+/// experiment input, and the experiment input `common-next` at common's
+/// branch `next`.
+const EXPERIMENT_FLAKE: &str = r#"{
+  inputs.common.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  inputs.common-next.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=next";
+  outputs = { self, common, ... }: {
+    value = builtins.readFile ./value.txt + "+" + common.value;
+  };
+}
+"#;
+
+/// The commit subject of `rev` in `repo` on the forge.
+fn subject(t: &Trains, repo: &str, rev: &str) -> String {
+    t.f.git(&t.forge(repo), &["log", "-1", "--format=%s", rev])
+}
+
+#[test]
+fn a_train_levels_a_running_experiment_relocks_its_input_and_pushes_its_branch_on_green() {
+    let t = Trains::with_nixos_config("train-experiment");
+    // swan-lake runs common's branch `next` (e1, off master) as common-next.
+    let e1 = t.f.lock_common_next_with(EXPERIMENT_FLAKE);
+    let sl_master = t.rev(SL, "master");
+    let nc_master = t.rev(NC, "master");
+    assert_eq!(t.locked(SL, &sl_master, "common-next"), e1);
+    let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    t.shared_mr_as(SL, 2, 1, "two.txt", "common");
+    stdout(&t.queue(&["swan-lake#2"]));
+    let train = t.wait_for_train(&["swan-lake#2"]);
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    assert_eq!(t.rev(COMMON, &format!("{common_head}^2")), c1);
+    // The experiment's leg: common's head merged into next, pushed as
+    // swl-train-next/next; next itself stays until the train lands.
+    let exp = &train["experiments"][0];
+    assert_eq!(
+        (&exp["branch"], &exp["base"], &exp["level_with"]),
+        (
+            &"next".into(),
+            &e1.clone().into(),
+            &common_head.clone().into()
+        ),
+        "{train}"
+    );
+    let levelled = exp["head"].as_str().unwrap().to_string();
+    assert_eq!(t.rev(COMMON, &format!("{levelled}^1")), e1);
+    assert_eq!(t.rev(COMMON, &format!("{levelled}^2")), common_head);
+    assert_eq!(
+        subject(&t, COMMON, &levelled),
+        format!("Merge master ({}) into next", short(&common_head))
+    );
+    assert_eq!(t.rev(COMMON, "refs/heads/swl-train-next/next"), levelled);
+    assert_eq!(t.rev(COMMON, "next"), e1);
+    // swan-lake's closing commit relocks common to common's head and
+    // common-next to the experiment's; nixos-config runs no experiment.
+    let sl_head = Trains::head(&train, SL);
+    assert_eq!(
+        t.first_parents(SL, &format!("{sl_master}..{sl_head}")),
+        [
+            format!(
+                "swl: train 1: relock common to {}, common-next to {}; remove swl.toml",
+                short(&common_head),
+                short(&levelled)
+            ),
+            "Merge swan-lake#2: change 2".to_string()
+        ]
+    );
+    assert_eq!(t.locked(SL, &sl_head, "common"), common_head);
+    assert_eq!(t.locked(SL, &sl_head, "common-next"), levelled);
+    let nc_head = Trains::head(&train, NC);
+    assert_eq!(
+        t.first_parents(NC, &format!("{nc_master}..{nc_head}")),
+        [format!(
+            "swl: train 1: relock lib to {}",
+            short(&common_head)
+        )]
+    );
+    // swl check takes both relocks on swan-lake's leg.
+    let out = t.check_leg(SL);
+    let log = stdout(&out);
+    for want in [
+        format!(
+            "common: {} is the head of swl-train/swan-lake-common of ",
+            short(&common_head)
+        ),
+        format!(
+            "common-next: {} is the head of swl-train-next/next of ",
+            short(&levelled)
+        ),
+        "MR checks passed".to_string(),
+    ] {
+        assert!(log.contains(&want), "{want:?} in\n{log}");
+    }
+    // swl ls shows the experiment's leg under the train.
+    let rows = queue_rows(&t);
+    assert!(
+        rows.iter().any(|r| r.starts_with(&format!(
+            "next levelled at {}, level with {}; common-next of swan-lake; no CI gate",
+            short(&levelled),
+            short(&common_head)
+        ))),
+        "{rows:?}"
+    );
+    // Green in every repo's leg, with no CI at all on the experiment's head:
+    // next fast-forwards to its leg with common's master.
+    t.set_ci(&train, "success");
+    t.follow(0);
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    assert_eq!(t.rev(COMMON, "current"), common_head);
+    assert_eq!(t.rev(COMMON, "next"), levelled);
+    assert_eq!(t.rev(SL, "master"), sl_head);
+    assert_eq!(t.locked(SL, "master", "common-next"), levelled);
+    assert_eq!(t.rev(NC, "master"), nc_head);
+    let log = t.log();
+    assert_eq!(log.matches(" built: common at ").count(), 1, "{log}");
+    assert!(
+        log.contains(&format!(
+            "push swan-lake-common's master and current to {}, next to {} (atomic, \
+             fast-forward)",
+            short(&common_head),
+            short(&levelled)
+        )),
+        "{log}"
+    );
+    assert!(
+        !t.f.notifications().contains("not levelled") && !t.f.notifications().contains("stopped"),
+        "{}",
+        t.f.notifications()
+    );
+    t.no_bump();
+}
+
+#[test]
+fn a_train_levels_an_experiment_behind_master_without_a_common_change_and_rebuilds_when_it_moves() {
+    let t = Trains::new("train-experiment-behind");
+    let e1 = t.f.lock_common_next_with(EXPERIMENT_FLAKE);
+    // Common moves on after the experiment branched, as a landing left it,
+    // and swan-lake locks it.
+    let c2 = t.f.commit_file_on_forge(COMMON, "master", "c2.txt", "c2");
+    t.f.git(&t.forge(COMMON), &["update-ref", "refs/heads/current", &c2]);
+    let seed = t.f.clone_elsewhere(SL, "relock-seed");
+    stdout(&t.f.nix(&seed, &["flake", "update", "common"]));
+    t.f.git(&seed, &["commit", "-qam", "relock common"]);
+    t.f.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
+    fs::remove_dir_all(&seed).unwrap();
+    let sl_master = t.rev(SL, "master");
+    t.mr(SL, 1, "one.txt", "one");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    assert_eq!(train["common_head"], c2.as_str());
+    assert_eq!(Trains::leg(&train, COMMON)["ci"], "nothing-to-test");
+    let exp = &train["experiments"][0];
+    assert_eq!(exp["base"], e1.as_str(), "{train}");
+    let levelled = exp["head"].as_str().unwrap().to_string();
+    assert_eq!(t.rev(COMMON, &format!("{levelled}^2")), c2);
+    // swan-lake's leg relocks common-next alone: common is at master already.
+    let sl_head = Trains::head(&train, SL);
+    assert_eq!(
+        t.first_parents(SL, &format!("{sl_master}..{sl_head}")),
+        [
+            format!("swl: train 1: relock common-next to {}", short(&levelled)),
+            "Merge swan-lake#1: change 1".to_string()
+        ]
+    );
+    // A commit pushed to next meanwhile: the train is built again, the
+    // experiment levelled from its new tip, swan-lake relocked to that.
+    let e2 = t.f.commit_file_on_forge(COMMON, "next", "exp.txt", "e2");
+    t.wait_until("the rebuild on next's new tip", || {
+        t.train()["experiments"][0]["base"] == e2.as_str()
+    });
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    assert_eq!(train["builds"], 2);
+    let levelled = train["experiments"][0]["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(t.rev(COMMON, &format!("{levelled}^1")), e2);
+    let sl_head = Trains::head(&train, SL);
+    assert_eq!(t.locked(SL, &sl_head, "common-next"), levelled);
+    assert!(
+        t.log()
+            .contains("experiment next of swan-lake-common moved to "),
+        "{}",
+        t.log()
+    );
+    t.set_ci(&train, "success");
+    t.follow(0);
+    assert_eq!(t.rev(COMMON, "master"), c2);
+    assert_eq!(t.rev(COMMON, "next"), levelled);
+    assert_eq!(t.rev(SL, "master"), sl_head);
+    // Level now: the next train has no leg of it.
+    t.mr(SL, 3, "three.txt", "three");
+    stdout(&t.queue(&["swan-lake#3"]));
+    let train = t.wait_for_train(&["swan-lake#3"]);
+    assert!(train["experiments"].is_null(), "{train}");
+    let leg = Trains::leg(&train, SL);
+    assert!(
+        leg["relock"].is_null() && leg["relock_next"].is_null(),
+        "{train}"
+    );
+}
+
+#[test]
+fn a_conflicting_experiment_is_left_out_with_a_notification_and_the_train_lands() {
+    let t = Trains::new("train-experiment-conflict");
+    // next changes value.txt, and so does common's MR.
+    let e1 = t.f.lock_common_next_with(EXPERIMENT_FLAKE);
+    let sl_master = t.rev(SL, "master");
+    t.mr(COMMON, 1, "value.txt", "common 1");
+    t.shared_mr_as(SL, 2, 1, "two.txt", "common");
+    stdout(&t.queue(&["swan-lake#2"]));
+    let train = t.wait_for_train(&["swan-lake#2"]);
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    assert!(train["experiments"].is_null(), "{train}");
+    let left = &train["left_out"][0];
+    assert_eq!(left["branch"], "next", "{train}");
+    let reason = left["reason"].as_str().unwrap();
+    assert_eq!(
+        reason,
+        format!(
+            "merging common's head {} into next at {} conflicts in value.txt, beside \
+             flake.lock; it stays as it is, and so do the consumers' inputs of it: once train 1 \
+             has landed, merge master into next by hand and push it, then swl bump",
+            short(&common_head),
+            short(&e1)
+        )
+    );
+    assert_eq!(
+        git_in(
+            &t.forge(COMMON),
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                "refs/heads/swl-train-next/next"
+            ]
+        ),
+        None
+    );
+    // swan-lake relocks common alone; common-next stays at e1.
+    let sl_head = Trains::head(&train, SL);
+    assert_eq!(
+        t.first_parents(SL, &format!("{sl_master}..{sl_head}")),
+        [
+            format!(
+                "swl: train 1: relock common to {}; remove swl.toml",
+                short(&common_head)
+            ),
+            "Merge swan-lake#2: change 2".to_string()
+        ]
+    );
+    assert_eq!(t.locked(SL, &sl_head, "common-next"), e1);
+    // The owner is told once.
+    let told = format!("swl land: train 1: experiment next not levelled | {reason}\n");
+    t.wait_until("the notification", || t.f.notifications().contains(&told));
+    let rows = queue_rows(&t);
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("next not levelled merging common's head ")),
+        "{rows:?}"
+    );
+    // The train lands; next and swan-lake's common-next are as they were.
+    t.set_ci(&train, "success");
+    t.follow(0);
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    assert_eq!(t.rev(COMMON, "next"), e1);
+    assert_eq!(t.rev(SL, "master"), sl_head);
+    assert_eq!(t.locked(SL, "master", "common-next"), e1);
+    assert_eq!(t.f.notifications().matches(&told).count(), 1);
+    t.no_bump();
 }

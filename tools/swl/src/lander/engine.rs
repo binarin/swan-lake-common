@@ -63,6 +63,8 @@ pub(crate) enum Event {
     },
     /// It stopped while `swl land` changed it: queued again.
     Requeued { name: String },
+    /// Something of the train that is no entry's, for the owner: notified.
+    Notice { summary: String, body: String },
 }
 
 impl Event {
