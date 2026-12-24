@@ -167,10 +167,6 @@ window#waybar {
     background: {{ zenburn.bg_plus_1 }};
 }
 
-#custom-bt-headset-mic.forbidden {
-    color: {{ zenburn.fg_minus_1 }};
-}
-
 #custom-bt-headset-mic.error {
     background: {{ zenburn.red_minus_3 }};
     color: {{ zenburn.fg_plus_1 }};

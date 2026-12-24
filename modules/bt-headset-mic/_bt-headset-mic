@@ -115,17 +115,17 @@ waybar_status() {
   local live stored
   stored=$(stored_mode 2>/dev/null) || stored=unknown
   if ! live=$(live_mode 2>/dev/null); then
-    jq -nc '{text: "🎙 ?", class: "error",
+    jq -nc '{text: "󰂯 󰍬", class: "error",
              tooltip: "Bluetooth headset mic: WirePlumber cannot be asked"}'
   elif [[ $live != "$stored" ]]; then
     jq -nc --arg live "$live" --arg stored "$stored" \
-      '{text: "🎙 ?", class: "error",
+      '{text: "󰂯 󰍬", class: "error",
         tooltip: "Bluetooth headset mic: \($live) now, but \($stored) is stored. Click to toggle."}'
   elif [[ $live == allowed ]]; then
-    jq -nc '{text: "🎙 BT", class: "allowed",
+    jq -nc '{text: "󰂯 󰍬", class: "allowed",
              tooltip: "Bluetooth headset mic: allowed. Opening a mic switches the headset to its call profile. Click to forbid."}'
   else
-    jq -nc '{text: "🎙 no BT", class: "forbidden",
+    jq -nc '{text: "󰂯 <span alpha=\"40%\">󰍭</span>", class: "forbidden",
              tooltip: "Bluetooth headset mic: forbidden. The headset stays in its playback profile. Click to allow."}'
   fi
 }
