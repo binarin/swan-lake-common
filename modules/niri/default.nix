@@ -117,10 +117,12 @@
         self.homeModules.meeting-recorder
         self.homeModules.wprintidle
         self.homeModules.herdr-slice
+        self.homeModules.bt-headset-mic
       ];
 
       config = {
         programs.herdr-slice.enable = lib.mkDefault true;
+        services.bt-headset-mic.enable = lib.mkDefault true;
 
         # Without a checkout configured, config.kdl comes from the store.
         home.localCheckoutLinks.checkouts.swan-lake-common = lib.mkOptionDefault null;

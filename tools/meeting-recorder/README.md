@@ -70,7 +70,9 @@ was used.
 ## Keep flag and the store
 
 A new recording's keep flag comes from `keep`. It can be changed while
-recording and while the recording waits for the transcriber:
+recording and while the recording waits for the transcriber, which leaves
+a stopped recording alone for `transcriber.graceSeconds` first, enough
+time to change one's mind after the meeting:
 
 - set on a stopped recording: the audio is encrypted to `ageRecipients`
   into `storeDir` as `ID.flac.age`, with the metadata in plaintext
@@ -129,7 +131,9 @@ Rules for the transcriber:
 
 - Hold an exclusive `flock` on `$XDG_RUNTIME_DIR/meeting-recorder/lock`
   while changing an entry, and replace `meta.json` by rename.
-- Take only `queued` entries; set `processing` to claim one.
+- Take only `queued` entries whose `ended_at` lies at least the grace
+  period (`transcriber.graceSeconds`) in the past; set `processing` to
+  claim one.
 - The keep flag can change until the entry is removed: read it when done.
 - Remove the directory when done, unless `keep` is true and `kept` is
   still null (encryption pending or failed). The recorder removes an
@@ -138,7 +142,7 @@ Rules for the transcriber:
 ## Transcriber
 
 `meeting-transcriber.service` polls the queue every few seconds and
-takes the oldest `queued` recording:
+takes the oldest `queued` recording whose grace period is over:
 
 1. ffmpeg decodes the audio to 16 kHz; the two channels are averaged into
    one, so whisper hears both sides of the conversation together.
@@ -175,6 +179,21 @@ keep flag is set but whose encryption has not succeeded is never deleted;
 a failed encryption is a notification too, and is retried like a
 transcription. The whole queue is on tmpfs, gone at logout or reboot
 anyway.
+
+## waybar
+
+The module shows the recording in progress, else the latest stopped one
+still in the queue, with its keep flag (💾 keep, 🗑️ discard); a click
+toggles that flag. `+N` counts older ones. Its CSS classes are the stage
+and `keep` or `discard`:
+
+| Class | Text | Stage |
+|---|---|---|
+| `recording` | `⏺ project 12:34` | recording, time since the start |
+| `grace` | `⏸ project 04:12` | stopped, time left of the grace period |
+| `queued` | `⏳ project` | waiting for the transcriber |
+| `processing` | `✍ project` | being transcribed |
+| `transcribed` | `🔒 project` | transcribed, the kept audio not stored yet |
 
 ## Transcripts
 

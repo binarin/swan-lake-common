@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde::{Deserialize, Serialize};
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -69,6 +69,11 @@ impl Meta {
             self.state,
             State::Queued | State::Processing | State::Transcribed
         )
+    }
+
+    /// When the transcriber may take the recording: `grace` after its end.
+    pub fn transcribe_after(&self, grace: TimeDelta) -> Option<DateTime<FixedOffset>> {
+        self.ended_at.map(|end| end + grace)
     }
 }
 

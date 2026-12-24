@@ -131,7 +131,7 @@ in
         keep = mkOption {
           type = types.bool;
           default = true;
-          description = "Keep flag of a new recording; it can be changed until transcription ends.";
+          description = "Keep flag of a new recording; it can be changed until the recording leaves the queue.";
         };
         ageRecipients = mkOption {
           type = types.listOf types.str;
@@ -210,6 +210,11 @@ in
             default = 600;
             description = "Audio goes to whisper in pieces of about this length, cut at a pause, as 16 kHz mono WAV: 32 kB per second, plus 30 seconds' slack, must fit the server's upload limit.";
           };
+          graceSeconds = mkOption {
+            type = types.ints.unsigned;
+            default = 300;
+            description = "A stopped recording waits this long before it is transcribed, so its keep flag can still be changed; waybar counts it down.";
+          };
         };
       };
 
@@ -242,6 +247,7 @@ in
                   project_languages = cfg.transcriber.projectLanguages;
                   transcript_dir = cfg.transcriber.transcriptDir;
                   chunk_secs = cfg.transcriber.chunkSeconds;
+                  grace_secs = cfg.transcriber.graceSeconds;
                 };
               };
 

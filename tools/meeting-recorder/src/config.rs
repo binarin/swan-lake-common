@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chrono::TimeDelta;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -48,6 +49,9 @@ pub struct Transcriber {
     pub transcript_dir: Option<PathBuf>,
     /// Audio is sent in pieces of about this length, cut at a quiet spot.
     pub chunk_secs: u32,
+    /// A stopped recording is left alone this long, so that its keep flag
+    /// can still be changed before it is transcribed and its audio deleted.
+    pub grace_secs: u32,
 }
 
 impl Default for Transcriber {
@@ -59,6 +63,7 @@ impl Default for Transcriber {
             project_languages: BTreeMap::new(),
             transcript_dir: None,
             chunk_secs: 600,
+            grace_secs: 300,
         }
     }
 }
@@ -68,6 +73,10 @@ impl Transcriber {
         project
             .and_then(|p| self.project_languages.get(p))
             .unwrap_or(&self.languages)
+    }
+
+    pub fn grace(&self) -> TimeDelta {
+        TimeDelta::seconds(self.grace_secs.into())
     }
 }
 
@@ -138,5 +147,6 @@ mod tests {
         assert_eq!(t.languages_of(Some("home")), ["en"]);
         assert_eq!(t.languages_of(None), ["en"]);
         assert_eq!(t.chunk_secs, 600);
+        assert_eq!(t.grace(), TimeDelta::minutes(5));
     }
 }
