@@ -133,6 +133,7 @@
                 format-muted = "🔇";
                 format-icons = {
                   headphone = "🎧";
+                  headset = "🎧";
                   hands-free = "🎧";
                 };
                 scroll-step = 1;
