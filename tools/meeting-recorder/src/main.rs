@@ -98,7 +98,10 @@ fn current_project() -> Option<String> {
     }
 }
 
+/// Prints a line whenever the module changes. It wakes just after each
+/// whole second, so the timers tick evenly.
 fn run_waybar(ctx: &Ctx) -> Result<()> {
+    let grace = ctx.config.transcriber.grace();
     let mut last = String::new();
     let mut stdout = std::io::stdout();
     loop {
@@ -106,13 +109,15 @@ fn run_waybar(ctx: &Ctx) -> Result<()> {
             log::warn!("{e:#}");
             Vec::new()
         });
-        let line = waybar::render(&metas, now()).to_string();
+        let now = now();
+        let line = waybar::render(&metas, now, grace).to_string();
         if line != last {
             writeln!(stdout, "{line}")?;
             stdout.flush()?;
             last = line;
         }
-        std::thread::sleep(Duration::from_secs(1));
+        let into_second = u64::from(now.timestamp_subsec_millis().min(999));
+        std::thread::sleep(Duration::from_millis(1010 - into_second));
     }
 }
 
