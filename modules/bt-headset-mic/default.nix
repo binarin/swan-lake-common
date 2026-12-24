@@ -94,7 +94,6 @@ in
             };
 
             programs.waybar.settings.mainBar = {
-              modules-right = lib.mkBefore [ "custom/bt-headset-mic" ];
               "custom/bt-headset-mic" = {
                 return-type = "json";
                 exec = "${exe} waybar";
