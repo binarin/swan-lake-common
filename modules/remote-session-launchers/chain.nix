@@ -34,20 +34,16 @@
         foot = fake [ "foot" ];
         niri = fake [ "niri" ];
         uwsm = fake [ "uwsm" ];
-        # The real pinned jq and mosh client; mosh fails after the fake
-        # mosh-server records its argv, as no server answers the handshake.
-        inherit (pkgs) jq mosh;
+        inherit (pkgs) jq;
       };
       remote = fake [
         "tmux"
         "herdr"
         "nix"
         "prog"
-        "mosh-server"
       ];
       ssh = "${fakes.openssh}/bin/ssh";
       foot = "${fakes.foot}/bin/foot";
-      mosh = "${pkgs.mosh}/bin/mosh";
 
       nasty = [
         "a b"
@@ -118,22 +114,12 @@
           ssh-tmux = item "ssh" "tmux.example.com" { tmux.session = "my session"; };
           ssh-herdr = item "ssh" "herdr.example.com" { herdr = { }; };
           ssh-shell = item "ssh" "shell.example.com" { shell = { }; };
-          mosh-exec = item "mosh" "exec.example.net" { exec = [ "prog" ] ++ nasty; } // {
-            protocolArgs = [ "--predict=never" ];
-          };
-          mosh-nix = item "mosh" "nix.example.net" {
-            nixRun = {
-              package = "pkg";
-              args = nasty;
-            };
-          };
-          mosh-tmux = item "mosh" "tmux.example.net" {
+          ssh-tmux-attached = item "ssh" "tmux.example.com" {
             tmux = {
               session = "s'1";
               detachOthers = false;
             };
           };
-          mosh-shell = item "mosh" "shell.example.net" { shell = { }; };
         };
       };
 
@@ -170,41 +156,6 @@
             ];
           }
           { exact = remoteArgv; }
-        ];
-      };
-      moshCase = id: host: server: {
-        name = id;
-        desktop = chain id;
-        shells = allShells;
-        ignoreStatus = true;
-        expect = [
-          {
-            exact =
-              footPrefix id
-              ++ [
-                "-e"
-                mosh
-                "--ssh=${ssh}"
-                "--"
-                host
-              ]
-              ++ server.argv or [ ];
-          }
-          {
-            prefix = [
-              "ssh"
-              host
-            ];
-          }
-          (
-            {
-              prefix = [
-                "mosh-server"
-                "new"
-              ];
-            }
-            // removeAttrs server [ "argv" ]
-          )
         ];
       };
 
@@ -284,77 +235,14 @@
             }
           ];
         }
-        {
-          name = "mosh-exec";
-          desktop = chain "mosh-exec";
-          shells = allShells;
-          ignoreStatus = true;
-          expect = [
-            {
-              exact =
-                footPrefix "mosh-exec"
-                ++ [
-                  "-e"
-                  mosh
-                  "--ssh=${ssh}"
-                  "--predict=never"
-                  "--"
-                  "exec.example.net"
-                  "prog"
-                ]
-                ++ nasty;
-            }
-            {
-              prefix = [
-                "ssh"
-                "exec.example.net"
-              ];
-            }
-            {
-              prefix = [
-                "mosh-server"
-                "new"
-              ];
-              suffix = [
-                "--"
-                "prog"
-              ]
-              ++ nasty;
-            }
-          ];
-        }
-        (
-          let
-            argv = [
-              "nix"
-              "run"
-              "${defaultFlake}#pkg"
-              "--"
-            ]
-            ++ nasty;
-          in
-          moshCase "mosh-nix" "nix.example.net" {
-            inherit argv;
-            suffix = [ "--" ] ++ argv;
-          }
-        )
-        (
-          let
-            argv = [
-              "tmux"
-              "-u"
-              "new-session"
-              "-A"
-              "-s"
-              "s'1"
-            ];
-          in
-          moshCase "mosh-tmux" "tmux.example.net" {
-            inherit argv;
-            suffix = [ "--" ] ++ argv;
-          }
-        )
-        (moshCase "mosh-shell" "shell.example.net" { absent = "--"; })
+        (sshCase "ssh-tmux-attached" "tmux.example.com" [
+          "tmux"
+          "-u"
+          "new-session"
+          "-A"
+          "-s"
+          "s'1"
+        ])
       ];
 
       # Focus helper and uwsm handling, with niri windows titled near-misses.

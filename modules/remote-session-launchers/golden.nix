@@ -82,17 +82,17 @@
               titlePrefix = "[P] ";
             };
             box-shell = {
-              name = "box mosh";
+              name = "box shell";
               host = "box.example.org";
-              protocol = "mosh";
+              protocol = "ssh";
               remote.shell = { };
               title = "box";
             };
             box-tmux = {
-              name = "box mosh tmux";
+              name = "box tmux";
               host = "box.example.org";
-              protocol = "mosh";
-              protocolArgs = [ "--predict=always" ];
+              protocol = "ssh";
+              protocolArgs = [ "-4" ];
               remote.tmux = {
                 session = "main";
                 detachOthers = false;
@@ -103,7 +103,7 @@
             box-hello = {
               name = "box nix run";
               host = "box.example.org";
-              protocol = "mosh";
+              protocol = "ssh";
               remote.nixRun = {
                 package = "hello";
                 args = [
@@ -126,7 +126,6 @@
           "niri"
           "jq"
           "openssh"
-          "mosh"
           "uwsm"
         ] (p: pkgs.runCommand "stub-${p}" { } "mkdir $out");
       };

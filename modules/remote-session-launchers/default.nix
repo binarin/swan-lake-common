@@ -86,18 +86,15 @@
             };
             host = mkOption {
               type = types.str;
-              description = "Destination given verbatim to ssh/mosh (user@host or ssh_config alias).";
+              description = "Destination given verbatim to ssh (user@host or ssh_config alias).";
             };
             protocol = mkOption {
-              type = types.enum [
-                "ssh"
-                "mosh"
-              ];
+              type = types.enum [ "ssh" ];
             };
             protocolArgs = mkOption {
               type = types.listOf types.str;
               default = [ ];
-              description = "Extra ssh or mosh options, placed before `--`.";
+              description = "Extra ssh options, placed before `--`.";
             };
             terminal = mkOption {
               type = types.enum [ "foot" ];
@@ -182,36 +179,22 @@
           ++ n.args;
 
       # ssh joins the words after the host and hands them to the remote login
-      # shell, so the argv becomes one pre-quoted word. mosh quotes each word
-      # itself and preserves argv boundaries.
+      # shell, so the argv becomes one pre-quoted word.
       transport =
         item:
         let
           argv = remoteArgv item.remote;
-          ssh = "${cfg.packages.openssh}/bin/ssh";
         in
-        if item.protocol == "ssh" then
-          [
-            ssh
-            "-t"
-          ]
-          ++ item.protocolArgs
-          ++ [
-            "--"
-            item.host
-          ]
-          ++ lib.optional (argv != [ ]) (lib.escapeShellArgs argv)
-        else
-          [
-            "${cfg.packages.mosh}/bin/mosh"
-            "--ssh=${ssh}"
-          ]
-          ++ item.protocolArgs
-          ++ [
-            "--"
-            item.host
-          ]
-          ++ argv;
+        [
+          "${cfg.packages.openssh}/bin/ssh"
+          "-t"
+        ]
+        ++ item.protocolArgs
+        ++ [
+          "--"
+          item.host
+        ]
+        ++ lib.optional (argv != [ ]) (lib.escapeShellArgs argv);
 
       focusHelper = pkgs.writeShellApplication {
         name = "remote-session-focus";
@@ -357,7 +340,6 @@
               niri = "niri-patched";
               jq = "jq";
               openssh = "openssh";
-              mosh = "mosh";
               uwsm = "uwsm";
             };
 

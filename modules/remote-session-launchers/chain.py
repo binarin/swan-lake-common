@@ -1,7 +1,7 @@
 """Run each generated desktop entry against the fakes and compare argv logs.
 
 Each case lists the records expected in $FAKE_LOG, in order. A matcher is
-{"exact": argv} or any of {"prefix": argv, "suffix": argv, "absent": word}.
+{"exact": argv} or {"prefix": argv}.
 """
 
 import json
@@ -17,12 +17,7 @@ failures = 0
 def matches(m, record):
     if "exact" in m:
         return record == m["exact"]
-    prefix, suffix = m.get("prefix", []), m.get("suffix", [])
-    return (
-        record[: len(prefix)] == prefix
-        and (not suffix or record[-len(suffix) :] == suffix)
-        and m.get("absent") not in record
-    )
+    return record[: len(m["prefix"])] == m["prefix"]
 
 
 for case in spec["cases"]:
@@ -46,7 +41,7 @@ for case in spec["cases"]:
         expect = case["expect"]
         ok = (
             len(execs) == 1
-            and (case.get("ignoreStatus") or result.returncode == 0)
+            and result.returncode == 0
             and len(records) == len(expect)
             and all(matches(m, r) for m, r in zip(expect, records))
         )
