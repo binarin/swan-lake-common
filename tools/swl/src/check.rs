@@ -1,8 +1,12 @@
 //! `swl check`: the CI gate. On an MR, `flake.lock` is unchanged against
 //! the merge base with the target branch, or changed only by a landing,
-//! forward moves, experiment retargets or, on a merge train's leg, the
+//! forward moves, experiment retargets, fork inputs moved onto an
+//! experiment's `swan-lake-next…` branches or, on a merge train's leg, the
 //! train's relock of common (`lock_rules`), and `swl.toml` is valid. On
-//! master, there is no `swl.toml` and the common pin policy holds.
+//! master, there is no `swl.toml`, the common pin policy holds, and no root
+//! input declares a `swan-lake-next…` fork branch: MRs may move inputs onto
+//! those, and this catches one that reached master past the landing path's
+//! refusal.
 //!
 //! Merge commits, on an MR or on its base (a merge train's), are commits
 //! like any other: an MR is compared with its one merge base, and a moved
@@ -165,18 +169,20 @@ fn declaration(
     let base = base
         .as_ref()
         .map_err(|e| format!("cannot read the merge base's flake.nix: {e}"))?;
-    let (attrs, plain) = match decl.get("url").and_then(Value::as_str) {
-        Some(url) => (
-            nix.parse_flake_ref(url).map_err(|e| format!("{e:#}"))?,
-            decl == &serde_json::json!({ "url": url }),
-        ),
-        None if decl.get("type").is_some() => (decl.clone(), false),
+    let (attrs, plain, url_attrs) = match decl.get("url").and_then(Value::as_str) {
+        Some(url) => {
+            let attrs = nix.parse_flake_ref(url).map_err(|e| format!("{e:#}"))?;
+            let plain = decl == &serde_json::json!({ "url": url });
+            (attrs.clone(), plain, Some(attrs))
+        }
+        None if decl.get("type").is_some() => (decl.clone(), false, None),
         None => return Err(format!("{input} has no url in flake.nix")),
     };
     Ok(Some(lock_rules::Declaration {
         branch: attrs.get("ref").and_then(Value::as_str).map(str::to_string),
         changed: declaration_changed(base.get(input), decl, new),
         plain_original: plain.then_some(attrs),
+        url_attrs,
     }))
 }
 
@@ -528,6 +534,8 @@ pub fn check_master(root: &Path, nix: &Nix) -> Result<Outcome> {
         }
         Err(e) => out.errors.push(format!("{e:#}")),
     }
+    out.errors
+        .extend(crate::fork::next_forks_refusal("master", &lock));
     Ok(out)
 }
 

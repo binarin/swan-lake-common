@@ -4,7 +4,9 @@
 //! master, each consumer relocked to common's head by the train's closing
 //! commit, common promoted with its master, and no bump; a `WIP:` draft
 //! is marked ready as it boards; what is left out of a train (red, a draft
-//! without `WIP:`, unpublished, conflicting, a shared change whole) and
+//! without `WIP:`, unpublished, conflicting, a shared change whole, a
+//! common head declaring an experiment's fork branch, which is not queued
+//! either) and
 //! red trains are parked and notified; a train is built again when a
 //! master moves under it, the old head's CI runs cancelled, and a leg
 //! whose push meets a moved master rolls forward; an MR queued with
@@ -903,6 +905,57 @@ fn a_shared_change_is_left_out_whole_and_the_train_goes_on_without_it() {
         (&pr["title"], &pr["draft"]),
         (&"change 1".into(), &true.into())
     );
+}
+
+const NEXT_FORK_REFUSED: &str = "declares zwanenzang at swan-lake-next/x in flake.lock: \
+                                 swan-lake-next fork branches are an experiment's, and master \
+                                 never locks them; an experiment lands through swl experiment \
+                                 promote, which declares them at swan-lake-current first";
+
+#[test]
+fn a_change_whose_common_head_declares_an_experiments_fork_branch_is_not_queued_or_boarded() {
+    let t = Trains::new("train-next-fork");
+    let c1 = t.mr(COMMON, 1, "common.txt", "common 1");
+    t.shared_mr(SL, 2, 1, "two.txt");
+    // Common#1 moved on to declare its zwanenzang at an experiment's fork
+    // branch.
+    let dir = t.f.clone_elsewhere(COMMON, "next-fork");
+    t.f.git(&dir, &["checkout", "-q", "sl-1"]);
+    let path = dir.join("flake.lock");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    lock["nodes"]["zwanenzang"]["original"]["ref"] = "swan-lake-next/x".into();
+    fs::write(&path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+    t.f.git(&dir, &["commit", "-qam", "zwanenzang at swan-lake-next/x"]);
+    t.f.git(&dir, &["push", "-q", "origin", "sl-1"]);
+    let next = t.f.git(&dir, &["rev-parse", "HEAD"]);
+    t.open(COMMON, 1, "sl-1", &next);
+    let out = t.queue(&["swan-lake#2"]);
+    failed(&out, 2, NEXT_FORK_REFUSED);
+    failed(&out, 2, "nothing was queued");
+    assert!(t.lander_queue().is_null());
+
+    // Queued at its head before, it moves there while the train runs: the
+    // rebuilt train leaves the change out.
+    t.open(COMMON, 1, "sl-1", &c1);
+    t.mr(SL, 3, "three.txt", "three");
+    stdout(&t.queue(&["swan-lake#2", "swan-lake#3"]));
+    t.wait_for_train(&["swan-lake#2", "swan-lake#3"]);
+    t.open(COMMON, 1, "sl-1", &next);
+    t.wait_until("swan-lake#2 left out", || {
+        t.state("swan-lake#2").as_deref() == Some("stopped")
+    });
+    assert!(
+        t.reason("swan-lake#2").contains(NEXT_FORK_REFUSED),
+        "{}",
+        t.reason("swan-lake#2")
+    );
+    let train = t.wait_for_train(&["swan-lake#3"]);
+    t.set_ci(&train, "success");
+    t.follow(4);
+    assert_eq!(t.f.api.pr_state(SL, 3), "merged");
+    assert_eq!(t.f.api.pr_state(SL, 2), "open");
+    assert_eq!(t.f.api.pr_state(COMMON, 1), "open");
 }
 
 #[test]

@@ -1910,14 +1910,19 @@ mr = 7
 - The format and code are not specific to consumers; a shared repo such as
   common can have a manifest for its own inputs (zwanenzang, the forks).
 
-Rules shared by all commands: an MR may change `flake.lock` in three ways
+Rules shared by all commands: an MR may change `flake.lock` in four ways
 only, which `swl check` enforces per root input: a landing (the relock of
 manifest entries whose MRs merged and were promoted, made by `swl
 finalize`, with those entries removed), a forward move (a routine bump to
-a descendant of the old rev on the declared branch), or the retarget of an
+a descendant of the old rev on the declared branch), the retarget of an
 experiment input (`common-next`, `common-next-<label>`) to another branch
 or rev of swan-lake-common, with its `flake.nix` declaration (a labelled
-one may also be removed with it). Anything else in the lock is refused. A
+one may also be removed with it), or a fork input moved from
+`swan-lake-current[/<X>]` to `swan-lake-next[/<X>]` of the same fork, with
+its declaration, as an experiment pins its forks. Anything else in the lock
+is refused. Master never locks a `swan-lake-next…` branch: `swl land` and
+the lander's train refuse a head that declares one, and `swl check` on
+master fails on one. A
 branch with entries lands once they are merged: its lock commit comes from
 `swl finalize`.
 
@@ -2048,7 +2053,7 @@ Exit status 1 with one line per problem.
   merge base, and judges every move of a rev by ancestry (below), never
   by a linear history.
   - `flake.lock` at HEAD equals the one at the merge base, or changes only
-    by the four accepted kinds of change. The removed entries are those named
+    by the five accepted kinds of change. The removed entries are those named
     in `swl.toml` at the merge base or at any commit since, minus HEAD's
     entries. Each root input whose locked graph changed (its node, its
     dependencies, or for a `follows` input its path) is one of:
@@ -2116,6 +2121,24 @@ Exit status 1 with one line per problem.
       `swl-train/…` included, the move needs (ii). On master, after the
       train landed, the rev is in `swan-lake-current` (and an experiment's
       in its branch).
+    - (v) a fork input moved onto an experiment's fork branch (see
+      [Fork](#fork)): its `original` changed only in its ref, from
+      `swan-lake-current` to `swan-lake-next` or from
+      `swan-lake-current/<X>` to `swan-lake-next/<X>` (the same type, owner,
+      repo and `<X>`); its `flake` attribute unchanged and its `locked`
+      source unchanged but for that ref, `rev`, `narHash`, `lastModified`
+      and `revCount`; its `flake.nix` declaration changed, its URL's
+      attributes now that `original`; and the new rev in the newly declared
+      branch, asked as in (ii). Another owner, repo, suffix or branch
+      family, the way back, or a rev outside that branch fails as in (ii).
+      It holds on any MR, an experiment's or not: CI reads the forge
+      anonymously and cannot tell an experiment's branch from another. What
+      keeps such a lock off master is the landing path, which refuses a head
+      that declares a `swan-lake-next…` fork branch (see
+      [Landing](#landing) and [Merge trains](#merge-trains)), and the check
+      on master below. `swl experiment promote` declares them at
+      `swan-lake-current…` again before it merges (see
+      [Experiment](#experiment)).
 
     Besides, no other root input was removed, only a landing or a retarget
     adds one, a reformatted lock is not a change, nothing else in the lock
@@ -2176,7 +2199,14 @@ Exit status 1 with one line per problem.
     the policy. With `SWL_ALLOW_FILE_URLS=1` (for tests) a `git+file:`
     URL of a repo named `swan-lake-common` stands in for the GitHub and
     Forgejo forms: for `common` at a branch, locked as it declares, and for
-    the experiment inputs; nothing else of the policy changes.
+    the experiment inputs; nothing else of the policy changes;
+  - no root input of the lock declares (in its `original`) a
+    `swan-lake-next…` fork branch: `master declares <input> at <ref>, … in
+    flake.lock: swan-lake-next fork branches are an experiment's, and master
+    never locks them; an experiment lands through swl experiment promote,
+    which declares them at swan-lake-current first`. MRs may move inputs
+    onto those branches ((v) above); this catches one that reached master
+    past the landing path.
 
 `check` reads `flake.nix` with `nix eval --impure` (no input is fetched) and
 uses the real `nix` on PATH, never a swl wrapper. Its evals of the MR's
@@ -2744,6 +2774,19 @@ stops there, waiting for nobody. A merged MR whose branch was deleted by
 hand is not seen as one (see [Status](#status)): by then master has its
 commits, and the promotion goes on through `land`, `bump` or `promote`.
 
+`land` refuses an open MR of the change whose head's `flake.lock` declares
+a root input at a `swan-lake-next…` fork branch (its `original` ref), which
+`swl check` lets an MR do (rule (v) under `swl check`) but master must never
+lock, for anyone (exit 4): `<repo>#<n> declares <input> at <ref>, … in
+flake.lock: swan-lake-next fork branches are an experiment's, and master
+never locks them; an experiment lands through swl experiment promote, which
+declares them at swan-lake-current first`. It stops so in step 1 (an entry
+of a consumer's `swl.toml`) or step 3 (a consumer's own MR) before it writes
+anything, with `--direct` and `--dry-run` too, and `land --from` before it
+makes or reuses a workspace; queueing (`swl land` without `--foreground`)
+refuses such a change, nothing queued. `swl experiment promote` merges
+below this guard, after its URL flip.
+
 `--direct` is for the owner: it replaces the merges of steps 1 and 3, for
 every MR of the change, and nothing else (rebases, marking ready,
 promotion, finalize, the workspace removal stay as above). Per MR, its head
@@ -3098,8 +3141,9 @@ swan-lake-common#5 stopped (anyone)` for several entries), when one of
 its MRs is a draft without a `WIP:` title (`mark it ready`), its own CI is
 failing, it waits for a publish (its workspace, the entry's or
 `<workspaces>/<branch>`, has a row whose next step is `swl publish`:
-unpushed commits, changes, no MR), it is closed, or it merges into another
-branch. Its own CI still pending, it boards: the train's CI is the gate.
+unpushed commits, changes, no MR), it is closed, it merges into another
+branch, or its head declares a `swan-lake-next…` fork branch (as `land`
+refuses it, see [Landing](#landing)). Its own CI still pending, it boards: the train's CI is the gate.
 A draft with a `WIP:` (or `[WIP]`) title, as `swl publish` opens a shared
 MR, boards: queuing it is the go-ahead. As its change boards, any of its
 MRs, common's or a consumer's, is marked ready, its title without the
@@ -4189,8 +4233,9 @@ rerun it to continue. Steps:
    (`delete_branch_after_merge` false; `--direct` does not delete it
    either): the consumers' locks pin it until their end MRs land. A
    refused merge names `swl experiment promote --direct <branch>` for the
-   owner. `land` refuses this MR (see [Landing](#landing)); promote merges
-   it below that guard. The merge commit is then promoted to
+   owner. `land` refuses this MR (see [Landing](#landing)), and any head
+   that declares a `swan-lake-next…` fork branch; promote merges it below
+   those guards, after step 3 declared them at `swan-lake-current…`. The merge commit is then promoted to
    `swan-lake-current` (unless that has it already) and the branch's tip
    waited for in the declared sources, as `land` and `swl promote` do.
 5. Each consumer (see [Bump](#bump)), with the tip of `swan-lake-current`

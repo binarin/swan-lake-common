@@ -24,7 +24,7 @@ use crate::{
     ancestry::Source,
     check,
     experiment::ExperimentInput,
-    fork,
+    fork::is_next_ref,
     git::{GIT, git, is_rev, short},
     land::{Rejection, Step, push_rejection, stop},
     lock_change, logging,
@@ -44,13 +44,6 @@ pub(super) enum Level {
     Planned,
     /// It stopped or failed: the consumers' inputs of it stay.
     Stopped,
-}
-
-/// One of an experiment's fork branches: `swan-lake-next`,
-/// `swan-lake-next/<X>`.
-pub(super) fn is_next_ref(r: &str) -> bool {
-    r.strip_prefix(fork::NEXT)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// `common-next of swan-lake, common-next-x of zw`.

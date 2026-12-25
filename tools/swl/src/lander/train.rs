@@ -38,9 +38,10 @@
 //! [`named_now`]), and the entries that share an MR with it or land with
 //! it. One MR of it left out (a draft without a `WIP:` title, its own CI
 //! failing, closed, into another branch, waiting for a publish, conflicting
-//! with master or an MR ahead of it in its repo) leaves the whole change
-//! out, parked for anyone, in one notification; the train goes on without
-//! it. An MR whose own CI is still pending boards. A draft with a `WIP:`
+//! with master or an MR ahead of it in its repo, its head declaring a
+//! `swan-lake-next…` fork branch: [`land::next_forks_hold`]) leaves the
+//! whole change out, parked for anyone, in one notification; the train
+//! goes on without it. An MR whose own CI is still pending boards. A draft with a `WIP:`
 //! title (as `swl publish` opens common's MRs) boards, and is marked ready
 //! as it boards: its title without the prefix, also in its merge commit;
 //! it stays ready whatever becomes of the train.
@@ -2196,6 +2197,11 @@ fn board(
         };
         if let PrState::Open = info.state {
             base.fetch_head(&repo, number, &info.head_sha)?;
+            if let Some(why) =
+                land::next_forks_hold(work.config, Some(&base.src), &repo, number, &info.head_sha)?
+            {
+                return Ok(left_out(why));
+            }
             for named in manifest_at(&base.src, &info.head_sha)? {
                 let mr = format!("{}#{}", named.repo, named.mr);
                 if named.repo != COMMON_REPO {

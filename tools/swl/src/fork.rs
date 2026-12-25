@@ -62,6 +62,54 @@ pub const CURRENT: &str = "swan-lake-current";
 /// An experiment's fork branches.
 pub const NEXT: &str = "swan-lake-next";
 
+/// Whether `r` is a `swan-lake-next` fork branch: the bare one or one below
+/// it (`swan-lake-next/<X>`).
+pub(crate) fn is_next_ref(r: &str) -> bool {
+    r.strip_prefix(NEXT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The `swan-lake-next` branch that pairs with the `swan-lake-current`
+/// branch `current`, with the same `/<X>` or none: `None` for any other ref.
+pub(crate) fn next_of_current(current: &str) -> Option<String> {
+    let rest = current.strip_prefix(CURRENT)?;
+    (rest.is_empty() || rest.starts_with('/') && rest.len() > 1).then(|| format!("{NEXT}{rest}"))
+}
+
+/// The root inputs of `lock` whose `original` declares a `swan-lake-next`
+/// fork branch, with that ref, by name.
+pub(crate) fn next_fork_inputs(lock: &Value) -> Vec<(String, String)> {
+    let Ok(inputs) = lock_change::root_inputs(lock) else {
+        return Vec::new();
+    };
+    inputs
+        .iter()
+        .filter_map(|(name, edge)| {
+            let r = lock["nodes"][edge.as_str()?]
+                .pointer("/original/ref")?
+                .as_str()?;
+            is_next_ref(r).then(|| (name.clone(), r.to_string()))
+        })
+        .collect()
+}
+
+/// Why master must not get `lock` when its root inputs declare
+/// `swan-lake-next` fork branches; `None` when none does. `what` names the
+/// lock's commit for the message.
+pub(crate) fn next_forks_refusal(what: &str, lock: &Value) -> Option<String> {
+    let inputs = next_fork_inputs(lock);
+    if inputs.is_empty() {
+        return None;
+    }
+    let listed: Vec<String> = inputs.iter().map(|(n, r)| format!("{n} at {r}")).collect();
+    Some(format!(
+        "{what} declares {} in flake.lock: {NEXT} fork branches are an experiment's, and master \
+         never locks them; an experiment lands through swl experiment promote, which declares \
+         them at {CURRENT} first",
+        listed.join(", ")
+    ))
+}
+
 /// A repo on GitHub, `owner/repo`; names compare case-insensitively.
 #[derive(Debug, Clone)]
 pub(crate) struct Repo {
@@ -935,6 +983,66 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_current_fork_branch_pairs_with_the_next_one_of_its_suffix() {
+        assert_eq!(
+            next_of_current("swan-lake-current").as_deref(),
+            Some("swan-lake-next")
+        );
+        assert_eq!(
+            next_of_current("swan-lake-current/nixos-26.11").as_deref(),
+            Some("swan-lake-next/nixos-26.11")
+        );
+        for other in [
+            "swan-lake-current/",
+            "swan-lake-currently",
+            "swan-lake-next",
+            "x",
+        ] {
+            assert_eq!(next_of_current(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_lock_with_root_inputs_on_next_fork_branches_is_refused_by_name() {
+        let node = |r: &str| {
+            serde_json::json!({"original": {"type": "github", "owner": "binarin",
+                                            "repo": "nixpkgs", "ref": r}})
+        };
+        let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"nixpkgs": "nixpkgs", "disko": "disko", "hm": "hm",
+                                "follows": ["hm", "nixpkgs"]}},
+            "nixpkgs": node("swan-lake-next/nixos-26.11"),
+            "disko": node("swan-lake-current"),
+            "hm": {"inputs": {"nixpkgs": "nixpkgs_2"}, "original": node("swan-lake-next")["original"]},
+            "nixpkgs_2": node("swan-lake-next/nested"),
+        }});
+        assert_eq!(
+            next_fork_inputs(&lock),
+            [
+                ("hm".to_string(), "swan-lake-next".to_string()),
+                (
+                    "nixpkgs".to_string(),
+                    "swan-lake-next/nixos-26.11".to_string()
+                ),
+            ]
+        );
+        let why = next_forks_refusal("master", &lock).unwrap();
+        assert!(
+            why.starts_with(
+                "master declares hm at swan-lake-next, nixpkgs at swan-lake-next/nixos-26.11 in \
+                 flake.lock: "
+            ),
+            "{why}"
+        );
+        assert!(why.contains("swl experiment promote"), "{why}");
+        let mut flipped = lock.clone();
+        for key in ["nixpkgs", "hm"] {
+            flipped["nodes"][key]["original"]["ref"] = "swan-lake-current".into();
+        }
+        assert_eq!(next_forks_refusal("master", &flipped), None);
     }
 
     #[test]

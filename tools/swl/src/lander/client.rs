@@ -19,8 +19,9 @@ use anyhow::{Context, Result, bail};
 use crate::{
     config::Config,
     follow::{Flags, Item, Target, plan},
-    forge::{self, PrReader},
+    forge::{self, PrReader, PrState},
     git::git_ok,
+    land,
     mr_ref::MrRef,
     start, status,
     style::{self, Tone},
@@ -279,7 +280,10 @@ fn items(
         .collect())
 }
 
-/// Check the requested MR and its named entries before touching the queue.
+/// Check the requested MR and its named entries before touching the queue:
+/// a hold on one ([`crate::forge::PrInfo::landing_hold`]), or an open one
+/// whose head declares `swan-lake-next…` fork branches
+/// ([`land::next_forks_hold`]).
 fn check_titles(
     config: &Config,
     item: &Item,
@@ -288,8 +292,14 @@ fn check_titles(
 ) -> Result<()> {
     for from in item.own.iter().chain(&item.entries) {
         let (repo, n) = start::parse_from(from)?;
-        if let Some(info) = reader.pr(&repo, n)?
-            && let Some(why) = info.landing_hold(&MrRef::new(&repo, n).link())
+        let Some(info) = reader.pr(&repo, n)? else {
+            continue;
+        };
+        if let Some(why) = info.landing_hold(&MrRef::new(&repo, n).link()) {
+            bail!("{why}; nothing was queued");
+        }
+        if info.state == PrState::Open
+            && let Some(why) = land::next_forks_hold(config, None, &repo, n, &info.head_sha)?
         {
             bail!("{why}; nothing was queued");
         }
