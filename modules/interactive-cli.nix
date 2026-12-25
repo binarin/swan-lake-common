@@ -9,19 +9,16 @@
     {
       key = "swan-lake-common.modules.nixos.interactive-cli";
 
-      programs.iftop.enable = true;
-      programs.iotop.enable = true;
-
       programs.wireshark.enable = true;
       programs.wireshark.package =
         if config.services.graphical-desktop.enable then pkgs.wireshark else pkgs.tshark;
 
       environment.systemPackages = with pkgs; [
         ripgrep
+        cryptsetup
 
         # XXX review things below
         bridge-utils
-        cryptsetup
         inotify-tools
         iptables
         nftables

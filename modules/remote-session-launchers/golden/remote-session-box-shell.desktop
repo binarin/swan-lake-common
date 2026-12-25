@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=box mosh
+Name=box shell
 Exec=/nix/store/HASH-remote-session-box-shell
 Terminal=false
 Categories=System;
