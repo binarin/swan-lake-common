@@ -11,9 +11,9 @@
       key = "swan-lake-common.modules.nixos.tailscale-defaults";
 
       config = lib.mkIf hasSetUnit {
-        # A switch restarts a changed unit only while it is active, so the
-        # oneshot stays active to have changed set flags applied on switch.
-        # PartOf keeps it re-applying whenever tailscaled restarts.
+        # switch-to-configuration restarts a changed unit only while it is
+        # active, so keep this oneshot active to have changed set flags
+        # reapplied. PartOf reruns it whenever tailscaled restarts.
         systemd.services.tailscaled-set = {
           partOf = [ "tailscaled.service" ];
           serviceConfig.RemainAfterExit = true;
