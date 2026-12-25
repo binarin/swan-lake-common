@@ -160,12 +160,13 @@ fn a_bot_publishes_through_agit_and_works_with_its_mrs() {
         b.f.api.writes()
     );
 
-    // Status reads the MRs' heads as the branches' heads.
+    // Status reads the MRs' heads as the branches' heads; the `WIP:` draft
+    // waits for CI.
     let status = |ws: &Path| stdout(&b.swl(&b.f.root, &["status", &ws.display().to_string()]));
     let out = status(&ws);
-    assert!(
-        row(&out, "swan-lake-common@lib")
-            .starts_with("swan-lake-common@lib MR open (draft) waits: anyone next: mark"),
+    assert_eq!(
+        row(&out, "swan-lake-common@lib"),
+        "swan-lake-common@lib MR open (draft) waits: nobody next: wait for CI",
         "{out}"
     );
     let consumer_row = row(&out, "swan-lake");

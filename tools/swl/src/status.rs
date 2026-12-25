@@ -35,7 +35,7 @@ use crate::{
     experiment::{ExperimentInput, RunningExperiments},
     forge::{
         CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState, agit_mr_of,
-        pull_ref,
+        has_wip_title, pull_ref,
     },
     git::{behind, branch_record, force_pushed, git, git_ok, short, unpushed, valid_branch},
     lock::Lock,
@@ -521,21 +521,31 @@ fn open_verdict(
     inherited: Option<&[String]>,
     consumer: &str,
 ) -> Verdict {
-    if info.draft {
+    if info.draft && !has_wip_title(info) {
         return verdict(
             Stage::MrOpen { draft: true },
             format!("mark {which} ready"),
             Waits::Anyone,
         );
     }
+    // A `WIP:` draft is the owner's to land: the lander marks it ready as it
+    // boards. Its stage stays a draft's.
+    let wip = info.draft;
+    let stage = |ci: Stage| match wip {
+        true => Stage::MrOpen { draft: true },
+        false => ci,
+    };
     match ci {
         Ok(Some(CiState::Green)) => verdict(
-            Stage::Ci(CiState::Green),
-            format!("merge {which}"),
+            stage(Stage::Ci(CiState::Green)),
+            match wip {
+                true => "swl land".to_string(),
+                false => format!("merge {which}"),
+            },
             Waits::Owner,
         ),
         Ok(Some(CiState::Failing(s))) => verdict(
-            Stage::Ci(CiState::Failing(s.clone())),
+            stage(Stage::Ci(CiState::Failing(s.clone()))),
             match inherited {
                 Some(entries) => inherited_step(entries),
                 None => format!("fix it, then swl publish {consumer}"),
@@ -543,11 +553,14 @@ fn open_verdict(
             Waits::Anyone,
         ),
         Ok(Some(state)) => verdict(
-            Stage::Ci(state.clone()),
-            "wait for CI, or request merge when checks succeed",
+            stage(Stage::Ci(state.clone())),
+            match wip {
+                true => "wait for CI",
+                false => "wait for CI, or request merge when checks succeed",
+            },
             Waits::Nobody,
         ),
-        Ok(None) | Err(_) => verdict(Stage::MrOpen { draft: false }, "wait for CI", Waits::Nobody),
+        Ok(None) | Err(_) => verdict(Stage::MrOpen { draft: wip }, "wait for CI", Waits::Nobody),
     }
 }
 
@@ -1083,7 +1096,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             MrFacts::Read {
                 number,
                 read: MrRead::Open { info, .. },
-            } if info.draft => verdict(
+            } if info.draft && !has_wip_title(info) => verdict(
                 Stage::MrOpen { draft: true },
                 format!("mark {} ready", which(number)),
                 Waits::Anyone,
@@ -1174,8 +1187,8 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
         },
         _ => verdict(Stage::Pushed, "-", Waits::Nobody),
     };
-    // A consumer MR with entries waits for them, then lands; but a draft or
-    // failing CI is its own step first.
+    // A consumer MR with entries waits for them, then lands; but a draft to
+    // mark ready or failing CI is its own step first.
     if own.waits == Waits::Anyone {
         return own;
     }
@@ -3438,6 +3451,18 @@ mod tests {
         })
     }
 
+    /// An open draft MR titled `title`.
+    fn open_titled(title: &str, ci: Option<CiState>) -> MrFacts {
+        read(MrRead::Open {
+            info: PrInfo {
+                title: title.into(),
+                ..pr(true)
+            },
+            ci: Ok(ci),
+            inherited: None,
+        })
+    }
+
     fn merged(on_forge: Result<bool, String>, source: Option<Result<bool, String>>) -> MrFacts {
         read(MrRead::Merged {
             merge_commit: "m".into(),
@@ -4294,6 +4319,88 @@ mod tests {
             })
             .1,
             "promote swan-lake-current"
+        );
+    }
+
+    #[test]
+    fn a_wip_draft_waits_for_ci_or_the_owner_and_another_draft_to_be_marked_ready() {
+        let failing = || Some(CiState::Failing("failure".into()));
+        for title in ["WIP: t", "[WIP] t"] {
+            let wip = |ci| {
+                sv(SharedFacts {
+                    mr: open_titled(title, ci),
+                    ..shared()
+                })
+            };
+            let draft =
+                |next: &str, waits| ("MR open (draft)".to_string(), next.to_string(), waits);
+            assert_eq!(wip(Some(CiState::Green)), draft("swl land", Waits::Owner));
+            assert_eq!(
+                wip(Some(CiState::Pending)),
+                draft("wait for CI", Waits::Nobody)
+            );
+            assert_eq!(wip(None), draft("wait for CI", Waits::Nobody));
+            assert_eq!(
+                wip(failing()),
+                draft("fix it, then swl publish swan-lake", Waits::Anyone)
+            );
+        }
+        // A draft without the prefix stays out of a train until marked ready.
+        for ci in [Some(CiState::Green), Some(CiState::Pending), failing()] {
+            assert_eq!(
+                sv(SharedFacts {
+                    mr: open_titled("t", ci),
+                    ..shared()
+                }),
+                (
+                    "MR open (draft)".into(),
+                    "mark swan-lake-common#1 ready".into(),
+                    Waits::Anyone
+                )
+            );
+        }
+        // A consumer waits on a green WIP entry for the owner to land.
+        let entry = shared_verdict(&SharedFacts {
+            mr: open_titled("WIP: t", Some(CiState::Green)),
+            ..shared()
+        });
+        let f = ConsumerFacts {
+            mr: open(false, Some(CiState::Green)),
+            entries: vec![(MrRef::new("swan-lake-common", 1), entry)],
+            ..consumer()
+        };
+        assert_eq!(
+            cv(f.clone()),
+            (
+                "CI green".into(),
+                "wait for swan-lake-common#1 (swl land)".into(),
+                Waits::Owner
+            )
+        );
+        // A WIP consumer MR waits for its entries as a ready one does.
+        assert_eq!(
+            cv(ConsumerFacts {
+                mr: open_titled("WIP: t", Some(CiState::Green)),
+                ..f
+            }),
+            (
+                "MR open (draft)".into(),
+                "wait for swan-lake-common#1 (swl land)".into(),
+                Waits::Owner
+            )
+        );
+        // A pushed landing of a WIP draft is the owner's to merge.
+        assert_eq!(
+            cv(ConsumerFacts {
+                landing_pushed: true,
+                mr: open_titled("WIP: t", Some(CiState::Green)),
+                ..consumer()
+            }),
+            (
+                "landing pushed".into(),
+                "request merge when checks succeed".into(),
+                Waits::Owner
+            )
         );
     }
 
