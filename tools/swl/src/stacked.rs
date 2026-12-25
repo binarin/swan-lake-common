@@ -2,13 +2,13 @@
 //! as one made by hand onto another MR's branch. swl supports no stacks:
 //! `publish` opens no second MR for such a branch and stops, `status` names
 //! the branch it merges into, and the person who made the stack retargets
-//! it by hand once its parent landed. Found by the head branch, whatever
-//! the base.
+//! it by hand once its parent landed. Found by the head branch, or an AGit
+//! MR's topic, whatever the base.
 
 use anyhow::Result;
 
 use crate::{
-    forge::{PrInfo, PrReader, PrState, slug},
+    forge::{PrInfo, PrReader, PrState, agit_mr_of, is_agit_of, slug},
     mr_ref::MrRef,
 };
 
@@ -96,23 +96,32 @@ pub fn of(repo: &str, base: &str, info: &PrInfo, open: &[PrInfo]) -> Option<Stac
 
 /// The open MR of `branch` of `repo` into another branch than `base`, when
 /// it has none into `base`, from the forge's list of open MRs (not readable,
-/// a 404: none).
+/// a 404: none). An MR of the branch is one with it as its head branch, else
+/// an AGit MR with it as its topic, as publish finds those
+/// ([`agit_mr_of`]: of several, the one of the user's `login`).
 pub fn of_branch(
     reader: &dyn PrReader,
     repo: &str,
     base: &str,
     branch: &str,
+    login: impl FnOnce() -> Option<String>,
 ) -> Result<Option<Stacked>> {
     let Some(open) = reader.open_prs(repo)? else {
         return Ok(None);
     };
-    let mine: Vec<&PrInfo> = open.iter().filter(|p| own_head(p, repo, branch)).collect();
-    if mine.iter().any(|p| p.base_ref.as_deref() == Some(base)) {
+    let mine = |p: &&PrInfo| own_head(p, repo, branch) || is_agit_of(p, branch, None);
+    if open
+        .iter()
+        .filter(mine)
+        .any(|p| p.base_ref.as_deref() == Some(base))
+    {
         return Ok(None);
     }
-    Ok(mine
+    Ok(open
         .iter()
+        .filter(|p| own_head(p, repo, branch))
         .min_by_key(|p| p.number)
+        .or_else(|| agit_mr_of(&open, None, branch, login))
         .and_then(|p| of(repo, base, p, &open)))
 }
 

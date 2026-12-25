@@ -376,8 +376,9 @@ impl Drop for World {
     fn drop(&mut self) {
         // check, ci env and finalize read anonymously, also with an fj login;
         // publish lists the open MRs (`pulls?state=open`), looks up a
-        // branch's MR (`pulls/<base>/<branch>`) and opens MRs with it. No
-        // command runs fj.
+        // branch's MR (`pulls/<base>/<branch>`), asks for the login (`user`,
+        // whose AGit MRs it looks up too) and opens MRs with it. No command
+        // runs fj.
         if !thread::panicking() {
             let authed: Vec<String> = self
                 .api
@@ -390,7 +391,8 @@ impl Drop for World {
                     !(r.method == "POST" && r.path.ends_with("/pulls")
                         || r.method == "GET"
                             && (r.path.contains("/pulls?state=open")
-                                || r.path.contains("/pulls/master/")))
+                                || r.path.contains("/pulls/master/")
+                                || r.path == "/api/v1/user"))
                 })
                 .map(|r| format!("{} {}", r.method, r.path))
                 .collect();

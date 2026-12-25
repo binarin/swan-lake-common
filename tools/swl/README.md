@@ -1070,7 +1070,7 @@ The stages, in order:
 | `promoted` | the merge commit is in the declared branch on the forge (`swan-lake-current` for common; an input without a ref is promoted when merged) | common, landed as below and promoted, but not in a declared source yet: wait for it, nobody |
 | `landing pushed`, `landing pushed, CI failing` | | the MR is open, and its branch has no pending `swl.toml` entries, had some (its commits since the merge base touch `swl.toml`), and changes `flake.lock` |
 | `obsolete: its change is in <base>` | | the MR is open, and its change is in its base already (below): close it, for anyone (`swl land` closes it) |
-| `MR stacked onto <branch>` | its open MR (the `swl.toml` entry's; without one, its pushed branch's, found by its head in the forge's list of open MRs whatever its base) merges into `<branch>`, not the base (below) | likewise, its MR by pull ref |
+| `MR stacked onto <branch>` | its open MR (the `swl.toml` entry's; without one, its pushed branch's, found by its head in the forge's list of open MRs whatever its base, or the AGit MR of its branch) merges into `<branch>`, not the base (below) | likewise, its MR by pull ref (an AGit MR's, of any base) |
 | `experiment (<input> of <consumer>, …)` | common's MR, open or merged, of a running experiment, or its checkout on such a branch (below) | likewise, common's own MR as the consumer |
 | `landed` | merged, and every consumer that names it in `swl.toml` has landed | the MR is merged, or closed with its change in its base (as `swl land` closes an obsolete one), or both the local and the remote branch heads are in the base, or the branch is gone on the remote (a merge deletes it) and HEAD, in the base, is the head of the branch's merged MR or has its merge commit (or, for a branch that came from the remote at HEAD, of a merged MR by its pull ref: a reused branch name, as `swl bump`'s, whose later MR the forge's lookup by branch finds); common as a consumer, its MR merged, also promoted and in the declared sources |
 
@@ -1979,7 +1979,8 @@ is (`publish` removes no entry): remove it by hand.
 Everything is checked before anything is pushed. Refused: a branch that is
 not on `origin`, with commits outside the base, whose MR, looked up as
 `status` does (`GET /repos/{owner}/{repo}/pulls/{base branch}/{branch}`,
-with fj's login for a private repo), merged without them (they predate a
+with fj's login for a private repo; if that finds none, the user's own AGit
+MR of the branch, by head `<login>/<branch>`), merged without them (they predate a
 rebase): publishing would open a new MR for landed work, so remove the
 workspace, or put new work on a new branch (a lookup that fails, or a merge
 commit not known here, is a warning). Also refused: a detached HEAD,
@@ -1988,9 +1989,9 @@ changes `flake.lock`, uncommitted changes to tracked files, and a branch on
 `origin` that HEAD does not contain (publish never force-pushes; fetch and rebase or merge). So a
 manifest never names unpushed commits. Also refused, shared and consumer
 branches alike: a branch without an open MR into the base whose open MR,
-found by its head branch in the forge's list of open MRs whatever its base
-(not a fork's), merges into another branch, as an MR stacked by hand onto
-another MR's branch does. swl supports no stacked MRs: it opens no second MR
+found by its head branch (not a fork's), or else an AGit MR's topic, in the
+forge's list of open MRs whatever its base, merges into another branch, as
+an MR stacked by hand onto another MR's branch does. swl supports no stacked MRs: it opens no second MR
 for that head (one into the base would carry the parent's commits too) and
 stops, `<checkout>: <repo>#B, the MR of <branch>, merges into <parent
 branch>, not master: it is stacked onto <repo>#A, the MR of <parent
@@ -2025,7 +2026,9 @@ is refused before anything is pushed, as a diverged branch is: fetch
 AGit MR's pull ref from its author or a user with write access. The pushed
 head is recorded for the local branch ([Where a checkout came
 from](#where-a-checkout-came-from)), so `ws remove`, `ws prune` and `ls
---local` count those commits as pushed.
+--local` count those commits as pushed. An AGit MR of the branch counts as
+its MR for the refusals above too: one that merged without HEAD's commits,
+and one into another branch (stacked).
 
 `publish` pushes with git and reads and writes the forge through its REST
 API with fj's login (see [Forge access](#forge-access)); it never runs
@@ -2598,9 +2601,11 @@ whom. Rerun it to continue. The steps:
      When scheduling is refused too, that is only reported.
 
    An MR merged by hand (or by its schedule) meanwhile is merged: on to the
-   next step. A closed MR: reopen it, or drop the entry. A shared checkout
-   that is not published (local, needs publish) stops with its `status`
-   step.
+   next step. Forgejo answers a merge or a `--direct` marking of an MR
+   merged already with an empty-message 405; when the MR does not read
+   back merged, that waits for nobody: rerun. A closed MR: reopen it, or
+   drop the entry. A shared checkout that is not
+   published (local, needs publish) stops with its `status` step.
 2. Promotion, for a merged MR whose input the consumer's `flake.nix`
    declares at a branch other than the repo's base branch (common's
    `swan-lake-current`; zwanenzang, pinned at master, needs none): when
@@ -3203,9 +3208,10 @@ merged at the leg's head too, its branch `swl-train/<repo>` kept (the
 next train force-pushes it); one the forge marked merged already is
 left so; when the forge refuses (manual merges off), it is closed with a
 comment that says why, since the leg landed either way; while the forge
-does not find the head in master yet (HTTP 409), it is marked at the next
-look. One whose head the landed leg does not have (rolled forward to
-nothing to test, so nothing was pushed to its branch) is closed with a
+does not find the head in master yet (HTTP 409), or says it is merged
+already while it reads back open, it is marked at the next look. One
+whose head the landed leg does not have (rolled forward to nothing to
+test, so nothing was pushed to its branch) is closed with a
 comment that says its head did not land, never marked merged. The next
 train opens a new train MR. An MR whose head moved after the push is
 queued again: its new commits ride the next train. Each master's

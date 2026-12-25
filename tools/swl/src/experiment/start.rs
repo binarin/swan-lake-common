@@ -133,7 +133,7 @@ pub fn run_start(
             checkout.name
         );
     }
-    publish::refuse_merged(checkout, COMMON_REPO, &b, reader)?;
+    publish::refuse_merged(checkout, COMMON_REPO, &b, reader, writer)?;
     // 1. The slot and the machines.
     let running = match c.next_branch(input) {
         Some(at) if at == promoted => false,

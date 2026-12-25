@@ -26,8 +26,8 @@ use crate::{
     config::Config,
     experiment::{ExperimentInput, RunningExperiments},
     forge::{
-        ForgeWriter, PrExists, PrInfo, PrReader, PrState, agit_mr_of, agit_mrs_of, agit_ref,
-        pull_ref, push_not_allowed,
+        ForgeWriter, PrExists, PrInfo, PrReader, PrState, agit_head_branch, agit_mr_of, agit_ref,
+        is_agit_of, pull_ref, push_not_allowed,
     },
     git::{git, git_ok, record_push, short},
     lock::Lock,
@@ -145,11 +145,10 @@ fn agit_of_branch(
         .open_prs(repo)
         .with_context(|| format!("{}: cannot list the open MRs of {repo}", c.name))?
         .unwrap_or_default();
-    let login = match agit_mrs_of(&open, &b.base_branch, &b.name).len() {
-        0 | 1 => None,
-        _ => writer.login().ok().flatten(),
-    };
-    let Some(info) = agit_mr_of(&open, &b.base_branch, &b.name, login.as_deref()).cloned() else {
+    let Some(info) = agit_mr_of(&open, Some(&b.base_branch), &b.name, || {
+        writer.login().ok().flatten()
+    })
+    .cloned() else {
         return Ok(());
     };
     let which = MrRef::new(repo, info.number).mention();
@@ -198,15 +197,20 @@ fn agit_of_branch(
 
 /// Refuses a branch that is not on origin, with commits outside the base,
 /// whose MR merged without them (as they were before a rebase): publishing
-/// it would open a new MR for landed work. A forge that cannot be asked is a
-/// warning.
+/// it would open a new MR for landed work. Its MR is the one with it as its
+/// head branch, else the user's AGit MR with it as its topic (only the
+/// user's: the forge looks a closed AGit MR up by its pusher and topic). A
+/// branch with an open AGit MR ([`agit_of_branch`]) is not checked. A forge
+/// that cannot be asked is a warning.
 pub(crate) fn refuse_merged(
     c: &Checkout,
     repo: &str,
     b: &Branch,
     reader: &dyn PrReader,
+    writer: &dyn ForgeWriter,
 ) -> Result<()> {
     if b.on_origin
+        || b.agit.is_some()
         || git_ok(
             &c.dir,
             &["merge-base", "--is-ancestor", &b.head, &b.base_ref],
@@ -215,7 +219,20 @@ pub(crate) fn refuse_merged(
     {
         return Ok(());
     }
-    let info = match reader.pr_of_branch(repo, &b.base_branch, &b.name) {
+    let agit = || -> Result<Option<PrInfo>> {
+        let Some(login) = writer.login().ok().flatten() else {
+            return Ok(None);
+        };
+        let head = agit_head_branch(&login, &b.name);
+        Ok(reader
+            .pr_of_branch(repo, &b.base_branch, &head)?
+            .filter(|p| is_agit_of(p, &b.name, Some(&login))))
+    };
+    let found = match reader.pr_of_branch(repo, &b.base_branch, &b.name) {
+        Ok(None) => agit(),
+        found => found,
+    };
+    let info = match found {
         Ok(Some(info)) => info,
         Ok(None) => return Ok(()),
         Err(e) => {
@@ -261,15 +278,18 @@ pub(crate) fn refuse_merged(
     {
         return Ok(());
     }
+    // An AGit MR's branch was never on origin.
+    let gone = match info.agit {
+        Some(_) => String::new(),
+        None => format!(", and {} is not on origin any more", b.name),
+    };
     bail!(
-        "{}: {which}, the MR of {}, is merged (as {}), and {} is not on origin any more; HEAD \
-         has commits outside {} that the merge does not have (as they were before a rebase), so \
-         publishing would open a new MR for landed work: remove the workspace, or put new work \
-         on a new branch",
+        "{}: {which}, the MR of {}, is merged (as {}){gone}; HEAD has commits outside {} that \
+         the merge does not have (as they were before a rebase), so publishing would open a new \
+         MR for landed work: remove the workspace, or put new work on a new branch",
         c.name,
         b.name,
         short(merge_commit),
-        b.name,
         b.base_ref
     )
 }
@@ -277,8 +297,15 @@ pub(crate) fn refuse_merged(
 /// Refuses a branch whose open MR merges into another branch than the base
 /// ([`crate::stacked`]): swl lands only MRs into the base, and a second MR
 /// into the base would carry the parent's commits too.
-fn refuse_stacked(c: &Checkout, repo: &str, b: &Branch, reader: &dyn PrReader) -> Result<()> {
-    let Some(s) = crate::stacked::of_branch(reader, repo, &b.base_branch, &b.name)
+fn refuse_stacked(
+    c: &Checkout,
+    repo: &str,
+    b: &Branch,
+    reader: &dyn PrReader,
+    writer: &dyn ForgeWriter,
+) -> Result<()> {
+    let login = || writer.login().ok().flatten();
+    let Some(s) = crate::stacked::of_branch(reader, repo, &b.base_branch, &b.name, login)
         .with_context(|| format!("{}: cannot look up the open MRs of {}", c.name, b.name))?
     else {
         return Ok(());
@@ -460,17 +487,14 @@ fn open_agit(
         .open_prs(repo)
         .with_context(|| format!("{}: cannot list the open MRs of {repo}", c.name))?
         .unwrap_or_default();
-    let mrs = agit_mrs_of(&open, &b.base_branch, &b.name);
-    let at_head: Vec<PrInfo> = mrs
-        .into_iter()
+    let at_head: Vec<PrInfo> = open
+        .iter()
         .filter(|p| p.head_sha == b.head)
         .cloned()
         .collect();
-    let login = match at_head.len() {
-        0 | 1 => None,
-        _ => writer.login().ok().flatten(),
-    };
-    let Some(info) = agit_mr_of(&at_head, &b.base_branch, &b.name, login.as_deref()) else {
+    let Some(info) = agit_mr_of(&at_head, Some(&b.base_branch), &b.name, || {
+        writer.login().ok().flatten()
+    }) else {
         bail!(
             "{}: pushed {} to {} on origin, but the forge lists no open AGit MR of it at {}",
             c.name,
@@ -726,8 +750,6 @@ pub fn run(
             continue;
         }
         let mut branch = publishable(checkout, base)?;
-        refuse_merged(checkout, repo, &branch, reader)?;
-        refuse_stacked(checkout, repo, &branch, reader)?;
         if let Some(w) = behind_warning(&branch.name, &checkout.dir, base) {
             report.section(&checkout.name);
             report.warn(format!("warning: {w}"));
@@ -755,13 +777,15 @@ pub fn run(
         if experiment.is_empty() {
             agit_of_branch(checkout, repo, &mut branch, reader, writer)?;
         }
+        refuse_merged(checkout, repo, &branch, reader, writer)?;
+        refuse_stacked(checkout, repo, &branch, reader, writer)?;
         shared.push((checkout, repo.as_str(), paths, branch, experiment));
     }
     fetch_base(target, config.base_for(consumer))?;
     let mut consumer_branch = publishable(target, config.base_for(consumer))?;
-    refuse_merged(target, consumer, &consumer_branch, reader)?;
-    refuse_stacked(target, consumer, &consumer_branch, reader)?;
     agit_of_branch(target, consumer, &mut consumer_branch, reader, writer)?;
+    refuse_merged(target, consumer, &consumer_branch, reader, writer)?;
+    refuse_stacked(target, consumer, &consumer_branch, reader, writer)?;
     let consumer_agit = consumer_branch.agit.take();
     if let Some(e) = crate::check::lock_change(&target.dir, config.base_for(consumer))? {
         bail!("{consumer}: {e}");
