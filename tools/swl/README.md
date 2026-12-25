@@ -2598,10 +2598,10 @@ whom. Rerun it to continue. The steps:
      When scheduling is refused too, that is only reported.
 
    An MR merged by hand (or by its schedule) meanwhile is merged: on to the
-   next step. A 405 with an empty message (Forgejo's answer for an MR
-   merged already) that the MR does not confirm when read back waits for
-   nobody, rerun; so does such an answer to a `--direct` marking. A
-   closed MR: reopen it, or drop the entry. A shared checkout that is not
+   next step. Forgejo answers a merge or a `--direct` marking of an MR
+   merged already with an empty-message 405; when the MR does not read
+   back merged, that waits for nobody: rerun. A closed MR: reopen it, or
+   drop the entry. A shared checkout that is not
    published (local, needs publish) stops with its `status` step.
 2. Promotion, for a merged MR whose input the consumer's `flake.nix`
    declares at a branch other than the repo's base branch (common's
