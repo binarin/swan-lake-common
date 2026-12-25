@@ -4,9 +4,8 @@
 //! experiment's `swan-lake-next…` branches or, on a merge train's leg, the
 //! train's relock of common (`lock_rules`), and `swl.toml` is valid. On
 //! master, there is no `swl.toml`, the common pin policy holds, and no root
-//! input declares a `swan-lake-next…` fork branch: MRs may move inputs onto
-//! those, and this catches one that reached master past the landing path's
-//! refusal.
+//! input declares a `swan-lake-next…` fork branch (MRs may, but the landing
+//! path refuses them).
 //!
 //! Merge commits, on an MR or on its base (a merge train's), are commits
 //! like any other: an MR is compared with its one merge base, and a moved

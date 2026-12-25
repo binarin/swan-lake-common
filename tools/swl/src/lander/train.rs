@@ -41,10 +41,10 @@
 //! with master or an MR ahead of it in its repo, its head declaring a
 //! `swan-lake-next…` fork branch: [`land::next_forks_hold`]) leaves the
 //! whole change out, parked for anyone, in one notification; the train
-//! goes on without it. An MR whose own CI is still pending boards. A draft with a `WIP:`
-//! title (as `swl publish` opens common's MRs) boards, and is marked ready
-//! as it boards: its title without the prefix, also in its merge commit;
-//! it stays ready whatever becomes of the train.
+//! goes on without it. An MR whose own CI is still pending boards. A draft
+//! with a `WIP:` title (as `swl publish` opens common's MRs) boards, and is
+//! marked ready as it boards: its title without the prefix, also in its
+//! merge commit; it stays ready whatever becomes of the train.
 //!
 //! While the legs' CI runs, each look reads every repo's master and the
 //! MRs: when common's master moved, an MR's head moved or it closed, or an

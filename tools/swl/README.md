@@ -1922,9 +1922,8 @@ one may also be removed with it), or a fork input moved from
 its declaration, as an experiment pins its forks. Anything else in the lock
 is refused. Master never locks a `swan-lake-next…` branch: `swl land` and
 the lander's train refuse a head that declares one, and `swl check` on
-master fails on one. A
-branch with entries lands once they are merged: its lock commit comes from
-`swl finalize`.
+master fails on one. A branch with entries lands once they are merged: its
+lock commit comes from `swl finalize`.
 
 ### `swl publish [--workspace NAME|TICKET|PATH] <consumer>`
 
@@ -2774,18 +2773,18 @@ stops there, waiting for nobody. A merged MR whose branch was deleted by
 hand is not seen as one (see [Status](#status)): by then master has its
 commits, and the promotion goes on through `land`, `bump` or `promote`.
 
-`land` refuses an open MR of the change whose head's `flake.lock` declares
-a root input at a `swan-lake-next…` fork branch (its `original` ref), which
-`swl check` lets an MR do (rule (v) under `swl check`) but master must never
-lock, for anyone (exit 4): `<repo>#<n> declares <input> at <ref>, … in
-flake.lock: swan-lake-next fork branches are an experiment's, and master
-never locks them; an experiment lands through swl experiment promote, which
-declares them at swan-lake-current first`. It stops so in step 1 (an entry
-of a consumer's `swl.toml`) or step 3 (a consumer's own MR) before it writes
-anything, with `--direct` and `--dry-run` too, and `land --from` before it
-makes or reuses a workspace; queueing (`swl land` without `--foreground`)
-refuses such a change, nothing queued. `swl experiment promote` merges
-below this guard, after its URL flip.
+`land` stops for anyone (exit 4) at an open MR of the change whose head's
+`flake.lock` declares a root input at a `swan-lake-next…` fork branch (its
+`original` ref), which `swl check` lets an MR do (rule (v) under `swl
+check`) but master must never lock: `<repo>#<n> declares <input> at <ref>,
+… in flake.lock: swan-lake-next fork branches are an experiment's, and
+master never locks them; an experiment lands through swl experiment
+promote, which declares them at swan-lake-current first`. It stops so in
+step 1 (an entry of a consumer's `swl.toml`) or step 3 (a consumer's own
+MR) before it writes anything, with `--direct` and `--dry-run` too, and
+`land --from` before it makes or reuses a workspace; queueing (`swl land`
+without `--foreground`) refuses such a change, nothing queued. `swl
+experiment promote` merges below this guard, after its URL flip.
 
 `--direct` is for the owner: it replaces the merges of steps 1 and 3, for
 every MR of the change, and nothing else (rebases, marking ready,
@@ -3143,7 +3142,8 @@ failing, it waits for a publish (its workspace, the entry's or
 `<workspaces>/<branch>`, has a row whose next step is `swl publish`:
 unpushed commits, changes, no MR), it is closed, it merges into another
 branch, or its head declares a `swan-lake-next…` fork branch (as `land`
-refuses it, see [Landing](#landing)). Its own CI still pending, it boards: the train's CI is the gate.
+refuses it, see [Landing](#landing)). Its own CI still pending, it boards:
+the train's CI is the gate.
 A draft with a `WIP:` (or `[WIP]`) title, as `swl publish` opens a shared
 MR, boards: queuing it is the go-ahead. As its change boards, any of its
 MRs, common's or a consumer's, is marked ready, its title without the
@@ -4235,9 +4235,10 @@ rerun it to continue. Steps:
    refused merge names `swl experiment promote --direct <branch>` for the
    owner. `land` refuses this MR (see [Landing](#landing)), and any head
    that declares a `swan-lake-next…` fork branch; promote merges it below
-   those guards, after step 3 declared them at `swan-lake-current…`. The merge commit is then promoted to
-   `swan-lake-current` (unless that has it already) and the branch's tip
-   waited for in the declared sources, as `land` and `swl promote` do.
+   those guards, after step 3 declared them at `swan-lake-current…`. The
+   merge commit is then promoted to `swan-lake-current` (unless that has
+   it already) and the branch's tip waited for in the declared sources, as
+   `land` and `swl promote` do.
 5. Each consumer (see [Bump](#bump)), with the tip of `swan-lake-current`
    as the promoted rev (the merge commit, or a later promotion that has
    it):

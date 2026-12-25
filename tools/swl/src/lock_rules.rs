@@ -2441,7 +2441,7 @@ mod tests {
                 "{:?}",
                 j.notes
             );
-            // The lock below it is still what nix locks.
+            // The rest of the lock is checked against a relock at the new rev.
             assert_eq!(
                 asked[0].1,
                 [(
