@@ -46,12 +46,12 @@ let
     ];
 
   # Tools that need a kernel of the host's own: not for containers.
+  # Not bpftrace: its llvm/clang closure is about 2 GB.
   kernelHostPackages =
     pkgs: with pkgs; [
       iotop
       iftop
       sysstat
-      bpftrace
       perf
       cryptsetup
       parted
