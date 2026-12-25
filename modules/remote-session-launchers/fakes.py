@@ -83,5 +83,5 @@ elif role == "uwsm":
     log(["uwsm"] + args)
     exec_after("--")
 else:
-    # Remote programs: tmux, herdr, nix, prog, mosh-server.
+    # Remote programs: tmux, herdr, nix, prog.
     log([role] + args)

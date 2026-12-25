@@ -5,7 +5,7 @@
 `homeModules.remote-session-launchers` is a Home Manager module that writes one
 `~/.local/share/applications/remote-session-<id>.desktop` entry per item. An
 entry focuses the niri window with the item's exact title, or else opens foot
-and connects with ssh or mosh to one remote target: a login shell, tmux, herdr,
+and connects with ssh to one remote target: a login shell, tmux, herdr,
 a single program, or `nix run`. An optional tag supplies a background color and
 title decoration; the item's own settings beat its tag. Items never inherit
 from each other or from per-host defaults.
@@ -26,7 +26,7 @@ Host lists stay in consumers. Nothing in common uses the module yet.
       box-tmux = {
         name = "box (tmux)";
         host = "me@box.example.com";
-        protocol = "mosh";
+        protocol = "ssh";
         remote.tmux.session = "main";
         tag = "dev";
       };
@@ -55,7 +55,7 @@ true; }` (`tmux -u new-session -A [-D] -s <session>`), `herdr = { }`, `exec = [
 argv ]` or `nixRun = { package; args ? [ ]; flake ? null; }`. `nixRun` runs
 `nix run <flake>#<package> -- <args>`; `flake` defaults to `nixRunFlake`
 (`github:binarin/swan-lake-common/swan-lake-current`). The remote host provides
-tmux, herdr, nix and mosh-server.
+tmux, herdr and nix.
 
 ## Titles, tags and focus
 
@@ -74,8 +74,7 @@ avoid nesting uwsm units.
 
 `Exec=` names a per-item wrapper script, so desktop-entry quoting never applies.
 ssh receives the remote argv as one word quoted for a POSIX shell, because the
-remote login shell parses it. mosh receives separate words and quotes them
-itself. Either way, the remote login shell must accept POSIX single quoting:
+remote login shell parses it. That shell must accept POSIX single quoting:
 bash (as sh), dash and zsh are tested. fish misreads arguments containing `\\`
 or `\'`, so avoid such arguments for hosts where fish is the login shell.
 
@@ -96,10 +95,10 @@ Each check is its own flake-parts module in this directory, picked up by
   `remote` values to fail;
 - [`chain.nix`](chain.nix): `remote-session-launchers-chain` runs every entry
   against fake ssh, foot, niri and uwsm ([`fakes.py`](fakes.py), driven by
-  [`chain.py`](chain.py)) plus the real mosh client and jq, with awkward
+  [`chain.py`](chain.py)) plus the real jq, with awkward
   arguments and bash, dash and zsh as remote shells. It checks the argv that
   reaches the remote program, the exact-title focus and the uwsm marker
   handling.
 
-Not covered: real foot rendering, real niri focus, real ssh or mosh
+Not covered: real foot rendering, real niri focus, real ssh
 connections and remote `nix run`.

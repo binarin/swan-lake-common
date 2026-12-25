@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=box mosh tmux
+Name=box tmux
 Exec=/nix/store/HASH-remote-session-box-tmux
 Terminal=false
 Categories=System;
