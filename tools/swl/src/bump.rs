@@ -89,6 +89,10 @@ const TRAIN_MR_STALE: &str = "a train MR: no step, the lander builds it again on
 /// The shared repo whose inputs are bumped, and which the consumers pin.
 pub const COMMON_REPO: &str = "swan-lake-common";
 
+/// The repo below common: common's provider in a merge train, whose head
+/// in the train common's closing commit relocks common's input of it to.
+pub const ZWANENZANG_REPO: &str = "zwanenzang";
+
 /// The branch of a consumer's bump MR. swl owns it: it updates it (with a
 /// lease on the head it read) only while it has nothing but its own commit.
 pub const BUMP_BRANCH: &str = "swl-bump-common";

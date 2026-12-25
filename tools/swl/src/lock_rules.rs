@@ -26,7 +26,10 @@
 //!   experiment's input (`common-next…` declared at another branch of
 //!   common) may move so to the head of that experiment's leg in the train
 //!   (`swl-train-next/<branch>`), which lands on its branch with common;
-//!   another rev of it is judged as in (ii).
+//!   another rev of it is judged as in (ii). On common's own leg, its
+//!   input of zwanenzang may move so to the head of zwanenzang's leg
+//!   (`swl-train/zwanenzang`), which lands before common; another rev of
+//!   it is judged as in (ii).
 //! - (v) a fork input onto an experiment's fork branch: the input's
 //!   `original` changed only in its ref, from `swan-lake-current` to
 //!   `swan-lake-next` or from `swan-lake-current/<X>` to
@@ -53,7 +56,7 @@ use serde_json::Value;
 
 use crate::{
     ancestry::{History, Source, valid_github_name},
-    bump::COMMON_REPO,
+    bump::{COMMON_REPO, ZWANENZANG_REPO},
     forge::{PrReader, PrState},
     fork,
     git::{git, git_ok, is_rev, short},
@@ -823,6 +826,16 @@ impl Rules<'_> {
         }
         if old_rev != new_rev
             && let Some(leg) = self.train_leg
+            && leg == train::branch(COMMON_REPO)
+            && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, ZWANENZANG_REPO))
+            && let Ok(Some(d)) = &decl
+            && !d.changed
+            && self.train_provider_relock(root, leg, &new_rev, &source, out)
+        {
+            return;
+        }
+        if old_rev != new_rev
+            && let Some(leg) = self.train_leg
             && pin_policy::is_next_name(root)
             && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
             && let Ok(Some(d)) = &decl
@@ -856,6 +869,31 @@ impl Rules<'_> {
             out.notes.push(format!(
                 "{root}: {} is the head of {on} of {source}: the train's relock on {leg}, \
                  {experiment} level with common",
+                short(rev)
+            ));
+        }
+        at_head
+    }
+
+    /// Rule (iv) on common's own leg `leg` for its input `root` of
+    /// zwanenzang: whether `rev` is the head of zwanenzang's leg in the
+    /// train, noted so.
+    fn train_provider_relock(
+        &self,
+        root: &str,
+        leg: &str,
+        rev: &str,
+        source: &Source,
+        out: &mut Judgement,
+    ) -> bool {
+        let on = train::branch(ZWANENZANG_REPO);
+        let at_head = self
+            .history
+            .branch_head(source, &on)
+            .is_ok_and(|head| head == rev);
+        if at_head {
+            out.notes.push(format!(
+                "{root}: {} is the head of {on} of {source}: the train's relock on {leg}",
                 short(rev)
             ));
         }
@@ -1444,6 +1482,76 @@ mod tests {
             &judge_on(&lock(), &nixpkgs, Some("swl-train/swan-lake"), &h2),
             "is not in nixos-unstable of github:NixOS/nixpkgs",
         );
+    }
+
+    #[test]
+    fn commons_leg_relocks_zwanenzang_to_the_head_of_its_leg_and_no_other_leg_does() {
+        // Common's own lock: zwanenzang on git at d, its leg at e, ahead of
+        // d and not in its default branch.
+        let old = json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"zwanenzang": "zwanenzang"}},
+            "zwanenzang": {"locked": {"type": "github", "owner": "binarin", "repo": "zwanenzang",
+                                      "rev": rev('d'), "narHash": HASH},
+                           "original": {"type": "github", "owner": "binarin", "repo": "zwanenzang"}},
+        }});
+        let mut new = old.clone();
+        set_rev(&mut new, "zwanenzang", 'e');
+        let declared = |name: &str, _new: bool| -> Result<Option<Declaration>, String> {
+            assert_eq!(name, "zwanenzang");
+            let url = json!({"type": "github", "owner": "binarin", "repo": "zwanenzang"});
+            Ok(Some(Declaration {
+                branch: None,
+                changed: false,
+                plain_original: Some(url.clone()),
+                url_attrs: Some(url),
+            }))
+        };
+        let mut h = history();
+        h.pairs.push((rev('d'), rev('e')));
+        let source = "github:binarin/zwanenzang".to_string();
+        h.tips.insert(
+            (source.clone(), "swl-train/zwanenzang".to_string()),
+            rev('e'),
+        );
+        let api = Api(BTreeMap::new());
+        let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
+        let judge = |leg: Option<&str>, h: &FakeHistory| {
+            Rules {
+                old: &old,
+                new: &new,
+                removed: &BTreeMap::new(),
+                declared: &declared,
+                api: &api,
+                history: h,
+                names_repo: &names_repo,
+                relock: &relock,
+                train_leg: leg,
+            }
+            .judge()
+            .unwrap()
+        };
+        let j = judge(Some("swl-train/swan-lake-common"), &h);
+        ok(&j);
+        assert!(
+            j.notes.iter().any(|n| n
+                == "zwanenzang: eeeeeeeeeeee is the head of swl-train/zwanenzang of \
+                    github:binarin/zwanenzang: the train's relock on swl-train/swan-lake-common"),
+            "{:?}",
+            j.notes
+        );
+        // Another repo's leg, or no leg: the rev must be in the default
+        // branch, whose head is d.
+        let not_in = "zwanenzang: eeeeeeeeeeee is not in the default branch of \
+                      github:binarin/zwanenzang";
+        h.tips.insert((source.clone(), "HEAD".to_string()), rev('d'));
+        for leg in [Some("swl-train/swan-lake"), None] {
+            fails(&judge(leg, &h), not_in);
+        }
+        // On common's leg, another rev than the head of zwanenzang's leg
+        // keeps rule (ii).
+        h.tips
+            .insert((source, "swl-train/zwanenzang".to_string()), rev('b'));
+        fails(&judge(Some("swl-train/swan-lake-common"), &h), not_in);
     }
 
     #[test]
