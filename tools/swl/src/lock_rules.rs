@@ -1543,7 +1543,8 @@ mod tests {
         // branch, whose head is d.
         let not_in = "zwanenzang: eeeeeeeeeeee is not in the default branch of \
                       github:binarin/zwanenzang";
-        h.tips.insert((source.clone(), "HEAD".to_string()), rev('d'));
+        h.tips
+            .insert((source.clone(), "HEAD".to_string()), rev('d'));
         for leg in [Some("swl-train/swan-lake"), None] {
             fails(&judge(leg, &h), not_in);
         }

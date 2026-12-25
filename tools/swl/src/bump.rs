@@ -1205,6 +1205,89 @@ pub(crate) fn train_next_moves(
     Ok(moves)
 }
 
+/// Common's root inputs of zwanenzang in its lock `lock` that a merge
+/// train relocks to zwanenzang's leg: direct nodes of the repo by both
+/// their sources, declared at its base branch (`branch`, or no ref) and no
+/// rev. `(name, its locked source, its rev, its declared source)`.
+fn provider_inputs(
+    config: &Config,
+    lock: &Value,
+    branch: &str,
+) -> Vec<(String, Value, String, Option<String>)> {
+    let Ok(inputs) = lock_change::root_inputs(lock) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, edge) in inputs {
+        let Some(key) = edge.as_str() else { continue };
+        let node = &lock["nodes"][key];
+        if !check::node_names_repo(config, node, ZWANENZANG_REPO) {
+            continue;
+        }
+        let original = &node["original"];
+        let at_base = original
+            .get("ref")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r == branch);
+        if !at_base || original.get("rev").is_some() {
+            continue;
+        }
+        let Some(rev) = node
+            .pointer("/locked/rev")
+            .and_then(Value::as_str)
+            .filter(|r| is_rev(r))
+        else {
+            continue;
+        };
+        out.push((
+            name,
+            node["locked"].clone(),
+            rev.to_string(),
+            ancestry::git_url(original),
+        ));
+    }
+    out
+}
+
+/// What a merge train's closing commit in common moves in common's lock
+/// `lock` to `rev`, zwanenzang's head in the train, as [`relock`] takes it:
+/// each input of [`provider_inputs`] not at `rev` yet, forward moves only,
+/// asked of zwanenzang's source `src`.
+pub(crate) fn provider_moves(
+    config: &Config,
+    lock: &Value,
+    rev: &str,
+    branch: &str,
+    src: &Path,
+) -> Vec<(String, Value, String)> {
+    let mut moves = Vec::new();
+    for (name, locked, at, _) in provider_inputs(config, lock, branch) {
+        if at == rev {
+            continue;
+        }
+        if !is_ancestor(src, &at, rev) {
+            tracing::warn!(
+                input = %name,
+                locked = %at,
+                %rev,
+                "not relocked to zwanenzang's leg: not a forward move"
+            );
+            continue;
+        }
+        moves.push((name, locked, rev.to_string()));
+    }
+    moves
+}
+
+/// The declared sources (zwanenzang's GitHub mirror) of common's inputs
+/// of zwanenzang that [`provider_moves`] moves.
+pub(crate) fn provider_sources(config: &Config, lock: &Value, branch: &str) -> BTreeSet<String> {
+    provider_inputs(config, lock, branch)
+        .into_iter()
+        .filter_map(|(_, _, _, url)| url)
+        .collect()
+}
+
 /// What the consumers' bump MRs move their inputs of common to.
 struct Targets<'a> {
     /// The promoted rev, for `common` and the idle slot.
