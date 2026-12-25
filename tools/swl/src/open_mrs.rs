@@ -87,9 +87,9 @@ impl GroupKey {
         if mr.is_train() {
             return GroupKey::Train;
         }
-        match ticket_in(&mr.info.head_ref) {
+        match ticket_in(mr.info.branch()) {
             Some(t) => GroupKey::Ticket(t),
-            None => GroupKey::Branch(mr.info.head_ref.clone()),
+            None => GroupKey::Branch(mr.info.branch().to_string()),
         }
     }
 }
@@ -137,7 +137,7 @@ impl Group {
             GroupKey::Ticket(t) => self
                 .mrs
                 .first()
-                .and_then(|mr| ticket_spelling(&mr.info.head_ref))
+                .and_then(|mr| ticket_spelling(mr.info.branch()))
                 .unwrap_or_else(|| t.to_uppercase()),
         }
     }
@@ -196,7 +196,7 @@ impl Held {
     pub fn holds(&self, mr: &OpenMr) -> bool {
         self.branches
             .get(&mr.repo)
-            .is_some_and(|bs| bs.contains(&mr.info.head_ref))
+            .is_some_and(|bs| bs.iter().any(|b| b == mr.info.branch()))
             || self.entries.contains(&mr.which())
     }
 }
@@ -283,7 +283,7 @@ impl Columns {
         Self {
             which_w: widest(&|l| style::width(&which(l))),
             state_w: widest(&|l| style::width(state(l.mr))),
-            branch_w: widest(&|l| style::width(&l.mr.info.head_ref)),
+            branch_w: widest(&|l| style::width(l.mr.info.branch())),
         }
     }
 
@@ -304,7 +304,7 @@ impl Columns {
 fn mr_block(l: &MrLine, cols: &Columns, colour: bool, wrap_width: Option<usize>) -> Vec<String> {
     let which = which(l);
     let state = state(l.mr);
-    let branch = &l.mr.info.head_ref;
+    let branch = l.mr.info.branch();
     let lead = cols.lead();
     let room = wrap_width.map(|w| w.saturating_sub(1 + lead));
     let mut lines: Vec<String> = wrapped(&l.mr.info.title, room)
@@ -425,6 +425,7 @@ mod tests {
         OpenMr {
             repo: repo.to_string(),
             info: PrInfo {
+                agit: None,
                 number,
                 state: PrState::Open,
                 head_sha: "0".repeat(40),

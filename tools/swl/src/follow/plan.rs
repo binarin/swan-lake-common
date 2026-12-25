@@ -99,7 +99,12 @@ fn landed_mr(config: &Config, branch: &str, reader: &dyn PrReader) -> Result<Opt
 /// checkouts and their `swl.toml` entries, read locally; an MR's repo and
 /// the entries of its `swl.toml`, read from the forge's head (none when
 /// that cannot be read: a merged MR whose branch is gone has landed them).
-pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result<Item> {
+pub(crate) fn item(
+    config: &Config,
+    target: Target,
+    fetcher: &Fetcher,
+    reader: &dyn PrReader,
+) -> Result<Item> {
     let mut item = match &target {
         Target::Workspace(root) => Item::workspace(root),
         Target::Mr { from, workspace } => Item::mr(from, workspace.clone()),
@@ -120,7 +125,7 @@ pub(crate) fn item(config: &Config, target: Target, fetcher: &Fetcher) -> Result
             let (repo, n) = start::parse_from(from)?;
             item.consumers.insert(repo.clone());
             item.own = Some(format!("{repo}#{n}"));
-            match start::read_consumer_mr(config, &repo, n, fetcher) {
+            match start::read_consumer_mr(config, &repo, n, fetcher, reader) {
                 Ok(mr) => item.entries.extend(entries(&mr.manifest)),
                 Err(e) => tracing::debug!(
                     %from,
@@ -151,7 +156,7 @@ pub(crate) fn items(
     let mut items: Vec<Item> = Vec::new();
     for arg in args {
         let arg = arg.to_string_lossy();
-        let item = item(config, target(config, cwd, &arg, reader)?, fetcher)?;
+        let item = item(config, target(config, cwd, &arg, reader)?, fetcher, reader)?;
         if let Some(same) = items.iter().find(|i| i.target == item.target) {
             bail!("{arg} is given twice (as {})", same.name);
         }
@@ -359,6 +364,7 @@ mod tests {
                 .iter()
                 .find(|(r, b, _, _)| *r == repo && *b == branch)
                 .map(|(_, b, number, state)| PrInfo {
+                    agit: None,
                     number: *number,
                     state: state.clone(),
                     head_sha: "c0ffee".into(),

@@ -31,7 +31,7 @@ use crate::{
     config::Config,
     follow::display,
     forge::{self, CiState, ForgeReader, PrInfo, PrReader},
-    git::{git, git_ok},
+    git::{checkout_record, git, git_ok},
     manifest::Manifest,
     memo::parallel_map,
     mr_ref::{self, MrRef},
@@ -685,24 +685,22 @@ fn unreachable_hint(hosts: &[String]) -> Option<String> {
 
 /// A checkout's cell of `swl ls --local`: `<repo> <branch>`, or
 /// `(detached)`, then `+N` for the commits on no remote-tracking branch of
-/// its base's remote and `dirty` for uncommitted changes or untracked
-/// files (but swl's generated `.envrc.local`).
+/// its base's remote, nor in the remote commit it was recorded at (an AGit
+/// MR's head, which no branch has: [`checkout_record`]), and `dirty` for
+/// uncommitted changes or untracked files (but swl's generated
+/// `.envrc.local`).
 fn local_cell(config: &Config, repo: &str, dir: &Path) -> String {
     let branch = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .unwrap_or_else(|| "(detached)".to_string());
     let mut cell = format!("{repo} {branch}");
     let ahead = match base_remote(dir, config.base_for(repo)) {
-        Ok(Some(remote)) => git(
-            dir,
-            &[
-                "rev-list",
-                "--count",
-                "HEAD",
-                "--not",
-                &format!("--remotes={remote}"),
-            ],
-        )
-        .map(|n| n.parse::<u64>().unwrap_or(0)),
+        Ok(Some(remote)) => {
+            let remotes = format!("--remotes={remote}");
+            let recorded = checkout_record(dir);
+            let mut args = vec!["rev-list", "--count", "HEAD", "--not", &remotes];
+            args.extend(recorded.as_deref());
+            git(dir, &args).map(|n| n.parse::<u64>().unwrap_or(0))
+        }
         Ok(None) => Ok(0),
         Err(e) => Err(e),
     };
@@ -949,6 +947,7 @@ mod tests {
         let mr = |repo: &str, number: u64, branch: &str, title: &str| OpenMr {
             repo: repo.into(),
             info: PrInfo {
+                agit: None,
                 number,
                 state: forge::PrState::Open,
                 head_sha: "0".repeat(40),

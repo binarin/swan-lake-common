@@ -130,6 +130,7 @@ mod tests {
 
     fn pr(number: u64, head: &str, base: &str) -> PrInfo {
         PrInfo {
+            agit: None,
             number,
             state: PrState::Open,
             head_sha: "0".repeat(40),

@@ -169,6 +169,10 @@ pub enum Start<'a> {
     Branch(&'a str),
     /// Detached at this revision.
     Detached(&'a str),
+    /// On this branch, the local one, else one created at this revision,
+    /// with no upstream: an AGit MR's topic at its head, which no remote
+    /// branch has.
+    BranchAt(&'a str, &'a str),
 }
 
 fn rev(dir: &Path, refname: &str) -> Option<String> {
@@ -633,7 +637,11 @@ pub fn add(
         fetcher.fetch(source, remote)?;
     }
     let existing = match start {
-        Start::Branch(b) if rev(source, &format!("refs/heads/{b}")).is_some() => Some(b),
+        Start::Branch(b) | Start::BranchAt(b, _)
+            if rev(source, &format!("refs/heads/{b}")).is_some() =>
+        {
+            Some(b)
+        }
         _ => None,
     };
     clear_stale_worktrees(source, &dest, existing, remote.as_deref(), report)?;
@@ -654,10 +662,29 @@ pub fn add(
             record(&dest, &git(&dest, &["rev-parse", "HEAD"])?)?;
             format!("detached at {}", crate::git::short(at))
         }
-        Start::Branch(b) if rev(source, &format!("refs/heads/{b}")).is_some() => {
+        Start::Branch(b) | Start::BranchAt(b, _)
+            if rev(source, &format!("refs/heads/{b}")).is_some() =>
+        {
             let how = existing_branch(source, remote.as_deref(), b, report)?;
             git(source, &["worktree", "add", "--quiet", &dest_str, b])?;
             how
+        }
+        Start::BranchAt(b, at) => {
+            git(
+                source,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--no-track",
+                    "-b",
+                    b,
+                    &dest_str,
+                    at,
+                ],
+            )?;
+            record(&dest, &git(&dest, &["rev-parse", "HEAD"])?)?;
+            format!("new branch {b} at {}", crate::git::short(at))
         }
         Start::Branch(b)
             if remote
@@ -693,7 +720,7 @@ pub fn add(
     };
     let head = git(&dest, &["rev-parse", "--short", "HEAD"])?;
     crate::style::out(format!("{}: {how} ({head})", dest.display()));
-    if let Start::Branch(b) = start
+    if let Start::Branch(b) | Start::BranchAt(b, _) = start
         && parse_shared_name(name)?.is_some()
         && let Some(w) = behind_warning(b, &dest, base)
     {
@@ -709,6 +736,9 @@ fn start_rev(source: &Path, base: &str, remote: Option<&str>, start: Start) -> S
     let Start::Branch(b) = start else {
         return match start {
             Start::Detached(at) => at.to_string(),
+            Start::BranchAt(b, at) => {
+                rev(source, &format!("refs/heads/{b}")).unwrap_or_else(|| at.to_string())
+            }
             _ => base.to_string(),
         };
     };
