@@ -427,7 +427,8 @@ common:
               if [[ ! -f ${escapedKeyFile} ]]; then
                 echo generating machine-specific age key...
                 mkdir -p $(dirname ${escapedKeyFile})
-                ${pkgs.age}/bin/age-keygen -o ${escapedKeyFile}
+                # age 1.4 makes hybrid post-quantum keys by default, which secretctl refuses.
+                ${pkgs.age}/bin/age-keygen -pq=false -o ${escapedKeyFile}
               fi
             '';
         };

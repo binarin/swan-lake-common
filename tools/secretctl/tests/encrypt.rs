@@ -49,6 +49,7 @@ impl Fixture {
         let identity = self.identity(name);
         fs::create_dir_all(identity.parent().unwrap()).unwrap();
         let out = Command::new("age-keygen")
+            .arg("-pq=false")
             .arg("-o")
             .arg(&identity)
             .output()
@@ -90,7 +91,10 @@ impl Fixture {
                 c.env_remove(key);
             }
         }
-        let foreign = Command::new("age-keygen").output().unwrap();
+        let foreign = Command::new("age-keygen")
+            .arg("-pq=false")
+            .output()
+            .unwrap();
         let foreign = String::from_utf8(foreign.stdout).unwrap();
         let foreign = foreign
             .lines()

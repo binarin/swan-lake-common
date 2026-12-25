@@ -33,7 +33,8 @@
         inherit pkgs;
         secrets = pkgs.runCommand "secrets-policy-fixture" { nativeBuildInputs = [ pkgs.age ]; } ''
           mkdir -p $out/keys/admin $out/values
-          age-keygen 2>/dev/null | age-keygen -y >$out/keys/admin/admin.age-key
+          # age 1.4 makes hybrid post-quantum keys by default, which the policy refuses.
+          age-keygen -pq=false 2>/dev/null | age-keygen -y >$out/keys/admin/admin.age-key
           ln -s ../keys/admin/admin.age-key $out/values/admin.age-key
         '';
       };
