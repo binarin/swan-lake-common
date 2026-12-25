@@ -1626,7 +1626,6 @@ impl Lander<'_> {
         matches!(
             self.reader.pr(repo, number),
             Ok(Some(PrInfo {
-                agit: None,
                 state: PrState::Merged { .. },
                 ..
             }))
@@ -3365,16 +3364,19 @@ mod tests {
 
     /// The forge of a merge: an open MR whose head's CI is `ci`, with an
     /// unfinished Actions run at the head when `run_pending`, and every
-    /// merge request answered `outcome`.
+    /// merge request answered `outcome`. The forge shows `shown`, if set,
+    /// as the MR, and answers marking it merged `mark`.
     struct MergeForge {
         ci: CiState,
         run_pending: bool,
         outcome: crate::forge::MergeOutcome,
+        shown: Option<PrInfo>,
+        mark: Option<MarkOutcome>,
     }
 
     impl PrReader for MergeForge {
         fn pr(&self, _: &str, number: u64) -> Result<Option<PrInfo>> {
-            Ok(Some(open_mr(number)))
+            Ok(Some(self.shown.clone().unwrap_or_else(|| open_mr(number))))
         }
 
         fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
@@ -3440,7 +3442,7 @@ mod tests {
         }
 
         fn mark_merged(&self, _: &str, _: u64, _: &str) -> Result<MarkOutcome> {
-            bail!("not in this test")
+            self.mark.clone().context("not in this test")
         }
 
         fn cancel_run(&self, _: &str, _: u64) -> Result<()> {
@@ -3482,6 +3484,8 @@ mod tests {
                 ci,
                 run_pending,
                 outcome,
+                shown: None,
+                mark: None,
             };
             let lander = Lander::new(CMD, &config, &forge, &forge, &opts);
             let step = lander.merge("c#7", "c", &open_mr(7), "").unwrap();
@@ -3524,6 +3528,50 @@ mod tests {
             merge(CiState::Pending, O::NotFastForward("behind".into())),
             (None, Waits::Anyone)
         );
+    }
+
+    #[test]
+    fn an_agit_mr_the_forge_merged_already_is_merged_when_its_marking_is_refused() {
+        let config = Config::parse("[repos.c]\nsource = \"/nonexistent/c\"\n").unwrap();
+        let opts = Options {
+            dry_run: false,
+            keep: false,
+            direct: true,
+            force: false,
+            follow: true,
+            timeout: Duration::ZERO,
+            interval: Duration::ZERO,
+        };
+        let agit = |state: PrState| PrInfo {
+            agit: Some(crate::forge::AgitHead {
+                pusher: "bot".into(),
+                topic: "sl-1-x".into(),
+            }),
+            state,
+            head_ref: "refs/pull/7/head".into(),
+            head_repo: Some("owner/c".into()),
+            ..open_mr(7)
+        };
+        let forge = MergeForge {
+            ci: CiState::Green,
+            run_pending: false,
+            outcome: crate::forge::MergeOutcome::Merged,
+            shown: Some(agit(PrState::Merged {
+                merge_commit: "2".repeat(40),
+            })),
+            mark: Some(MarkOutcome::Refused("HTTP 405".into())),
+        };
+        let base = FetchedBase {
+            src: PathBuf::from("/nonexistent/c"),
+            remote: "origin".into(),
+            branch: "master".into(),
+            tip: "1".repeat(40),
+        };
+        let lander = Lander::new(CMD, &config, &forge, &forge, &opts);
+        let step = lander
+            .mark_merged("c#7", "c", &agit(PrState::Open), &base)
+            .unwrap();
+        assert!(matches!(step, Step::Progress), "{step:?}");
     }
 
     fn manifest(text: &str) -> Manifest {

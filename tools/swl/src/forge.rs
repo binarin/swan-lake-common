@@ -1657,6 +1657,13 @@ pub fn ready_title(title: &str) -> String {
     t.to_string()
 }
 
+/// Whether the draft `info` has a `WIP:` (or `[WIP]`) title, which it
+/// loses as it boards the lander's train ([`ready_title`]); a draft without
+/// one is for anyone to mark ready.
+pub fn has_wip_title(info: &PrInfo) -> bool {
+    ready_title(&info.title) != info.title.trim_start()
+}
+
 /// The REST API with fj's login, for writes. The token goes to curl on
 /// stdin, only to the forge (or a loopback test server), and no redirect is
 /// followed.
