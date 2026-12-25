@@ -1073,7 +1073,7 @@ fn ws_prune_drops_the_parent_checkout_start_from_added() {
 }
 
 #[test]
-fn land_from_adds_the_parent_checkout_and_leaves_it_alone() {
+fn land_from_refuses_a_nested_entry_before_it_starts_a_workspace() {
     let f = Forge::new("start-from-through-land");
     let keys = f.login().display().to_string();
     let work = f.root.join("work");
@@ -1081,60 +1081,24 @@ fn land_from_adds_the_parent_checkout_and_leaves_it_alone() {
     let branch = "sl-0014-land";
     publish_nested_only(&f, branch);
     let head = f.git(&f.forge_repo("swan-lake"), &["rev-parse", branch]);
-    let locked = locked_rev(&f, &head, "lib");
     f.api.set_pr("swan-lake", 5, "open", branch, &head, None);
-    let land = |extra: &[&str]| {
-        let mut args = vec![
-            "land",
-            "--foreground",
-            "--from",
-            "swan-lake#5",
-            "--timeout",
-            "0",
-        ];
-        args.extend(extra);
-        f.swl_env(&work, &args, &[("SWL_FJ_KEYS", &keys)])
-    };
-    let ws = work.join(branch);
-
-    // A dry run only says it would start the workspace.
-    let out = stdout(&land(&["--dry-run"]));
-    assert!(
-        out.contains(&format!(
-            "would run swl start --from {} (the workspace {})",
-            mention("swan-lake", 5),
-            ws.display()
-        )),
-        "{out}"
-    );
-    assert!(!ws.exists());
-
-    // Land starts it through start --from, the parent added; it waits for
-    // zwanenzang's promotion, not for anything of common's.
-    let out = land(&[]);
+    let args = [
+        "land",
+        "--foreground",
+        "--from",
+        "swan-lake#5",
+        "--timeout",
+        "0",
+    ];
+    // A zwanenzang MR is named in common's own swl.toml: the change is
+    // refused before its workspace is started.
     failed(
-        &out,
-        4,
-        &format!(
-            "{}/swan-lake-common@lib: detached at {short} ({})\n  added, as the override of \
-             lib/zwanenzang passes through lib, for which swan-lake#5 names no MR: detached at \
-             {short}, the rev swan-lake locks, as in CI\n",
-            ws.display(),
-            &locked[..7],
-            short = &locked[..12],
-        ),
+        &f.swl_env(&work, &args, &[("SWL_FJ_KEYS", &keys)]),
+        2,
+        "swan-lake#5: swl.toml names lib/zwanenzang = zwanenzang#2, a nested entry: name it in \
+         the swl.toml of lib's MR instead, as zwanenzang",
     );
-    let log = support::text(&out);
-    let landing = &log[log.find("swl land:").expect("the land report")..];
-    assert!(
-        landing.contains("waits for anyone: swan-lake: not every entry has landed"),
-        "{log}"
-    );
-    assert!(!landing.contains("swan-lake-common"), "{log}");
-    assert_eq!(
-        f.git(&ws.join("swan-lake-common@lib"), &["rev-parse", "HEAD"]),
-        locked
-    );
+    assert!(!work.join(branch).exists());
 }
 
 #[test]

@@ -367,15 +367,16 @@ pub(crate) fn read(config: &Config, cwd: &Path, reader: &(dyn PrReader + Sync)) 
         if mr.is_train() || mr.is_bump() {
             return Ok(Vec::new());
         }
-        start::read_consumer_mr(config, &mr.repo, mr.info.number, &fetcher, reader)
-            .map(|c| {
-                c.manifest
-                    .inputs
-                    .values()
-                    .map(|e| MrRef::new(&e.repo, e.mr))
-                    .collect()
-            })
-            .map_err(|e| format!("{e:#}"))
+        let c = start::read_consumer_mr(config, &mr.repo, mr.info.number, &fetcher, reader)
+            .map_err(|e| format!("its swl.toml cannot be read: {e:#}"))?;
+        if let Some(why) = c.manifest.nested_refusal() {
+            return Err(why);
+        }
+        Ok(c.manifest
+            .inputs
+            .values()
+            .map(|e| MrRef::new(&e.repo, e.mr))
+            .collect())
     });
     let names: Vec<Vec<MrRef>> = named
         .iter()
@@ -438,8 +439,8 @@ fn judge(
     if let Some(why) = swls_own(mr, experiments) {
         return left_out(why);
     }
-    if let Err(e) = named {
-        return left_out(format!("its swl.toml cannot be read: {e}"));
+    if let Err(why) = named {
+        return left_out(why.clone());
     }
     let mut each = vec![(mr.mr_ref(), Some(mr.info.clone()))];
     for n in &names {

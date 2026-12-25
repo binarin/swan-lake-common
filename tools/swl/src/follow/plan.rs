@@ -117,6 +117,7 @@ pub(crate) fn item(
             for c in ws.checkouts.iter().filter(|c| c.is_consumer()) {
                 item.consumers.insert(c.name.clone());
                 if let Some(m) = Manifest::read(&c.dir)? {
+                    refuse_nested(&c.name, &m)?;
                     item.entries.extend(entries(&m));
                 }
             }
@@ -126,7 +127,10 @@ pub(crate) fn item(
             item.consumers.insert(repo.clone());
             item.own = Some(format!("{repo}#{n}"));
             match start::read_consumer_mr(config, &repo, n, fetcher, reader) {
-                Ok(mr) => item.entries.extend(entries(&mr.manifest)),
+                Ok(mr) => {
+                    refuse_nested(from, &mr.manifest)?;
+                    item.entries.extend(entries(&mr.manifest))
+                }
                 Err(e) => tracing::debug!(
                     %from,
                     error = %format!("{e:#}"),
@@ -137,6 +141,15 @@ pub(crate) fn item(
         Target::Bump { .. } | Target::Gone { .. } => {}
     }
     Ok(item)
+}
+
+/// Refuses the manifest `m` of `what` (an MR, a checkout) with a nested
+/// entry ([`Manifest::nested_refusal`]).
+fn refuse_nested(what: &str, m: &Manifest) -> Result<()> {
+    match m.nested_refusal() {
+        Some(why) => bail!("{what}: {why}; nothing was landed"),
+        None => Ok(()),
+    }
 }
 
 /// The MRs that `m`'s entries name, `repo#N`.

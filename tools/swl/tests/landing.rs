@@ -541,6 +541,119 @@ swl publish: swan-lake
     assert_eq!(w.creates(), 2);
 }
 
+/// The lines of the `swl.toml` in `dir` but its header.
+fn manifest_lines(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("swl.toml"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn publish_names_a_zwanenzang_mr_in_commons_own_swl_toml_which_common_builds_against() {
+    let w = World::new("publish-nested");
+    let zw = w.ws.join("zwanenzang@zwanenzang");
+    let zw_forge = w.forge_repo("zwanenzang");
+    w.git(
+        &w.ws,
+        &[
+            "clone",
+            "-q",
+            &zw_forge.display().to_string(),
+            &zw.display().to_string(),
+        ],
+    );
+    w.git(&zw, &["checkout", "-qb", "zw-feature"]);
+    fs::write(zw.join("value.txt"), "z2").unwrap();
+    w.git(&zw, &["commit", "-qam", "zw: z2"]);
+    let ws = w.ws.display().to_string();
+    let publish = ["publish", "--workspace", &ws, "swan-lake"];
+    let log = stdout(&w.swl(&w.root, &publish, &[]));
+    // Zwanenzang's MR first, then common's manifest naming it, committed
+    // on common's branch before common is pushed and its MR opened.
+    let zw_head = w.git(&zw, &["rev-parse", "HEAD"]);
+    assert_eq!(w.git(&zw_forge, &["rev-parse", "zw-feature"]), zw_head);
+    assert_eq!(w.mr("zwanenzang", 1)["title"], "WIP: zw: z2");
+    assert!(
+        log.contains(&format!(
+            "swl publish: swan-lake-common@lib\n├─ committed swl.toml: {}\n",
+            w.mention("zwanenzang", 1)
+        )),
+        "{log}"
+    );
+    assert_eq!(
+        manifest_lines(&w.common),
+        ["[inputs.zwanenzang]", "repo = \"zwanenzang\"", "mr = 1"]
+    );
+    assert_eq!(
+        w.git(&w.common, &["log", "-1", "--format=%s"]),
+        "swl: manifest for zwanenzang#1"
+    );
+    let common_head = w.git(&w.common, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        w.git(&w.forge_repo("swan-lake-common"), &["rev-parse", "feature"]),
+        common_head
+    );
+    assert_eq!(
+        w.mr("swan-lake-common", 1)["head"]["sha"],
+        common_head.as_str()
+    );
+    // The consumer names common's MR alone.
+    assert_eq!(
+        manifest_lines(&w.consumer),
+        ["[inputs.lib]", "repo = \"swan-lake-common\"", "mr = 1"]
+    );
+    let body = w.mr("swan-lake", 1)["body"].as_str().unwrap().to_string();
+    assert!(body.contains("- zwanenzang#1 (lib/zwanenzang)"), "{body}");
+    // Status takes the nested change as published.
+    let anonymous = [("SWL_FJ_KEYS", "/nonexistent")];
+    let status = stdout(&w.swl(&w.ws, &["status", "--no-fetch"], &anonymous));
+    assert!(!status.contains("swl publish"), "{status}");
+    assert!(!status.contains("without a swl.toml entry"), "{status}");
+
+    // A rerun finds it all current.
+    let log = stdout(&w.swl(&w.root, &publish, &[]));
+    assert!(
+        log.contains("swl publish: swan-lake-common@lib\n├─ swl.toml is current\n"),
+        "{log}"
+    );
+    assert_eq!(w.git(&w.common, &["rev-parse", "HEAD"]), common_head);
+    assert_eq!(w.creates(), 3);
+
+    // Common's MR: check takes its entry, and CI builds it against
+    // zwanenzang's MR head.
+    let mr = ["check", "--event", "mr", "--base", "origin/master"];
+    let out = stdout(&w.swl(&w.common, &mr, &[]));
+    assert!(out.contains("MR checks passed"), "{out}");
+    let gh_path = w.root.join("github-path");
+    let runner = w.root.join("runner");
+    fs::create_dir_all(&runner).unwrap();
+    let ci_env = [
+        ("GITHUB_PATH", gh_path.to_str().unwrap()),
+        ("RUNNER_TEMP", runner.to_str().unwrap()),
+    ];
+    let out = stdout(&w.swl(&w.common, &["ci", "env"], &ci_env));
+    assert!(
+        out.contains(&format!(
+            "--override-input zwanenzang git+file://{}?ref=refs/pull/1/head&rev={zw_head}",
+            zw_forge.display()
+        )),
+        "{out}"
+    );
+    let bin = fs::read_to_string(&gh_path).unwrap();
+    let shimmed = format!("{}:{}", bin.lines().last().unwrap(), w.base_path);
+    let mut c = Command::new("nix");
+    w.env(&mut c, &shimmed);
+    let out = c
+        .current_dir(&w.common)
+        .args(["eval", "--raw", ".#zw"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "z2");
+}
+
 #[test]
 fn publish_warns_about_a_shared_branch_behind_its_base_and_publishes_it() {
     let w = World::new("publish-behind");
@@ -2099,8 +2212,14 @@ fn finalize_lands_a_nested_entry_through_its_parent() {
         &["push", "-q", "origin", "HEAD:master", "HEAD:current"],
     );
     w.api.set("zwanenzang", 1, "open", &z2, None);
+    // CI refuses the nested entry, which belongs in common's own swl.toml.
     let mr = ["check", "--event", "mr", "--base", "origin/master"];
-    stdout(&w.swl(&w.consumer, &mr, &[]));
+    failed(
+        &w.swl(&w.consumer, &mr, &[]),
+        1,
+        "swl.toml names lib/zwanenzang = zwanenzang#1, a nested entry: name it in the swl.toml \
+         of lib's MR instead, as zwanenzang",
+    );
     w.api.set("zwanenzang", 1, "merged", &z2, Some(&z2));
 
     // Common has not bumped it yet: nothing lands.

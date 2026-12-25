@@ -664,6 +664,63 @@ fn find_or_open(
     }
 }
 
+/// Writes the entries `own` (paths of the checkout's own inputs) into the
+/// `swl.toml` of the shared checkout `c` and commits it alone on its
+/// branch `b`, as for a consumer; the branch as it stands then, or `None`
+/// when the file was current.
+fn own_manifest(
+    report: &Report,
+    c: &Checkout,
+    b: &Branch,
+    own: &[(String, Entry)],
+) -> Result<Option<Branch>> {
+    let mut m = Manifest::read(&c.dir)?.unwrap_or_default();
+    for (path, e) in own {
+        m.inputs.insert(path.clone(), e.clone());
+    }
+    report.section(&c.name);
+    if !m.write(&c.dir)? {
+        report.step(format!("{}: {MANIFEST_FILE} is current", c.name));
+        return Ok(None);
+    }
+    let names: Vec<String> = m
+        .inputs
+        .values()
+        .map(|e| format!("{}#{}", e.repo, e.mr))
+        .collect();
+    git(&c.dir, &["add", "--", MANIFEST_FILE])?;
+    git(
+        &c.dir,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            &format!("swl: manifest for {}", names.join(", ")),
+            "--",
+            MANIFEST_FILE,
+        ],
+    )?;
+    let mentions: Vec<String> = m
+        .inputs
+        .values()
+        .map(|e| MrRef::new(&e.repo, e.mr).mention())
+        .collect();
+    report.outcome(
+        Tone::Good,
+        format!(
+            "{}: committed {MANIFEST_FILE}: {}",
+            c.name,
+            mentions.join(", ")
+        ),
+    );
+    let mut fresh = publishable(c, &b.base_ref)?;
+    if let Some(info) = &b.agit {
+        fresh.pushed = info.head_sha == fresh.head;
+        fresh.agit = Some(info.clone());
+    }
+    Ok(Some(fresh))
+}
+
 pub fn run(
     ws: &Workspace,
     config: &Config,
@@ -767,10 +824,29 @@ pub fn run(
         bail!("{consumer}: {e}");
     }
 
+    // A nested path (`common/zwanenzang`) is named in the swl.toml of the
+    // checkout published for its parent (common's), so that common's MR
+    // names the zwanenzang MR; those are published first.
+    let parent_of = |path: &str| -> Option<usize> {
+        let (parent, _) = path.rsplit_once('/')?;
+        shared.iter().position(|(_, _, paths, _, experiment)| {
+            experiment.is_empty() && paths.iter().any(|p| p == parent)
+        })
+    };
+    let parents: Vec<Vec<Option<usize>>> = shared
+        .iter()
+        .map(|(_, _, paths, _, _)| paths.iter().map(|p| parent_of(p)).collect())
+        .collect();
+    let depth = |paths: &[String]| paths.iter().map(|p| p.matches('/').count()).max();
+    let mut order: Vec<usize> = (0..shared.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(depth(&shared[i].2)));
+    let mut nested: BTreeMap<usize, Vec<(String, Entry)>> = BTreeMap::new();
+
     let mut manifest = Manifest::read(&target.dir)?.unwrap_or_default();
     let mut depends = String::new();
     let mut entries = false;
-    for (checkout, repo, paths, branch, experiment) in &shared {
+    for i in order {
+        let (checkout, repo, paths, branch, experiment) = &shared[i];
         if !experiment.is_empty() {
             push(report, checkout, branch)?;
             let inputs: Vec<String> = experiment.iter().map(ToString::to_string).collect();
@@ -792,20 +868,35 @@ pub fn run(
             );
             continue;
         }
-        entries = true;
+        let own = nested.remove(&i).unwrap_or_default();
+        let fresh = match own.is_empty() {
+            true => None,
+            false => own_manifest(report, checkout, branch, &own)?,
+        };
+        let branch = fresh.as_ref().unwrap_or(branch);
         let extra = format!("\nUsed by {consumer} as {}.\n", paths.join(", "));
         let mr = publish_branch(
             report, writer, reader, repo, checkout, branch, true, &extra, false,
         )?;
-        for p in paths {
+        for (p, parent) in paths.iter().zip(&parents[i]) {
             depends.push_str(&format!("- {repo}#{mr} ({p})\n"));
-            manifest.inputs.insert(
-                p.clone(),
-                Entry {
-                    repo: repo.to_string(),
-                    mr,
-                },
-            );
+            let entry = Entry {
+                repo: repo.to_string(),
+                mr,
+            };
+            if !p.contains('/') {
+                entries = true;
+                manifest.inputs.insert(p.clone(), entry);
+                continue;
+            }
+            let (parent_path, rest) = p.rsplit_once('/').expect("a nested path");
+            match parent {
+                Some(j) => nested.entry(*j).or_default().push((rest.to_string(), entry)),
+                None => report.warn(format!(
+                    "warning: {}: no {MANIFEST_FILE} entry is written for {p}: a consumer names                      only the MR of {parent_path}, whose checkout has nothing to publish here;                      land {repo}#{mr} with swl land {repo}#{mr}",
+                    checkout.name
+                )),
+            }
         }
     }
     // Only published entries are written; an existing file is otherwise left

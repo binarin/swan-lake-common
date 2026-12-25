@@ -1951,6 +1951,27 @@ struct Hop {
     locked: Option<String>,
 }
 
+/// The manifest `m` of the consumer checkout `target`, with the entries
+/// of each shared checkout's own `swl.toml` (common's, naming a zwanenzang
+/// MR) at their nested paths (`common/zwanenzang`): a change below common
+/// is named there, not in the consumer's.
+fn with_nested(ws: &Workspace, hops: &[Hop], target: &str, mut m: Manifest) -> Manifest {
+    for h in hops.iter().filter(|h| h.target == target) {
+        let Some(c) = ws.checkouts.iter().find(|c| c.name == h.checkout) else {
+            continue;
+        };
+        let Ok(Some(own)) = Manifest::read(&c.dir) else {
+            continue;
+        };
+        for (path, e) in own.inputs {
+            m.inputs
+                .entry(format!("{}/{path}", h.input_path))
+                .or_insert(e);
+        }
+    }
+    m
+}
+
 fn hops(ws: &Workspace, config: &Config) -> Result<Vec<Hop>> {
     let mut out = Vec::new();
     for target in &ws.checkouts {
@@ -2332,6 +2353,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
         details.push(head_line(&c.dir)?);
         let manifest = Manifest::read(&c.dir)?.unwrap_or_default();
         details.push(entry_lines(&manifest));
+        let manifest = with_nested(ws, hops, &c.name, manifest);
         let base = ctx.config.base_for(&c.name).to_string();
         let base_branch = base.split_once('/').map_or(base.as_str(), |(_, b)| b);
         let remote = ctx.fetch(&c.dir, &base)?;
@@ -3082,8 +3104,11 @@ fn collect_rows(
     let hops = hops(ws, config)?;
     let mut manifests = BTreeMap::new();
     for c in ws.checkouts.iter().filter(|c| c.is_consumer()) {
-        if let Ok(Some(m)) = Manifest::read(&c.dir) {
-            manifests.insert(c.name.clone(), m);
+        if let Ok(m) = Manifest::read(&c.dir) {
+            let m = with_nested(ws, &hops, &c.name, m.unwrap_or_default());
+            if !m.is_empty() {
+                manifests.insert(c.name.clone(), m);
+            }
         }
     }
     let mut rows = Vec::new();
