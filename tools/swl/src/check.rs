@@ -446,6 +446,9 @@ pub fn check_mr(
         let lock = lock_at(root, "HEAD")?.unwrap_or(Value::Null);
         head_pin_policy(&mut decls, &lock, &mut out);
     }
+    if let Some(why) = manifest.nested_refusal() {
+        out.errors.push(why);
+    }
     let lock = Lock::read(root)?;
     for (path, entry) in &manifest.inputs {
         if let Some(e) = entry_repo_error(path, entry, lock.as_ref(), config, &mut decls)? {

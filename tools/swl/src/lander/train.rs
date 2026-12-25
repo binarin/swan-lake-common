@@ -25,6 +25,17 @@
 //! declared source (common's GitHub mirror) does not have yet, the
 //! consumers' legs wait for it.
 //!
+//! Zwanenzang is common's provider: its leg comes first, its MRs aboard
+//! merged onto its master, and common's closing commit relocks common's
+//! input of it to that leg's head whenever common's lock is not there
+//! (so a zwanenzang MR merged by hand reaches the consumers with the next
+//! train). Its leg is in the train only then, or with MRs aboard. Its head
+//! is pushed as its [`branch`] before common's closing commit is made,
+//! which waits for zwanenzang's declared source (its GitHub mirror) to
+//! have it there; the consumers' legs wait for common's. A zwanenzang MR
+//! boards alone, or named by the `swl.toml` of common's MR; a consumer's
+//! nested entry (`common/zwanenzang`) leaves its change out.
+//!
 //! Beside the repos' legs, each running experiment whose branch lacks
 //! common's head in the train has an [`ExperimentLeg`]: its branch with that
 //! head merged in as `swl bump` merges it, which the consumers relock to.
@@ -59,7 +70,9 @@
 //! anyone; of several, parks them all for the owner, in one notification
 //! naming the red repos.
 //!
-//! Green in every leg: common's master and its promotion branch
+//! Green in every leg: zwanenzang's master is pushed to its leg's head,
+//! fast-forward, before anything of common, so that common never locks a
+//! rev only its leg has; then common's master and its promotion branch
 //! (`swan-lake-current`) are pushed to common's head, and each levelled
 //! experiment's branch to its leg's head, in one atomic push, then each
 //! other leg's master, fast-forward only. A master that moved
@@ -101,7 +114,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ancestry::{self, History},
-    bump::{self, COMMON_REPO, PromotionTarget, Scratch},
+    bump::{self, COMMON_REPO, PromotionTarget, Scratch, ZWANENZANG_REPO},
     config::Config,
     experiment::{ExperimentInput, RunningExperiments},
     follow::{
@@ -155,8 +168,8 @@ const TAG: &str = "train";
 
 /// Whether the entry `e` of the queue `q` boards the train: one queued
 /// without `--direct` or `--force`, not the bump, whose `swl.toml` entries
-/// name MRs of common only (one naming `common/zwanenzang` lands on its
-/// own), and that lands with no entry that lands on its own.
+/// name MRs of common only (or, common's own, of zwanenzang), and that
+/// lands with no entry that lands on its own.
 pub(crate) fn boards(q: &Queue, e: &Entry) -> bool {
     boards_alone(e)
         && e.lands_with
@@ -170,7 +183,9 @@ fn boards_alone(e: &Entry) -> bool {
     if e.direct || e.force || e.consumers.is_empty() {
         return false;
     }
-    if !e.manifest.iter().all(|m| is_common_mr(m)) {
+    let common_own = e.consumers.contains(COMMON_REPO);
+    let named = |m: &String| is_common_mr(m) || (common_own && is_mr_of(m, ZWANENZANG_REPO));
+    if !e.manifest.iter().all(named) {
         return false;
     }
     match &e.target {
@@ -189,7 +204,12 @@ fn mr_name(repo: &str, number: u64) -> String {
 
 /// Whether `mr`, `repo#N`, is an MR of common.
 fn is_common_mr(mr: &str) -> bool {
-    mr.rsplit_once('#').is_some_and(|(r, _)| r == COMMON_REPO)
+    is_mr_of(mr, COMMON_REPO)
+}
+
+/// Whether `mr`, `repo#N`, is an MR of `repo`.
+fn is_mr_of(mr: &str, repo: &str) -> bool {
+    mr.rsplit_once('#').is_some_and(|(r, _)| r == repo)
 }
 
 /// The train that runs, as the queue keeps it.
@@ -284,6 +304,10 @@ pub(crate) struct Leg {
     /// legs' heads, by input.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) relock_next: BTreeMap<String, String>,
+    /// Common's: the rev its closing commit relocks zwanenzang to, the
+    /// head of zwanenzang's leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relock_provider: Option<String>,
     /// Its closing commit deletes the `swl.toml` that the merges brought.
     #[serde(default)]
     pub(crate) drops_manifest: bool,
@@ -336,10 +360,11 @@ pub(crate) struct Rider {
 impl Leg {
     /// Whether it has a closing commit.
     fn closes(&self) -> bool {
-        self.relocks() || self.drops_manifest
+        self.relocks() || self.relock_provider.is_some() || self.drops_manifest
     }
 
-    /// Whether its closing commit relocks an input of common.
+    /// Whether its closing commit relocks an input of common (in a
+    /// consumer), which waits for common's mirror.
     fn relocks(&self) -> bool {
         self.relock.is_some() || !self.relock_next.is_empty()
     }
@@ -386,6 +411,7 @@ impl Leg {
             && heads(self) == heads(other)
             && self.relock == other.relock
             && self.relock_next == other.relock_next
+            && self.relock_provider == other.relock_provider
             && self.drops_manifest == other.drops_manifest
             && !other.head.is_empty()
     }
@@ -420,6 +446,9 @@ impl Leg {
         }
         for (input, rev) in &self.relock_next {
             said.push(format!("{input} to {}", short(rev)));
+        }
+        if let Some(rev) = &self.relock_provider {
+            said.push(format!("relock {ZWANENZANG_REPO} to {}", short(rev)));
         }
         if self.ci == LegCi::Unbuilt {
             said.push("waits for the mirror".to_string());
@@ -998,8 +1027,9 @@ fn captured<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
 }
 
 /// The train's repos as one look reads them: each one's base branch
-/// fetched, common's consumers, where common is promoted, and the running
-/// experiments.
+/// fetched (zwanenzang's too, when configured: common's provider joins
+/// every train), common's consumers, where common is promoted, and the
+/// running experiments.
 struct Repos {
     bases: BTreeMap<String, FetchedBase>,
     /// The repos whose base locks common, by name.
@@ -1040,6 +1070,9 @@ impl Repos {
         };
         let mut names: BTreeSet<String> = consumers.iter().map(|c| c.name.clone()).collect();
         names.insert(COMMON_REPO.to_string());
+        if config.repo(ZWANENZANG_REPO).is_ok() {
+            names.insert(ZWANENZANG_REPO.to_string());
+        }
         names.extend(more);
         let mut bases = BTreeMap::new();
         for repo in names {
@@ -1082,10 +1115,21 @@ impl Repos {
             .with_context(|| format!("{repo}'s base was not fetched"))
     }
 
-    /// The legs' repos: common first, then the others by name.
+    /// The legs' repos: zwanenzang (common's provider) first, common next,
+    /// then the others by name.
     fn order(&self) -> Vec<String> {
-        let mut out = vec![COMMON_REPO.to_string()];
-        out.extend(self.bases.keys().filter(|r| *r != COMMON_REPO).cloned());
+        let first = [ZWANENZANG_REPO, COMMON_REPO];
+        let mut out: Vec<String> = first
+            .iter()
+            .filter(|r| self.bases.contains_key(**r) || **r == COMMON_REPO)
+            .map(|r| r.to_string())
+            .collect();
+        out.extend(
+            self.bases
+                .keys()
+                .filter(|r| !first.contains(&r.as_str()))
+                .cloned(),
+        );
         out
     }
 }
@@ -1148,6 +1192,11 @@ fn step(work: &Work, line: &mut Line, said: &mut Said) -> Result<bool> {
     }
     if let Some(why) = mr_moved(work, &train)? {
         again(said, why);
+        return build(work, &repos, line, said);
+    }
+    if let Some(common) = train.leg(COMMON_REPO).filter(|l| l.ci == LegCi::Unbuilt)
+        && provider_lacks(work, &repos, common)?.is_none()
+    {
         return build(work, &repos, line, said);
     }
     if train.legs.iter().any(|l| l.ci == LegCi::Unbuilt) {
@@ -1336,14 +1385,12 @@ fn changes(candidates: &[Entry]) -> Vec<Vec<Entry>> {
 
 /// The `candidates`, each MR's with the MRs its `swl.toml` names as its
 /// head has it now (republished since it was queued), where that can be
-/// read; else as queued. What [`changes`] groups them by, as [`board`]
-/// boards them.
+/// read; else as queued; and with the zwanenzang MRs named by the
+/// `swl.toml` of each common MR among them. What [`changes`] groups them
+/// by, as [`board`] boards them.
 fn named_now(work: &Work, repos: &Repos, candidates: &[Entry]) -> Vec<Entry> {
-    let read = |e: &Entry| -> Option<BTreeSet<String>> {
-        let EntryTarget::Mr { from, .. } = &e.target else {
-            return None;
-        };
-        let (repo, n) = start::parse_from(from).ok()?;
+    let named_by = |mr: &str| -> Option<BTreeSet<String>> {
+        let (repo, n) = start::parse_from(mr).ok()?;
         let base = repos.base(&repo).ok()?;
         let info = work.reader.pr(&repo, n).ok()??;
         if info.state != PrState::Open {
@@ -1351,14 +1398,25 @@ fn named_now(work: &Work, repos: &Repos, candidates: &[Entry]) -> Vec<Entry> {
         }
         base.fetch_head(&repo, n, &info.head_sha).ok()?;
         let named = manifest_at(&base.src, &info.head_sha).ok()?;
-        Some(named.iter().map(|m| mr_name(&m.repo, m.mr)).collect())
+        Some(named.iter().map(|(_, m)| mr_name(&m.repo, m.mr)).collect())
     };
     candidates
         .iter()
         .map(|e| {
             let mut e = e.clone();
-            if let Some(named) = read(&e) {
+            if let EntryTarget::Mr { from, .. } = &e.target
+                && let Some(named) = named_by(from)
+            {
                 e.manifest = named;
+            }
+            let commons: Vec<String> = e
+                .manifest
+                .iter()
+                .filter(|m| is_common_mr(m))
+                .cloned()
+                .collect();
+            for mr in commons {
+                e.manifest.extend(named_by(&mr).unwrap_or_default());
             }
             e
         })
@@ -1510,10 +1568,14 @@ struct Built {
     left_out: Vec<LeftOutExperiment>,
 }
 
-/// The legs of `train`: common's first, its head settled (its closing
-/// commit made, when the merges brought a `swl.toml`); then a leg of each
-/// running experiment that lacks that head ([`experiment_legs`]); then
-/// each consumer's and each other repo's with MRs aboard, its closing
+/// The legs of `train`: zwanenzang's first, when it has MRs aboard or
+/// common's lock is not at its head; then common's, its head settled (its
+/// closing commit made, which relocks zwanenzang to its leg's head and
+/// deletes the merges' `swl.toml`), unless zwanenzang's leg is not on
+/// common's declared source of it yet ([`provider_lacks`]): common's leg
+/// then waits, unbuilt, and the train has no other legs yet. Then a leg of
+/// each running experiment that lacks common's head ([`experiment_legs`]);
+/// then each consumer's and each other repo's with MRs aboard, its closing
 /// commit to come ([`finish`]): a consumer's relocks common to common's
 /// head when its lock is behind it, and each running experiment's input
 /// to its leg's head; any one's deletes the merges' `swl.toml`. A leg that
@@ -1531,9 +1593,14 @@ fn legs(
     let mut experiments = Vec::new();
     let mut left_out = Vec::new();
     let mut next_heads = BTreeMap::new();
+    let mut provider: Option<Leg> = None;
     for repo in repos.order() {
         let aboard = riders.get(&repo).is_some_and(|r| !r.is_empty());
-        if repo != COMMON_REPO && !repos.consumers.contains(&repo) && !aboard {
+        if repo != COMMON_REPO
+            && repo != ZWANENZANG_REPO
+            && !repos.consumers.contains(&repo)
+            && !aboard
+        {
             continue;
         }
         let base = repos.base(&repo)?;
@@ -1567,6 +1634,16 @@ fn legs(
             }
             false => (None, BTreeMap::new()),
         };
+        let relock_provider = match (repo == COMMON_REPO, &provider) {
+            (true, Some(p)) => {
+                let zw = repos.base(ZWANENZANG_REPO)?;
+                let moves = crate::check::lock_at(&base.src, &merged)?.map(|lock| {
+                    bump::provider_moves(work.config, &lock, &p.head, &zw.branch, &zw.src)
+                });
+                moves.is_some_and(|m| !m.is_empty()).then(|| p.head.clone())
+            }
+            _ => None,
+        };
         let mut leg = Leg {
             repo: repo.clone(),
             base: base.tip.clone(),
@@ -1575,6 +1652,7 @@ fn legs(
             riders: riders.remove(&repo).unwrap_or_default(),
             relock,
             relock_next,
+            relock_provider,
             drops_manifest: has_manifest(&base.src, &merged),
             mr: 0,
             ci: LegCi::Unbuilt,
@@ -1596,8 +1674,27 @@ fn legs(
             }
             None => {}
         }
-        if repo == COMMON_REPO {
+        if repo == ZWANENZANG_REPO {
             if leg.head.is_empty() {
+                close(work, repos, train, &mut leg)?;
+            }
+            provider = Some(leg);
+            continue;
+        }
+        if repo == COMMON_REPO {
+            if let Some(p) = provider.take()
+                && (!p.riders.is_empty() || leg.relock_provider.is_some())
+            {
+                out.push(p);
+            }
+            if leg.head.is_empty() {
+                if let Some(rev) = &leg.relock_provider {
+                    push_provider_leg(repos, train, rev)?;
+                    if provider_lacks(work, repos, &leg)?.is_some() {
+                        out.push(leg);
+                        break;
+                    }
+                }
                 close(work, repos, train, &mut leg)?;
             }
             common_head = leg.head.clone();
@@ -1876,6 +1973,26 @@ fn close(work: &Work, repos: &Repos, train: &Train, leg: &mut Leg) -> Result<()>
     let dir = &scratch.dir;
     let mut said = Vec::new();
     let mut body = Vec::new();
+    if let Some(rev) = &leg.relock_provider {
+        let lock = crate::check::lock_at(dir, "HEAD")?.context("no flake.lock to relock")?;
+        let zw = repos.base(ZWANENZANG_REPO)?;
+        let moves = bump::provider_moves(work.config, &lock, rev, &zw.branch, &zw.src);
+        if !moves.is_empty() {
+            let names: Vec<&str> = moves.iter().map(|(n, _, _)| n.as_str()).collect();
+            let relocked = format!("{} to {}", names.join(", "), short(rev));
+            let nix = Nix::find()?;
+            let bytes = bump::relock(&nix, dir, &lock, &moves)
+                .with_context(|| format!("relocking {}", leg.repo))?;
+            std::fs::write(dir.join("flake.lock"), bytes).context("writing flake.lock")?;
+            git(dir, &["add", "flake.lock"])?;
+            said.push(format!("relock {relocked}"));
+            body.push(format!(
+                "{rev} is the head of {} in {}, which lands before it.",
+                branch(ZWANENZANG_REPO),
+                train.label()
+            ));
+        }
+    }
     if let (true, Some(promotion)) = (leg.relocks(), &repos.promotion) {
         let lock = crate::check::lock_at(dir, "HEAD")?.context("no flake.lock to relock")?;
         let common_src = &repos.base(COMMON_REPO)?.src;
@@ -1961,9 +2078,21 @@ fn close(work: &Work, repos: &Repos, train: &Train, leg: &mut Leg) -> Result<()>
 /// relocks to it; each consumer's
 /// closing commit made once the declared sources (common's mirror) have
 /// that head; then each leg that needs CI pushed, its MR found or opened
-/// and its body set. Waits (for nobody) while a mirror lacks the head.
+/// and its body set. Waits (for nobody) while a mirror lacks the head, or
+/// while common's leg waits for zwanenzang's ([`provider_lacks`]).
 fn finish(work: &Work, repos: &Repos, line: &mut Line, said: &mut Said) -> Result<bool> {
     let mut train = line.train.clone().context("no train to finish")?;
+    if let Some(common) = train.leg(COMMON_REPO).filter(|l| l.ci == LegCi::Unbuilt) {
+        let why = provider_lacks(work, repos, common)?
+            .unwrap_or_else(|| format!("{ZWANENZANG_REPO}'s leg on its declared source"));
+        let message = format!("waits for {why}");
+        if train.message != message {
+            said.train(Tone::Plain, format!("{}: {message}", train.label()));
+        }
+        train.message = message;
+        line.train = Some(train);
+        return Ok(false);
+    }
     let mut pushed = Vec::new();
     let common = train
         .legs
@@ -2114,6 +2243,42 @@ fn mirror_lacks(repos: &Repos, train: &Train) -> Option<String> {
     })
 }
 
+/// Pushes `rev`, the head of zwanenzang's leg in `train`, as its
+/// [`branch`], which common's closing commit relocks to and `swl check`
+/// reads; also when that leg has no CI of its own.
+fn push_provider_leg(repos: &Repos, train: &Train, rev: &str) -> Result<()> {
+    let base = repos.base(ZWANENZANG_REPO)?;
+    let refspec = format!("+{rev}:refs/heads/{}", branch(ZWANENZANG_REPO));
+    git(&base.src, &["push", "--quiet", &base.remote, &refspec])
+        .with_context(|| format!("pushing {}'s leg of {}", ZWANENZANG_REPO, train.label()))?;
+    Ok(())
+}
+
+/// What a declared source of zwanenzang in common's lock (its mirror)
+/// lacks of the head of zwanenzang's leg, which `common`, common's leg,
+/// relocks to: that leg's [`branch`] at that head exactly, `<url> to have
+/// <rev> on swl-train/zwanenzang`; `None` when each has it, or common's
+/// leg relocks no zwanenzang.
+fn provider_lacks(work: &Work, repos: &Repos, common: &Leg) -> Result<Option<String>> {
+    let Some(rev) = &common.relock_provider else {
+        return Ok(None);
+    };
+    let src = &repos.base(COMMON_REPO)?.src;
+    let Some(lock) = crate::check::lock_at(src, &common.merged)? else {
+        return Ok(None);
+    };
+    let zw = repos.base(ZWANENZANG_REPO)?;
+    let on = branch(ZWANENZANG_REPO);
+    let refname = format!("refs/heads/{on}");
+    Ok(bump::provider_sources(work.config, &lock, &zw.branch)
+        .into_iter()
+        .find_map(|url| {
+            let tip = ancestry::remote_head(&url, &refname);
+            (tip.as_deref() != Ok(rev.as_str()))
+                .then(|| format!("{url} to have {} on {on}", short(rev)))
+        }))
+}
+
 /// Whether the `change` boards the train whose legs' heads so far are
 /// `heads` (their bases' tips without), after `riders`: each MR read (and
 /// for a workspace, found by its status), with its own CI, its
@@ -2202,14 +2367,31 @@ fn board(
             {
                 return Ok(left_out(why));
             }
-            for named in manifest_at(&base.src, &info.head_sha)? {
+            let which = mr_name(&repo, number);
+            let manifest = manifest_of(&base.src, &info.head_sha)?;
+            if let Some(why) = manifest.nested_refusal() {
+                return Ok(left_out(format!("{which}: {why}")));
+            }
+            // A consumer's MR names common's; common's names zwanenzang's.
+            let provider = match repo.as_str() {
+                ZWANENZANG_REPO => None,
+                COMMON_REPO => Some(ZWANENZANG_REPO),
+                _ => Some(COMMON_REPO),
+            };
+            for (_, named) in manifest.inputs {
                 let mr = format!("{}#{}", named.repo, named.mr);
-                if named.repo != COMMON_REPO {
+                if Some(named.repo.as_str()) != provider {
                     return Ok(left_out(format!(
-                        "{}: its {MANIFEST_FILE} names {mr}, which no train lands yet: swl land \
-                         it again, to land it on its own",
-                        mr_name(&repo, number)
+                        "{which}: its {MANIFEST_FILE} names {mr}, which no train lands with it: \
+                         swl land it again, to land it on its own"
                     )));
+                }
+                // Aboard already, with a change before this one.
+                if riders
+                    .get(&named.repo)
+                    .is_some_and(|rs| rs.iter().any(|r| r.mr == named.mr))
+                {
+                    continue;
                 }
                 let entry = change
                     .iter()
@@ -2240,8 +2422,13 @@ fn board(
             merged.join(", ")
         )));
     }
+    // Zwanenzang's MRs merge first, then common's, then the others.
     let mut ordered = open.clone();
-    ordered.sort_by_key(|(repo, _, _)| *repo != COMMON_REPO);
+    ordered.sort_by_key(|(repo, _, _)| match repo.as_str() {
+        ZWANENZANG_REPO => 0,
+        COMMON_REPO => 1,
+        _ => 2,
+    });
     let mut moved: BTreeMap<String, String> = BTreeMap::new();
     let mut boarded: Vec<(String, Rider)> = Vec::new();
     let mut wip: BTreeSet<(String, u64)> = BTreeSet::new();
@@ -2358,14 +2545,18 @@ fn usable(
     Ok(Ok(info))
 }
 
-/// The entries of the `swl.toml` at `rev`; none without one.
-fn manifest_at(src: &Path, rev: &str) -> Result<Vec<crate::manifest::Entry>> {
+/// The `swl.toml` at `rev`; an empty one without one.
+fn manifest_of(src: &Path, rev: &str) -> Result<Manifest> {
     if !has_manifest(src, rev) {
-        return Ok(Vec::new());
+        return Ok(Manifest::default());
     }
     let text = git(src, &["show", &format!("{rev}:{MANIFEST_FILE}")])?;
-    let m = Manifest::parse(&text).with_context(|| format!("{MANIFEST_FILE} at {}", short(rev)))?;
-    Ok(m.inputs.into_values().collect())
+    Manifest::parse(&text).with_context(|| format!("{MANIFEST_FILE} at {}", short(rev)))
+}
+
+/// The entries of the `swl.toml` at `rev`, by input path; none without one.
+fn manifest_at(src: &Path, rev: &str) -> Result<Vec<(String, crate::manifest::Entry)>> {
+    Ok(manifest_of(src, rev)?.inputs.into_iter().collect())
 }
 
 /// The rows of `swl status` of the workspace at `dir`.
@@ -2529,6 +2720,13 @@ fn mr_body(train: &Train, leg: &Leg, base_branch: &str) -> String {
                 });
             does.push(format!("relocks {input} to {}{leg_branch}", short(rev)));
         }
+        if let Some(rev) = &leg.relock_provider {
+            does.push(format!(
+                "relocks {ZWANENZANG_REPO} to {}, the head of {}",
+                short(rev),
+                branch(ZWANENZANG_REPO)
+            ));
+        }
         if leg.drops_manifest {
             does.push(format!("deletes {MANIFEST_FILE}"));
         }
@@ -2653,7 +2851,11 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
         return Ok(true);
     }
     if !train.landing {
-        match land_common(repos, &train, said)? {
+        let pushed = match land_provider(repos, &train, said)? {
+            Ok(()) => land_common(repos, &train, said)?,
+            Err(e) => Err(e),
+        };
+        match pushed {
             Ok(()) => {}
             Err(Pushed::Moved(why)) => {
                 line.stale = Some(why);
@@ -2662,11 +2864,7 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
             Err(Pushed::Refused(reason)) => {
                 let state = EntryState::Stopped {
                     waits: Stopper::Owner,
-                    reason: format!(
-                        "pushing common's master at {} was refused ({reason}); only the owner \
-                         may push to it",
-                        train.label()
-                    ),
+                    reason: format!("{reason}; only the owner may push to it"),
                 };
                 said.train(Tone::Owner, state.text());
                 line.park(&train.entries(), &train.label(), state);
@@ -2676,7 +2874,11 @@ fn land(work: &Work, repos: &mut Repos, line: &mut Line, said: &mut Said) -> Res
         }
         train.landing = true;
         train.pushed_at = Some(super::log::now_secs());
-        if let Some(leg) = train.legs.iter_mut().find(|l| l.repo == COMMON_REPO) {
+        for leg in train
+            .legs
+            .iter_mut()
+            .filter(|l| l.repo == COMMON_REPO || l.repo == ZWANENZANG_REPO)
+        {
             leg.landed = true;
         }
         for e in &mut train.experiments {
@@ -2787,6 +2989,44 @@ enum Pushed {
     Refused(String),
 }
 
+/// Pushes zwanenzang's master to the head of its leg, fast-forward, when
+/// it has one not there yet: before common's master, whose closing commit
+/// locks that head, so that a train that stops between the two never
+/// leaves common locking a rev that only `swl-train/zwanenzang` has.
+fn land_provider(repos: &Repos, train: &Train, said: &mut Said) -> Result<Result<(), Pushed>> {
+    let Some(leg) = train.leg(ZWANENZANG_REPO) else {
+        return Ok(Ok(()));
+    };
+    let base = repos.base(ZWANENZANG_REPO)?;
+    if leg.landed || base.tip == leg.head {
+        return Ok(Ok(()));
+    }
+    said.train(
+        Tone::Plain,
+        format!(
+            "push {ZWANENZANG_REPO}'s {} to {} (fast-forward), before common's",
+            base.branch,
+            short(&leg.head)
+        ),
+    );
+    let refspec = format!("{}:refs/heads/{}", leg.head, base.branch);
+    match git(&base.src, &["push", "--quiet", &base.remote, &refspec]) {
+        Ok(_) => Ok(Ok(())),
+        Err(e) => match push_rejection(&format!("{e:#}")) {
+            Some(Rejection::Moved) => Ok(Err(Pushed::Moved(format!(
+                "{ZWANENZANG_REPO}'s {} moved as it was pushed",
+                base.branch
+            )))),
+            Some(Rejection::Refused(reason)) => Ok(Err(Pushed::Refused(format!(
+                "pushing {ZWANENZANG_REPO}'s {} at {} was refused ({reason})",
+                base.branch,
+                train.label()
+            )))),
+            None => Err(e.context(format!("pushing {ZWANENZANG_REPO}"))),
+        },
+    }
+}
+
 /// Pushes common's master and its promotion branch to common's head, and
 /// each levelled experiment's branch to its leg's head, in one atomic push,
 /// each a fast-forward, when not there yet: the consumers' legs lock them
@@ -2807,7 +3047,9 @@ fn land_common(repos: &Repos, train: &Train, said: &mut Said) -> Result<Result<(
         if tip != *rev {
             if !bump::is_ancestor(&base.src, &tip, rev) {
                 return Ok(Err(Pushed::Refused(format!(
-                    "{} at {} is not an ancestor of {}, so it cannot be fast-forwarded",
+                    "pushing common's master at {} was refused ({} at {} is not an ancestor of \
+                     {}, so it cannot be fast-forwarded)",
+                    train.label(),
                     p.branch,
                     short(&tip),
                     short(rev)
@@ -2852,7 +3094,10 @@ fn land_common(repos: &Repos, train: &Train, said: &mut Said) -> Result<Result<(
                     moved.join(" or ")
                 ))))
             }
-            Some(Rejection::Refused(reason)) => Ok(Err(Pushed::Refused(reason))),
+            Some(Rejection::Refused(reason)) => Ok(Err(Pushed::Refused(format!(
+                "pushing common's master at {} was refused ({reason})",
+                train.label()
+            )))),
             None => Err(e.context(format!("pushing {COMMON_REPO}"))),
         },
     }
@@ -3389,18 +3634,21 @@ mod tests {
     }
 
     #[test]
-    fn everything_boards_but_direct_force_the_bump_and_changes_naming_zwanenzang() {
+    fn everything_boards_but_direct_force_the_bump_and_consumers_naming_zwanenzang() {
         let q = Queue::default();
         let b = |e: &Entry| boards(&q, e);
         assert!(b(&mr("swan-lake#1", &[])));
         assert!(b(&mr("nixos-config#4", &[])));
         assert!(b(&mr("swan-lake#2", &["swan-lake-common#5"])));
         assert!(b(&mr("swan-lake-common#5", &[])));
-        assert!(!b(&mr("swan-lake-common#6", &["zwanenzang#2"])));
+        assert!(b(&mr("zwanenzang#2", &[])));
+        // Common's MR names zwanenzang's; a consumer's names common's only.
+        assert!(b(&mr("swan-lake-common#6", &["zwanenzang#2"])));
         assert!(!b(&mr(
             "swan-lake#7",
             &["swan-lake-common#6", "zwanenzang#2"]
         )));
+        assert!(!b(&mr("swan-lake-common#8", &["nixos-config#4"])));
         let mut direct = mr("swan-lake#3", &[]);
         direct.direct = true;
         assert!(!b(&direct));
@@ -3578,6 +3826,7 @@ mod tests {
             riders: vec![rider(1, "a")],
             relock_next: BTreeMap::new(),
             relock: None,
+            relock_provider: None,
             drops_manifest: false,
             mr,
             ci,
