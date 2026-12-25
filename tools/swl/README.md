@@ -2600,9 +2600,9 @@ whom. Rerun it to continue. The steps:
    An MR merged by hand (or by its schedule) meanwhile is merged: on to the
    next step. A 405 with an empty message (Forgejo's answer for an MR
    merged already) that the MR does not confirm when read back waits for
-   nobody, rerun; so does such an answer to a `--direct` marking. A closed MR: reopen it, or drop the entry. A shared checkout
-   that is not published (local, needs publish) stops with its `status`
-   step.
+   nobody, rerun; so does such an answer to a `--direct` marking. A
+   closed MR: reopen it, or drop the entry. A shared checkout that is not
+   published (local, needs publish) stops with its `status` step.
 2. Promotion, for a merged MR whose input the consumer's `flake.nix`
    declares at a branch other than the repo's base branch (common's
    `swan-lake-current`; zwanenzang, pinned at master, needs none): when
@@ -3206,8 +3206,9 @@ next train force-pushes it); one the forge marked merged already is
 left so; when the forge refuses (manual merges off), it is closed with a
 comment that says why, since the leg landed either way; while the forge
 does not find the head in master yet (HTTP 409), or says it is merged
-already while it reads back open, it is marked at the next look. One whose head the landed leg does not have (rolled forward to
-nothing to test, so nothing was pushed to its branch) is closed with a
+already while it reads back open, it is marked at the next look. One
+whose head the landed leg does not have (rolled forward to nothing to
+test, so nothing was pushed to its branch) is closed with a
 comment that says its head did not land, never marked merged. The next
 train opens a new train MR. An MR whose head moved after the push is
 queued again: its new commits ride the next train. Each master's
