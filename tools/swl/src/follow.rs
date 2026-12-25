@@ -1373,7 +1373,6 @@ impl Driver for LandDriver<'_> {
             .into_iter()
             .all(|n| match self.reader.pr(COMMON_REPO, n) {
                 Ok(Some(PrInfo {
-                    agit: None,
                     state: PrState::Merged { merge_commit },
                     ..
                 })) => tip.has(&merge_commit),
