@@ -19,7 +19,10 @@ get_token() {
 }
 
 check_trace() {
-    grep -q '^ci-gcroot: eval cache off for this call$' "$work/trace"
+    if ! grep -q '^ci-gcroot: eval cache off for this call$' "$work/trace"; then
+        echo 'Not publishing: ci-gcroot did not run with the eval cache off, so IFD outputs may be unrooted' >&2
+        exit 1
+    fi
     if grep -q '^ci-gcroot: warning: could not root .* imported during evaluation' "$work/trace"; then
         echo 'Not publishing: ci-gcroot could not retain a realised IFD output' >&2
         exit 1
