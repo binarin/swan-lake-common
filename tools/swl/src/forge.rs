@@ -115,35 +115,49 @@ pub fn push_not_allowed(error: &str) -> bool {
     error.contains("is not allowed to push to branch")
 }
 
-/// The open AGit MRs into `base` from `topic` among `open`, any user's,
-/// lowest-numbered first.
-pub fn agit_mrs_of<'a>(open: &'a [PrInfo], base: &str, topic: &str) -> Vec<&'a PrInfo> {
+/// The open AGit MRs from `topic` among `open`, any user's, into `base`
+/// (`None`: into any branch), lowest-numbered first.
+pub fn agit_mrs_of<'a>(open: &'a [PrInfo], base: Option<&str>, topic: &str) -> Vec<&'a PrInfo> {
     let mut mrs: Vec<&PrInfo> = open
         .iter()
-        .filter(|p| p.state == PrState::Open && p.base_ref.as_deref() == Some(base))
+        .filter(|p| p.state == PrState::Open)
+        .filter(|p| base.is_none_or(|b| p.base_ref.as_deref() == Some(b)))
         .filter(|p| p.agit.as_ref().is_some_and(|a| a.topic == topic))
         .collect();
     mrs.sort_by_key(|p| p.number);
     mrs
 }
 
-/// The open AGit MR into `base` from `topic` among `open`: of several, the
-/// first of `login` (Forgejo labels it lower-cased), else the first.
+/// The open AGit MR from `topic` among `open` into `base` (`None`: into any
+/// branch): of several, the first of the user's login, else the first.
+/// `login` is asked only then, as it may cost a forge request.
 pub fn agit_mr_of<'a>(
     open: &'a [PrInfo],
-    base: &str,
+    base: Option<&str>,
     topic: &str,
-    login: Option<&str>,
+    login: impl FnOnce() -> Option<String>,
 ) -> Option<&'a PrInfo> {
     let mrs = agit_mrs_of(open, base, topic);
-    let own = login.and_then(|l| {
-        mrs.iter().find(|p| {
-            p.agit
-                .as_ref()
-                .is_some_and(|a| a.pusher == l.to_lowercase())
-        })
-    });
+    if mrs.len() < 2 {
+        return mrs.first().copied();
+    }
+    let own = login().and_then(|l| mrs.iter().find(|p| is_agit_of(p, topic, Some(&l))));
     own.or(mrs.first()).copied()
+}
+
+/// Whether `p` is an AGit MR from `topic`, pushed by `login` when given
+/// (Forgejo labels it lower-cased).
+pub fn is_agit_of(p: &PrInfo, topic: &str, login: Option<&str>) -> bool {
+    p.agit
+        .as_ref()
+        .is_some_and(|a| a.topic == topic && login.is_none_or(|l| a.pusher == l.to_lowercase()))
+}
+
+/// The head branch that Forgejo records for an AGit MR of `login` from
+/// `topic`, `<login lower-cased>/<topic>`: what its lookup of an MR by head
+/// and base branch ([`PrReader::pr_of_branch`]) takes, in any state.
+pub fn agit_head_branch(login: &str, topic: &str) -> String {
+    format!("{}/{topic}", login.to_lowercase())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1670,13 +1684,19 @@ pub fn has_wip_title(info: &PrInfo) -> bool {
 pub struct FjWriter {
     base: String,
     token: String,
+    /// The answer of [`ForgeWriter::login`], once it had one.
+    login: std::sync::OnceLock<Option<String>>,
 }
 
 impl FjWriter {
     pub fn from_env() -> Result<Self> {
         let base = api_base();
         match ForgeReader::fj_token(&base)? {
-            Some(token) => Ok(Self { base, token }),
+            Some(token) => Ok(Self {
+                base,
+                token,
+                login: std::sync::OnceLock::new(),
+            }),
             None => bail!(
                 "swl writes to the forge with fj's login, and there is none for {FORGE_HOST}: \
                  run fj auth login"
@@ -1841,15 +1861,19 @@ impl ForgeWriter for FjWriter {
         }
     }
 
-    /// `GET /user`.
+    /// `GET /user`, asked once.
     fn login(&self) -> Result<Option<String>> {
-        match self.send("GET", "user", None)? {
-            (200, text) => Ok(serde_json::from_str::<Value>(&text)
+        if let Some(login) = self.login.get() {
+            return Ok(login.clone());
+        }
+        let login = match self.send("GET", "user", None)? {
+            (200, text) => serde_json::from_str::<Value>(&text)
                 .ok()
-                .and_then(|v| v.get("login")?.as_str().map(str::to_string))),
+                .and_then(|v| v.get("login")?.as_str().map(str::to_string)),
             (401, _) => bail!(LOGIN_REJECTED),
             (code, text) => bail!("GET user: {}", api_why(code, &text)),
-        }
+        };
+        Ok(self.login.get_or_init(|| login).clone())
     }
 }
 

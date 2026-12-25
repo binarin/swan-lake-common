@@ -2851,6 +2851,52 @@ fn land_direct_pushes_each_mr_to_its_base_and_marks_it_merged() {
 }
 
 #[test]
+fn land_direct_pushes_the_landing_of_an_agit_consumer_mr_to_its_pull_ref() {
+    let t = Change::new("land-direct-agit");
+    t.mirror_at_once();
+    let forge_consumer = t.f.forge_repo("swan-lake");
+    // Make the consumer MR an AGit one: no branch on the forge, only its
+    // pull ref.
+    t.f.git(
+        &forge_consumer,
+        &["update-ref", "-d", "refs/heads/sl-0020-land"],
+    );
+    t.f.git(
+        &t.consumer,
+        &["update-ref", "-d", "refs/remotes/origin/sl-0020-land"],
+    );
+    let mut mr = t.pr("swan-lake", 2);
+    mr["flow"] = 1.into();
+    mr["head"]["ref"] = "refs/pull/2/head".into();
+    mr["head"]["label"] = "bot/sl-0020-land".into();
+    t.f.api.responses.lock().unwrap().insert(
+        "/api/v1/repos/binarin/swan-lake/pulls/2".into(),
+        mr.to_string(),
+    );
+
+    let log = stdout(&t.land(&["--direct"]));
+    assert!(log.contains("every MR of the change is merged"), "{log}");
+    // The landing went to the MR's pull ref, then to master; no branch.
+    let landing = t.f.git(&forge_consumer, &["rev-parse", "master"]);
+    assert_eq!(
+        t.f.git(&forge_consumer, &["log", "-1", "--format=%s", "master"]),
+        "swl: land swan-lake-common#1 (lib)"
+    );
+    assert_eq!(
+        t.f.git(&forge_consumer, &["rev-parse", "refs/pull/2/head"]),
+        landing
+    );
+    assert!(
+        t.f.git(&forge_consumer, &["branch", "--list", "sl-0020-land"])
+            .is_empty(),
+        "{log}"
+    );
+    let consumer_pr = t.pr("swan-lake", 2);
+    assert_eq!(consumer_pr["merged"], true);
+    assert_eq!(consumer_pr["merge_commit_sha"], landing.as_str());
+}
+
+#[test]
 fn land_direct_marks_an_mr_merged_after_its_push_on_a_rerun() {
     let t = Change::new("land-direct-rerun");
     t.mirror_at_once();
