@@ -4,6 +4,9 @@ let
 
   # Every extension the profiles get, by the name the other options use.
   # Those with an amoSlug are installed from addons.mozilla.org by policy.
+  # writableStorage allows extensionStorage: only for extensions whose
+  # storage.local is small plain settings, since writing it replaces the
+  # extension's IndexedDB with a merged copy.
   extensions = {
     sidebery = {
       id = "{3c078156-979c-498b-8990-85f7987dd929}";
@@ -12,6 +15,7 @@ let
     single-file = {
       id = "{531906d3-e22f-4a6c-a102-8057b88a1a63}";
       amoSlug = "single-file";
+      writableStorage = true;
     };
     bitwarden = {
       id = "{446900e4-71c2-419f-a6a7-df9c091e268b}";
@@ -24,6 +28,7 @@ let
     tubearchivist-companion = {
       id = "{08f0f80f-2b26-4809-9267-287a5bdda2da}";
       amoSlug = "tubearchivist-companion";
+      writableStorage = true;
     };
     org-capture.id = orgCaptureAddonId;
   };
@@ -53,22 +58,29 @@ let
       stdenvNoCC,
       python3,
     }:
+    let
+      python = python3.withPackages (ps: [ ps.cramjam ]);
+    in
     stdenvNoCC.mkDerivation {
       pname = "firefox-profile-setup";
-      version = "0.1.0";
+      version = "0.2.0";
       src = ../../tools/firefox-profile-setup;
-      nativeBuildInputs = [ python3 ];
-      buildInputs = [ python3 ];
+      nativeBuildInputs = [ python ];
+      buildInputs = [ python ];
       dontBuild = true;
       doCheck = true;
       checkPhase = ''
         runHook preCheck
-        python3 -m unittest -v test_firefox_profile_setup
+        python3 -m unittest -v test_firefox_profile_setup test_storage
         runHook postCheck
       '';
+      # Python resolves the symlink, so the script finds moz_idb next to it.
       installPhase = ''
         runHook preInstall
-        install -Dm755 firefox_profile_setup.py $out/bin/firefox-profile-setup
+        install -Dm644 moz_idb.py -t $out/lib/firefox-profile-setup
+        install -Dm755 firefox_profile_setup.py -t $out/lib/firefox-profile-setup
+        mkdir -p $out/bin
+        ln -s $out/lib/firefox-profile-setup/firefox_profile_setup.py $out/bin/firefox-profile-setup
         runHook postInstall
       '';
       meta.mainProgram = "firefox-profile-setup";
@@ -194,6 +206,7 @@ in
     let
       inherit (config.stylix) fonts;
       inherit (config.programs.firefox) profilesPath;
+      json = (pkgs.formats.json { }).type;
       profilesDir =
         if lib.hasPrefix "/" profilesPath then
           profilesPath
@@ -218,6 +231,11 @@ in
         "extensions.activeThemeID" = "default-theme@mozilla.org";
         "ui.systemUsesDarkTheme" = 1;
         "extensions.autoDisableScopes" = 0;
+        # Otherwise Firefox marks an extension's storage as migrated when it
+        # installs it, and never imports the storage.js that
+        # firefox-profile-setup wrote into a new profile. Uninstalling an
+        # extension then leaves its storage in the profile.
+        "extensions.webextensions.keepStorageOnUninstall" = true;
         "font.name.monospace.x-western" = fonts.monospace.name;
         "font.name.sans-serif.x-western" = fonts.sansSerif.name;
         "font.name.serif.x-western" = fonts.serif.name;
@@ -274,6 +292,27 @@ in
                 writes into the profile. Commands left out keep what the profile has.
               '';
             };
+            options.extensionStorage = lib.mkOption {
+              type = lib.types.submodule {
+                options = lib.mapAttrs (
+                  name: _:
+                  lib.mkOption {
+                    type = lib.types.attrsOf json;
+                    default = { };
+                    description = "storage.local keys of ${name}.";
+                  }
+                ) (lib.filterAttrs (_: ext: ext.writableStorage or false) extensions);
+              };
+              default = { };
+              description = ''
+                storage.local keys that `firefox-profile-setup <profile>` merges
+                into the profile, by extension: objects are merged recursively,
+                other values replaced, undeclared keys kept. A leaf
+                `{ _secretFile = "/path"; }` is the file's content without its
+                trailing newline, read when the helper runs; a key whose secret
+                file cannot be read is skipped.
+              '';
+            };
             config = {
               userChrome = lib.mkDefault (builtins.readFile ./userChrome.css);
               extensions.packages = [
@@ -286,6 +325,24 @@ in
         );
       };
 
+      # Firefox reads managed storage from native manifests in ~/.mozilla, even
+      # with the profiles in ~/.config/mozilla; it applies to every profile and
+      # the extension cannot change it.
+      options.programs.firefox.extensionManagedStorage = lib.mkOption {
+        type = lib.types.submodule {
+          options = lib.mapAttrs (
+            name: _:
+            lib.mkOption {
+              type = lib.types.attrsOf json;
+              default = { };
+              description = "storage.managed keys of ${name}.";
+            }
+          ) extensions;
+        };
+        default = { };
+        description = "storage.managed contents of the extensions, by extension name.";
+      };
+
       options.programs.firefox.profileSetupSpec = lib.mkOption {
         type = lib.types.package;
         internal = true;
@@ -296,6 +353,25 @@ in
       config = {
         impermanence.local-directories = [ ".config/mozilla/firefox" ];
 
+        # Sidebery marks the title of a window while its panel is open;
+        # userChrome.css matches this zero-width space.
+        programs.firefox.extensionManagedStorage.sidebery.settings = {
+          markWindow = lib.mkDefault true;
+          markWindowPreface = lib.mkDefault (builtins.fromJSON ''"\u200b"'');
+        };
+
+        home.file = lib.mapAttrs' (
+          name: data:
+          lib.nameValuePair ".mozilla/managed-storage/${extensions.${name}.id}.json" {
+            text = builtins.toJSON {
+              name = extensions.${name}.id;
+              description = "${name} settings";
+              type = "storage";
+              inherit data;
+            };
+          }
+        ) (lib.filterAttrs (_: data: data != { }) config.programs.firefox.extensionManagedStorage);
+
         programs.firefox.profileSetupSpec = pkgs.writeText "firefox-profile-setup.json" (
           builtins.toJSON {
             profiles = lib.mapAttrs (_: profile: {
@@ -304,6 +380,10 @@ in
                 inherit (extensions.${name}) id;
                 inherit commands;
               }) (lib.filterAttrs (_: commands: commands != { }) profile.extensionShortcuts);
+              storage = lib.mapAttrs (name: values: {
+                inherit (extensions.${name}) id;
+                inherit values;
+              }) (lib.filterAttrs (_: values: values != { }) profile.extensionStorage);
             }) config.programs.firefox.profiles;
           }
         );

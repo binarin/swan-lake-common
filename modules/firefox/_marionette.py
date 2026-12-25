@@ -1,0 +1,222 @@
+"""Checks what a running Firefox sees of the profile setup, over Marionette.
+
+Usage: _marionette.py PORT SPEC_JSON PROFILE [options]
+
+Fails unless every extension in the profile's spec and every --active id
+is active, every declared command has its declared shortcut ("" for a
+disabled one), every declared storage.local value whose secrets exist
+is what the extension reads (with secret leaves read from their files),
+each --managed manifest's data is the extension's storage.managed, and
+each --local ID=KEY=JSON is in the extension's storage.local. The
+storage checks open the stand-in extensions' check.html. --quit shuts
+Firefox down afterwards, so that it writes its prefs.
+"""
+
+import argparse
+import json
+import socket
+import sys
+import time
+
+SHORTCUTS_SCRIPT = """
+const { AddonManager } = ChromeUtils.importESModule(
+  "resource://gre/modules/AddonManager.sys.mjs");
+const { ExtensionParent } = ChromeUtils.importESModule(
+  "resource://gre/modules/ExtensionParent.sys.mjs");
+return (async (activeIds, ids) => {
+const deadline = Date.now() + 120000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+for (const id of activeIds) {
+  for (;;) {
+    const addon = await AddonManager.getAddonByID(id);
+    if (addon && addon.isActive) break;
+    if (Date.now() > deadline) throw new Error(`${id}: not active`);
+    await sleep(250);
+  }
+}
+const result = {};
+for (const id of ids) {
+  let ext;
+  for (;;) {
+    const addon = await AddonManager.getAddonByID(id);
+    ext = ExtensionParent.GlobalManager.getExtension(id);
+    if (addon && addon.isActive && ext && ext.shortcuts) break;
+    if (Date.now() > deadline) {
+      throw new Error(`${id}: not started (addon: ${addon && addon.isActive})`);
+    }
+    await sleep(250);
+  }
+  const commands = await ext.shortcuts.allCommands();
+  result[id] = Object.fromEntries(commands.map(c => [c.name, c.shortcut]));
+}
+return result;
+})(...arguments);
+"""
+
+HOSTNAME_SCRIPT = """
+return WebExtensionPolicy.getByID(arguments[0])?.mozExtensionHostname ?? null;
+"""
+
+OUTPUT_SCRIPT = """
+return document.getElementById("out")?.textContent || null;
+"""
+
+
+class Marionette:
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=180)
+        self.buf = b""
+        self.msg_id = 0
+        self.read()  # Discard the server's greeting.
+
+    def read(self):
+        while b":" not in self.buf:
+            self.recv()
+        length, _, self.buf = self.buf.partition(b":")
+        length = int(length)
+        while len(self.buf) < length:
+            self.recv()
+        msg, self.buf = self.buf[:length], self.buf[length:]
+        return json.loads(msg)
+
+    def recv(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise RuntimeError("Marionette closed the connection")
+        self.buf += chunk
+
+    def call(self, name, params):
+        self.msg_id += 1
+        data = json.dumps([0, self.msg_id, name, params]).encode()
+        self.sock.sendall(str(len(data)).encode() + b":" + data)
+        _, msg_id, error, result = self.read()
+        assert msg_id == self.msg_id, (msg_id, self.msg_id)
+        if error:
+            raise RuntimeError(f"{name}: {error}")
+        return result
+
+    def script(self, script, args):
+        return self.call("WebDriver:ExecuteScript", {"script": script, "args": args})["value"]
+
+
+def check_shortcuts(m, extensions, active_ids, failures):
+    m.call("Marionette:SetContext", {"value": "chrome"})
+    ids = [ext["id"] for ext in extensions.values()]
+    actual = m.script(SHORTCUTS_SCRIPT, [ids + list(active_ids), ids])
+    for name, ext in sorted(extensions.items()):
+        for command, shortcut in sorted(ext["commands"].items()):
+            want = shortcut or ""
+            got = actual[ext["id"]].get(command)
+            print(f"{name}: {command} = {got!r}")
+            if got != want:
+                failures.append(f"{name}: {command}: want {want!r}, got {got!r}")
+
+
+def extension_storage(m, addon_id):
+    """What the extension's check.html reads: {"local": ..., "managed": ...}."""
+    m.call("Marionette:SetContext", {"value": "chrome"})
+    host = m.script(HOSTNAME_SCRIPT, [addon_id])
+    if not host:
+        raise RuntimeError(f"{addon_id}: no moz-extension hostname")
+    m.call("Marionette:SetContext", {"value": "content"})
+    m.call("WebDriver:Navigate", {"url": f"moz-extension://{host}/check.html"})
+    deadline = time.time() + 60
+    while True:
+        out = m.script(OUTPUT_SCRIPT, [])
+        if out:
+            result = json.loads(out)
+            if "error" in result:
+                raise RuntimeError(f"{addon_id}: check.html: {result['error']}")
+            return result
+        if time.time() > deadline:
+            raise RuntimeError(f"{addon_id}: check.html wrote nothing")
+        time.sleep(0.25)
+
+
+def resolve(value):
+    """The declared value as the extension should see it, or None when a
+    secret file is missing (the helper then skips the key)."""
+    if isinstance(value, dict):
+        if set(value) == {"_secretFile"}:
+            try:
+                with open(value["_secretFile"]) as f:
+                    return f.read().rstrip("\r\n")
+            except FileNotFoundError:
+                return None
+        out = {}
+        for k, v in value.items():
+            r = resolve(v)
+            if r is None and v is not None:
+                return None
+            out[k] = r
+        return out
+    return value
+
+
+def contains(actual, want):
+    if isinstance(want, dict):
+        return isinstance(actual, dict) and all(k in actual and contains(actual[k], v) for k, v in want.items())
+    return actual == want
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("port", type=int)
+    parser.add_argument("spec")
+    parser.add_argument("profile")
+    parser.add_argument("--active", action="append", default=[])
+    parser.add_argument("--managed", action="append", default=[], help="managed storage manifest")
+    parser.add_argument("--local", action="append", default=[], help="ID=KEY=JSON")
+    parser.add_argument("--quit", action="store_true")
+    args = parser.parse_args()
+
+    with open(args.spec) as f:
+        profile = json.load(f)["profiles"][args.profile]
+    m = Marionette(args.port)
+    m.call("WebDriver:NewSession", {"capabilities": {}})
+    m.call("WebDriver:SetTimeouts", {"script": 180000})
+    failures = []
+    check_shortcuts(m, profile["extensions"], args.active, failures)
+
+    storage = {}
+
+    def seen(addon_id):
+        if addon_id not in storage:
+            storage[addon_id] = extension_storage(m, addon_id)
+        return storage[addon_id]
+
+    for name, ext in sorted(profile.get("storage", {}).items()):
+        local = seen(ext["id"])["local"]
+        for key, value in sorted(ext["values"].items()):
+            want = resolve(value)
+            if want is None:
+                print(f"{name}: storage {key}: secret missing, not checked")
+                continue
+            ok = contains(local.get(key), want)
+            print(f"{name}: storage {key}: {'ok' if ok else 'MISMATCH'}")
+            if not ok:
+                failures.append(f"{name}: storage {key}: want {want!r} in {local.get(key)!r}")
+    for path in args.managed:
+        with open(path) as f:
+            manifest = json.load(f)
+        managed = seen(manifest["name"])["managed"]
+        ok = managed == manifest["data"]
+        print(f"{manifest['name']}: storage.managed: {'ok' if ok else 'MISMATCH'}")
+        if not ok:
+            failures.append(f"{manifest['name']}: storage.managed: want {manifest['data']!r}, got {managed!r}")
+    for item in args.local:
+        addon_id, key, value = item.split("=", 2)
+        got = seen(addon_id)["local"].get(key)
+        if got != json.loads(value):
+            failures.append(f"{addon_id}: storage {key}: want {value}, got {got!r}")
+
+    if args.quit:
+        m.call("Marionette:Quit", {"flags": ["eForceQuit"]})
+    else:
+        m.call("WebDriver:DeleteSession", {})
+    if failures:
+        sys.exit("\n".join(failures))
+
+
+if __name__ == "__main__":
+    main()
