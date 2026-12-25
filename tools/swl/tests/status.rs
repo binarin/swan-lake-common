@@ -203,6 +203,11 @@ fn status_follows_a_change_from_local_to_landed() {
     t.f.git(&t.consumer, &["add", "swl.toml"]);
     t.f.git(&t.consumer, &["commit", "-qm", "swl: manifest"]);
     let out = t.status(true);
+    // A `WIP:` draft, as publish opens it, is the owner's to land once CI
+    // passes; a draft without the prefix is marked ready first.
+    assert_row(&out, common, "MR open (draft)", "wait for CI", "nobody");
+    t.f.api.set_pr_title("swan-lake-common", 1, "t");
+    let out = t.status(true);
     assert_row(
         &out,
         common,
@@ -282,6 +287,19 @@ fn status_follows_a_change_from_local_to_landed() {
     );
     assert!(err.contains("stage=CI green"), "{err}");
     assert_eq!(stdout(&debug), out);
+
+    // A green `WIP:` draft: the consumer waits for the owner to land it.
+    t.f.api.set_pr_title("swan-lake-common", 1, "WIP: t");
+    t.f.api.set_status("swan-lake-common", &c2, "success");
+    let out = t.status(true);
+    assert_row(&out, common, "MR open (draft)", "swl land", "owner");
+    assert_row(
+        &out,
+        consumer,
+        "CI green",
+        "wait for swan-lake-common#1 (swl land)",
+        "owner",
+    );
 
     // Ready, CI pending, then green.
     t.f.api
@@ -608,9 +626,10 @@ fn status_follows_a_change_from_local_to_landed() {
         "fj auth login",
         "anyone",
     );
-    // A draft MR is marked ready first.
+    // A draft MR without a `WIP:` title is marked ready first.
     t.f.api
         .set_pr("swan-lake", 2, "draft", "sl-0010-x", &landing, None);
+    t.f.api.set_pr_title("swan-lake", 2, "t");
     let out = t.status(true);
     assert_row(
         &out,
@@ -2291,13 +2310,7 @@ fn a_stacked_mr_is_found_by_its_head_publish_stops_at_it_and_status_shows_its_ba
         "{creates:?}"
     );
     let out = t.status(true);
-    assert_row(
-        &out,
-        common,
-        "MR open (draft)",
-        "mark swan-lake-common#2 ready",
-        "anyone",
-    );
+    assert_row(&out, common, "MR open (draft)", "wait for CI", "nobody");
     assert!(!out.contains("MR stacked onto"), "{out}");
 
     // Stacked again after publish: the swl.toml entry's MR shows its base

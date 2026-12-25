@@ -32,7 +32,7 @@ use crate::{
     config::Config,
     experiment::RunningExperiments,
     follow::Target,
-    forge::{ActionRun, CiState, PrInfo, PrReader, PrState, StatusCheck},
+    forge::{ActionRun, CiState, PrInfo, PrReader, PrState, StatusCheck, has_wip_title},
     memo::parallel_map,
     mr_ref::MrRef,
     open_mrs::{self, OpenMr},
@@ -43,8 +43,6 @@ use crate::{
     workspace_link, workspace_location,
     ws_add::Fetcher,
 };
-
-use super::train::has_wip_title;
 
 const CMD: &str = "swl land";
 
@@ -149,8 +147,8 @@ impl Set {
 }
 
 /// A reader that reads a draft with a `WIP:` title as ready, as the lander
-/// marks it ready when it boards: for the waits of `swl status`, which
-/// would have anyone mark it ready first.
+/// marks it ready when it boards: for the stage of `swl status`, which
+/// would say `MR open (draft)` rather than its CI.
 struct WipReady<'a>(&'a (dyn PrReader + Sync));
 
 /// `info`, a `WIP:` draft read as ready.

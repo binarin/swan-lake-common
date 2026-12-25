@@ -1064,7 +1064,7 @@ The stages, in order:
 | `needs publish` | the remote branch is behind HEAD, or no consumer's `swl.toml` names an MR for it, or a consumer that overrides it has no entry, or the MR was closed | the branch has unpushed commits, or an overridden input's checkout differs from the lock without an entry, or its MR was closed |
 | `MR force-pushed elsewhere; behind`, `MR force-pushed elsewhere; superseded` | the remote commit recorded for its branch (see [Where a checkout came from](#where-a-checkout-came-from)) is not in the remote branch any more, which HEAD does not contain, and HEAD has no commits of its own: behind when HEAD is in the remote branch, else superseded by it | likewise |
 | `pushed` | pushed, but the MR cannot be read | pushed, and no MR yet, or it cannot be read (also with the landing commit pushed) |
-| `MR open`, `MR open (draft)` | the `swl.toml` entry's MR is open; a draft has a `WIP:` title or `draft` set | the MR whose `refs/pull/N/head` is the remote branch head (not looked up once that head is in the base) |
+| `MR open`, `MR open (draft)` | the `swl.toml` entry's MR is open; a draft has a `WIP:` (or `[WIP]`) title or `draft` set, and a `WIP:` one keeps this stage whatever its CI | the MR whose `refs/pull/N/head` is the remote branch head (not looked up once that head is in the base) |
 | `CI pending`, `CI failing`, `CI green` | the combined commit status of the MR head | likewise |
 | `merged` | the MR is merged (its merge commit) | its branch is gone on the remote, and the MR of that branch merged without HEAD's commits outside the base (they predate a rebase): remove the workspace; common, landed as below but not promoted yet: `promote <branch>`, for the owner |
 | `promoted` | the merge commit is in the declared branch on the forge (`swan-lake-current` for common; an input without a ref is promoted when merged) | common, landed as below and promoted, but not in a declared source yet: wait for it, nobody |
@@ -1212,11 +1212,11 @@ When no consumer holds a change (each is `no change` or `not a change`), a
 line after the rows says so. A consumer MR with entries is not merged on its
 own: while its own step waits for the owner (merge) or nobody (CI), its next
 step waits for the entries' rows, then is `swl land` (see
-[Landing](#landing)). A draft or failing CI is its own step first. When
-its base moved `flake.lock` since the merge base (a bump or a landing, as
-the `behind` detail line says), that step is `swl refresh` (anyone)
-instead: the MR's green CI tested the old lock, and the rebase reruns it
-(see [Refresh](#refresh)); then it is `swl land` again. So is a pushed
+[Landing](#landing)). A draft without a `WIP:` title or failing CI is its
+own step first. When its base moved `flake.lock` since the merge base (a
+bump or a landing, as the `behind` detail line says), that step is
+`swl refresh` (anyone) instead: the MR's green CI tested the old lock, and
+the rebase reruns it (see [Refresh](#refresh)); then it is `swl land` again. So is a pushed
 landing's step on such a base (`landing pushed`, next `swl refresh` rather
 than `request merge when checks succeed`): the landing is stale, and the
 refresh makes it anew. An open shared MR whose own base moved `flake.lock`
@@ -1244,7 +1244,9 @@ or one that does not evaluate keeps the fix step. The answers are kept
 for the run only.
 
 The next steps are `swl publish <consumer>` (anyone), `mark <repo>#N ready`
-(anyone), wait for CI (nobody), `merge <repo>#N` (owner),
+(anyone) for a draft without a `WIP:` title, which `swl land` leaves out,
+wait for CI (nobody), `merge <repo>#N` (owner), `swl land` (owner) for a
+`WIP:` draft with green CI (the lander marks it ready as it boards),
 `promote <branch>` (owner), `swl experiment promote` (owner) for a running
 experiment's MR or branch (`git push origin <branch>`, anyone, while the
 forge lacks its work), `swl refresh` (anyone), `swl land` (owner: only the

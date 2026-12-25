@@ -108,7 +108,8 @@ use crate::{
         display::{LineSink, TableRow, duration_text},
     },
     forge::{
-        CiState, CloseOutcome, ForgeWriter, MarkOutcome, PrInfo, PrReader, PrState, ready_title,
+        CiState, CloseOutcome, ForgeWriter, MarkOutcome, PrInfo, PrReader, PrState, has_wip_title,
+        ready_title,
     },
     git::{git, git_ok, short},
     land::{self, FetchedBase, Lander, Rejection, Step, push_rejection},
@@ -2349,13 +2350,6 @@ fn usable(
         )));
     }
     Ok(Ok(info))
-}
-
-/// Whether the draft `info` has a `WIP:` (or `[WIP]`) title, which it
-/// loses as it boards the train ([`ready_title`]); a draft without one is
-/// for anyone to mark ready.
-pub(crate) fn has_wip_title(info: &PrInfo) -> bool {
-    ready_title(&info.title) != info.title.trim_start()
 }
 
 /// The entries of the `swl.toml` at `rev`; none without one.
