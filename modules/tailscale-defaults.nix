@@ -17,9 +17,9 @@
         systemd.services.tailscaled-set = {
           partOf = [ "tailscaled.service" ];
           serviceConfig.RemainAfterExit = true;
-          # Temporary, until every machine has switched once (SL-704): a
-          # switch starts the active targets, so this starts a
-          # tailscaled-set left inactive by the configuration before.
+          # Temporary until every machine has switched once (SL-704): a
+          # switch starts the active targets' new wants, so this starts a
+          # tailscaled-set that an older configuration left inactive.
           wantedBy = [ "multi-user.target" ];
         };
       };
