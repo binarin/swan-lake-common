@@ -27,6 +27,18 @@
 //!   common) may move so to the head of that experiment's leg in the train
 //!   (`swl-train-next/<branch>`), which lands on its branch with common;
 //!   another rev of it is judged as in (ii).
+//! - (v) a fork input onto an experiment's fork branch: the input's
+//!   `original` changed only in its ref, from `swan-lake-current` to
+//!   `swan-lake-next` or from `swan-lake-current/<X>` to
+//!   `swan-lake-next/<X>` (so the same type, owner and repo, and the same
+//!   `<X>`); its `locked` source changed only in that ref, the rev and its
+//!   metadata; its `flake.nix` declaration changed to that `original`; and
+//!   the new rev is in the newly declared branch. It holds on any MR: CI
+//!   cannot tell an experiment's branch from another, so the landing path
+//!   (`swl land`, the lander's train) refuses a head that declares a
+//!   `swan-lake-next…` branch, and `swl check` on master fails on one.
+//!   `swl experiment promote` declares them at `swan-lake-current…` again
+//!   before it merges.
 //!
 //! Besides: no other root input was removed, only a landing or a retarget
 //! adds one, nothing else in the lock changed (`lock_change::verify`), and
@@ -43,6 +55,7 @@ use crate::{
     ancestry::{History, Source, valid_github_name},
     bump::COMMON_REPO,
     forge::{PrReader, PrState},
+    fork,
     git::{git, git_ok, is_rev, short},
     lander::train,
     lock_change,
@@ -139,6 +152,9 @@ pub struct Declaration {
     /// the `git+file` repos the integration tests use), and locking those
     /// needs the network.
     pub plain_original: Option<Value>,
+    /// The attribute form of its URL, when it has one, whatever else it
+    /// declares: what nix writes as the lock node's `original`.
+    pub url_attrs: Option<Value>,
 }
 
 /// The declaration of a root input in HEAD's `flake.nix`, for an input new
@@ -334,6 +350,8 @@ impl Rules<'_> {
                     self.merged_in(name, &landed, &mut out);
                 }
                 self.retarget(name, decl.clone(), &mut out);
+            } else if let Some((from, to)) = self.fork_swap_of(name) {
+                self.fork_swap(name, &from, &to, &mut out);
             } else if self.same_source(name, &mut out) {
                 if landing_roots.contains(name.as_str()) {
                     self.merged_in(name, &landed, &mut out);
@@ -487,6 +505,85 @@ impl Rules<'_> {
              source"
         ));
         false
+    }
+
+    /// The refs of rule (v) when the input `name` moved so in `original`:
+    /// from a `swan-lake-current…` ref to the `swan-lake-next…` one with the
+    /// same suffix, nothing else changed.
+    fn fork_swap_of(&self, name: &str) -> Option<(String, String)> {
+        let original = |lock| root_node(lock, name)?.get("original");
+        let (old, new) = (original(self.old)?, original(self.new)?);
+        let from = old.get("ref")?.as_str()?;
+        let to = new.get("ref")?.as_str()?;
+        if fork::next_of_current(from).as_deref() != Some(to) {
+            return None;
+        }
+        let mut want = old.clone();
+        want["ref"] = to.into();
+        (want == *new).then(|| (from.to_string(), to.to_string()))
+    }
+
+    /// Rule (v) for the input `name`, whose `original` moved from the fork
+    /// branch `from` to `to` ([`Rules::fork_swap_of`]).
+    fn fork_swap(&self, name: &str, from: &str, to: &str, out: &mut Judgement) {
+        let (Some(old), Some(new)) = (root_node(self.old, name), root_node(self.new, name)) else {
+            out.errors.push(format!("{name}: not a node in both locks"));
+            return;
+        };
+        let source_of = |node: &Value| {
+            let mut v = without_moving(node.get("locked"));
+            let r = v.as_object_mut().and_then(|m| m.remove("ref"));
+            (v, r)
+        };
+        let ((old_locked, _), (new_locked, new_ref)) = (source_of(old), source_of(new));
+        let what = if old.get("flake") != new.get("flake") {
+            Some("flake attribute")
+        } else if old_locked != new_locked || new_ref.is_some_and(|r| r != to) {
+            Some("locked source (beyond its ref, rev, narHash, lastModified and revCount)")
+        } else {
+            None
+        };
+        if let Some(what) = what {
+            out.errors.push(format!(
+                "{name}: its {what} changed in flake.lock; moving it from {from} to {to} changes \
+                 only the ref"
+            ));
+            return;
+        }
+        match (self.declared)(name, false) {
+            Ok(Some(d)) if d.changed && d.url_attrs.as_ref() == new.get("original") => {}
+            Ok(Some(_)) => {
+                out.errors.push(format!(
+                    "{name}: flake.lock moves it from {from} to {to}, but flake.nix does not \
+                     declare it so; change both"
+                ));
+                return;
+            }
+            Ok(None) => {
+                out.errors
+                    .push(format!("{name}: flake.nix does not declare {name}"));
+                return;
+            }
+            Err(e) => {
+                out.errors.push(format!(
+                    "{name}: cannot read its flake.nix declaration: {e}"
+                ));
+                return;
+            }
+        }
+        let (source, rev) = match locked_at(self.new, name) {
+            Ok(x) => x,
+            Err(e) => {
+                out.errors.push(format!("{name}: {e}"));
+                return;
+            }
+        };
+        out.notes.push(format!(
+            "{name}: moved from {from} to {to} of {source} at {}",
+            short(&rev)
+        ));
+        let hint = "relock it with nix flake lock, or push the branch";
+        self.in_branch(name, Some(to), &rev, &source, hint, out);
     }
 
     /// The new rev of `root` is in the branch its `flake.nix` declaration
@@ -1024,6 +1121,7 @@ mod tests {
             plain_original: Some(
                 json!({"type": "github", "owner": owner, "repo": repo, "ref": branch}),
             ),
+            url_attrs: Some(json!({"type": "github", "owner": owner, "repo": repo, "ref": branch})),
         }))
     }
 
@@ -1370,6 +1468,7 @@ mod tests {
                 branch: Some("sl-1-exp".into()),
                 changed: false,
                 plain_original: None,
+                url_attrs: None,
             })),
             other => declared(other, new),
         };
@@ -1765,6 +1864,7 @@ mod tests {
                     .map(str::to_string),
                 changed: !new,
                 plain_original: Some(original.clone()),
+                url_attrs: Some(original.clone()),
             })),
             None => declared(name, new),
         }
@@ -2261,5 +2361,164 @@ mod tests {
         ] {
             assert!(locked_ref(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// The fixture with nixpkgs on a branch `r` of binarin's fork, locked
+    /// at `c`.
+    fn with_fork(r: &str, c: char) -> Value {
+        let mut l = lock();
+        l["nodes"]["nixpkgs"] = json!({
+            "locked": {"type": "github", "owner": "binarin", "repo": "nixpkgs",
+                       "rev": rev(c), "narHash": HASH},
+            "original": {"type": "github", "owner": "binarin", "repo": "nixpkgs", "ref": r},
+        });
+        l
+    }
+
+    /// The fixture's declarations, but nixpkgs declared as `original`,
+    /// changed from the merge base when `changed`.
+    fn fork_declared(
+        original: Value,
+        changed: bool,
+    ) -> impl Fn(&str, bool) -> Result<Option<Declaration>, String> {
+        move |name, new| match name {
+            "nixpkgs" => Ok(Some(Declaration {
+                branch: original["ref"].as_str().map(str::to_string),
+                changed,
+                plain_original: Some(original.clone()),
+                url_attrs: Some(original.clone()),
+            })),
+            other => declared(other, new),
+        }
+    }
+
+    /// The fork's `swan-lake-next/nixos-26.11` and `swan-lake-next` at 5;
+    /// 6 is in neither.
+    fn fork_history() -> FakeHistory {
+        let mut h = history();
+        h.pairs.push((rev('5'), rev('5')));
+        h.pairs.push((rev('6'), rev('6')));
+        for branch in ["swan-lake-next/nixos-26.11", "swan-lake-next"] {
+            h.tips
+                .insert(("github:binarin/nixpkgs".into(), branch.into()), rev('5'));
+        }
+        h
+    }
+
+    fn judge_fork(old: &Value, new: &Value, declared: Declared) -> (Judgement, Asked) {
+        let c = Case {
+            old,
+            new,
+            removed: vec![],
+            api: vec![],
+            relocked: None,
+        };
+        run_declared(c, &fork_history(), declared)
+    }
+
+    #[test]
+    fn a_fork_input_moves_onto_the_experiments_branch_of_the_same_fork() {
+        for (from, to) in [
+            (
+                "swan-lake-current/nixos-26.11",
+                "swan-lake-next/nixos-26.11",
+            ),
+            ("swan-lake-current", "swan-lake-next"),
+        ] {
+            let old = with_fork(from, '1');
+            let new = with_fork(to, '5');
+            let declared = fork_declared(new["nodes"]["nixpkgs"]["original"].clone(), true);
+            let (j, asked) = judge_fork(&old, &new, &declared);
+            ok(&j);
+            let moved = format!(
+                "nixpkgs: moved from {from} to {to} of github:binarin/nixpkgs at 555555555555"
+            );
+            assert!(j.notes.contains(&moved), "{:?}", j.notes);
+            assert!(
+                j.notes.contains(&format!(
+                    "nixpkgs: 555555555555 is in {to} of github:binarin/nixpkgs"
+                )),
+                "{:?}",
+                j.notes
+            );
+            // The rest of the lock is checked against a relock at the new rev.
+            assert_eq!(
+                asked[0].1,
+                [(
+                    "nixpkgs".to_string(),
+                    format!("github:binarin/nixpkgs/{}", rev('5'))
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_fork_input_moves_to_no_other_fork_suffix_or_branch_family() {
+        let old = with_fork("swan-lake-current/nixos-26.11", '1');
+        let elsewhere = |owner: &str, repo: &str, r: &str| {
+            let mut new = with_fork(r, '5');
+            for part in ["locked", "original"] {
+                new["nodes"]["nixpkgs"][part]["owner"] = json!(owner);
+                new["nodes"]["nixpkgs"][part]["repo"] = json!(repo);
+            }
+            new
+        };
+        for new in [
+            elsewhere("other", "nixpkgs", "swan-lake-next/nixos-26.11"),
+            elsewhere("binarin", "nixpkgs-2", "swan-lake-next/nixos-26.11"),
+            elsewhere("binarin", "nixpkgs", "swan-lake-next/nixos-26.05"),
+            elsewhere("binarin", "nixpkgs", "swan-lake-next"),
+            elsewhere("binarin", "nixpkgs", "feature/nixos-26.11"),
+            elsewhere("binarin", "nixpkgs", "swan-lake-nextish/nixos-26.11"),
+        ] {
+            let declared = fork_declared(new["nodes"]["nixpkgs"]["original"].clone(), true);
+            fails(
+                &judge_fork(&old, &new, &declared).0,
+                "nixpkgs: its original changed in flake.lock; an MR may only move an input along \
+                 its source",
+            );
+        }
+        // Nor back from an experiment's branch.
+        let old = with_fork("swan-lake-next/nixos-26.11", '1');
+        let new = with_fork("swan-lake-current/nixos-26.11", '5');
+        let declared = fork_declared(new["nodes"]["nixpkgs"]["original"].clone(), true);
+        fails(
+            &judge_fork(&old, &new, &declared).0,
+            "nixpkgs: its original changed",
+        );
+    }
+
+    #[test]
+    fn a_fork_input_moves_to_a_rev_of_its_new_branch_with_its_declaration() {
+        let old = with_fork("swan-lake-current/nixos-26.11", '1');
+        let to = "swan-lake-next/nixos-26.11";
+        let original = with_fork(to, '5')["nodes"]["nixpkgs"]["original"].clone();
+        let new = with_fork(to, '6');
+        fails(
+            &judge_fork(&old, &new, &fork_declared(original.clone(), true)).0,
+            "nixpkgs: 666666666666 is not in swan-lake-next/nixos-26.11 of \
+             github:binarin/nixpkgs, which flake.nix declares",
+        );
+        // flake.nix not changed with the lock, or declaring another branch.
+        let new = with_fork(to, '5');
+        let stale = old["nodes"]["nixpkgs"]["original"].clone();
+        for declared in [
+            fork_declared(original.clone(), false),
+            fork_declared(stale, true),
+        ] {
+            fails(
+                &judge_fork(&old, &new, &declared).0,
+                "nixpkgs: flake.lock moves it from swan-lake-current/nixos-26.11 to \
+                 swan-lake-next/nixos-26.11, but flake.nix does not declare it so",
+            );
+        }
+        // The locked source changed beyond its ref.
+        let mut other = new.clone();
+        other["nodes"]["nixpkgs"]["locked"]["owner"] = json!("other");
+        fails(
+            &judge_fork(&old, &other, &fork_declared(original, true)).0,
+            "nixpkgs: its locked source (beyond its ref, rev, narHash, lastModified and revCount) \
+             changed",
+        );
     }
 }

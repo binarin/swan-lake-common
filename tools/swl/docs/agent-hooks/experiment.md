@@ -38,7 +38,9 @@ swl experiment abandon [<experiment>] --dry-run
   so fetch before more work on it. `swl bump` levels it too
   and moves its `swan-lake-next` inputs.
 - `promote` lands a running experiment: its branch brought level, its fork
-  branches promoted, its common MR landed, each consumer back on common.
+  branches promoted, its inputs declared at `swan-lake-current…` again, its
+  common MR landed, each consumer back on common. `swl land` refuses any
+  head that declares a `swan-lake-next…` fork branch.
 - `abandon` closes common's MR and puts the consumers' slots back to idle.
 - `<experiment>` is `swan-lake-common#<MR>` or the branch; without it, the
   one running experiment.

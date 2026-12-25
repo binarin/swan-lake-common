@@ -26,6 +26,10 @@
 //!    workspace is removed (unless `--keep`); the checkout of an MR closed
 //!    as obsolete when it is clean and its commits came from the remote.
 //!
+//! An open MR whose head declares a `swan-lake-next…` fork branch stops the
+//! run in step 1 or 3 before anything is written for it, and `--from`
+//! before a workspace is made ([`next_forks_hold`]).
+//!
 //! A merge that the forge refuses for required status checks waits for
 //! nobody while a check of the head is pending, and for the owner once none
 //! is ([`Lander::checks_refusal`]).
@@ -208,6 +212,32 @@ pub(crate) fn experiment_refusal(
         ));
     }
     Some(Step::Stop(Waits::Owner, msg))
+}
+
+/// Why the landing path refuses `repo`'s open MR `number` at `head`: its
+/// `flake.lock` declares a `swan-lake-next…` fork branch, which `swl check`
+/// lets an MR do but master must never lock
+/// ([`crate::fork::next_forks_refusal`]). `swl experiment promote` merges
+/// below this guard, after it declared them at `swan-lake-current…`. The
+/// head is read in `dir` when it has it, else in the repo's source, fetched
+/// from the MR's pull ref.
+pub(crate) fn next_forks_hold(
+    config: &Config,
+    dir: Option<&Path>,
+    repo: &str,
+    number: u64,
+    head: &str,
+) -> Result<Option<String>> {
+    let lock = match dir.filter(|d| known_commit(d, head).is_some()) {
+        Some(d) => crate::check::lock_at(d, head)?,
+        None => {
+            let base = FetchedBase::fetch(config, repo)?;
+            base.fetch_head(repo, number, head)?;
+            crate::check::lock_at(&base.src, head)?
+        }
+    };
+    let which = MrRef::new(repo, number).link();
+    Ok(lock.and_then(|l| crate::fork::next_forks_refusal(&which, &l)))
 }
 
 /// The `swl.toml` entries that name the MR a row follows, `(consumer, input
@@ -828,6 +858,11 @@ impl Lander<'_> {
                     }
                     _ => None,
                 };
+                let dir = checkout.map(|c| c.dir.as_path());
+                if let Some(why) = next_forks_hold(self.config, dir, &e.repo, e.mr, &info.head_sha)?
+                {
+                    return stop(Waits::Anyone, why);
+                }
                 let place = match (checkout, ws) {
                     (Some(c), Some(ws)) => Place::Checkout {
                         dir: &c.dir,
@@ -2323,6 +2358,11 @@ impl Lander<'_> {
                 ),
             );
         }
+        if let Some(why) =
+            next_forks_hold(self.config, Some(&c.dir), &c.name, number, &info.head_sha)?
+        {
+            return stop(Waits::Anyone, why);
+        }
         if let Some(step) = self.mark_ready(&which, &c.name, info)? {
             return Ok(step);
         }
@@ -3093,6 +3133,16 @@ pub(crate) fn land_from(
             let report = Report::new(CMD);
             report.section_mr(&mr, &[]);
             return Ok(ended(&report, waits, &msg));
+        }
+    }
+    for row in &rows {
+        let (Some((_, MrRead::Open { info, .. })), Some(mr)) = (row.mr_read(), row.mr()) else {
+            continue;
+        };
+        if let Some(why) = next_forks_hold(config, None, &mr.repo, mr.number, &info.head_sha)? {
+            let report = Report::new(CMD);
+            report.section_mr(&mr, &[]);
+            return Ok(ended(&report, Waits::Anyone, &why));
         }
     }
     let row = rows
