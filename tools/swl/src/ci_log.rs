@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use anyhow::{Result, anyhow, bail};
 
 use crate::{
-    forge::{ActionJob, ActionRun, ForgeReader, PrReader},
+    forge::{self, ActionJob, ActionRun, FORGE_OWNER, ForgeReader, PrReader},
     git::{is_rev, short},
     mr_ref::MrRef,
     style::{self, Tone},
@@ -31,18 +31,49 @@ pub enum Target {
     Commit { repo: String, rev: String },
     /// `<repo> --run <id>`: one run, by its API id.
     Run { repo: String, id: u64 },
+    /// A run's web URL, `<forge>/<owner>/<repo>/actions/runs/<number>`, by
+    /// its number in the repo; with `/jobs/<job>`, the job at that 0-based
+    /// position in the run's job list; with `/attempt/<n>` after it, that
+    /// attempt's log.
+    Web {
+        repo: String,
+        number: u64,
+        job: Option<usize>,
+        attempt: Option<u64>,
+    },
 }
 
 impl Target {
-    /// The target argument and `--run`.
+    /// The target argument and `--run`; a web URL must be on the forge
+    /// ([`forge::git_base`]).
     pub fn parse(target: &str, run: Option<u64>) -> Result<Self> {
+        Self::parse_at(target, run, &forge::git_base())
+    }
+
+    /// [`Target::parse`] with the forge's web base `web`.
+    fn parse_at(target: &str, run: Option<u64>, web: &str) -> Result<Self> {
         let usage = || {
             anyhow!(
-                "{target:?} is not <repo>#<MR>, <repo>@<commit> or <repo> with --run <id>, \
-                 e.g. swan-lake-common#12"
+                "{target:?} is not <repo>#<MR>, <repo>@<commit>, a run's web URL or <repo> with \
+                 --run <id>, e.g. swan-lake-common#12"
             )
         };
         let repo_ok = |r: &str| !r.is_empty() && !r.contains(['#', '@', '/']);
+        if target.contains("://") {
+            let parsed = parse_url(target, web)
+                .filter(|t| repo_ok(t.repo()))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{target:?} is not a run's web URL, \
+                     {}/{FORGE_OWNER}/<repo>/actions/runs/<n>[/jobs/<job>[/attempt/<n>]]",
+                        web.trim_end_matches('/')
+                    )
+                })?;
+            if let Some(id) = run {
+                bail!("--run {id} is for a repo alone: give {target:?} or --run, not both");
+            }
+            return Ok(parsed);
+        }
         let parsed = if let Some((repo, n)) = target.split_once('#') {
             let number = n.parse().ok().filter(|n| *n > 0).ok_or_else(usage)?;
             Self::Mr {
@@ -77,9 +108,55 @@ impl Target {
 
     fn repo(&self) -> &str {
         match self {
-            Self::Mr { repo, .. } | Self::Commit { repo, .. } | Self::Run { repo, .. } => repo,
+            Self::Mr { repo, .. }
+            | Self::Commit { repo, .. }
+            | Self::Run { repo, .. }
+            | Self::Web { repo, .. } => repo,
         }
     }
+}
+
+/// A run's web URL under `web` (http or https alike), as the forge's web
+/// UI links it: `<owner>/<repo>/actions/runs/<number>`, then optionally
+/// `/jobs/<job>`, `/attempt/<n>` and `/logs`, and a trailing slash. The
+/// owner must be [`FORGE_OWNER`], as [`forge::slug`] builds every path.
+fn parse_url(target: &str, web: &str) -> Option<Target> {
+    fn unscheme(u: &str) -> Option<&str> {
+        u.strip_prefix("https://")
+            .or_else(|| u.strip_prefix("http://"))
+    }
+    let base = unscheme(web.trim_end_matches('/'))?;
+    let rest = unscheme(target)?.strip_prefix(base)?.strip_prefix('/')?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let num = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [owner, repo, "actions", "runs", number, tail @ ..] = parts.as_slice() else {
+        return None;
+    };
+    if *owner != FORGE_OWNER {
+        return None;
+    }
+    let number = num(number).filter(|n| *n > 0)?;
+    let index = |n: &str| num(n).and_then(|n| usize::try_from(n).ok());
+    let (job, attempt) = match tail {
+        [] => (None, None),
+        ["jobs", n] => (Some(index(n)?), None),
+        ["jobs", n, "attempt", m] | ["jobs", n, "attempt", m, "logs"] => {
+            (Some(index(n)?), Some(num(m).filter(|m| *m > 0)?))
+        }
+        _ => return None,
+    };
+    Some(Target::Web {
+        repo: repo.to_string(),
+        number,
+        job,
+        attempt,
+    })
 }
 
 /// A run and its jobs, the latest attempt of each.
@@ -100,6 +177,9 @@ pub fn run(
     again: &str,
 ) -> Result<ExitCode> {
     let repo = target.repo();
+    if let (Target::Web { job: Some(n), .. }, Some(want)) = (target, job) {
+        bail!("the URL names job {n} already: give the URL's job or {want:?}, not both");
+    }
     let (heading, runs) = match target {
         Target::Mr { repo, number } => {
             let pr = reader
@@ -130,7 +210,38 @@ pub fn run(
             let heading = format!("{repo} at {}", short(&run.commit_sha));
             (heading, vec![run])
         }
+        Target::Web { repo, number, .. } => {
+            let run = reader
+                .run_by_number(repo, *number)?
+                .ok_or_else(|| anyhow!(reader.missing(repo, &format!("run number {number}"))))?;
+            let heading = format!("{repo} at {}", short(&run.commit_sha));
+            (heading, vec![run])
+        }
     };
+    if let (
+        Target::Web {
+            number,
+            job: Some(n),
+            attempt,
+            ..
+        },
+        [run],
+    ) = (target, runs.as_slice())
+    {
+        // A rerun raises a job's attempt instead of adding a job, so the
+        // URL's job index stays valid.
+        let jobs = reader
+            .run_jobs(repo, run.id)?
+            .ok_or_else(|| anyhow!(reader.missing(repo, &format!("run {}", run.id))))?;
+        let job = jobs.get(*n).ok_or_else(|| {
+            anyhow!(
+                "{repo}: run number {number} has {} jobs, no job {n} (counted from 0)",
+                jobs.len()
+            )
+        })?;
+        print_log(reader, repo, run, job, *attempt, full)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut all = Vec::new();
     for run in runs {
         let jobs = reader
@@ -143,7 +254,7 @@ pub fn run(
     }
     if let Some(want) = job {
         let (run, job) = select(&all, want, again)?;
-        print_log(reader, repo, run, job, full)?;
+        print_log(reader, repo, run, job, None, full)?;
         return Ok(ExitCode::SUCCESS);
     }
     let count = |n: usize, what: &str| match n {
@@ -186,7 +297,7 @@ pub fn run(
         );
     }
     for (run, job) in failed {
-        print_log(reader, repo, run, job, full)?;
+        print_log(reader, repo, run, job, None, full)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -287,15 +398,23 @@ fn print_log(
     repo: &str,
     run: &ActionRun,
     job: &ActionJob,
+    attempt: Option<u64>,
     full: bool,
 ) -> Result<()> {
-    let log = reader
-        .job_log(repo, job.id)?
-        .ok_or_else(|| anyhow!(reader.missing(repo, &format!("log of job {}", job.id))))?;
-    style::say(
-        PREFIX,
-        Tone::Plain,
-        format!(
+    let log = reader.job_log(repo, job.id, attempt)?.ok_or_else(|| {
+        let what = match attempt {
+            Some(a) => format!("log of job {} attempt {a}", job.id),
+            None => format!("log of job {}", job.id),
+        };
+        anyhow!(reader.missing(repo, &what))
+    })?;
+    // The job list has the latest attempt's status only.
+    let line = match attempt {
+        Some(a) if a != job.attempt => format!(
+            "job {} {}, attempt {a} of {}, of run {} {}",
+            job.id, job.name, job.attempt, run.id, run.workflow
+        ),
+        _ => format!(
             "job {} {} of run {} {}: {}",
             job.id,
             job.name,
@@ -303,7 +422,8 @@ fn print_log(
             run.workflow,
             paint_status(&job.status)
         ),
-    );
+    };
+    style::say(PREFIX, Tone::Plain, line);
     let lines = match full {
         true => log.lines().map(str::to_string).collect(),
         false => trim(&log),
@@ -376,6 +496,7 @@ mod tests {
             status: "failure".into(),
             prettyref: Some("#3".into()),
             commit_sha: "a".repeat(40),
+            number: 0,
             html_url: String::new(),
         }
     }
@@ -408,6 +529,61 @@ mod tests {
             assert!(t(bad, None).is_err(), "{bad}");
         }
         assert!(t("x#3", Some(1)).unwrap_err().contains("--run 1"));
+    }
+
+    #[test]
+    fn web_urls() {
+        let web = "https://forgejo.lynx-lizard.ts.net";
+        let t = |s: &str, run| Target::parse_at(s, run, web).map_err(|e| e.to_string());
+        let url = |job, attempt| {
+            Ok(Target::Web {
+                repo: "swan-lake".into(),
+                number: 1194,
+                job,
+                attempt,
+            })
+        };
+        let base = "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/1194";
+        assert_eq!(t(base, None), url(None, None));
+        assert_eq!(t(&format!("{base}/"), None), url(None, None));
+        assert_eq!(
+            t(
+                "http://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/1194",
+                None
+            ),
+            url(None, None)
+        );
+        assert_eq!(t(&format!("{base}/jobs/5"), None), url(Some(5), None));
+        assert_eq!(t(&format!("{base}/jobs/0/"), None), url(Some(0), None));
+        assert_eq!(
+            t(&format!("{base}/jobs/5/attempt/1"), None),
+            url(Some(5), Some(1))
+        );
+        assert_eq!(
+            t(&format!("{base}/jobs/5/attempt/2/logs"), None),
+            url(Some(5), Some(2))
+        );
+        for bad in [
+            "https://example.org/binarin/swan-lake/actions/runs/1194",
+            "https://forgejo.lynx-lizard.ts.net.evil/binarin/swan-lake/actions/runs/1194",
+            "https://forgejo.lynx-lizard.ts.net/someone/swan-lake/actions/runs/1194",
+            "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/0",
+            "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/x",
+            "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs",
+            "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/3",
+            "ftp://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/1194",
+            &format!("{base}/jobs"),
+            &format!("{base}/jobs/+5"),
+            &format!("{base}/jobs/5/attempt"),
+            &format!("{base}/jobs/5/attempt/0"),
+            &format!("{base}/jobs/5/logs"),
+            &format!("{base}/attempt/1"),
+            &format!("{base}?x=1"),
+        ] {
+            let e = t(bad, None).unwrap_err();
+            assert!(e.contains("is not a run's web URL"), "{bad}: {e}");
+        }
+        assert!(t(base, Some(1)).unwrap_err().contains("--run 1"));
     }
 
     #[test]

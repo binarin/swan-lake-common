@@ -2306,7 +2306,7 @@ contents with stock Nix, and checks that the Determinate wrapper passes
 identical arguments. It also checks that a pruned commit fails rather than
 building the new head. No real forge access is needed for the fixture.
 
-### `swl ci log <repo>#<MR>|<repo>@<commit>|<repo> --run <id> [JOB] [--full]`
+### `swl ci log <repo>#<MR>|<repo>@<commit>|<url>|<repo> --run <id> [JOB] [--full]`
 
 Reads why CI failed, from anywhere (no config or workspace needed), with
 fj's login as `status` reads (see [Forge access](#forge-access)): the
@@ -2320,9 +2320,19 @@ The runs it reads:
   of any workflow and event;
 - `<repo>@<commit>`: every run at a commit, a full sha, or a short one or
   a branch that the forge resolves (`GET .../git/commits/{rev}`);
+- `<url>`: one run by its web URL,
+  `https://<forge>/binarin/<repo>/actions/runs/<n>` (http too, a trailing
+  slash or not), which names it by its number in the repo (`GET
+  .../actions/runs?run_number=<n>`). Another host or owner is an error.
+  With `/jobs/<j>` it prints that job's log alone, as if it were given as
+  JOB (giving JOB too is an error): `<j>` counts the run's jobs from 0, in
+  the order `GET .../actions/runs/{id}/jobs` lists them. With
+  `/attempt/<m>` after it (and `/logs`, as the web UI's log link has),
+  the log of that attempt (`GET .../actions/jobs/{id}/logs?attempt=<m>`),
+  also when the job has been rerun since; without it, the latest.
 - `<repo> --run <id>`: one run by its API id (`GET .../actions/runs/{id}`),
-  as `swl ci log` lists it, not the number in the run's web URL
-  (`.../actions/runs/1480` is the run with id 13193, say).
+  as `swl ci log` lists it, not the number in the run's web URL (the URL
+  form above takes that).
 
 Without JOB it prints a line per run (id, workflow, event and ref,
 status, web page) with a line per job below it (`GET

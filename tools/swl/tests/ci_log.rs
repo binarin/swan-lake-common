@@ -210,7 +210,103 @@ fn a_commit_or_a_run_is_read_as_an_mrs_head() {
     failed(
         &swl(&["ci", "log", "swan-lake"]),
         2,
-        "\"swan-lake\" is not <repo>#<MR>, <repo>@<commit> or <repo> with --run <id>",
+        "\"swan-lake\" is not <repo>#<MR>, <repo>@<commit>, a run's web URL or <repo> with \
+         --run <id>",
+    );
+}
+
+#[test]
+fn a_run_by_its_web_url_is_its_run_or_a_job_of_it_by_position() {
+    let f = Forge::new("ci-log-url");
+    failing_mr(&f);
+    // Run 11 is number 7 in the repo; another run has number 8.
+    for run in f.api.runs.lock().unwrap().get_mut("swan-lake").unwrap() {
+        run["index_in_repo"] = match run["id"].as_u64() {
+            Some(11) => 7.into(),
+            _ => 8.into(),
+        };
+    }
+    let mut run11 = mr_run(11, "check.yaml", "failure", 2, HEAD);
+    run11["index_in_repo"] = 7.into();
+    run11["html_url"] = "https://forge.example/binarin/swan-lake/actions/runs/7".into();
+    f.api.responses.lock().unwrap().insert(
+        "/api/v1/repos/binarin/swan-lake/actions/runs/11".into(),
+        run11.to_string(),
+    );
+    f.api.responses.lock().unwrap().insert(
+        "/api/v1/repos/binarin/swan-lake/actions/jobs/102/logs?attempt=1".into(),
+        log(3, &[(3, "the first attempt's log")]),
+    );
+    let keys = f.login().display().to_string();
+    let env = [("SWL_FJ_KEYS", keys.as_str())];
+    let swl = |args: &[&str]| f.swl_env(&f.root, args, &env);
+    let url = "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/7";
+
+    // The run: as --run 11 shows it.
+    let by_url = stdout(&swl(&["ci", "log", &format!("{url}/")]));
+    assert_eq!(
+        by_url,
+        stdout(&swl(&["ci", "log", "swan-lake", "--run", "11"]))
+    );
+    assert!(
+        by_url.starts_with("swan-lake at 111111111111: 1 run\nrun 11 "),
+        "{by_url}"
+    );
+    assert!(
+        f.api.requests.lock().unwrap().iter().any(|r| r.path
+            == "/api/v1/repos/binarin/swan-lake/actions/runs?run_number=7&limit=50"),
+        "{:#?}",
+        f.api.requests.lock().unwrap()
+    );
+
+    // /jobs/N: the run's N-th job as the API lists it, 0-based, the
+    // latest attempt.
+    let out = stdout(&swl(&["ci", "log", &format!("{url}/jobs/0")]));
+    assert_eq!(
+        out,
+        "swl ci log: job 101 nix flake check of run 11 check.yaml: success\n\
+         line 1\nline 2\nline 3\nline 4\nflake check ok"
+    );
+    // /attempt/M: that attempt's log, here an older one.
+    let out = stdout(&swl(&[
+        "ci",
+        "log",
+        "http://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/7/jobs/2/attempt/1/logs",
+    ]));
+    assert_eq!(
+        out,
+        "swl ci log: job 102 t:swl (map[label:t:swl name:test-swl]), attempt 1 of 2, of run 11 \
+         check.yaml\nline 1\nline 2\nthe first attempt's log"
+    );
+
+    failed(
+        &swl(&["ci", "log", &format!("{url}/jobs/0"), "t:swl"]),
+        2,
+        "swl: the URL names job 0 already: give the URL's job or \"t:swl\", not both",
+    );
+    failed(
+        &swl(&["ci", "log", &format!("{url}/jobs/3")]),
+        2,
+        "swl: swan-lake: run number 7 has 3 jobs, no job 3 (counted from 0)",
+    );
+    failed(
+        &swl(&[
+            "ci",
+            "log",
+            "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/actions/runs/9",
+        ]),
+        2,
+        "swl: swan-lake: no run number 9",
+    );
+    failed(
+        &swl(&[
+            "ci",
+            "log",
+            "https://forgejo.lynx-lizard.ts.net/someone/swan-lake/actions/runs/7",
+        ]),
+        2,
+        "is not a run's web URL, \
+         https://forgejo.lynx-lizard.ts.net/binarin/<repo>/actions/runs/<n>",
     );
 }
 

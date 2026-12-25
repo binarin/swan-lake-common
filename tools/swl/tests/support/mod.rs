@@ -697,7 +697,7 @@ impl FakeApi {
         serde_json::Value::Array(page).to_string()
     }
 
-    /// `GET .../actions/runs?event=E&head_sha=S&workflow_id=W&status=T&limit=L&page=P`:
+    /// `GET .../actions/runs?event=E&head_sha=S&workflow_id=W&status=T&run_number=N&limit=L&page=P`:
     /// the runs that match the filters given, newest first, paged.
     fn list_runs(&self, repo: &str, query: &str) -> String {
         let param = |k: &str| {
@@ -713,6 +713,7 @@ impl FakeApi {
             ("head_sha", "commit_sha"),
             ("workflow_id", "workflow_id"),
             ("status", "status"),
+            ("run_number", "index_in_repo"),
         ];
         let mut runs: Vec<serde_json::Value> = self
             .runs
@@ -727,6 +728,10 @@ impl FakeApi {
                     let have = match (*field, run.get("trigger_event")) {
                         ("event", Some(trigger)) => trigger,
                         _ => &run[*field],
+                    };
+                    let have = match have {
+                        serde_json::Value::Number(n) => n.to_string().into(),
+                        have => have.clone(),
                     };
                     param(q).is_none_or(|want| have == want.as_str())
                 })
