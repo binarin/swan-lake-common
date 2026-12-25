@@ -975,8 +975,8 @@ Exit status:
     )]
     Log {
         #[arg(
-            value_name = "REPO#MR|REPO@COMMIT|REPO",
-            help = "MR (runs at its head), commit or branch, or a repo with --run"
+            value_name = "REPO#MR|REPO@COMMIT|URL|REPO",
+            help = "MR (runs at its head), commit or branch, run/job web URL, or a repo with --run"
         )]
         target: String,
         #[arg(help = "Job whose log to print: id, name or part of it [default: every failed job]")]
@@ -984,7 +984,7 @@ Exit status:
         #[arg(
             long,
             value_name = "ID",
-            help = "Run by its API id, not the number in its web URL"
+            help = "Run by its API id, as swl ci log lists it"
         )]
         run: Option<u64>,
         #[arg(
