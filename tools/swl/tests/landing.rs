@@ -1721,6 +1721,96 @@ fn check_accepts_forward_moves_and_refuses_backwards() {
     );
 }
 
+/// An input moved from a `swan-lake-current…` fork branch to the
+/// `swan-lake-next…` one of the same suffix, as an experiment pins its
+/// forks, passes `check` on an MR, and fails it on master.
+#[test]
+fn check_accepts_a_fork_input_moved_onto_an_experiments_branch_on_an_mr_only() {
+    let w = World::new("fork-swap");
+    w.git(
+        &w.common,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "refs/remotes/origin/master:refs/heads/swan-lake-current/x",
+            "feature:refs/heads/swan-lake-next/x",
+            "feature:refs/heads/swan-lake-next/y",
+        ],
+    );
+    let url = format!("git+file://{}/binarin/swan-lake-common", w.forge.display());
+    let declare = |r: &str| {
+        let flake = fs::read_to_string(w.consumer.join("flake.nix")).unwrap();
+        let mut lines: Vec<String> = flake.lines().map(str::to_string).collect();
+        let lib = lines
+            .iter_mut()
+            .find(|l| l.contains("inputs.lib.url"))
+            .unwrap();
+        *lib = format!("  inputs.lib.url = \"{url}?ref={r}\";");
+        fs::write(w.consumer.join("flake.nix"), lines.join("\n") + "\n").unwrap();
+        stdout(&w.nix(&w.consumer, &["flake", "lock"]));
+        w.git(&w.consumer, &["commit", "-qam", &format!("lib at {r}")]);
+        w.git(&w.consumer, &["rev-parse", "HEAD"])
+    };
+    let base = declare("swan-lake-current/x");
+    let moved = declare("swan-lake-next/x");
+    let check = ["check", "--event", "mr", "--base", &base];
+    let out = stdout(&w.swl(&w.consumer, &check, &[]));
+    assert!(
+        out.contains("lib: moved from swan-lake-current/x to swan-lake-next/x of file://"),
+        "{out}"
+    );
+    assert!(out.contains("is in swan-lake-next/x of file://"), "{out}");
+    assert!(out.contains("MR checks passed"), "{out}");
+
+    // On master, the same lock fails.
+    failed(
+        &w.swl(&w.consumer, &["check", "--event", "master"], &[]),
+        1,
+        "master declares lib at swan-lake-next/x in flake.lock",
+    );
+
+    // Another suffix is another source.
+    w.git(&w.consumer, &["reset", "-q", "--hard", &base]);
+    declare("swan-lake-next/y");
+    failed(
+        &w.swl(&w.consumer, &check, &[]),
+        1,
+        "lib: its original changed in flake.lock",
+    );
+
+    // A rev outside the newly declared branch.
+    w.git(&w.consumer, &["reset", "-q", "--hard", &moved]);
+    let side = w.root.join("side");
+    w.git(
+        &w.root,
+        &[
+            "clone",
+            "-q",
+            &w.forge_repo("swan-lake-common").display().to_string(),
+            "side",
+        ],
+    );
+    fs::write(side.join("value.txt"), "c3").unwrap();
+    w.git(&side, &["commit", "-qam", "c3"]);
+    w.git(&side, &["push", "-q", "origin", "HEAD:refs/heads/side"]);
+    let c3 = w.git(&side, &["rev-parse", "HEAD"]);
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(w.consumer.join("flake.lock")).unwrap()).unwrap();
+    lock["nodes"]["lib"]["locked"]["rev"] = c3.clone().into();
+    fs::write(
+        w.consumer.join("flake.lock"),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+    w.git(&w.consumer, &["commit", "-qam", "lib: c3"]);
+    failed(
+        &w.swl(&w.consumer, &check, &[]),
+        1,
+        &format!("lib: {} is not in swan-lake-next/x of file://", &c3[..12]),
+    );
+}
+
 /// Merge commits, as merge trains put on master, pass `check`: on master,
 /// on an MR whose branch merged its base and whose base has merges, and as
 /// the new rev of a forward move.

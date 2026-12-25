@@ -3614,6 +3614,75 @@ fn land_refuses_commons_own_experiment_mr_in_its_workspace() {
     );
 }
 
+/// Common's lock in `dir` with its root input `zwanenzang` declared at an
+/// experiment's fork branch, committed and pushed to `branch`, and common's
+/// MR 1 open at it: its head.
+fn declare_next_fork(f: &Forge, dir: &Path, branch: &str) -> String {
+    let path = dir.join("flake.lock");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    lock["nodes"]["zwanenzang"]["original"]["ref"] = "swan-lake-next/x".into();
+    fs::write(&path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+    f.git(dir, &["commit", "-qam", "zwanenzang at swan-lake-next/x"]);
+    f.git(dir, &["push", "-q", "origin", branch]);
+    let head = f.git(dir, &["rev-parse", "HEAD"]);
+    f.git(
+        &f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/pull/1/head", &head],
+    );
+    f.api
+        .set_pr("swan-lake-common", 1, "open", branch, &head, None);
+    f.api.set_status("swan-lake-common", &head, "success");
+    head
+}
+
+const NEXT_FORK_REFUSED: &str = "declares zwanenzang at swan-lake-next/x in flake.lock: \
+                                 swan-lake-next fork branches are an experiment's, and master \
+                                 never locks them; an experiment lands through swl experiment \
+                                 promote, which declares them at swan-lake-current first";
+
+#[test]
+fn land_refuses_a_shared_mr_whose_head_declares_an_experiments_fork_branch() {
+    let t = Change::new("land-next-fork-shared");
+    declare_next_fork(&t.f, &t.common, "sl-0020-land");
+    let refs = t.forge_refs();
+    let log = stdout(&t.land(&["--dry-run"]));
+    assert!(log.contains(NEXT_FORK_REFUSED), "{log}");
+    failed(&t.land(&[]), 4, NEXT_FORK_REFUSED);
+    failed(&t.land(&["--direct"]), 4, NEXT_FORK_REFUSED);
+    // Before a workspace is joined.
+    fs::remove_dir_all(&t.ws).unwrap();
+    failed(&t.land_from(&[]), 4, NEXT_FORK_REFUSED);
+    assert!(!t.ws.exists());
+    assert!(t.f.api.writes().is_empty(), "{:?}", t.f.api.writes());
+    assert_eq!(t.forge_refs(), refs);
+}
+
+#[test]
+fn land_refuses_commons_own_mr_whose_head_declares_an_experiments_fork_branch() {
+    let f = Forge::new("land-next-fork-common");
+    let keys = f.login().display().to_string();
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(&work, &["start", "SL-0110-fork", "swan-lake-common"]));
+    let ws = work.join("SL-0110-fork");
+    declare_next_fork(&f, &ws.join("swan-lake-common"), "sl-0110-fork");
+    let refs = f.git(&f.forge_repo("swan-lake-common"), &["for-each-ref"]);
+    let land = |extra: &[&str]| {
+        let ws = ws.display().to_string();
+        let mut args = vec!["land", "--foreground", "--workspace", &ws, "--timeout", "0"];
+        args.extend(extra);
+        f.swl_env(&f.root, &args, &[("SWL_FJ_KEYS", &keys)])
+    };
+    failed(&land(&[]), 4, NEXT_FORK_REFUSED);
+    failed(&land(&["--direct"]), 4, NEXT_FORK_REFUSED);
+    assert!(f.api.writes().is_empty(), "{:?}", f.api.writes());
+    assert_eq!(
+        f.git(&f.forge_repo("swan-lake-common"), &["for-each-ref"]),
+        refs
+    );
+}
+
 /// Waits up to a minute for `cond`; fails with the output of `child` when
 /// it ends first.
 fn wait_for(child: &mut std::process::Child, what: &str, cond: impl Fn() -> bool) {
