@@ -38,3 +38,19 @@
         border-radius: 10px;
     }
 }
+
+/* Firefox 163 puts its own title and close button above extension sidebars.
+   Hide it the way Firefox does for panels with a custom header; with the
+   launcher hidden the header holds the panel switcher, so keep it there. */
+@media -moz-pref("sidebar.revamp") and (not -moz-pref("sidebar.visibility", "hide-launcher")) {
+  #sidebar-box[sidebarcommand$="-sidebar-action"] {
+    & > #sidebar-panel-header {
+      display: none;
+    }
+
+    & #sidebar {
+      border-start-start-radius: var(--sidebar-box-start-start-radius);
+      border-start-end-radius: var(--sidebar-box-start-end-radius);
+    }
+  }
+}
