@@ -310,7 +310,7 @@ in
                 other values replaced, undeclared keys kept. A leaf
                 `{ _secretFile = "/path"; }` is the file's content without its
                 trailing newline, read when the helper runs; a key whose secret
-                file is missing is skipped.
+                file cannot be read is skipped.
               '';
             };
             config = {
