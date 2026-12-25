@@ -20,6 +20,11 @@
 //! input relocked to its leg, which `swl check` accepts, its branch pushed
 //! with common's master and the train rebuilt when it moves; one that
 //! conflicts is left out, notified, and the train lands without it.
+//! Zwanenzang is common's provider: its MR lands alone or named by
+//! common's `swl.toml` in one train, common relocked to its leg's head,
+//! which waits for zwanenzang's mirror, and its master pushed before
+//! common's; a hand-merged master reaches the consumers with the next
+//! train; a consumer's nested entry is refused.
 
 mod support;
 
@@ -2509,4 +2514,299 @@ fn a_conflicting_experiment_is_left_out_with_a_notification_and_the_train_lands(
     assert_eq!(t.locked(SL, "master", "common-next"), e1);
     assert_eq!(t.f.notifications().matches(&told).count(), 1);
     t.no_bump();
+}
+
+const ZW: &str = "zwanenzang";
+
+/// The rev that common's `flake.lock` at `rev` locks zwanenzang at.
+fn locked_zw(t: &Trains, rev: &str) -> String {
+    t.locked(COMMON, rev, ZW)
+}
+
+/// The line number in `log` of the first line with `needle`.
+fn line_of(log: &str, needle: &str) -> usize {
+    log.lines()
+        .position(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no {needle:?} in\n{log}"))
+}
+
+#[test]
+fn a_zwanenzang_mr_lands_alone_with_common_relocking_it_and_every_consumer_relocking_common() {
+    let t = Trains::with_nixos_config("train-zw-alone");
+    let zw_master = t.rev(ZW, "master");
+    let common_master = t.rev(COMMON, "master");
+    let z1 = t.mr(ZW, 1, "zw.txt", "zw 1");
+    stdout(&t.queue(&["zwanenzang#1"]));
+    let train = t.wait_for_train(&["zwanenzang#1"]);
+    // Zwanenzang's leg is its MR, current with master: its own CI. Its
+    // head is pushed all the same, for common's relock to it.
+    let zw = Trains::leg(&train, ZW);
+    assert_eq!(zw["rider_ci"], true, "{train}");
+    let zw_head = Trains::head(&train, ZW);
+    assert_eq!(t.rev(ZW, &format!("{zw_head}^2")), z1);
+    assert_eq!(t.branch_head(ZW).as_deref(), Some(zw_head.as_str()));
+    // Common's leg: its closing commit relocks zwanenzang to that head.
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    assert_eq!(
+        Trains::leg(&train, COMMON)["relock_provider"],
+        zw_head.as_str()
+    );
+    assert_eq!(
+        t.first_parents(COMMON, &format!("{common_master}..{common_head}")),
+        [format!(
+            "swl: train 1: relock zwanenzang to {}",
+            short(&zw_head)
+        )]
+    );
+    assert_eq!(locked_zw(&t, &common_head), zw_head);
+    let out = t.check_leg(COMMON);
+    let log = stdout(&out);
+    assert!(
+        log.contains(&format!(
+            "zwanenzang: {} is the head of swl-train/zwanenzang of ",
+            short(&zw_head)
+        )),
+        "{log}"
+    );
+    // Each consumer relocks common to common's head.
+    for repo in [SL, NC] {
+        assert_eq!(t.locked_lib(repo, &Trains::head(&train, repo)), common_head);
+    }
+    t.set_ci(&train, "success");
+    t.follow(0);
+    // Zwanenzang's master lands first, then common's, then the consumers'.
+    assert_eq!(t.rev(ZW, "master"), zw_head);
+    assert_eq!(
+        t.first_parents(ZW, &format!("{zw_master}..master")),
+        ["Merge zwanenzang#1: change 1"]
+    );
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    assert_eq!(t.rev(COMMON, "current"), common_head);
+    assert_eq!(locked_zw(&t, "master"), zw_head);
+    for repo in [SL, NC] {
+        assert_eq!(t.locked_lib(repo, "master"), common_head);
+    }
+    assert_eq!(t.f.api.pr_state(ZW, 1), "merged");
+    let log = t.log();
+    assert!(
+        line_of(&log, "push zwanenzang's master") < line_of(&log, "push swan-lake-common's"),
+        "{log}"
+    );
+    t.no_bump();
+}
+
+#[test]
+fn a_zwanenzang_mr_named_by_commons_swl_toml_lands_with_it_and_its_consumer_in_one_train() {
+    let t = Trains::new("train-zw-shared");
+    let z1 = t.mr(ZW, 1, "zw.txt", "zw 1");
+    // Common's MR names zwanenzang's in its own swl.toml, as swl publish
+    // writes it; swan-lake's names common's.
+    t.f.commit_file_on_forge(COMMON, "sl-1", "common.txt", "common 1");
+    let c1 = t.f.commit_file_on_forge(
+        COMMON,
+        "sl-1",
+        "swl.toml",
+        "[inputs.zwanenzang]\nrepo = \"zwanenzang\"\nmr = 1\n",
+    );
+    t.open(COMMON, 1, "sl-1", &c1);
+    t.shared_mr(SL, 2, 1, "two.txt");
+    // Queued with zwanenzang's MR too: one change, which boards whole.
+    stdout(&t.queue(&["swan-lake#2", "zwanenzang#1"]));
+    let train = t.wait_for_train(&["swan-lake#2", "zwanenzang#1"]);
+    assert_eq!(train["changes"].as_array().unwrap().len(), 1, "{train}");
+    let riders = |repo: &str| {
+        Trains::leg(&train, repo)["riders"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!((riders(ZW), riders(COMMON), riders(SL)), (1, 1, 1));
+    let zw_head = Trains::head(&train, ZW);
+    assert_eq!(t.rev(ZW, &format!("{zw_head}^2")), z1);
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    let relock = format!(
+        "swl: train 1: relock zwanenzang to {}; remove swl.toml",
+        short(&zw_head)
+    );
+    assert_eq!(t.first_parents(COMMON, &common_head)[0], relock);
+    t.set_ci(&train, "success");
+    t.follow(0);
+    assert_eq!(t.rev(ZW, "master"), zw_head);
+    assert_eq!(t.rev(COMMON, "master"), common_head);
+    assert_eq!(locked_zw(&t, "master"), zw_head);
+    assert_eq!(
+        git_in(&t.forge(COMMON), &["cat-file", "-e", "master:swl.toml"]),
+        None
+    );
+    assert_eq!(t.locked_lib(SL, "master"), common_head);
+    for (repo, n) in [(ZW, 1), (COMMON, 1), (SL, 2)] {
+        assert_eq!(t.f.api.pr_state(repo, n), "merged", "{repo}#{n}");
+    }
+    t.no_bump();
+}
+
+#[test]
+fn a_consumer_mr_naming_common_zwanenzang_is_refused_pointing_to_commons_swl_toml() {
+    let t = Trains::new("train-zw-nested");
+    t.mr(ZW, 1, "zw.txt", "zw 1");
+    t.mr(COMMON, 1, "common.txt", "common 1");
+    let branch = "sl-2";
+    t.f.commit_file_on_forge(SL, branch, "two.txt", "two");
+    let head = t.f.commit_file_on_forge(
+        SL,
+        branch,
+        "swl.toml",
+        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n\n\
+         [inputs.\"lib/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 1\n",
+    );
+    t.open(SL, 2, branch, &head);
+    let out = t.queue(&["swan-lake#2"]);
+    failed(
+        &out,
+        2,
+        "swan-lake#2: swl.toml names lib/zwanenzang = zwanenzang#1, a nested entry: name it in \
+         the swl.toml of swan-lake-common#1 instead, as zwanenzang (swl publish writes it there \
+         from a workspace with both checkouts); nothing was landed",
+    );
+    assert!(t.lander_queue().is_null());
+    // --all leaves it out, saying so.
+    let out = stdout(&t.queue(&["--all", "--dry-run"]));
+    let row = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("swan-lake#2"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(row.contains("a nested entry: name it in"), "{out}");
+}
+
+#[test]
+fn zwanenzangs_master_lands_before_commons_so_a_stop_between_leaves_no_rev_only_on_its_leg() {
+    let t = Trains::new("train-zw-first");
+    let common_master = t.rev(COMMON, "master");
+    t.mr(ZW, 1, "zw.txt", "zw 1");
+    // The forge refuses common's master.
+    t.f.hook(
+        COMMON,
+        "update",
+        "#!/bin/sh\n[ \"$1\" = refs/heads/master ] && { echo 'master is protected'; exit 1; }\nexit 0\n",
+    );
+    stdout(&t.queue(&["zwanenzang#1"]));
+    let train = t.wait_for_train(&["zwanenzang#1"]);
+    let zw_head = Trains::head(&train, ZW);
+    t.set_ci(&train, "success");
+    t.wait_until("parked", || {
+        t.state("zwanenzang#1").as_deref() == Some("stopped")
+    });
+    assert!(
+        t.reason("zwanenzang#1")
+            .starts_with("pushing common's master at train 1 was refused ("),
+        "{}",
+        t.reason("zwanenzang#1")
+    );
+    // Zwanenzang's master has the head that common's leg locks; common
+    // locks nothing new.
+    assert_eq!(t.rev(ZW, "master"), zw_head);
+    assert_eq!(t.rev(COMMON, "master"), common_master);
+    // Allowed and queued again: the next train lands it, common relocked
+    // to zwanenzang's master, the MR marked merged.
+    t.f.hook_opt(COMMON, "update", None);
+    stdout(&t.queue(&["zwanenzang#1"]));
+    let train = t.wait_for_train(&["zwanenzang#1"]);
+    assert_eq!(Trains::leg(&train, ZW)["ci"], "nothing-to-test");
+    t.set_ci(&train, "success");
+    t.follow(0);
+    assert_eq!(locked_zw(&t, "master"), zw_head);
+    assert_eq!(t.f.api.pr_state(ZW, 1), "merged");
+}
+
+#[test]
+fn commons_leg_waits_for_zwanenzangs_mirror_to_have_its_legs_head() {
+    let t = Trains::new("train-zw-mirror");
+    // Common declares zwanenzang from a mirror, as from GitHub, which has
+    // what the forge has only once synced.
+    let mirror = t.f.root.join("mirror/binarin/zwanenzang");
+    t.f.git(
+        &t.f.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &t.forge(ZW).display().to_string(),
+            &mirror.display().to_string(),
+        ],
+    );
+    let config = t.f.root.join("repos.toml");
+    let text = fs::read_to_string(&config).unwrap().replacen(
+        "url_patterns = [",
+        &format!(
+            "url_patterns = [\"git+file://{}/mirror/binarin/{{repo}}\", ",
+            t.f.root.display()
+        ),
+        1,
+    );
+    fs::write(&config, text).unwrap();
+    let seed = t.f.clone_elsewhere(COMMON, "zw-mirror-seed");
+    let flake = fs::read_to_string(seed.join("flake.nix")).unwrap();
+    let forge_zw = t.forge(ZW).display().to_string();
+    fs::write(
+        seed.join("flake.nix"),
+        flake.replace(&forge_zw, &mirror.display().to_string()),
+    )
+    .unwrap();
+    stdout(&t.f.nix(&seed, &["flake", "lock"]));
+    t.f.git(&seed, &["commit", "-qam", "zwanenzang from the mirror"]);
+    t.f.git(
+        &seed,
+        &["push", "-q", "origin", "HEAD:master", "HEAD:current"],
+    );
+    fs::remove_dir_all(&seed).unwrap();
+    t.mr(ZW, 1, "zw.txt", "zw 1");
+    stdout(&t.queue(&["zwanenzang#1"]));
+    t.wait_until("the wait for zwanenzang's mirror", || {
+        t.train()["message"].as_str().is_some_and(|m| {
+            m.starts_with("waits for ")
+                && m.contains("/mirror/binarin/zwanenzang to have ")
+                && m.ends_with(" on swl-train/zwanenzang")
+        })
+    });
+    let train = t.train();
+    assert_eq!(Trains::leg(&train, COMMON)["ci"], "unbuilt", "{train}");
+    assert_eq!(Trains::leg(&train, SL), serde_json::Value::Null, "{train}");
+    let zw_head = Trains::head(&train, ZW);
+    assert_eq!(t.branch_head(ZW).as_deref(), Some(zw_head.as_str()));
+    t.f.git(
+        &mirror,
+        &["fetch", "-q", &forge_zw, "+refs/heads/*:refs/heads/*"],
+    );
+    let train = t.wait_for_train(&["zwanenzang#1"]);
+    assert_eq!(Trains::head(&train, ZW), zw_head);
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    assert_eq!(locked_zw(&t, &common_head), zw_head);
+    t.set_ci(&train, "success");
+    t.follow(0);
+    assert_eq!(t.rev(ZW, "master"), zw_head);
+    assert_eq!(locked_zw(&t, "master"), zw_head);
+    assert_eq!(t.locked_lib(SL, "master"), common_head);
+}
+
+#[test]
+fn zwanenzangs_master_merged_by_hand_reaches_the_consumers_with_the_next_train() {
+    let t = Trains::new("train-zw-by-hand");
+    let z2 = t.f.commit_on_forge(ZW, "master", "z2");
+    t.mr(SL, 1, "one.txt", "one");
+    stdout(&t.queue(&["swan-lake#1"]));
+    let train = t.wait_for_train(&["swan-lake#1"]);
+    // Zwanenzang's leg is its master, nothing to test; common's closing
+    // commit relocks to it, and swan-lake relocks common.
+    let zw = Trains::leg(&train, ZW);
+    assert_eq!(
+        (&zw["ci"], &zw["head"]),
+        (&"nothing-to-test".into(), &z2.as_str().into())
+    );
+    let common_head = train["common_head"].as_str().unwrap().to_string();
+    assert_eq!(locked_zw(&t, &common_head), z2);
+    t.set_ci(&train, "success");
+    t.follow(0);
+    assert_eq!(locked_zw(&t, "master"), z2);
+    assert_eq!(t.locked_lib(SL, "master"), common_head);
+    assert_eq!(t.f.api.pr_state(SL, 1), "merged");
 }

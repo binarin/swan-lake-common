@@ -84,6 +84,26 @@ impl Manifest {
         self.inputs.is_empty()
     }
 
+    /// Why the manifest is refused for landing: an entry at a nested input
+    /// path (`common/zwanenzang`). An MR of a repo below common is named in
+    /// the `swl.toml` of common's MR, as a root input of common, so that
+    /// common's own CI builds against it and the train lands it below
+    /// common.
+    pub fn nested_refusal(&self) -> Option<String> {
+        let (path, e) = self.inputs.iter().find(|(p, _)| p.contains('/'))?;
+        let parent = path.split('/').next().unwrap_or_default();
+        let rest = &path[parent.len() + 1..];
+        let owner = match self.inputs.get(parent) {
+            Some(p) => format!("the swl.toml of {}#{}", p.repo, p.mr),
+            None => format!("the swl.toml of {parent}'s MR"),
+        };
+        Some(format!(
+            "{MANIFEST_FILE} names {path} = {}#{}, a nested entry: name it in {owner} instead, as \
+             {rest} (swl publish writes it there from a workspace with both checkouts)",
+            e.repo, e.mr
+        ))
+    }
+
     /// The file contents, in a fixed form: a header comment, then the tables
     /// sorted by input path.
     pub fn render(&self) -> String {
@@ -163,6 +183,30 @@ mr = 7
         );
         assert_eq!(m.inputs["common/zwanenzang"].mr, 7);
         assert_eq!(Manifest::parse("").unwrap(), Manifest::default());
+    }
+
+    #[test]
+    fn a_nested_entry_is_refused_naming_the_parents_manifest() {
+        let m = Manifest::parse(TEXT).unwrap();
+        assert_eq!(
+            m.nested_refusal().as_deref(),
+            Some(
+                "swl.toml names common/zwanenzang = zwanenzang#7, a nested entry: name it in the \
+                 swl.toml of swan-lake-common#24 instead, as zwanenzang (swl publish writes it \
+                 there from a workspace with both checkouts)"
+            )
+        );
+        let mut alone = m.clone();
+        alone.inputs.remove("common");
+        assert!(
+            alone
+                .nested_refusal()
+                .unwrap()
+                .contains("name it in the swl.toml of common's MR instead")
+        );
+        let mut root = m;
+        root.inputs.remove("common/zwanenzang");
+        assert_eq!(root.nested_refusal(), None);
     }
 
     #[test]
