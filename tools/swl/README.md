@@ -962,7 +962,7 @@ checkout follows, and per consumer, as a tree per consumer:
 ```
 swan-lake                              CI green  waits: owner  next: wait for swan-lake-common#24 (merge swan-lake-common#24)
 │  HEAD 1c0ffee  sl-0060-foo  clean
-│  swl.toml: common swan-lake-common#24, common/zwanenzang zwanenzang#7
+│  swl.toml: common swan-lake-common#24
 │  swan-lake#31: open, sl-0060-foo at 1c0ffee00000, CI green  https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/31
 └─ common: swan-lake-common@common     CI green  waits: owner  next: merge swan-lake-common#24
    │  input common  HEAD 72f1eec  sl-0060-foo  clean
@@ -980,6 +980,9 @@ colour the references are links instead (see `--color` under
 Each consumer is a root. Under it, by input path, come the shared checkouts
 that override its inputs and its `swl.toml` entries (`<input path>:
 <checkout or MR>`), a nested path under its parent's row when there is one.
+The entries of a shared checkout's own `swl.toml` (common's, naming a
+zwanenzang MR) count as the consumer's at their nested paths
+(`common/zwanenzang`), as `swl publish` writes them there.
 A row under several consumers is shown in full under the first; under the
 others its line says `details under <consumer>: <path>`. Rows under no
 consumer follow as roots of their own; a blank line separates the roots.
@@ -1886,14 +1889,18 @@ for deploying overrides to a real host is for later.
 ### `swl.toml`
 
 A repo's branch lists the shared-repo MRs it depends on in `swl.toml` at its
-root, one table per input path:
+root, one table per input path. A consumer names common's MR:
 
 ```toml
 [inputs.common]
 repo = "swan-lake-common"
 mr = 24
+```
 
-[inputs."common/zwanenzang"]   # nested input paths are quoted
+and common's MR names a zwanenzang MR it needs in common's own `swl.toml`:
+
+```toml
+[inputs.zwanenzang]
 repo = "zwanenzang"
 mr = 7
 ```
@@ -1908,7 +1915,14 @@ mr = 7
   comment, then the tables sorted by input path. Hand-added comments are
   not kept.
 - The format and code are not specific to consumers; a shared repo such as
-  common can have a manifest for its own inputs (zwanenzang, the forks).
+  common can have a manifest for its own inputs (zwanenzang). The forks
+  have no MRs: `swl bump` and `swl fork` move them.
+- An entry at a nested input path (`"common/zwanenzang"`, quoted) parses,
+  but `swl check`, `swl land` and the train refuse it: `swl.toml names
+  common/zwanenzang = zwanenzang#7, a nested entry: name it in the swl.toml
+  of swan-lake-common#24 instead, as zwanenzang (swl publish writes it
+  there from a workspace with both checkouts)`. Only common's MR can relock
+  common's zwanenzang, so a consumer's entry for it could never land.
 
 Rules shared by all commands: an MR may change `flake.lock` in four ways
 only, which `swl check` enforces per root input: a landing (the relock of
@@ -1955,7 +1969,17 @@ From a workspace, for the consumer checkout `<consumer>`:
 3. Write `mr = N` entries for its input paths into the consumer's
    `swl.toml` and commit only that file on the consumer branch
    (`swl: manifest for swan-lake-common#24`). With nothing published, an
-   existing `swl.toml` is left as it is.
+   existing `swl.toml` is left as it is. A nested input path
+   (`common/zwanenzang`) goes into the `swl.toml` of the checkout published
+   for its parent instead, as that checkout's input (`zwanenzang` in
+   `swan-lake-common@common`'s), committed alone on that checkout's branch
+   (`swl: manifest for zwanenzang#7`) before 1 pushes it: so the nested
+   checkouts are published first. A parent with nothing to publish (its
+   HEAD at the consumer's lock or in its base, or a running experiment's
+   branch) gets no entry: a warning says to land the MR with `swl land
+   zwanenzang#7`. `swl publish swan-lake-common` from a workspace of common
+   and `zwanenzang@zwanenzang` writes the entry into common's `swl.toml` as
+   for any consumer.
 4. Push the consumer branch and find or open its MR (not a draft; the body
    lists the dependencies).
 
@@ -2116,8 +2140,13 @@ Exit status 1 with one line per problem.
       branch of common) may move so too, its declaration unchanged, to the
       head of `swl-train-next/<branch>`, the experiment's leg in the train,
       which lands on `<branch>` with common; any other rev of it keeps
-      (ii) and (iii). On any other branch, another repo's leg or another
-      `swl-train/…` included, the move needs (ii). On master, after the
+      (ii) and (iii). On common's own leg, `swl-train/swan-lake-common`,
+      an input of zwanenzang, its declaration unchanged, may move so to the
+      head of `swl-train/zwanenzang` in its locked source (asked by
+      `ls-remote`): the closing commit that relocks common to zwanenzang's
+      leg, which lands before common; any other rev of it keeps (ii). On
+      any other branch, another repo's leg or another `swl-train/…`
+      included, the move needs (ii). On master, after the
       train landed, the rev is in `swan-lake-current` (and an experiment's
       in its branch).
     - (v) a fork input moved onto an experiment's fork branch (see
@@ -2180,7 +2209,8 @@ Exit status 1 with one line per problem.
     (or a loopback test server; `SWL_GITHUB_API` redirects it, for tests). An
     answer that cannot be had (offline, rate limited, an unknown revision)
     fails the check with the reason.
-  - `swl.toml`, if present, parses, and for each entry: the input is that
+  - `swl.toml`, if present, parses, has no entry at a nested input path
+    (see [`swl.toml`](#swltoml)), and for each entry: the input is that
     repo (both its lock node's `original` and `locked` URLs by the config's
     URL patterns, or for a root
     input not yet in the lock, its `flake.nix` URL), and the MR exists and is
@@ -2236,7 +2266,9 @@ the job's later steps call it, whatever tool calls nix. Without
 --override-input common 'git+https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common?ref=refs/pull/24/head&rev=<head sha>'
 ```
 
-pinned to the head the API reported, so the whole job builds one revision. It
+pinned to the head the API reported, so the whole job builds one revision. In
+common's MR, its own `swl.toml` entry `zwanenzang` overrides common's
+`zwanenzang` input so: common's CI builds against the zwanenzang MR. It
 applies the shim's rules: only to the checked-out flake (`.`, a path, or
 `git+file:` of it), store-path calls untouched, `--no-write-lock-file`
 added, and the lock-writing commands and flags refused. Run `swl check`
@@ -2477,8 +2509,9 @@ checkouts, the manifests, the forge and the mirror), does what it can, and
 stops at the first step it cannot do, saying what it waits for and for
 whom. Rerun it to continue. The steps:
 
-1. The shared MRs that the consumers' `swl.toml` entries name, nested
-   entries (`common/zwanenzang`) first. An open MR whose head does not
+1. The shared MRs that the consumers' `swl.toml` entries name (a nested
+   entry, `common/zwanenzang`, is refused before anything runs, see
+   [`swl.toml`](#swltoml)). An open MR whose head does not
    contain its base's tip is rebased onto it and pushed with a lease first,
    as `swl refresh` does (see [Refresh](#refresh)): in a scratch worktree,
    then its workspace checkout is moved to the pushed head; an MR without a
@@ -2896,8 +2929,7 @@ leaves it be, without work, until the newer swl's hello restarts it.
 
 The lander lands what boards its merge train ([Merge trains](#merge-trains))
 in the train, and runs the follow engine (below) over the other live
-entries (queued with `--direct` or `--force`, or whose `swl.toml` names
-`common/zwanenzang`), one plan, with no deadline, never while a train
+entries (queued with `--direct` or `--force`), one plan, with no deadline, never while a train
 runs: they wait for the running train to end, and no train forms while
 one of them has not settled (`swl ls` says `queued: waits for <entry>` of
 a change for the train meanwhile). An entry queued with `--direct` or
@@ -3050,16 +3082,20 @@ status that of the entries it queued. `--all` takes no change arguments,
 
 The lander lands what is queued together, in a merge train across every
 repo, with one CI round per repo and no bump MRs. Everything boards but
-what is queued with `--direct` or `--force` and the changes whose
-`swl.toml` names `common/zwanenzang` (or an MR of another repo than
-common), which land on their own, as above: consumer MRs, common's MRs
-alone, shared changes (a consumer MR or workspace with the common MRs its
-`swl.toml` names) and changes of several consumers. One train runs at a
-time; what is queued meanwhile boards the next train, or this one when it
-is built again (below).
+what is queued with `--direct` or `--force`, which lands on its own, as
+above: consumer MRs, common's MRs alone, zwanenzang's MRs alone (`swl land
+zwanenzang#7`, no manifest needed), shared changes (a consumer MR or
+workspace with the common MRs its `swl.toml` names, and the zwanenzang
+MRs that their `swl.toml` names) and changes of several consumers. A
+change whose `swl.toml` names an MR of another repo (a consumer's that
+names one of zwanenzang, common's that names a consumer's) is left out,
+for anyone; one with a nested entry is refused when queued (see
+[`swl.toml`](#swltoml)) and left out when republished so. One train runs
+at a time; what is queued meanwhile boards the next train, or this one
+when it is built again (below).
 
-A train has a leg per repo: common, each consumer (a repo whose master
-locks common), and any other repo with an MR aboard. A leg is the branch
+A train has a leg per repo: zwanenzang (below), common, each consumer (a
+repo whose master locks common), and any other repo with an MR aboard. A leg is the branch
 `swl-train/<repo>`: master, then a `--no-ff` merge of each MR head aboard
 in queue order, `Merge <repo>#<n>: <title>` (the MR's URL as the body),
 common's MRs in common's leg. MR branches are never rebased: an MR need
@@ -3104,6 +3140,25 @@ are made, and their legs pushed, once each declared source has common's
 head on `swl-train/swan-lake-common` (`waits for <url> to have <rev>`).
 Trains are numbered (`train 3`) and logged as `[train]`, each change's
 lines under its own name.
+
+Zwanenzang is common's provider and joins every train: its leg, first,
+is its master and a `--no-ff` merge of each zwanenzang MR aboard (no
+closing commit), and common's closing commit relocks common's root inputs
+of zwanenzang (declared at its base branch, without a rev) to that leg's
+head, `swl: train <n>: relock zwanenzang to <rev>`, whenever common's lock
+at its merges is not at it, forward moves only: so a zwanenzang MR merged
+by hand reaches the consumers with the next train. Without an MR aboard
+and with common's lock at its master, the leg is left out of the train.
+Before common's closing commit is made, the leg's head is pushed as
+`swl-train/zwanenzang` (also when the leg has nothing to test, or its CI
+is its lone MR's own), and common's leg waits, unbuilt, until common's
+declared sources of zwanenzang (its GitHub mirror) have that head there
+(`waits for <url> to have <rev> on swl-train/zwanenzang`); the consumers'
+legs are built after it. Common's closing commit then passes `swl check`
+on common's leg (see [`swl
+check`](#swl-check-dir---event-mrmaster---base-rev---head-ref-branch)).
+A common MR that needs a zwanenzang MR names it in its own `swl.toml`
+(written by `swl publish`), and the train boards them together.
 
 Every train levels each running experiment (a branch of common that a
 consumer's master locks as `common-next…`, see [Experiment](#experiment))
@@ -3182,7 +3237,14 @@ owner queues them again for another train, or each alone.
 
 Green in every leg (the combined status of each head): every master is
 fetched again, and one that moved pushes nothing: the train is built
-again, as when a levelled experiment's branch moved. Then common's master
+again, as when a levelled experiment's branch moved. Then zwanenzang's
+master is pushed to its leg's head, fast-forward, before anything of
+common, so that a train that stops part-way never leaves common locking a
+rev that only `swl-train/zwanenzang` has (a refused push parks the train's
+changes for the owner, a master that moved builds the train again). A
+train that stops after that push leaves zwanenzang's MRs open, their heads
+in its master: queued again, they board with nothing to test and are
+marked merged as the next train lands. Then common's master
 and `swan-lake-current` are pushed to common's head, and each levelled
 experiment's branch to its leg's head, in one `git push --atomic`, each a
 fast-forward (so common never lands unpromoted, and a consumer never
@@ -3218,7 +3280,9 @@ however many looks fail.
 The train is kept in the queue (`train`), so that a lander that restarts
 goes on with it. It holds every repo's run lock.
 
-Forge setup, once per repo, swan-lake-common included: the owner may
+Forge setup, once per repo, swan-lake-common and zwanenzang included
+(their GitHub mirrors get every branch, the `swl-train/…` legs among
+them): the owner may
 push master (as for `--direct`), and in swan-lake-common
 `swan-lake-current` too; "manually merged" is an allowed merge style; no
 branch protection rule may match `swl-train/*`, since swl force-pushes it
@@ -3864,8 +3928,10 @@ Limits:
   in `flake.nix`) still makes that branch a running experiment, which bump
   keeps level, but bump never moves the input: that needs `flake.nix`
   changed.
-- Common has no `swl.toml` yet: nested entries such as `common/zwanenzang`
-  are not read. Bump moves inputs to their branches only.
+- Bump moves inputs to their branches only; no `swl.toml` is read.
+  Zwanenzang also moves with every merge train, to its master and the MRs
+  aboard (see [Merge trains](#merge-trains)), so bump finds it current
+  unless zwanenzang's master moved since the last train.
 - `--check` evaluates each relocked flake (common and every consumer),
   which takes a lot of memory; it is off by default.
 - Each moved GitHub input asks the compare API once (anonymously 60

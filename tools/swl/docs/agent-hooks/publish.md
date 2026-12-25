@@ -34,7 +34,7 @@ behind its base is published with a warning (`swl refresh` rebases it
 once its MR is open).
 
 Common alone (no consumer beside it) is published with
-`swl publish swan-lake-common`: no `swl.toml` entries, just its MR.
+`swl publish swan-lake-common`: its MR, with no consumer MR.
 
 ## `swl.toml`
 
@@ -44,12 +44,11 @@ A consumer branch that needs unmerged shared changes names their MRs:
 [inputs.common]
 repo = "swan-lake-common"
 mr = 24
-
-[inputs."common/zwanenzang"]
-repo = "zwanenzang"
-mr = 7
 ```
 
+- A zwanenzang MR goes in common's own `swl.toml`, which `publish`
+  writes with both checked out; a nested entry (`common/zwanenzang`) is
+  refused.
 - `publish` writes it (adds or updates entries, never removes one) and
   rewrites it in a fixed form. Master never has one.
 - CI builds the consumer MR with those inputs overridden by the MRs'
@@ -64,8 +63,7 @@ mr = 7
   which the lander marks ready
   as they board (title without the prefix); a draft without `WIP:`
   leaves the change out until someone marks it ready. Changes
-  queued with `--direct`, or naming `common/zwanenzang`, land on their
-  own: shared MRs merge, common is promoted, `swl finalize`. A change
+  queued with `--direct` land on their own. A change
   that stops stays in the queue (`swl ls`). `swl land --all` queues
   every change that waits only on the owner or CI (`WIP:` drafts too):
   publish only what is meant to land. The lander moves the views to
