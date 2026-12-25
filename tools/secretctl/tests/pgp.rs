@@ -45,6 +45,7 @@ impl Fixture {
         let identity = f.p("identities/a.identity");
         fs::create_dir_all(identity.parent().unwrap()).unwrap();
         let out = Command::new("age-keygen")
+            .arg("-pq=false")
             .arg("-o")
             .arg(&identity)
             .output()
@@ -339,7 +340,10 @@ fn missing_key_is_imported_after_yes_and_encrypt_succeeds() {
     assert_eq!(pgp_fingerprints(&file), std::slice::from_ref(&fingerprint));
     decrypts_to(&f, &file, PLAINTEXT);
     // Now present: a re-key for a new recipient asks nothing.
-    let b = Command::new("age-keygen").output().unwrap();
+    let b = Command::new("age-keygen")
+        .arg("-pq=false")
+        .output()
+        .unwrap();
     let b = String::from_utf8(b.stdout).unwrap();
     let b = b
         .lines()

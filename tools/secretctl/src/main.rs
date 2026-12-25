@@ -1495,8 +1495,13 @@ fn generate_keys(staging: &Staging, name: &str) -> Result<MachineKeys> {
     let host_key = staging.0.join("ssh_host_ed25519_key");
     let previous = set_umask(0o077);
     let generated = (|| {
+        // age 1.4 makes hybrid post-quantum keys by default, and `age()`
+        // refuses their recipients.
         run_checked(
-            Command::new("age-keygen").arg("-o").arg(&identity),
+            Command::new("age-keygen")
+                .arg("-pq=false")
+                .arg("-o")
+                .arg(&identity),
             Stdio::piped(),
             "age-keygen",
         )?;
