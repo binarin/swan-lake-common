@@ -11,7 +11,6 @@
 
       programs.iftop.enable = true;
       programs.iotop.enable = true;
-      programs.mosh.enable = true;
 
       programs.wireshark.enable = true;
       programs.wireshark.package =
@@ -138,7 +137,6 @@
             duf
             e2fsprogs
             elinks
-            eternal-terminal
             file
             gcx
             git-annex

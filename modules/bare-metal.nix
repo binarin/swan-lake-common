@@ -1,4 +1,4 @@
-{ ... }:
+{ self, ... }:
 {
   # Tools that only make sense on physical hardware: NICs, disks, sensors
   # and buses a VM or container does not have. A machine imports this module
@@ -8,10 +8,14 @@
     { pkgs, ... }:
     {
       key = "swan-lake-common.modules.nixos.bare-metal";
+      imports = [ self.nixosModules.kernel-host ];
 
       environment.systemPackages = with pkgs; [
+        dmidecode
         ethtool
+        hdparm
         lm_sensors
+        mdadm
         nvme-cli
         pciutils
         smartmontools
