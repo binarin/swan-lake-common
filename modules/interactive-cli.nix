@@ -14,7 +14,6 @@
         if config.services.graphical-desktop.enable then pkgs.wireshark else pkgs.tshark;
 
       environment.systemPackages = with pkgs; [
-        # Also in admin-base and kernel-host, for importers that lack them.
         ripgrep
         cryptsetup
 
