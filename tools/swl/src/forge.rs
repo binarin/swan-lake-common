@@ -1437,6 +1437,9 @@ pub enum MergeOutcome {
     /// Scheduled: it merges when its checks succeed (also when it was
     /// scheduled before).
     Scheduled,
+    /// A 405 with an empty message: Forgejo's answer for an MR merged
+    /// already. Only a re-read of the MR confirms it.
+    AlreadyMerged,
     /// The user may not merge it (permissions, the merge whitelist, a merge
     /// style the repo does not allow): for the owner.
     Refused(String),
@@ -1462,7 +1465,8 @@ pub enum MergeOutcome {
 /// A 405 of branch protection (`not allowed to merge [reason: …]`) is told
 /// by its reason, as Forgejo's source words it (not verified against a
 /// running Forgejo): required status checks, a head behind the base,
-/// approvals and reviews; anything else is a refusal. A 500 is
+/// approvals and reviews; one with an empty message is
+/// [`MergeOutcome::AlreadyMerged`]; anything else is a refusal. A 500 is
 /// [`MergeOutcome::ServerError`].
 pub fn merge_outcome(code: u16, body: &str) -> Result<MergeOutcome> {
     let message = serde_json::from_str::<Value>(body)
@@ -1483,6 +1487,7 @@ pub fn merge_outcome(code: u16, body: &str) -> Result<MergeOutcome> {
             MergeOutcome::HeadMoved(why)
         }
         409 => MergeOutcome::NotFastForward(why),
+        405 if message.is_empty() => MergeOutcome::AlreadyMerged,
         405 if lower.contains("try again later") => MergeOutcome::TryLater(why),
         405 if lower.contains("status check") => MergeOutcome::ChecksPending(why),
         405 if ["behind", "not up to date", "rebase"]
@@ -1539,8 +1544,11 @@ pub enum MarkOutcome {
     /// 200: the MR is merged, at the commit given.
     Marked,
     /// 403, 404 (a closed MR) or 405: manual merges are not allowed in the
-    /// repo's settings, the user may not merge, or the MR is merged already.
+    /// repo's settings, or the user may not merge.
     Refused(String),
+    /// A 405 with an empty message: Forgejo's answer for an MR merged
+    /// already. Only a re-read of the MR confirms it.
+    AlreadyMerged,
     /// 409: the forge does not find the commit in the base branch.
     Conflict(String),
 }
@@ -1550,6 +1558,7 @@ pub fn mark_outcome(code: u16, body: &str) -> Result<MarkOutcome> {
     Ok(match code {
         200 | 204 => MarkOutcome::Marked,
         401 => bail!(LOGIN_REJECTED),
+        405 if api_message(body).is_empty() => MarkOutcome::AlreadyMerged,
         403..=405 => MarkOutcome::Refused(api_why(code, body)),
         409 => MarkOutcome::Conflict(api_why(code, body)),
         _ => bail!("marking merged: {}", api_why(code, body)),
@@ -1559,13 +1568,18 @@ pub fn mark_outcome(code: u16, body: &str) -> Result<MarkOutcome> {
 /// `HTTP <code>: <the message of the API's answer>`; JSON without a message
 /// (Forgejo's 409 to a wrong merge commit is `{}`) is none.
 fn api_why(code: u16, body: &str) -> String {
-    let message = match serde_json::from_str::<Value>(body) {
-        Ok(v) => v["message"].as_str().unwrap_or("").trim().to_string(),
-        Err(_) => body.trim().to_string(),
-    };
+    let message = api_message(body);
     match message.is_empty() {
         true => format!("HTTP {code}"),
         false => format!("HTTP {code}: {message}"),
+    }
+}
+
+/// The message of the API's answer, trimmed: empty for JSON without one.
+fn api_message(body: &str) -> String {
+    match serde_json::from_str::<Value>(body) {
+        Ok(v) => v["message"].as_str().unwrap_or("").trim().to_string(),
+        Err(_) => body.trim().to_string(),
     }
 }
 
@@ -2191,6 +2205,10 @@ mod tests {
             MergeOutcome::Refused("HTTP 405: User not allowed to merge PR".into())
         );
         assert!(matches!(o(403, "{}"), MergeOutcome::Refused(_)));
+        // Forgejo's answer to a merge of an MR merged already.
+        let merged = r#"{"message":"","url":"https://forge.example/api/swagger"}"#;
+        assert_eq!(o(405, merged), MergeOutcome::AlreadyMerged);
+        assert!(matches!(o(403, merged), MergeOutcome::Refused(_)));
         assert!(matches!(
             o(409, r#"{"message":"head out of date"}"#),
             MergeOutcome::HeadMoved(_)
@@ -2276,6 +2294,15 @@ mod tests {
         assert!(cancel_outcome(401, "").is_err());
         assert!(cancel_outcome(500, "").is_err());
         assert_eq!(mark_outcome(200, "").unwrap(), MarkOutcome::Marked);
+        let merged = r#"{"message":"","url":"https://forge.example/api/swagger"}"#;
+        assert_eq!(
+            mark_outcome(405, merged).unwrap(),
+            MarkOutcome::AlreadyMerged
+        );
+        assert_eq!(
+            mark_outcome(404, merged).unwrap(),
+            MarkOutcome::Refused("HTTP 404".into())
+        );
         assert_eq!(
             mark_outcome(
                 405,

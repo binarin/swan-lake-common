@@ -1667,6 +1667,19 @@ impl Lander<'_> {
         )
     }
 
+    /// The stop when the forge says `which` is merged already but the
+    /// re-read does not show it.
+    fn unconfirmed_merge(&self, which: &str) -> Result<Step> {
+        stop(
+            Waits::Nobody,
+            format!(
+                "the forge says {which} is already merged, but reading it back does not show \
+                 it{}",
+                self.rerun_tail(";")
+            ),
+        )
+    }
+
     /// The step after the forge's answer to a merge request.
     fn merge_answer(
         &self,
@@ -1697,6 +1710,7 @@ impl Lander<'_> {
                 self.cancel_landed_runs(which, repo, info.number, None);
                 Ok(Step::Progress)
             }
+            MergeOutcome::AlreadyMerged => self.unconfirmed_merge(which),
             MergeOutcome::Refused(why) => stop(
                 Waits::Owner,
                 format!(
@@ -1936,8 +1950,9 @@ impl Lander<'_> {
         }
         match self.writer.mark_merged(repo, info.number, head)? {
             MarkOutcome::Marked => {}
-            MarkOutcome::Refused(_) | MarkOutcome::Conflict(_)
+            MarkOutcome::Refused(_) | MarkOutcome::Conflict(_) | MarkOutcome::AlreadyMerged
                 if self.merged_now(repo, info.number) => {}
+            MarkOutcome::AlreadyMerged => return self.unconfirmed_merge(which),
             MarkOutcome::Refused(why) => {
                 return stop(
                     Waits::Owner,
@@ -3578,6 +3593,8 @@ mod tests {
             merge(CiState::Pending, O::NotFastForward("behind".into())),
             (None, Waits::Anyone)
         );
+        // Merged already, says the forge, but the MR reads back open.
+        assert_eq!(merge(green(), O::AlreadyMerged), (None, Waits::Nobody));
     }
 
     #[test]
@@ -3622,6 +3639,42 @@ mod tests {
             .mark_merged("c#7", "c", &agit(PrState::Open), &base)
             .unwrap();
         assert!(matches!(step, Step::Progress), "{step:?}");
+    }
+
+    #[test]
+    fn a_marking_answered_already_merged_that_reads_back_open_waits_for_nobody() {
+        let config = Config::parse("[repos.c]\nsource = \"/nonexistent/c\"\n").unwrap();
+        let opts = Options {
+            dry_run: false,
+            keep: false,
+            direct: true,
+            force: false,
+            follow: true,
+            timeout: Duration::ZERO,
+            interval: Duration::ZERO,
+        };
+        let forge = MergeForge {
+            ci: CiState::Green,
+            run_pending: false,
+            outcome: crate::forge::MergeOutcome::Merged,
+            shown: None,
+            mark: Some(MarkOutcome::AlreadyMerged),
+        };
+        let base = FetchedBase {
+            src: PathBuf::from("/nonexistent/c"),
+            remote: "origin".into(),
+            branch: "master".into(),
+            tip: "1".repeat(40),
+        };
+        let lander = Lander::new(CMD, &config, &forge, &forge, &opts);
+        let step = lander.mark_merged("c#7", "c", &open_mr(7), &base).unwrap();
+        match step {
+            Step::Stop(Waits::Nobody, text) => assert_eq!(
+                text,
+                "the forge says c#7 is already merged, but reading it back does not show it"
+            ),
+            other => panic!("not a stop for nobody: {other:?}"),
+        }
     }
 
     fn manifest(text: &str) -> Manifest {
