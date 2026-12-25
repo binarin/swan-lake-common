@@ -3078,7 +3078,8 @@ fn mark_riders(
 /// have, as when [`roll_forward`] found nothing to test and pushed nothing,
 /// is closed with a comment saying so, never marked merged: the forge
 /// would mark it at any commit its base has. Whether it is done: not while
-/// the forge does not find the head in the base yet.
+/// the forge does not find the head in the base yet, nor while it says the
+/// MR is merged already but it reads back open.
 fn mark_train_mr(
     work: &Work,
     train: &Train,
@@ -3146,6 +3147,7 @@ fn mark_train_mr(
         }
         MarkOutcome::Refused(why) => (why, false),
         MarkOutcome::Conflict(why) => (why, true),
+        MarkOutcome::AlreadyMerged => ("the forge says it is already merged".into(), true),
     };
     // The forge may have marked it merged meanwhile, or it was closed.
     match state()? {
@@ -3159,7 +3161,7 @@ fn mark_train_mr(
                 target: "swl::lander",
                 %which,
                 %why,
-                "the forge does not find the leg's head in its base yet"
+                "the train MR reads back open; marked at the next look"
             );
             return Ok(false);
         }
