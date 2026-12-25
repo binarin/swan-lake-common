@@ -7,7 +7,7 @@ mod support;
 
 use std::{fs, path::Path};
 
-use support::{Forge, stdout};
+use support::{Forge, mention, stdout};
 
 /// The user that the fake forge refuses branch pushes of; Forgejo labels
 /// its AGit MRs with its login lower-cased.
@@ -86,6 +86,34 @@ impl Bot {
             &self.f.forge_repo(repo),
             &["rev-parse", &format!("refs/pull/{n}/head")],
         )
+    }
+
+    /// Opens an AGit MR from HEAD of `dir` into `base` as the bot, by
+    /// hand: a push to `refs/for/<base>/<topic>`.
+    fn agit_push(&self, dir: &Path, base: &str, topic: &str) {
+        let mut c = std::process::Command::new("git");
+        self.f.env(&mut c, &self.f.base_path);
+        let refspec = format!("HEAD:refs/for/{base}/{topic}");
+        stdout(
+            &c.env("FAKE_FORGE_USER", BOT)
+                .arg("-C")
+                .arg(dir)
+                .args(["push", "-q", "origin", &refspec])
+                .output()
+                .unwrap(),
+        );
+    }
+
+    /// The MR `repo#n` merged as `commit`, which its base has.
+    fn merged(&self, repo: &str, n: u64, commit: &str) {
+        let mut mr = self.mr(repo, n);
+        mr["state"] = "closed".into();
+        mr["merged"] = true.into();
+        mr["merge_commit_sha"] = commit.into();
+        self.f.api.responses.lock().unwrap().insert(
+            format!("/api/v1/repos/binarin/{repo}/pulls/{n}"),
+            mr.to_string(),
+        );
     }
 
     fn has_branch(&self, repo: &str, branch: &str) -> bool {
@@ -294,4 +322,108 @@ fn publish_refuses_an_agit_update_that_is_no_fast_forward() {
     );
     assert_eq!(b.pull_head("swan-lake-common", 1), theirs);
     assert_eq!(b.mr_count("swan-lake-common"), 1);
+}
+
+#[test]
+fn publish_refuses_a_branch_whose_agit_mr_merged_without_its_commits() {
+    let b = Bot::new("agit-merged");
+    let work = b.f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&b.swl(&work, &["start", "SL-0012-x", "swan-lake-common"]));
+    let ws = work.join("SL-0012-x");
+    let common = ws.join("swan-lake-common");
+    b.commit(&common, "c2");
+    let log = stdout(&b.swl(&ws, &["publish", "swan-lake-common"]));
+    assert!(log.contains("opened MR swan-lake-common#1"), "{log}");
+    // The MR merged as rebased: master has its change, not its commit.
+    let merge =
+        b.f.commit_file_on_forge("swan-lake-common", "master", "value.txt", "c2");
+    b.merged("swan-lake-common", 1, &merge);
+    // New work on the old branch would be a second MR of landed work.
+    b.commit(&common, "c3");
+    support::failed(
+        &b.swl(&ws, &["publish", "swan-lake-common"]),
+        2,
+        &format!(
+            "swan-lake-common: {}, the MR of sl-0012-x, is merged (as {}); HEAD has commits \
+             outside origin/master that the merge does not have (as they were before a rebase), \
+             so publishing would open a new MR for landed work",
+            mention("swan-lake-common", 1),
+            &merge[..12]
+        ),
+    );
+    assert_eq!(b.mr_count("swan-lake-common"), 1);
+
+    // On a branch made anew from master, the work is new.
+    b.f.git(&common, &["fetch", "-q", "origin"]);
+    b.f.git(&common, &["reset", "-q", "--hard", "origin/master"]);
+    b.commit(&common, "c4");
+    let log = stdout(&b.swl(&ws, &["publish", "swan-lake-common"]));
+    assert!(log.contains("opened MR swan-lake-common#2"), "{log}");
+}
+
+#[test]
+fn an_agit_mr_into_another_base_is_stacked() {
+    let b = Bot::new("agit-stacked");
+    let work = b.f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&b.swl(
+        &work,
+        &["start", "SL-0013-x", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let ws = work.join("SL-0013-x");
+    let (consumer, common) = (ws.join("swan-lake"), ws.join("swan-lake-common@lib"));
+    b.commit(&common, "c2");
+    b.commit(&consumer, "consumer-2");
+    // The bot opened common's MR into another branch by hand.
+    b.agit_push(&common, "release", "sl-0013-x");
+    let stacked_onto = "the MR of sl-0013-x, merges into release, not master: it is stacked \
+                        onto release, and swl neither publishes nor lands stacked MRs, nor \
+                        opens a second MR for sl-0013-x";
+    let out = b.swl(&ws, &["publish", "swan-lake"]);
+    support::failed(
+        &out,
+        2,
+        &format!(
+            "swan-lake-common@lib: {}, {stacked_onto}",
+            mention("swan-lake-common", 1)
+        ),
+    );
+    support::failed(&out, 2, "retarget swan-lake-common#1 to master");
+    assert_eq!(b.mr_count("swan-lake-common"), 1);
+    assert_eq!(b.mr_count("swan-lake"), 0);
+    assert!(!consumer.join("swl.toml").exists());
+    let status = || stdout(&b.swl(&b.f.root, &["status", &ws.display().to_string()]));
+    let out = status();
+    assert!(
+        row(&out, "swan-lake-common@lib").starts_with(
+            "swan-lake-common@lib MR stacked onto release waits: anyone next: retarget \
+             swan-lake-common#1 to master"
+        ),
+        "{out}"
+    );
+
+    // Retargeted, it is the branch's MR; the consumer's MR is stacked next.
+    b.f.api.set_pr_base("swan-lake-common", 1, "master");
+    let log = stdout(&b.swl(&ws, &["publish", "swan-lake"]));
+    assert!(log.contains("opened MR swan-lake#1"), "{log}");
+    assert_eq!(b.mr_count("swan-lake-common"), 1);
+    b.f.api.set_pr_base("swan-lake", 1, "release");
+    let out = status();
+    assert!(
+        row(&out, "swan-lake").starts_with(
+            "swan-lake MR stacked onto release waits: anyone next: retarget swan-lake#1 to master"
+        ),
+        "{out}"
+    );
+    b.commit(&consumer, "consumer-3");
+    support::failed(
+        &b.swl(&ws, &["publish", "swan-lake"]),
+        2,
+        &format!(
+            "swan-lake: {}, the MR of sl-0013-x, merges into release, not master",
+            mention("swan-lake", 1)
+        ),
+    );
+    assert_eq!(b.mr_count("swan-lake"), 1);
 }

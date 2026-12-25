@@ -1720,7 +1720,7 @@ impl Ctx<'_> {
                 _,
             ) => stacked::of_open(self.reader, repo, base_branch, info),
             (MrFacts::None, Some(b)) if self.fetcher.enabled() => {
-                match stacked::of_branch(self.reader, repo, base_branch, b) {
+                match stacked::of_branch(self.reader, repo, base_branch, b, || None) {
                     Ok(s) => s,
                     Err(e) => {
                         details.push(format!("open MRs of {b}: unknown ({e:#})"));
@@ -1736,9 +1736,10 @@ impl Ctx<'_> {
         found
     }
 
-    /// The open AGit MR of `branch` into `base_branch` in `repo`, its topic
-    /// the branch, any user's ([`agit_mr_of`]), from the forge's list of
-    /// open MRs; a list that cannot be read is a detail line.
+    /// The open AGit MR of `branch` in `repo`, its topic the branch, any
+    /// user's ([`agit_mr_of`]): into `base_branch`, else into another branch
+    /// (stacked, which the row then says), from the forge's list of open
+    /// MRs; a list that cannot be read is a detail line.
     fn agit_mr(
         &self,
         repo: &str,
@@ -1747,7 +1748,12 @@ impl Ctx<'_> {
         details: &mut Vec<String>,
     ) -> Option<PrInfo> {
         match self.reader.open_prs(repo) {
-            Ok(open) => agit_mr_of(&open.unwrap_or_default(), base_branch, branch, None).cloned(),
+            Ok(open) => {
+                let open = open.unwrap_or_default();
+                agit_mr_of(&open, Some(base_branch), branch, || None)
+                    .or_else(|| agit_mr_of(&open, None, branch, || None))
+                    .cloned()
+            }
             Err(e) => {
                 details.push(format!("AGit MR of {branch}: unknown ({e:#})"));
                 None
@@ -2110,12 +2116,23 @@ fn shared_row(
             remote_head = Some(ctx.agit_head(&c.dir, r, info));
             agit = Some(MrRef::new(repo, *number).link());
         }
+        let base_branch = base.split_once('/').map_or(base.as_str(), |(_, b)| b);
+        // A branch without a swl.toml entry can still have an open AGit MR,
+        // such as one that publish refused as stacked.
+        if let (Some(r), Some(b), None, MrFacts::None) = (&remote, &branch, &remote_head, &mr)
+            && !head_in_base
+            && !in_locked
+            && ctx.fetcher.enabled()
+            && let Some(info) = ctx.agit_mr(repo, base_branch, b, &mut details)
+        {
+            remote_head = Some(ctx.agit_head(&c.dir, r, &info));
+            agit = Some(MrRef::new(repo, info.number).link());
+        }
         // Only a pushed branch not in the base, nor in what the consumers
         // lock, needs an MR of its own.
         let unlanded_branch = branch
             .as_deref()
             .filter(|_| remote_head.is_some() && !head_in_base && !in_locked);
-        let base_branch = base.split_once('/').map_or(base.as_str(), |(_, b)| b);
         let stacked = ctx.stacked(repo, base_branch, &mr, unlanded_branch, &mut details);
         // Its MR's head branch, else the checkout's branch: a running
         // experiment's branch has no swl.toml entry (`swl publish` writes
