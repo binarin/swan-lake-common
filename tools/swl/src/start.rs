@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
     config::Config,
-    forge::{PrReader, PrState},
+    forge::{PrReader, PrState, pull_ref},
     git::{
         checkout_record, force_pushed, force_pushed_message, git, git_ok, record, refresh_record,
         short, unpushed,
@@ -35,6 +35,14 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Branch(String),
+    /// On a local branch at the head of the AGit MR `number` (its topic),
+    /// with no upstream: no remote branch has it, and `swl publish` pushes
+    /// to the MR again.
+    Pull {
+        branch: String,
+        head: String,
+        number: u64,
+    },
     /// Detached at a merged MR's merge commit.
     Detached(String),
     /// Detached at the rev the consumer's lock pins for an input that a
@@ -48,6 +56,9 @@ impl Target {
     fn describe(&self) -> String {
         match self {
             Target::Branch(b) => format!("on branch {b}"),
+            Target::Pull { branch, head, .. } => {
+                format!("on branch {branch} at the MR head {}", short(head))
+            }
             Target::Detached(rev) => format!("detached at {}", short(rev)),
             Target::Locked(rev) => {
                 format!("detached at {}, the rev the consumer locks", short(rev))
@@ -129,6 +140,21 @@ pub fn mr_branch(
     }
 }
 
+/// The head of `refs/pull/<n>/head` in `refs` and the topic of the AGit MR
+/// `consumer#n` at that head, as the forge has it; `None` for another MR,
+/// or one the forge cannot tell.
+fn agit_branch(
+    refs: &[(String, String)],
+    consumer: &str,
+    n: u64,
+    reader: &dyn PrReader,
+) -> Option<(String, String)> {
+    let (head, _) = refs.iter().find(|(_, r)| *r == pull_ref(n))?;
+    let info = reader.pr(consumer, n).ok()??;
+    let topic = info.agit.filter(|_| info.state == PrState::Open)?.topic;
+    (info.head_sha == *head).then(|| (head.clone(), topic))
+}
+
 /// The checkout name of a manifest entry: `<repo>@<last segment of the input
 /// path>`, e.g. `zwanenzang@zwanenzang` for `common/zwanenzang`.
 pub fn entry_checkout(repo: &str, input_path: &str) -> String {
@@ -154,7 +180,11 @@ pub fn source_remote(config: &Config, repo: &str) -> Result<(PathBuf, String)> {
 /// A published consumer MR: its branch, head, and manifest and lock at
 /// that head.
 pub struct ConsumerMr {
+    /// Its head branch; an AGit MR's topic.
     pub branch: String,
+    /// An AGit MR: no remote branch has its head.
+    pub agit: bool,
+    pub number: u64,
     pub head: String,
     pub manifest: Manifest,
     pub lock: Option<Lock>,
@@ -162,21 +192,30 @@ pub struct ConsumerMr {
 
 /// Reads `consumer#n` with git (consumer repos are private, the anonymous
 /// API cannot see them): `ls-remote` for the MR head and its branch, then the
-/// head fetched into the source for its `swl.toml`.
+/// head fetched into the source for its `swl.toml`. A head that no branch
+/// has is an AGit MR's when the forge says so: its topic is the branch.
 pub fn read_consumer_mr(
     config: &Config,
     consumer: &str,
     n: u64,
     fetcher: &Fetcher,
+    reader: &dyn PrReader,
 ) -> Result<ConsumerMr> {
     let (source, remote) = source_remote(config, consumer)?;
     let which = MrRef::new(consumer, n).mention();
-    let pull = format!("refs/pull/{n}/head");
+    let pull = pull_ref(n);
     let refs = git(&source, &["ls-remote", &remote, &pull, "refs/heads/*"])
         .with_context(|| format!("reading {which} from {remote}"))?;
     let base = config.base_for(consumer);
     let base_branch = base.split_once('/').map_or(base, |(_, b)| b);
-    let (head, branch) = mr_branch(&parse_ls_remote(&refs), consumer, n, base_branch)?;
+    let refs = parse_ls_remote(&refs);
+    let (head, branch, agit) = match mr_branch(&refs, consumer, n, base_branch) {
+        Ok((head, branch)) => (head, branch, false),
+        Err(e) => match agit_branch(&refs, consumer, n, reader) {
+            Some((head, topic)) => (head, topic, true),
+            None => return Err(e),
+        },
+    };
     fetcher.fetch(&source, &remote)?;
     let present =
         |sha: &str| git_ok(&source, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some();
@@ -201,6 +240,8 @@ pub fn read_consumer_mr(
         .transpose()?;
     Ok(ConsumerMr {
         branch,
+        agit,
+        number: n,
         head,
         manifest,
         lock,
@@ -211,9 +252,17 @@ pub fn read_consumer_mr(
 /// manifest entry's repo on its open MR's branch, or detached at the merge
 /// commit of a merged one.
 pub fn from_items(consumer: &str, mr: &ConsumerMr, reader: &dyn PrReader) -> Result<Vec<Item>> {
+    let target = match mr.agit {
+        true => Target::Pull {
+            branch: mr.branch.clone(),
+            head: mr.head.clone(),
+            number: mr.number,
+        },
+        false => Target::Branch(mr.branch.clone()),
+    };
     let mut items = vec![Item {
         name: consumer.to_string(),
-        target: Target::Branch(mr.branch.clone()),
+        target,
         note: None,
     }];
     for (path, entry) in &mr.manifest.inputs {
@@ -223,6 +272,14 @@ pub fn from_items(consumer: &str, mr: &ConsumerMr, reader: &dyn PrReader) -> Res
             .with_context(|| format!("{which}: reading the MR"))?
             .ok_or_else(|| anyhow!("{which}: {}", reader.not_found()))?;
         let (target, note) = match pr.state {
+            PrState::Open if let Some(a) = &pr.agit => (
+                Target::Pull {
+                    branch: a.topic.clone(),
+                    head: pr.head_sha.clone(),
+                    number: pr.number,
+                },
+                None,
+            ),
             PrState::Open if !pr.head_ref.is_empty() && !pr.head_ref.starts_with("refs/") => {
                 (Target::Branch(pr.head_ref.clone()), None)
             }
@@ -438,26 +495,43 @@ fn keep(
             dest.display()
         )
     };
+    // The MR head a joined checkout on its branch should have: the remote
+    // branch's, or an AGit MR's, which no remote branch has.
+    let theirs = |b: &str| match target {
+        Target::Pull { head, .. } => Some((None, head.clone())),
+        _ => mr_branch(b).map(|(tracking, theirs)| (Some(tracking), theirs)),
+    };
     Ok(match (target, branch) {
-        (Target::Branch(b), Some(cur)) if *b == cur => match mr_branch(b) {
-            Some((tracking, theirs))
-                if joining
-                    && theirs != head
-                    && git_ok(dest, &["merge-base", "--is-ancestor", &theirs, &head]).is_none() =>
-            {
-                let mr = MrHead {
-                    tracking: Some(&tracking),
-                    head: &theirs,
-                    locked: false,
-                };
-                move_to_mr_head(dest, source, remote, Some(b), &head, &mr)?
+        (Target::Branch(b) | Target::Pull { branch: b, .. }, Some(cur)) if *b == cur => {
+            match theirs(b) {
+                Some((tracking, theirs))
+                    if joining
+                        && theirs != head
+                        && git_ok(dest, &["merge-base", "--is-ancestor", &theirs, &head])
+                            .is_none() =>
+                {
+                    let mr = MrHead {
+                        tracking: tracking.as_deref(),
+                        head: &theirs,
+                        locked: false,
+                    };
+                    move_to_mr_head(dest, source, remote, Some(b), &head, &mr)?
+                }
+                _ => format!("kept, on {cur}"),
             }
-            _ => format!("kept, on {cur}"),
-        },
-        (Target::Branch(b), Some(cur)) if joining => return elsewhere(format!("on {cur}"), b),
-        (Target::Branch(b), Some(cur)) => format!("kept, on {cur}, not {b}; not changed"),
-        (Target::Branch(b), None) if joining => return elsewhere(format!("detached at {at}"), b),
-        (Target::Branch(b), None) => format!("kept, detached at {at}, not on {b}; not changed"),
+        }
+        (Target::Branch(b) | Target::Pull { branch: b, .. }, Some(cur)) if joining => {
+            return elsewhere(format!("on {cur}"), b);
+        }
+        (Target::Branch(b) | Target::Pull { branch: b, .. }, Some(cur)) => {
+            format!("kept, on {cur}, not {b}; not changed")
+        }
+        (Target::Branch(b) | Target::Pull { branch: b, .. }, None) if joining => {
+            return elsewhere(format!("detached at {at}"), b);
+        }
+        (Target::Branch(b) | Target::Pull { branch: b, .. }, None) => {
+            format!("kept, detached at {at}, not on {b}; not changed")
+        }
         (Target::Detached(rev) | Target::Locked(rev), _) if *rev == head => {
             format!("kept, detached at {at}")
         }
@@ -671,6 +745,7 @@ impl Started {
 fn start_of(target: &Target) -> Start<'_> {
     match target {
         Target::Branch(b) => Start::Branch(b),
+        Target::Pull { branch, head, .. } => Start::BranchAt(branch, head),
         Target::Detached(rev) | Target::Locked(rev) => Start::Detached(rev),
     }
 }
@@ -818,6 +893,10 @@ fn check_detached_revs(
     for item in items {
         let (rev, what) = match &item.target {
             Target::Branch(_) => continue,
+            Target::Pull { head, number, .. } => (
+                head,
+                format!("the head {} of its AGit MR #{number}", short(head)),
+            ),
             Target::Detached(rev) => (rev, format!("the merge commit {}", short(rev))),
             Target::Locked(rev) => (rev, format!("the rev {} that {consumer} locks", short(rev))),
         };
@@ -825,6 +904,20 @@ fn check_detached_revs(
         let remote = ws_add::base_remote(&rc.source, rc.base())?;
         if let Some(r) = &remote {
             fetcher.fetch(&rc.source, r)?;
+        }
+        // An AGit MR's head is on no branch: its pull ref has it.
+        if let (Target::Pull { number, .. }, Some(r), true) =
+            (&item.target, &remote, fetcher.enabled())
+            && git_ok(
+                &rc.source,
+                &["cat-file", "-e", &format!("{rev}^{{commit}}")],
+            )
+            .is_none()
+        {
+            let _ = git(
+                &rc.source,
+                &["fetch", "--quiet", "--no-tags", r, &pull_ref(*number)],
+            );
         }
         if git_ok(
             &rc.source,
@@ -864,7 +957,7 @@ pub fn run_from(
 ) -> Result<Started> {
     let (consumer, n) = parse_from(from)?;
     crate::ws_clone::check(config, [consumer.as_str()])?;
-    let mr = read_consumer_mr(config, &consumer, n, fetcher)?;
+    let mr = read_consumer_mr(config, &consumer, n, fetcher, reader)?;
     style::out(format!(
         "{}: branch {} at {}",
         MrRef::new(&consumer, n).mention(),
@@ -990,6 +1083,7 @@ mod tests {
                 _ => return Ok(None),
             };
             Ok(Some(PrInfo {
+                agit: None,
                 number,
                 state,
                 head_sha: "h".into(),
@@ -1010,6 +1104,8 @@ mod tests {
     fn consumer_mr(manifest: &str) -> ConsumerMr {
         ConsumerMr {
             branch: "sl-1-x".into(),
+            agit: false,
+            number: 1,
             head: "h".into(),
             manifest: Manifest::parse(manifest).unwrap(),
             lock: None,

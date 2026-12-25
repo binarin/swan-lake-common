@@ -959,6 +959,7 @@ mod tests {
     impl PrReader for Api {
         fn pr(&self, _: &str, n: u64) -> Result<Option<PrInfo>> {
             Ok(self.0.get(&n).map(|state| PrInfo {
+                agit: None,
                 number: n,
                 state: state.clone(),
                 head_sha: "h".into(),

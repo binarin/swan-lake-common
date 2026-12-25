@@ -38,7 +38,10 @@ yourself.
 
 `publish` (and the owner's `land`, `bump` and writing experiment runs)
 needs fj's login to open MRs; without a usable one it refuses before
-anything is pushed. Dry runs need none.
+anything is pushed. Dry runs need none. A login without write access to a
+repo (a bot's) publishes there through Forgejo's AGit flow (`swl
+agent-hooks show-document publish`); `GET /user` names its login when it
+must tell its own AGit MR from another user's.
 
 ## "the repo must be public"
 

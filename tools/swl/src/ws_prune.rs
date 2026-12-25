@@ -971,6 +971,7 @@ mod tests {
 
         fn pr_of_branch(&self, _: &str, _: &str, _: &str) -> Result<Option<PrInfo>> {
             Ok(Some(PrInfo {
+                agit: None,
                 number: 7,
                 state: PrState::Merged {
                     merge_commit: "0".repeat(40),

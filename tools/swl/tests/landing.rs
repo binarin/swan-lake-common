@@ -1141,6 +1141,53 @@ fn ci_snapshot_without_manifest_uses_the_checkout_lock() {
 }
 
 #[test]
+fn check_and_ci_env_take_an_entry_of_an_agit_mr() {
+    let w = World::new("ci-agit");
+    let head = w.published();
+    // As Forgejo has an MR that an AGit push opened: no branch, its head
+    // the pull ref alone.
+    let forge_common = w.forge_repo("swan-lake-common");
+    w.git(&forge_common, &["update-ref", "-d", "refs/heads/feature"]);
+    let mut mr = w.mr("swan-lake-common", 1);
+    mr["flow"] = 1.into();
+    mr["head"]["label"] = "bot/feature".into();
+    mr["head"]["repo"] = serde_json::json!({ "full_name": "binarin/swan-lake-common" });
+    mr["base"] = serde_json::json!({ "ref": "master" });
+    w.api.responses.lock().unwrap().insert(
+        "/api/v1/repos/binarin/swan-lake-common/pulls/1".into(),
+        mr.to_string(),
+    );
+    let out = stdout(&w.swl(
+        &w.consumer,
+        &["check", "--event", "mr", "--base", "origin/master"],
+        &[],
+    ));
+    assert!(out.contains("MR checks passed"), "{out}");
+    assert!(
+        out.contains(&format!("lib: swan-lake-common#1 open at {}", &head[..12])),
+        "{out}"
+    );
+    let gh_path = w.root.join("github-path");
+    let runner = w.root.join("runner");
+    fs::create_dir_all(&runner).unwrap();
+    let ci_env = [
+        ("GITHUB_PATH", gh_path.to_str().unwrap()),
+        ("RUNNER_TEMP", runner.to_str().unwrap()),
+    ];
+    let out = stdout(&w.swl(&w.consumer, &["ci", "env"], &ci_env));
+    assert!(
+        out.contains(&format!(
+            "--override-input lib git+file://{}/binarin/swan-lake-common?ref=refs/pull/1/head&rev={head}",
+            w.forge.display()
+        )),
+        "{out}"
+    );
+    let bin = fs::read_to_string(&gh_path).unwrap();
+    let shimmed = format!("{}:{}", bin.lines().last().unwrap(), w.base_path);
+    assert_eq!(w.eval_value(&shimmed), "consumer-2+c2");
+}
+
+#[test]
 fn check_gates_mrs_and_master() {
     let w = World::new("check");
     let head = w.published();

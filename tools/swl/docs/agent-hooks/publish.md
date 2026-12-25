@@ -25,15 +25,15 @@ does not contain: it never force-pushes, so fetch and rebase or merge
 first. It refuses a branch whose MR merged without these commits (they
 predate a rebase): put new work on a new branch, in a new workspace. It
 refuses a branch whose open MR merges into another branch (stacked). It
-needs fj's login (`swl agent-hooks show-document forge`) and refuses
-without one, before pushing.
+needs fj's login (`swl agent-hooks show-document forge`). Without write
+access, MRs go through AGit (`refs/for/<base>/<branch>`).
 
-Rerunnable: rerun it after new commits. It finds the existing MRs, pushes
-only what is new and leaves a current `swl.toml` as it is. A shared branch
+Rerun it after new commits: it finds the existing MRs, pushes only what
+is new and leaves a current `swl.toml` as it is. A shared branch
 behind its base is published with a warning (`swl refresh` rebases it
 once its MR is open).
 
-Work on common alone (no consumer beside it) is published with
+Common alone (no consumer beside it) is published with
 `swl publish swan-lake-common`: no `swl.toml` entries, just its MR.
 
 ## `swl.toml`

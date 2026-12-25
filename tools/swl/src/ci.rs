@@ -373,6 +373,7 @@ mod tests {
                 _ => return Ok(None),
             };
             Ok(Some(PrInfo {
+                agit: None,
                 number,
                 state,
                 head_sha: format!("head{number}"),

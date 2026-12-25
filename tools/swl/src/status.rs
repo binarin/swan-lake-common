@@ -33,7 +33,10 @@ use crate::{
     config::Config,
     env::shell_quote,
     experiment::{ExperimentInput, RunningExperiments},
-    forge::{CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState},
+    forge::{
+        CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState, agit_mr_of,
+        pull_ref,
+    },
     git::{behind, branch_record, force_pushed, git, git_ok, short, unpushed, valid_branch},
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
@@ -1720,6 +1723,44 @@ impl Ctx<'_> {
         found
     }
 
+    /// The open AGit MR of `branch` into `base_branch` in `repo`, its topic
+    /// the branch, any user's ([`agit_mr_of`]), from the forge's list of
+    /// open MRs; a list that cannot be read is a detail line.
+    fn agit_mr(
+        &self,
+        repo: &str,
+        base_branch: &str,
+        branch: &str,
+        details: &mut Vec<String>,
+    ) -> Option<PrInfo> {
+        match self.reader.open_prs(repo) {
+            Ok(open) => agit_mr_of(&open.unwrap_or_default(), base_branch, branch, None).cloned(),
+            Err(e) => {
+                details.push(format!("AGit MR of {branch}: unknown ({e:#})"));
+                None
+            }
+        }
+    }
+
+    /// The head of the AGit MR `info`, which stands in for a remote branch
+    /// that the MR has none of: fetched by its pull ref from `remote` when
+    /// `dir` lacks it (not with `--no-fetch`).
+    fn agit_head(&self, dir: &Path, remote: &str, info: &PrInfo) -> String {
+        if self.fetcher.enabled() && rev(dir, &info.head_sha).is_none() {
+            let _ = git(
+                dir,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    remote,
+                    &pull_ref(info.number),
+                ],
+            );
+        }
+        info.head_sha.clone()
+    }
+
     /// The MR of a consumer branch at `head`: the highest-numbered pull ref
     /// at that head, read with `ls-remote` (works for private repos).
     fn consumer_mr(&self, dir: &Path, remote: &str, repo: &str, head: &str) -> MrFacts {
@@ -1781,10 +1822,13 @@ pub(crate) fn mr_state(mr: &MrRef, read: &MrRead) -> String {
                 Ok(None) => "CI unknown (no status readable)".into(),
                 Err(e) => format!("CI unknown ({e})"),
             };
+            let head = match &info.agit {
+                Some(a) => format!("AGit {}/{}", a.pusher, a.topic),
+                None => info.head_ref.clone(),
+            };
             format!(
-                "{which}: open{}, {} at {}, {ci}",
+                "{which}: open{}, {head} at {}, {ci}",
                 if info.draft { " (draft)" } else { "" },
-                info.head_ref,
                 short(&info.head_sha)
             )
         }
@@ -1981,7 +2025,7 @@ fn shared_row(
         let remote = fetched?;
         let head = git(&c.dir, &["rev-parse", "HEAD"])?;
         let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-        let remote_head = match (&remote, &branch) {
+        let mut remote_head = match (&remote, &branch) {
             (Some(r), Some(b)) => rev(&c.dir, &format!("refs/remotes/{r}/{b}")),
             _ => None,
         };
@@ -2036,6 +2080,23 @@ fn shared_row(
             }
             many => MrFacts::Conflict(many.to_vec()),
         };
+        // An open AGit MR of the branch has its head where a remote branch
+        // would.
+        let mut agit = None;
+        if let (
+            Some(r),
+            Some(b),
+            None,
+            MrFacts::Read {
+                number,
+                read: MrRead::Open { info, .. },
+            },
+        ) = (&remote, &branch, &remote_head, &mr)
+            && info.agit.as_ref().is_some_and(|a| a.topic == *b)
+        {
+            remote_head = Some(ctx.agit_head(&c.dir, r, info));
+            agit = Some(MrRef::new(repo, *number).link());
+        }
         // Only a pushed branch not in the base, nor in what the consumers
         // lock, needs an MR of its own.
         let unlanded_branch = branch
@@ -2086,7 +2147,8 @@ fn shared_row(
         if let (Some(r), Some(b), Some(rh)) = (&remote, &branch, &remote_head)
             && *rh != head
         {
-            details.push(format!("{r}/{b} is at {}", short(rh)));
+            let tracking = agit.clone().unwrap_or_else(|| format!("{r}/{b}"));
+            details.push(format!("{tracking} is at {}", short(rh)));
         }
         let follows = match &mr {
             MrFacts::Read { number, .. } => Some(format!("{repo}#{number}")),
@@ -2270,10 +2332,20 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             }
             None => format!("detached at {}", short(&head)),
         };
-        let remote_head = match (&remote, &topic) {
+        let mut remote_head = match (&remote, &topic) {
             (Some(r), Some(b)) => rev(&c.dir, &format!("refs/remotes/{r}/{b}")),
             _ => None,
         };
+        // Without a remote branch, an open AGit MR of the topic branch has
+        // its head where the remote branch would.
+        let mut agit = None;
+        if let (Some(r), Some(t), None) = (&remote, &topic, &remote_head)
+            && ctx.fetcher.enabled()
+            && let Some(info) = ctx.agit_mr(&c.name, base_branch, t, &mut details)
+        {
+            remote_head = Some(ctx.agit_head(&c.dir, r, &info));
+            agit = Some(MrRef::new(&c.name, info.number).link());
+        }
         let head_in_base = ancestor(&c.dir, &head, &base) == Ok(true);
         let behind_base = on
             .as_ref()
@@ -2352,7 +2424,8 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
         if let (Some(r), Some(b), Some(rh)) = (&remote, &topic, &remote_head)
             && *rh != head
         {
-            details.push(format!("{r}/{b} is at {}", short(rh)));
+            let tracking = agit.clone().unwrap_or_else(|| format!("{r}/{b}"));
+            details.push(format!("{tracking} is at {}", short(rh)));
         }
         match &mr {
             MrFacts::Read { number, read } => {
@@ -3125,11 +3198,20 @@ fn collect_from_rows(
         .find(|(_, r)| *r == pull)
         .map(|(sha, _)| sha.clone())
         .ok_or_else(|| anyhow!("{}: no {pull} on the forge: no such MR", mr.mention()))?;
-    let branches: Vec<&str> = refs
+    let mut branches: Vec<&str> = refs
         .iter()
         .filter(|(sha, _)| *sha == head)
         .filter_map(|(_, r)| r.strip_prefix("refs/heads/"))
         .collect();
+    // An AGit MR has no branch: its topic stands for one.
+    let read = ctx.read_mr(&consumer, n, None, Some(&source));
+    let agit = match &read {
+        MrRead::Open { info, .. } | MrRead::Closed { info } => info.agit.clone(),
+        _ => None,
+    };
+    if let Some(a) = &agit {
+        branches = vec![a.topic.as_str()];
+    }
     fetcher.fetch(&source, &remote)?;
     if fetcher.enabled() {
         git(&source, &["fetch", "--quiet", &remote, &pull])?;
@@ -3197,14 +3279,14 @@ fn collect_from_rows(
         format!(
             "{pull} at {}, {}",
             short(&head),
-            match branches.as_slice() {
-                [] => "the head of no branch".to_string(),
-                bs => format!("the head of {}", bs.join(", ")),
+            match (&agit, branches.as_slice()) {
+                (Some(a), _) => format!("the AGit MR of {}/{}", a.pusher, a.topic),
+                (None, []) => "the head of no branch".to_string(),
+                (None, bs) => format!("the head of {}", bs.join(", ")),
             }
         ),
         entry_lines(&manifest),
     ];
-    let read = ctx.read_mr(&consumer, n, None, Some(&source));
     details.push(describe_mr(&mr, &read));
     let head_in_base = ancestor(&source, &head, &base) == Ok(true);
     let behind_base = (!head_in_base)
@@ -3312,6 +3394,7 @@ mod tests {
 
     fn pr(draft: bool) -> PrInfo {
         PrInfo {
+            agit: None,
             number: 1,
             state: PrState::Open,
             head_sha: "h".into(),
@@ -3626,6 +3709,7 @@ mod tests {
             s(SharedFacts {
                 mr: read(MrRead::Closed {
                     info: PrInfo {
+                        agit: None,
                         state: PrState::ClosedUnmerged,
                         ..pr(false)
                     }

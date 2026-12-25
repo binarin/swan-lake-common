@@ -1626,6 +1626,7 @@ impl Lander<'_> {
         matches!(
             self.reader.pr(repo, number),
             Ok(Some(PrInfo {
+                agit: None,
                 state: PrState::Merged { .. },
                 ..
             }))
@@ -2254,6 +2255,15 @@ impl Lander<'_> {
             return stop_at(row);
         }
         let remote = base_remote(&c.dir, &f.base)?.unwrap_or_else(|| "origin".into());
+        // An AGit MR of the branch has its head where the remote branch
+        // would, as status reads it.
+        let agit = match &f.mr {
+            MrFacts::Read {
+                read: MrRead::Open { info, .. },
+                ..
+            } if info.agit.as_ref().is_some_and(|a| a.topic == *branch) => Some(info),
+            _ => None,
+        };
         let remote_head = git(
             &c.dir,
             &[
@@ -2263,7 +2273,8 @@ impl Lander<'_> {
                 &format!("refs/remotes/{remote}/{branch}"),
             ],
         )
-        .ok();
+        .ok()
+        .or_else(|| agit.map(|info| info.head_sha.clone()));
         match f.remote {
             RemoteBranch::Missing | RemoteBranch::Other => return stop_at(row),
             RemoteBranch::Behind => {
@@ -2301,14 +2312,14 @@ impl Lander<'_> {
             _ => return stop_at(row),
         };
         // The MR was found by its head commit: it must be this branch's.
-        if info.head_ref != *branch || Some(info.head_sha.as_str()) != remote_head.as_deref() {
+        if info.branch() != branch || Some(info.head_sha.as_str()) != remote_head.as_deref() {
             return stop(
                 Waits::Anyone,
                 format!(
                     "{which} is not the MR of {branch} at {}: the forge has {} at {}; check it on \
                      the forge",
                     remote_head.as_deref().map_or("(none)", short),
-                    info.head_ref,
+                    info.branch(),
                     short(&info.head_sha)
                 ),
             );
@@ -2388,7 +2399,11 @@ impl Lander<'_> {
                 return self.dry_stop(&format!("then request the merge of {which}"));
             }
             let head = git(&c.dir, &["rev-parse", "HEAD"])?;
-            let refspec = format!("{head}:refs/heads/{branch}");
+            let dest = match agit {
+                Some(_) => crate::forge::pull_ref(number),
+                None => format!("refs/heads/{branch}"),
+            };
+            let refspec = format!("{head}:{dest}");
             git(&c.dir, &["push", "--quiet", &remote, &refspec])?;
             record_push(&c.dir, branch, &head)?;
             return self.await_pull_head(&c.dir, &remote, &which, number);
@@ -3144,7 +3159,7 @@ pub(crate) fn land_from(
         return Ok(ended(&lander.report, Waits::Nobody, &msg));
     }
     if opts.dry_run {
-        let mr = start::read_consumer_mr(config, &consumer, n, &fetcher)?;
+        let mr = start::read_consumer_mr(config, &consumer, n, &fetcher, reader)?;
         let dir = land_from_workspace(config, cwd, &from_mr, &mr.branch, workspace, reader)?;
         if dir.exists() {
             return land(&dir, config, reader, writer, opts);
@@ -3185,7 +3200,7 @@ pub(crate) fn land_from(
         );
         return Ok(Ended::Done);
     }
-    let mr = start::read_consumer_mr(config, &consumer, n, &fetcher)?;
+    let mr = start::read_consumer_mr(config, &consumer, n, &fetcher, reader)?;
     let dir = land_from_workspace(config, cwd, &from_mr, &mr.branch, workspace, reader)?;
     let root = start::run_from(config, cwd, from, Some(&dir), &fetcher, reader, swl)?.root;
     land(&root, config, reader, writer, opts)
@@ -3434,6 +3449,7 @@ mod tests {
 
     fn open_mr(number: u64) -> PrInfo {
         PrInfo {
+            agit: None,
             number,
             state: PrState::Open,
             head_sha: "1".repeat(40),
@@ -3581,6 +3597,7 @@ mod tests {
     #[test]
     fn branch_users_are_open_mrs_with_it_as_head_or_base() {
         let pr = |head_ref: &str, head_repo: Option<&str>, base_ref: &str| PrInfo {
+            agit: None,
             number: 3,
             state: PrState::Open,
             head_sha: "abc".into(),
