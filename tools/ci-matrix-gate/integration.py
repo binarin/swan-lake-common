@@ -105,9 +105,7 @@ os.execv({executable!r}, [{executable!r}, *args])
         CI_GCROOT_DIR=str(work / "roots"),
         GITHUB_REF="refs/pull/1/head",
         GITHUB_REPOSITORY="fixture/ci-matrix",
-        CI_GCROOT_EVAL_CACHE="off",
     )
-    env.pop("CI_GCROOT_METRICS_URL", None)
     next_id = 0
 
     def select(*entries):
