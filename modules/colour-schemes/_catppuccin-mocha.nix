@@ -59,8 +59,8 @@ in
     sidebarHighlightText = crust;
     popup = base;
     popupHighlight = overlay0;
-    border = accent;
-    separator = accent;
+    border = surface0; # not the port's accent: a mauve frame around every sidebar draws the eye
+    separator = surface0;
     contentSeparator = base;
     page = crust;
   };
