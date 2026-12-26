@@ -15,14 +15,14 @@
     fieldFocus = "the address bar while focused";
     fieldBorder = "the address bar's border";
     text = "text in fields, the sidebar, popups and new tab page";
-    selection = "selected text in fields";
+    selection = "the background of selected text in fields";
     selectionText = "selected text in fields";
     hover = "a hovered toolbar button";
     pressed = "a pressed toolbar button";
     tabSelected = "the selected tab";
     sidebar = "built-in sidebar panels";
     sidebarHighlight = "the selected row in a sidebar";
-    sidebarHighlightText = "the selected row in a sidebar";
+    sidebarHighlightText = "text in the selected row in a sidebar";
     popup = "menus, panels and the address bar's results";
     popupHighlight = "the selected row in a popup";
     border = "borders of popups and the sidebar";

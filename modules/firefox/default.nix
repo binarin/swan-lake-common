@@ -117,7 +117,6 @@ let
 
   theme = import ./_theme.nix;
 
-  # The id of a profile's generated theme.
   themeId =
     profile:
     "profile-theme-${
@@ -378,8 +377,8 @@ in
                       ) scheme;
                     default = "zenburn";
                     description = ''
-                      The profile's colours: a name in swan-lake-common's colour
-                      schemes, or a scheme. The profile gets an extension that
+                      The profile's colours: a name in `lib.colourSchemes`, or
+                      a scheme. The profile gets an extension that
                       applies a theme generated from it, installed in that
                       profile only.
                     '';
