@@ -63,18 +63,14 @@
 }
 
 /* Frame Sidebery like the page: gaps around it and all corners rounded.
-   Firefox squares the panel's left edge and drops its border when the
-   launcher is hidden; keep both, as the gap still separates the panel
-   from the window edge. */
+   No border: the panel's own background already sets it off from the gap.
+   Firefox squares the panel's left edge when the launcher is hidden; keep
+   it rounded, as the gap still separates the panel from the window edge. */
 #sidebar-box {
   margin: var(--frame-gap) 0 var(--frame-gap) var(--frame-gap) !important;
-  border-block-end: var(--border-width) solid var(--chrome-content-separator-color) !important;
+  border: none !important;
   border-end-start-radius: var(--border-radius-medium);
   border-end-end-radius: var(--border-radius-medium);
-
-  :root[lwtheme] & {
-    border-block-end-color: var(--sidebar-border-color) !important;
-  }
 
   & #sidebar {
     border-end-start-radius: var(--border-radius-medium);
@@ -90,11 +86,6 @@
 :root:not([inDOMFullscreen], [fullscreenNavToolboxHidden]) {
   & #sidebar-container[hidden] ~ #sidebar-box:not([sidebar-positionend]) {
     --sidebar-box-start-start-radius: var(--border-radius-medium) !important;
-    border-inline-start: var(--border-width) solid var(--chrome-content-separator-color) !important;
-  }
-
-  &[lwtheme] #sidebar-container[hidden] ~ #sidebar-box:not([sidebar-positionend]) {
-    border-inline-start-color: var(--sidebar-border-color) !important;
   }
 }
 
