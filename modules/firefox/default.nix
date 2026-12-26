@@ -53,6 +53,20 @@ let
     };
   };
 
+  # Prefs that shape the window frame userChrome.css styles; the UI test
+  # starts Firefox with these alone.
+  frameSettings = {
+    "browser.legacyUserProfileCustomizations.stylesheets" = true;
+    "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
+    "browser.toolbars.bookmarks.visibility" = "never";
+    # The built-in theme following the system colour scheme, which the
+    # next pref forces to dark. It must be an int: Firefox ignores a bool.
+    "extensions.activeThemeID" = "default-theme@mozilla.org";
+    "ui.systemUsesDarkTheme" = 1;
+    "sidebar.revamp" = true;
+    "sidebar.verticalTabs" = false;
+  };
+
   firefoxProfileSetupFn =
     {
       stdenvNoCC,
@@ -140,6 +154,10 @@ in
       packages.firefox-profile-setup = pkgs.callPackage firefoxProfileSetupFn { };
 
       ciMatrixSystems = [ "test-firefox-profile-setup" ];
+      tests.firefox-ui = import ./_ui-test.nix {
+        inherit pkgs frameSettings;
+        sidebarId = extensions.sidebery.id;
+      };
       tests.firefox-profile-setup = import ./_tests.nix {
         inherit
           pkgs
@@ -212,10 +230,9 @@ in
           profilesPath
         else
           "${config.home.homeDirectory}/${profilesPath}";
-      baseSettings = {
+      baseSettings = frameSettings // {
         "xpinstall.signatures.required" = false;
         "browser.aboutConfig.showWarning" = false;
-        "browser.legacyUserProfileCustomizations.stylesheets" = true;
         "browser.newtabpage.enabled" = false;
         "browser.search.suggest.enabled" = true;
         "browser.sessionstore.restore_on_demand" = true;
@@ -224,15 +241,10 @@ in
         "browser.startup.page" = 3;
         "browser.tabs.closeWindowWithLastTab" = false;
         "browser.tabs.hoverPreview.enabled" = true;
-        "browser.toolbars.bookmarks.visibility" = "never";
         "browser.urlbar.suggest.searches" = true;
         "devtools.chrome.enabled" = true;
         "devtools.debugger.prompt-connection" = false;
         "devtools.debugger.remote-enabled" = true;
-        # The built-in theme following the system colour scheme, which the
-        # next pref forces to dark. It must be an int: Firefox ignores a bool.
-        "extensions.activeThemeID" = "default-theme@mozilla.org";
-        "ui.systemUsesDarkTheme" = 1;
         "extensions.autoDisableScopes" = 0;
         # Otherwise Firefox marks an extension's storage as migrated when it
         # installs it, and never imports the storage.js that
@@ -255,10 +267,7 @@ in
         "privacy.clearOnShutdown_v2.cookiesAndStorage" = false;
         "privacy.clearOnShutdown_v2.historyFormDataAndDownloads" = false;
         "privacy.sanitize.sanitizeOnShutdown" = false;
-        "sidebar.revamp" = true;
-        "sidebar.verticalTabs" = false;
         "svg.context-properties.content.enabled" = true;
-        "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
         "toolkit.tabbox.switchByScrolling" = false;
         "ui.key.chromeAccess" = 3; # Ctrl-Shift
         "ui.key.contentAccess" = 5; # Alt-Shift
