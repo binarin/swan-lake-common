@@ -66,7 +66,16 @@ swl start swan-lake#12
 - An AGit MR's checkout (the consumer's or an entry's) goes on a local
   branch named after its topic, at the MR head, without an upstream:
   `swl publish` pushes to the MR again.
-- It refuses an MR whose branch is gone (merged and deleted) or ambiguous.
+- It refuses an MR whose branch is gone (merged and deleted) or ambiguous
+  (`swl-train*` branches do not count).
+
+## Joining a running experiment
+
+`swl start swan-lake-common#<MR>` of a running experiment gives, not
+common alone, each consumer whose base locks it (on the workspace's
+branch) and `swan-lake-common@<input>` on its branch, so they build
+against it. One workspace per experiment, its branch's name, holds all
+work on it; publish with `swl publish <consumer>`.
 
 Joining needs the forge for MR state; private consumer repos need fj's
 login (`swl agent-hooks show-document forge`).
