@@ -55,8 +55,8 @@ let
     )
     + "-browser-action";
 
-  # Registry names for extension buttons, Firefox widget ids for the rest;
-  # "spring", "spacer" and "separator" are new special widgets.
+  # Names in `extensions` for extension buttons, Firefox widget ids for the
+  # rest; "spring", "spacer" and "separator" are new special widgets.
   defaultToolbar = {
     navBar = [
       "back-button"
