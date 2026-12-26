@@ -1721,8 +1721,10 @@ fn status_shows_a_running_experiments_common_mr_as_an_experiment() {
     let out = t.status(true);
     assert_row(&out, common, experiment, "swl experiment promote", "owner");
     assert!(
-        detail(&out, "swan-lake-common#1 is the running experiment")
-            .ends_with("common-next of swan-lake: swl experiment promote lands it, not swl land"),
+        detail(&out, "swan-lake-common#1 is the running experiment").ends_with(
+            "common-next of swan-lake: swl experiment promote lands it, not swl land; to \
+                 work on it: swl start swan-lake-common#1"
+        ),
         "{out}"
     );
     assert_row(

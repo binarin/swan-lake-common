@@ -1194,3 +1194,81 @@ fn a_consumer_mr_argument_of_start_and_status_is_taken_as_from() {
     );
     assert!(!work.join("SL-0005#x").exists() && !work.join("SL-0005-x").exists());
 }
+
+#[test]
+fn joining_a_running_experiments_common_mr_gives_its_consumers_and_its_input_checkout() {
+    let f = Forge::new("start-experiment");
+    f.api.make_private("swan-lake");
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    // Common's MR of bump-all, which swan-lake's master locks as
+    // common-next, with a merge train's leg at its head.
+    let branch = "bump-all";
+    let head = f.commit_on_forge("swan-lake-common", branch, "c2");
+    let forge_common = f.forge_repo("swan-lake-common");
+    f.git(&forge_common, &["update-ref", "refs/pull/1/head", &head]);
+    f.git(
+        &forge_common,
+        &["update-ref", "refs/heads/swl-train-next/bump-all", &head],
+    );
+    f.api
+        .set_pr("swan-lake-common", 1, "draft", branch, &head, None);
+    f.lock_experiment("swan-lake", "common-next", Some(branch));
+    let master = f.git(&f.forge_repo("swan-lake"), &["rev-parse", "master"]);
+    let keys = f.login();
+    let login = [("SWL_FJ_KEYS", keys.to_str().unwrap())];
+
+    // A bare branch name is refused, naming the join.
+    failed(
+        &f.swl_env(&work, &["start", branch], &login),
+        2,
+        "name at least one consumer checkout (a repo without @, e.g. swan-lake); bump-all is the \
+         running experiment common-next of swan-lake: to work on it, swl start swan-lake-common#1",
+    );
+    assert!(!work.join(branch).exists());
+
+    let out = stdout(&f.swl_env(&work, &["start", "swan-lake-common#1"], &login));
+    assert!(
+        out.contains(&format!(
+            "{} is the running experiment common-next of swan-lake: its consumers, and \
+             swan-lake-common@common-next on bump-all",
+            mention("swan-lake-common", 1)
+        )),
+        "{out}"
+    );
+    let ws = work.join(branch);
+    let consumer = ws.join("swan-lake");
+    let next = ws.join("swan-lake-common@common-next");
+    assert!(!ws.join("swan-lake-common").exists());
+    assert_eq!(
+        f.git(&consumer, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch
+    );
+    assert_eq!(f.git(&consumer, &["rev-parse", "HEAD"]), master);
+    assert_eq!(f.git(&next, &["rev-parse", "--abbrev-ref", "HEAD"]), branch);
+    assert_eq!(f.git(&next, &["rev-parse", "HEAD"]), head);
+    let envrc = fs::read_to_string(consumer.join(".envrc.local")).unwrap();
+    assert!(envrc.contains("--override-input common-next "), "{envrc}");
+    assert!(out.contains(&format!("cd {}", consumer.display())), "{out}");
+
+    // Rerun: kept.
+    let rerun = stdout(&f.swl_env(&work, &["start", "swan-lake-common#1"], &login));
+    assert_eq!(rerun.matches(": kept,").count(), 2, "{rerun}");
+
+    // swl status names the join on the experiment's detail line.
+    let status = stdout(&f.swl_env(&work, &["status", "swan-lake-common#1"], &login));
+    assert!(
+        status.contains("; to work on it: swl start swan-lake-common#1"),
+        "{status}"
+    );
+
+    // A second consumer that locks it as another input: refused.
+    f.add_consumer("nixos-config");
+    f.lock_experiment("nixos-config", "common-next-x", Some(branch));
+    failed(
+        &f.swl_env(&work, &["start", "swan-lake-common#1"], &login),
+        2,
+        "the consumers lock its branch bump-all as different inputs (common-next-x of \
+         nixos-config, common-next of swan-lake)",
+    );
+}

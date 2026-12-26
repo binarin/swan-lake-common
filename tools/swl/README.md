@@ -256,7 +256,9 @@ just removed.
   `--from CONSUMER#MR`, joins a
   published change, for example on another machine. With git (consumer repos
   are private), it reads `refs/pull/MR/head` from the consumer source's
-  remote and the one branch at that head, other than the base branch; with
+  remote and the one branch at that head, other than the base branch and
+  the merge train's (`swl-train*`, whose legs often sit at a branch's head
+  after a train); with
   none (the MR was merged, its branch deleted, or the branch moved on) or
   several, it refuses, unless the forge says the MR is an open AGit MR at
   that head (see [publish](#without-write-access-agit)): its topic is then
@@ -337,6 +339,10 @@ just removed.
 
   `land --from` reuses the workspace through `start --from`, so the same
   applies to it. Plain `start` keeps existing checkouts as they are.
+
+  Common's MR of a running experiment is joined with its consumers, not as
+  common alone: see [Joining a running
+  experiment](#joining-a-running-experiment).
 
 - `ws add NAME [--branch B | --detached] [--no-fetch] [--no-env]` runs `git worktree add`
   in the repo's configured source, which can be a bare repository or a main
@@ -869,6 +875,28 @@ git -C <source> log --oneline <branch> --not --remotes=<remote>   # its commits 
 git -C <source> branch -D <branch>                                # once no worktree has it checked out
 ```
 
+### Joining a running experiment
+
+`swl start swan-lake-common#<MR>` (or `--from`) of common's MR of a
+running experiment (see [Experiment](#experiment)) that a configured
+consumer's base locks does not give common alone. The workspace, named
+after the branch as for any join, holds each consumer whose base locks it,
+on the workspace's branch (new at its base), and one
+`swan-lake-common@<input>` checkout on the experiment's branch, named
+after the input that locks it (`common-next`): only that checkout
+overrides the input, so the consumers' machines build against the work on
+the experiment. It says so first: `swan-lake-common#<MR> is the running
+experiment common-next of swan-lake: its consumers, and
+swan-lake-common@common-next on <branch>`. Consumers that lock the branch
+as different inputs are refused, naming them. Work there is published
+from the consumer (`swl publish swan-lake`), which pushes the experiment's
+branch and writes no entry for it.
+
+`swl start NAME` without a consumer is refused; when `NAME` (or
+`--branch`) is a running experiment's branch, the refusal names the join:
+`…; <branch> is the running experiment common-next of swan-lake: to work
+on it, swl start swan-lake-common#<MR>`.
+
 ## Progress output
 
 The multi-step commands (`land`, `bump`, `promote`, `refresh`, `publish`,
@@ -1188,7 +1216,9 @@ experiment promote` (owner), whatever its CI or base: not `publish`,
 `refresh`, `merge` or `land`, none of which takes it further (`land` and
 `refresh` refuse it, `publish` only pushes the branch); a detail line says
 `<repo>#<n> is the running experiment <input> of <consumer>: swl
-experiment promote lands it, not swl land`. So is a shared checkout of
+experiment promote lands it, not swl land`, and, when a consumer's base
+locks it, `; to work on it: swl start <repo>#<n>` (see [Joining a running
+experiment](#joining-a-running-experiment)). So is a shared checkout of
 common on such a branch without an entry (as `swl publish` leaves it: it
 writes none for it), with or without an MR, its detail line naming `the
 branch <branch>`; and a consumer does not count that checkout as changed
@@ -1517,7 +1547,9 @@ be read, none is labelled. Each group ends with the MR to join it from,
 `swl start --from <consumer>#<MR>`: the first MR of a consumer (a repo
 whose base branch locks common, as for `swl bump`), naming the other
 consumer MRs too; with none, common's MR, as a change of common alone (common
-as the consumer); with neither, it says that there are only shared-repo MRs
+as the consumer), or, for a running experiment's MR that a consumer's base
+locks, `swl start swan-lake-common#<MR>`, which joins it with its consumers
+(see [Joining a running experiment](#joining-a-running-experiment)); with neither, it says that there are only shared-repo MRs
 and no consumer MR to start from. A repo whose MRs cannot be read is a
 line `<repo>: not read (<reason>)` (a private repo without fj's login, say).
 
@@ -4156,6 +4188,10 @@ CI round, and relocks its consumers' inputs (see [Merge
 trains](#merge-trains)); `swl bump` levels it too, and moves its
 `swan-lake-next/<X>` inputs forward (see [Bump](#bump)). Since the train
 pushes its branch, fetch before more work on it.
+To work on a running experiment, join its common MR: `swl start
+swan-lake-common#<MR>` gives the consumers that lock it and a
+`swan-lake-common@<input>` checkout on its branch (see [Joining a running
+experiment](#joining-a-running-experiment)).
 `swl experiment start` starts it, `opt-in` and `opt-out` move machines
 onto it and off it, `promote` ends it with its promotion, `abandon` without
 one. Each is stateless and rerunnable as `land` is: each run reads the

@@ -1335,6 +1335,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     workspace.as_deref(),
                     branch.as_deref(),
                     &fetcher,
+                    &forge::ForgeReader::from_env(),
                     &swl,
                 )?,
             };

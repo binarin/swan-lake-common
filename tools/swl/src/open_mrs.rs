@@ -209,8 +209,14 @@ const TRAIN_LABEL: &str = "swl-train";
 const TRAIN_LINE: &str = "the lander's merge train: no step, it marks them merged as it lands";
 
 /// The `swl start --from` line of a group; for the train MRs, no step
-/// ([`TRAIN_LINE`]).
-pub fn start_line(group: &Group, consumers: &Result<Vec<String>, String>) -> String {
+/// ([`TRAIN_LINE`]). Common's MR of a running experiment that a consumer's
+/// base locks is joined with its consumers, not as common alone
+/// ([`RunningExperiments::locked_by_bases`]).
+pub fn start_line(
+    group: &Group,
+    consumers: &Result<Vec<String>, String>,
+    experiments: &RunningExperiments,
+) -> String {
     if group.key == GroupKey::Train {
         return TRAIN_LINE.to_string();
     }
@@ -219,6 +225,12 @@ pub fn start_line(group: &Group, consumers: &Result<Vec<String>, String>) -> Str
         Err(e) => return format!("unknown which repos are consumers ({e})"),
     };
     match group.start_from(consumers) {
+        Some((from, _))
+            if from.repo == COMMON_REPO
+                && !experiments.locked_by_bases(&from.info.head_ref).is_empty() =>
+        {
+            format!("swl start {}", from.mr_ref().link())
+        }
         Some((from, _)) if from.repo == COMMON_REPO && !consumers.contains(&from.repo) => {
             format!(
                 "swl start --from {} (only shared-repo MRs: common alone, as the consumer)",
@@ -411,7 +423,10 @@ pub(crate) fn lines(
     for g in groups {
         out.push(format!("  {}", paint(BOLD, g.label())));
         out.extend(blocks.by_ref().take(g.mrs.len()).flatten());
-        out.push(paint(DIM, format!("    {}", start_line(g, consumers))));
+        out.push(paint(
+            DIM,
+            format!("    {}", start_line(g, consumers, experiments)),
+        ));
     }
     out
 }
@@ -486,9 +501,10 @@ mod tests {
         assert!(gs[3].mrs.iter().all(OpenMr::is_train));
         assert!(!gs[..3].iter().flat_map(|g| &g.mrs).any(OpenMr::is_train));
         let consumers = Ok(vec!["nixos-config".to_string(), "swan-lake".to_string()]);
-        assert_eq!(start_line(&gs[3], &consumers), TRAIN_LINE);
+        let none = RunningExperiments::default();
+        assert_eq!(start_line(&gs[3], &consumers, &none), TRAIN_LINE);
         assert_eq!(
-            start_line(&gs[2], &consumers),
+            start_line(&gs[2], &consumers, &none),
             format!("swl start --from {}", MrRef::new("nixos-config", 5).link())
         );
     }
@@ -514,6 +530,31 @@ mod tests {
         );
         let zw = &groups([mr("zwanenzang", 2, "x")])[0];
         assert!(zw.start_from(&consumers).is_none());
+    }
+
+    #[test]
+    fn a_running_experiments_common_mr_is_joined_without_the_common_alone_note() {
+        let consumers = Ok(vec!["swan-lake".to_string()]);
+        let g = &groups([mr("swan-lake-common", 331, "bump-all")])[0];
+        let link = MrRef::new("swan-lake-common", 331).link();
+        let running =
+            RunningExperiments::of_branch("bump-all", &[("swan-lake", "common-next", false)]);
+        assert_eq!(
+            start_line(g, &consumers, &running),
+            format!("swl start {link}")
+        );
+        // Only starting, or another branch's: common alone.
+        let starting =
+            RunningExperiments::of_branch("bump-all", &[("swan-lake", "common-next", true)]);
+        let other = RunningExperiments::of_branch("sl-1-x", &[("swan-lake", "common-next", false)]);
+        for running in [starting, other] {
+            assert_eq!(
+                start_line(g, &consumers, &running),
+                format!(
+                    "swl start --from {link} (only shared-repo MRs: common alone, as the consumer)"
+                )
+            );
+        }
     }
 
     #[test]

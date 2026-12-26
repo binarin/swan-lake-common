@@ -51,6 +51,15 @@ waiting for the owner. Plain work on such a branch is still published
 with `swl publish`, which pushes it and writes no `swl.toml` entry; `land`
 and `refresh` refuse it.
 
+## Joining a running experiment
+
+To work on one (a fix, ticket work), join its common MR:
+`swl start swan-lake-common#<MR>`, as `swl ls` and `swl status` name it.
+The workspace has the consumers that lock it and
+`swan-lake-common@common-next` on its branch, to build their machines
+against it (`swl agent-hooks show-document start`). Not `swl start
+<branch>`, nor common alone with `--branch`.
+
 ## Forks
 
 Common's inputs point at branches of the owner's GitHub forks:

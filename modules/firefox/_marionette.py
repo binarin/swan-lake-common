@@ -10,7 +10,9 @@ each --managed manifest's data is the extension's storage.managed, and
 each --local ID=KEY=JSON is in the extension's storage.local. The
 storage checks open the stand-in extensions' check.html. --blank-pages
 checks that a new tab and the home page are blank and show no bookmarks
-toolbar. --quit shuts Firefox down afterwards, so that it writes its prefs.
+toolbar. --toolbar checks that the profile's declared nav-bar and
+extensions panel buttons are there in the declared order. --quit shuts
+Firefox down afterwards, so that it writes its prefs.
 """
 
 import argparse
@@ -84,6 +86,17 @@ return {
   toolbarPref: Services.prefs.prefHasUserValue(pref) ? Services.prefs.getCharPref(pref) : null,
 };
 })(...arguments);
+"""
+
+# Where each widget is: the nav-bar's widgets as shown, and the area and
+# position of each of the given widgets, from the browser window's
+# CustomizableUI, counting unregistered widgets and areas: the tab strip and
+# its buttons are found only that way.
+TOOLBAR_SCRIPT = """
+return {
+  navBar: CustomizableUI.getWidgetIdsInArea("nav-bar"),
+  placements: Object.fromEntries(arguments[0].map(id => [id, CustomizableUI.getPlacementOfWidget(id, false, true)])),
+};
 """
 
 PAGE_CONTENT_SCRIPT = """
@@ -197,6 +210,40 @@ def check_blank_pages(m, failures):
         failures.append(f"home: not blank: {page['uri']}")
 
 
+def special_type(widget_id):
+    for t in ("spring", "spacer", "separator"):
+        if widget_id.startswith("customizableui-special-" + t):
+            return t
+    return None
+
+
+def check_toolbar(m, toolbar, failures):
+    m.call("Marionette:SetContext", {"value": "chrome"})
+    declared = toolbar.get("nav-bar", [])
+    panel = toolbar.get("unified-extensions-area", [])
+    others = {w: a for a, ws in toolbar.items() if a not in ("nav-bar", "unified-extensions-area") for w in ws}
+    seen = m.script(TOOLBAR_SCRIPT, [panel + list(others)])
+    shown = [special_type(w) or w for w in seen["navBar"]]
+    shown = [w for w in shown if w in declared]
+    print(f"nav-bar: {shown}")
+    if shown != declared:
+        failures.append(f"nav-bar: want {declared}, got {seen['navBar']}")
+    positions = []
+    for widget in panel:
+        placement = seen["placements"][widget]
+        if not placement or placement["area"] != "unified-extensions-area":
+            failures.append(f"{widget}: want it in the extensions panel, got {placement}")
+        else:
+            positions.append(placement["position"])
+    print(f"extensions panel positions: {positions}")
+    for widget, area in others.items():
+        placement = seen["placements"][widget]
+        if not placement or placement["area"] != area:
+            failures.append(f"{widget}: want it in {area}, got {placement}")
+    if positions != sorted(positions):
+        failures.append(f"extensions panel: want {panel} in this order, got positions {positions}")
+
+
 def resolve(value):
     """The declared value as the extension should see it, or None when a
     secret file is missing (the helper then skips the key)."""
@@ -232,6 +279,7 @@ def main():
     parser.add_argument("--managed", action="append", default=[], help="managed storage manifest")
     parser.add_argument("--local", action="append", default=[], help="ID=KEY=JSON")
     parser.add_argument("--blank-pages", action="store_true")
+    parser.add_argument("--toolbar", action="store_true")
     parser.add_argument("--quit", action="store_true")
     args = parser.parse_args()
 
@@ -277,6 +325,8 @@ def main():
 
     if args.blank_pages:
         check_blank_pages(m, failures)
+    if args.toolbar:
+        check_toolbar(m, profile["toolbar"], failures)
 
     if args.quit:
         m.call("Marionette:Quit", {"flags": ["eForceQuit"]})
