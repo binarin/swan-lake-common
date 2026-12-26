@@ -1,8 +1,10 @@
 { ... }:
 {
-  # The NVIDIA driver for CUDA on a headless machine: no X server or Wayland,
-  # and no framebuffer of nvidia-drm, so the console stays on whatever drives
-  # it at boot. The driver package is hardware.nvidia.package, its kernel
+  # The NVIDIA driver for CUDA on a headless machine: no X server or Wayland.
+  # By default no framebuffer of nvidia-drm either, so the console stays on
+  # whatever drives it at boot; with `consoleFramebuffer`, nvidia-drm takes
+  # the console over from the firmware's framebuffer when it loads, for a
+  # machine whose screen hangs off the NVIDIA GPU. The driver package is hardware.nvidia.package, its kernel
   # module and its userspace in one: anything that uses the GPU from outside
   # this system, such as a container given it, takes the userspace from that
   # option, so that both are the same version.
@@ -35,6 +37,14 @@
           default = true;
           description = "Whether to use the open kernel module, which needs a Turing or newer GPU.";
         };
+        consoleFramebuffer = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Whether nvidia-drm provides the console's framebuffer (kernel
+            modesetting with its fbdev), for a screen on the NVIDIA GPU.
+          '';
+        };
         stubbedPciIds = lib.mkOption {
           type = lib.types.listOf (lib.types.strMatching "[0-9a-f]{4}:[0-9a-f]{4}");
           default = [ ];
@@ -54,7 +64,7 @@
             services.xserver.videoDrivers = [ "nvidia" ];
             hardware.nvidia = {
               inherit (cfg) package open;
-              modesetting.enable = false;
+              modesetting.enable = cfg.consoleFramebuffer;
               nvidiaSettings = false;
               videoAcceleration = false;
             };
