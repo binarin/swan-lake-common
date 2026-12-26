@@ -4,6 +4,7 @@
 {
   pkgs,
   frameSettings,
+  theme,
   sidebarId,
 }:
 let
@@ -15,6 +16,27 @@ let
   ]);
   pageColour = "#d04010";
   sidebarColour = "#3070c0";
+
+  # Toolbar and frame differ, so that the gaps show which one they take.
+  fixtureRoles = builtins.mapAttrs (_: _: "#506070") theme.roles // {
+    frame = "#183028";
+    toolbar = "#204838";
+    contentSeparator = "#204838";
+    field = "#102018";
+    fieldFocus = "#102018";
+    sidebar = "#102018";
+    popup = "#102018";
+    page = "#102018";
+    frameText = "#e0f0e0";
+    toolbarText = "#e0f0e0";
+    icons = "#e0f0e0";
+    text = "#e0f0e0";
+  };
+  fixtureTheme = theme.package pkgs {
+    id = "ui-test-theme@binarin";
+    name = "UI test";
+    roles = fixtureRoles;
+  };
 
   scripts = lib.fileset.toSource {
     root = ./.;
@@ -110,7 +132,7 @@ else
       mkdir -p "$dir/chrome" "$dir/extensions"
       cp ${userJs} "$dir/user.js"
       cp ${userChrome} "$dir/chrome/userChrome.css"
-      cp ${standInSidebar}/*.xpi "$dir/extensions/"
+      cp ${standInSidebar}/*.xpi ${fixtureTheme}/share/mozilla/extensions/*/*.xpi "$dir/extensions/"
 
       # System access lets Marionette script and screenshot the chrome.
       MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 firefox-devedition --headless --no-remote --marionette \
@@ -130,6 +152,7 @@ else
       python3 ${frameCheck}/ui_test.py "$(cat "$dir/MarionetteActivePort")" screenshots \
         --sidebar-id ${lib.escapeShellArg sidebarId} \
         --page-colour '${pageColour}' --sidebar-colour '${sidebarColour}' \
+        --toolbar-colour '${fixtureRoles.toolbar}' \
         | tee -a report.txt \
         || { cat firefox.log; echo "screenshots: $PWD/screenshots"; exit 1; }
       wait $ff || true
