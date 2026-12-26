@@ -501,6 +501,14 @@ in
           markWindow = lib.mkDefault true;
           markWindowPreface = lib.mkDefault (builtins.fromJSON ''"\u200b"'');
         };
+        # Sidebery outlines its active panel button in the theme's tab_line
+        # colour, which is the scheme's accent; keep its own subtle outline.
+        # Managed CSS replaces any custom CSS set in Sidebery's settings.
+        programs.firefox.extensionManagedStorage.sidebery.sidebarCSS = lib.mkDefault ''
+          #root[data-toolbar-color-scheme="dark"] {
+            --nav-btn-active-shadow: inset 0 0 0 1px #ffffff12, 0 1px 3px 0 #00000036;
+          }
+        '';
 
         home.file = lib.mapAttrs' (
           name: data:
