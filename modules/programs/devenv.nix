@@ -4,9 +4,7 @@
     { pkgs, ... }:
     {
       key = "swan-lake-common.modules.nixos.devenv";
-      environment.systemPackages = with pkgs; [
-        bleeding.devenv
-      ];
+      environment.systemPackages = [ pkgs.devenv ];
     };
 
   flake.homeModules.devenv =
@@ -20,7 +18,7 @@
       key = "swan-lake-common.modules.home.devenv";
       config = lib.mkIf (osConfig == null) {
         home.packages = [
-          pkgs.bleeding.devenv
+          pkgs.devenv
         ];
       };
     };
