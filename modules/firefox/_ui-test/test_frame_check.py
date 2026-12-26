@@ -22,6 +22,30 @@ def rounded(img, rect, radius, colour):
     img[top:bottom, left:right][inside] = colour
 
 
+def coverage(rect, radius, samples=4):
+    """How much of each pixel of rect lies inside its rounded edge, by
+    samples x samples points per pixel."""
+    left, top, right, bottom = rect
+    offsets = (np.arange(samples) + 0.5) / samples
+    ys, xs = np.mgrid[top:bottom, left:right]
+    inside = np.zeros(ys.shape)
+    for oy in offsets:
+        for ox in offsets:
+            x, y = xs + ox, ys + oy
+            cx = np.clip(x, left + radius, right - radius)
+            cy = np.clip(y, top + radius, bottom - radius)
+            inside += (x - cx) ** 2 + (y - cy) ** 2 <= radius**2
+    return inside[..., None] / samples**2
+
+
+def antialiased(img, rect, radius, colour):
+    """Paints colour over rect, blending its rounded edge by coverage."""
+    left, top, right, bottom = rect
+    a = coverage(rect, radius)
+    area = img[top:bottom, left:right].astype(float)
+    img[top:bottom, left:right] = np.rint(a * np.asarray(colour) + (1 - a) * area)
+
+
 def window(sidebar=True, page_radius=10, sidebar_radius=12, sidebar_top=TOOLBAR + GAP, right_gap=GAP):
     img = np.zeros((H, W, 3), dtype=np.uint8)
     img[:] = BASE
@@ -124,6 +148,54 @@ class CheckWindowTest(unittest.TestCase):
         _, gaps, failures = check(img, layout)
         self.assertEqual(failures, [])
         self.assertEqual(gaps["left"], GAP)
+
+
+class BandTest(unittest.TestCase):
+    RECT = (GAP, TOOLBAR + GAP, W - GAP, H - GAP)
+
+    def page(self, *layers):
+        img, layout = window(sidebar=False)
+        img[TOOLBAR:, :] = BASE
+        for colour in layers:
+            antialiased(img, self.RECT, 10, colour)
+        return img, layout
+
+    def test_antialiased_corners_pass(self):
+        _, _, failures = check(*self.page(PAGE))
+        self.assertEqual(failures, [])
+
+    def test_white_under_the_fill_fails_at_every_corner(self):
+        # The page's white canvas and its fill, each clipped to the corner.
+        img, layout = self.page((0xFF, 0xFF, 0xFF), PAGE)
+        _, _, failures = check(img, layout)
+        bands = [f for f in failures if f.startswith("band:")]
+        self.assertEqual([f.split(":")[1] for f in bands], [f" page {c}" for c in frame_check.CORNERS])
+        self.assertIn("no blend of base #44434b, fill #e0a030 and edges #e0a030/#e0a030", bands[0])
+        worst = bands[0].split("worst ")[1].split(";")[0]
+        x, y = (int(v) for v in worst[1 : worst.index(")")].split(","))
+        self.assertEqual(worst.split()[1], frame_check.hexcolour(img[y, x]))
+        self.assertGreater(int(worst.split("off by ")[1]), 50)
+
+    def test_border_around_the_fill_passes(self):
+        # A border ring under the fill: three colours meet on the edge.
+        img, layout = window(sidebar=False)
+        img[TOOLBAR:, :] = BASE
+        antialiased(img, self.RECT, 10, (0x37, 0x36, 0x3F))
+        left, top, right, bottom = self.RECT
+        antialiased(img, (left + 1, top + 1, right - 1, bottom - 1), 9, PAGE)
+        _, _, failures = check(img, layout)
+        self.assertEqual(failures, [])
+
+
+class HullDistanceTest(unittest.TestCase):
+    def test_distances(self):
+        black, white, red = (0, 0, 0), (255, 255, 255), (255, 0, 0)
+        pixels = [(128, 128, 128), (200, 50, 50), (255, 0, 100)]
+        d = frame_check.hull_distance(pixels, [black, white, red])
+        self.assertAlmostEqual(d[0], 0, places=6)
+        self.assertAlmostEqual(d[1], 0, places=6)
+        self.assertGreater(d[2], 50)
+        self.assertAlmostEqual(frame_check.hull_distance([(100, 0, 10)], [black, red])[0], 10, places=6)
 
 
 class CornerProbeTest(unittest.TestCase):

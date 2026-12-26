@@ -17,6 +17,7 @@ Tolerances:
   there instead of the base colour.
 """
 
+import itertools
 import math
 
 import numpy as np
@@ -27,6 +28,13 @@ MIN_GAP = 3
 # How far apart the gaps may be: a rect edge on a fractional pixel rounds
 # either way.
 GAP_TOLERANCE = 1
+# How far, as a distance in RGB, a pixel of a corner's antialiased band may
+# lie from every blend of the colours meeting there. Clean blends are off by
+# rounding, Firefox's sidebar a little more: its border and panel are
+# antialiased separately. A clip that lets a white canvas through the edge
+# adds up to a quarter of the distance from white to the base, about 80 on
+# a dark base.
+BAND_TOLERANCE = 20
 # Radii below this cannot be told from a square corner by a probe pixel.
 MIN_RADIUS = 4
 # Mismatching pixels listed per failure; the rest are summarised.
@@ -197,7 +205,64 @@ def check_corners(img, name, rect, radii, base, fills):
             failures.append(
                 f"corner: {name} {corner}: ({ix},{iy}) is {hexcolour(inward)}, want fill {hexcolour(fill)}"
             )
+        failures += check_band(img, name, rect, corner, radius, base)
     return failures
+
+
+def hull_distance(pixels, colours):
+    """The distance of each pixel (N x 3) from the convex hull of the
+    colours: how far it is from every blend of them. The nearest blend lies
+    inside the hull of some subset of them, found by least squares."""
+    pixels = np.asarray(pixels, dtype=float)
+    colours = np.unique(np.asarray(colours, dtype=float), axis=0)
+    best = np.full(len(pixels), np.inf)
+    for size in range(1, len(colours) + 1):
+        for subset in itertools.combinations(colours, size):
+            origin, rest = subset[0], np.array(subset[1:]).reshape(-1, 3)
+            if len(rest):
+                axes = (rest - origin).T
+                t = np.linalg.lstsq(axes, (pixels - origin).T, rcond=None)[0]
+                inside = (t >= -1e-9).all(axis=0) & (t.sum(axis=0) <= 1 + 1e-9)
+                nearest = origin + (axes @ t).T
+            else:
+                inside = np.ones(len(pixels), dtype=bool)
+                nearest = np.broadcast_to(origin, pixels.shape)
+            dist = np.linalg.norm(pixels - nearest, axis=1)
+            best = np.where(inside, np.minimum(best, dist), best)
+    return best
+
+
+def check_band(img, name, rect, corner, radius, base):
+    """Every pixel of the square between a corner's probe and inward pixels
+    is a blend of the base, the fill (the inward pixel) and the colours of
+    the two edges past the arc (a border, or the fill again)."""
+    (px, py), (ix, iy) = corner_points(rect, corner, radius)
+    x0, x1 = sorted((px, ix))
+    y0, y1 = sorted((py, iy))
+    left, top, right, bottom = outward(rect)
+    side_x = left if corner.endswith("left") else right - 1
+    side_y = top if corner.startswith("top") else bottom - 1
+    base = np.asarray(base[:3])
+    fill = img[iy, ix][:3]
+    # The edges one radius along from the corner, where they are straight.
+    edges = [img[iy, side_x][:3], img[side_y, ix][:3]]
+    band = img[y0 : y1 + 1, x0 : x1 + 1, :3].reshape(-1, 3)
+    dist = hull_distance(band, [base, fill, *edges])
+    bad = np.nonzero(dist > BAND_TOLERANCE)[0]
+    if len(bad) == 0:
+        return []
+    width = x1 - x0 + 1
+    worst = bad[np.argmax(dist[bad])]
+
+    def at(i):
+        return f"({x0 + i % width},{y0 + i // width}) {hexcolour(band[i])} off by {dist[i]:.0f}"
+
+    edge_list = "/".join(hexcolour(e) for e in edges)
+    return [
+        f"band: {name} {corner}: {len(bad)} pixels are no blend of base {hexcolour(base)}, "
+        f"fill {hexcolour(fill)} and edges {edge_list}; worst {at(worst)}; "
+        f"first {', '.join(at(i) for i in bad[:SAMPLES])}"
+    ]
 
 
 def check_fill(img, name, rect, fill):
