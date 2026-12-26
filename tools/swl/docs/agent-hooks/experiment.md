@@ -35,7 +35,7 @@ swl experiment abandon [<experiment>] --dry-run
   common, by an MR of `common-sets.toml` alone.
 - Each merge train merges what lands into every running experiment's
   branch and relocks the consumers' inputs of it; the branch moves then,
-  so fetch before more work on it. `swl bump` levels it too
+  so fetch before building it again. `swl bump` levels it too
   and moves its `swan-lake-next` inputs.
 - `promote` lands a running experiment: its branch brought level, its fork
   branches promoted, its inputs declared at `swan-lake-current…` again, its
@@ -47,13 +47,19 @@ swl experiment abandon [<experiment>] --dry-run
 
 In `swl status`, common's MR or checkout of a running experiment is
 `experiment (common-next of swan-lake)`, next `swl experiment promote`,
-waiting for the owner. Plain work on such a branch is still published
-with `swl publish`, which pushes it and writes no `swl.toml` entry; `land`
-and `refresh` refuse it.
+waiting for the owner.
+
+An experiment's branch holds only what swl writes: its inputs, its
+`flake.lock` and merges from master. Fix what the new dependencies break
+on master, in a workspace off master, so that it works with both the
+current and the experiment's dependencies (a version check, an option
+probe); the next train brings it in. `swl publish` refuses local commits
+or changes on the experiment's branch or a branch made from it; `swl
+status` flags them. A fix that cannot be conditional is the owner's.
 
 ## Joining a running experiment
 
-To work on one (a fix, ticket work), join its common MR:
+To build or inspect one, join its common MR:
 `swl start swan-lake-common#<MR>`, as `swl ls` and `swl status` name it.
 The workspace has the consumers that lock it and
 `swan-lake-common@common-next` on its branch, to build their machines

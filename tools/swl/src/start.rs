@@ -514,7 +514,7 @@ fn no_consumer_refusal(
         None => format!("swl start {COMMON_REPO}#<MR>, its MR of {branch}"),
     };
     anyhow!(
-        "{NoConsumer}; {branch} is the running experiment {}: to work on it, {join}",
+        "{NoConsumer}; {branch} is the running experiment {}: to build or inspect it, {join}",
         inputs
             .iter()
             .map(ToString::to_string)
@@ -1278,8 +1278,8 @@ mod tests {
             e.to_string(),
             format!(
                 "name at least one consumer checkout (a repo without @, e.g. swan-lake); \
-                 bump-all is the running experiment common-next of swan-lake: to work on it, \
-                 swl start {link}"
+                 bump-all is the running experiment common-next of swan-lake: to build or \
+                 inspect it, swl start {link}"
             )
         );
         let e = no_consumer_refusal(&["bump-all"], &running, |_| None);

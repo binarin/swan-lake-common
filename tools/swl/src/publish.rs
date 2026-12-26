@@ -5,11 +5,12 @@
 //! asked and written through its REST API with fj's login, never through
 //! `fj` itself.
 //!
-//! A checkout on a running experiment's branch of common
-//! ([`crate::experiment`]) is only pushed, and only when HEAD has each rev
-//! the consumers lock the experiment at: no MR is looked up or opened and
-//! no entry written, since the consumers lock the branch itself, and `swl
-//! land` refuses an entry of it.
+//! A checkout of common on a running experiment's branch, or on a branch
+//! made from one ([`crate::experiment`]), is not published: an
+//! experiment's branch holds only what swl writes, and fixes land on
+//! master. One with commits the experiment's branch on origin lacks is
+//! refused; one without is left alone, with no MR and no `swl.toml`
+//! entry, since the consumers lock the branch itself.
 //!
 //! A user who may not push branches (a bot's read-only account) publishes
 //! through Forgejo's AGit flow: when the forge refuses the push of a
@@ -24,7 +25,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::{
     bump::{COMMON_REPO, running_experiments},
     config::Config,
-    experiment::{ExperimentInput, RunningExperiments},
+    experiment::{FIX_ON_MASTER, RunningExperiments, UnderExperiment},
     forge::{
         ForgeWriter, PrExists, PrInfo, PrReader, PrState, agit_head_branch, agit_mr_of, agit_ref,
         is_agit_of, pull_ref, push_not_allowed,
@@ -329,41 +330,55 @@ fn refuse_stacked(
     )
 }
 
-/// Refuses to push a running experiment's branch whose HEAD lacks the rev
-/// that `input` locks: the branch would lose it, and the mirror with it.
-/// The rev, when not known here, is fetched with the branch.
-fn has_locked_rev(c: &Checkout, branch: &str, input: &ExperimentInput) -> Result<()> {
-    let Some(rev) = &input.rev else {
-        bail!(
-            "{}: {input} has no full locked rev, so whether {branch} keeps it is not known",
-            c.name
-        );
-    };
-    let known = || git_ok(&c.dir, &["cat-file", "-e", &format!("{rev}^{{commit}}")]).is_some();
-    if !known() {
-        let refspec = format!("refs/heads/{branch}");
+/// The running experiments, read once for the run.
+fn running<'a>(
+    read: &'a mut Option<RunningExperiments>,
+    config: &Config,
+    c: &Checkout,
+) -> Result<&'a RunningExperiments> {
+    if read.is_none() {
+        let running = running_experiments(config, &Fetcher::new(true), "swl publish")
+            .with_context(|| {
+                format!(
+                    "{}: cannot tell whether HEAD is on a running experiment's branch",
+                    c.name
+                )
+            })?;
+        *read = Some(running);
+    }
+    Ok(read.as_ref().expect("read above"))
+}
+
+/// For a checkout of common, the running experiment whose branch it is on
+/// or was made from ([`RunningExperiments::under`]), when HEAD is in that
+/// branch on origin: there is nothing to publish. Refuses one with commits
+/// that branch lacks, or uncommitted changes. The experiments' branches
+/// are fetched first.
+fn under_experiment(
+    c: &Checkout,
+    base: &str,
+    running: &RunningExperiments,
+) -> Result<Option<UnderExperiment>> {
+    for (b, _) in running.iter() {
+        let refspec = format!("+refs/heads/{b}:refs/remotes/origin/{b}");
         let _ = git(
             &c.dir,
             &["fetch", "--quiet", "--no-tags", "origin", &refspec],
         );
     }
-    if !known() {
+    let branch = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let Some(under) = running.under(&c.dir, branch.as_deref(), "origin", base) else {
+        return Ok(None);
+    };
+    let dirty = !git(&c.dir, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
+    if under.ahead || dirty {
         bail!(
-            "{}: {} that {input} locks is not known here, so whether {branch} keeps it is not \
-             known; fetch it first",
+            "{}: {}: swl publish does not publish work on an experiment; {FIX_ON_MASTER}",
             c.name,
-            short(rev)
+            under.local_work(branch.as_deref(), dirty)
         );
     }
-    if git_ok(&c.dir, &["merge-base", "--is-ancestor", rev, "HEAD"]).is_none() {
-        bail!(
-            "{}: HEAD does not contain {}, which {input} locks: pushing it would drop that rev \
-             from {branch} (merge it in first)",
-            c.name,
-            short(rev)
-        );
-    }
-    Ok(())
+    Ok(Some(under))
 }
 
 /// Pushes the branch and finds or opens its MR ([`find_or_open`]): through
@@ -806,39 +821,56 @@ pub fn run(
             );
             continue;
         }
+        if repo == COMMON_REPO {
+            let running = running(&mut experiments, config, checkout)?;
+            if let Some(under) = under_experiment(checkout, base, running)? {
+                let lock = match under.inputs.len() {
+                    1 => "locks",
+                    _ => "lock",
+                };
+                report.section(&checkout.name);
+                report.end(
+                    Tone::Plain,
+                    format!(
+                        "{}: HEAD is in {}, the running experiment {}, which {lock} the branch \
+                         itself, not a {MANIFEST_FILE} entry: none is written for {consumer}'s \
+                         {}; swl experiment promote lands its MR",
+                        checkout.name,
+                        under.remote_branch,
+                        under.inputs_text(),
+                        paths.join(", ")
+                    ),
+                );
+                continue;
+            }
+        }
         let mut branch = publishable(checkout, base)?;
         if let Some(w) = behind_warning(&branch.name, &checkout.dir, base) {
             report.section(&checkout.name);
             report.warn(format!("warning: {w}"));
         }
-        let experiment: Vec<ExperimentInput> = match repo == COMMON_REPO {
-            true => {
-                if experiments.is_none() {
-                    let read = running_experiments(config, &Fetcher::new(true), "swl publish")
-                        .with_context(|| {
-                            format!(
-                                "{}: cannot tell whether {} is a running experiment's branch",
-                                checkout.name, branch.name
-                            )
-                        })?;
-                    experiments = Some(read);
-                }
-                let running = experiments.as_ref().expect("read above");
-                running.of_mr(repo, &branch.name).to_vec()
-            }
-            false => Vec::new(),
-        };
-        for input in &experiment {
-            has_locked_rev(checkout, &branch.name, input)?;
-        }
-        if experiment.is_empty() {
-            agit_of_branch(checkout, repo, &mut branch, reader, writer)?;
-        }
+        agit_of_branch(checkout, repo, &mut branch, reader, writer)?;
         refuse_merged(checkout, repo, &branch, reader, writer)?;
         refuse_stacked(checkout, repo, &branch, reader, writer)?;
-        shared.push((checkout, repo.as_str(), paths, branch, experiment));
+        shared.push((checkout, repo.as_str(), paths, branch));
     }
     fetch_base(target, config.base_for(consumer))?;
+    if consumer == COMMON_REPO {
+        let running = running(&mut experiments, config, target)?;
+        if let Some(under) = under_experiment(target, config.base_for(consumer), running)? {
+            report.section(consumer);
+            report.end(
+                Tone::Plain,
+                format!(
+                    "{consumer}: HEAD is in {}, the running experiment {}: nothing to publish; \
+                     swl experiment promote lands its MR",
+                    under.remote_branch,
+                    under.inputs_text()
+                ),
+            );
+            return Ok(());
+        }
+    }
     let mut consumer_branch = publishable(target, config.base_for(consumer))?;
     agit_of_branch(target, consumer, &mut consumer_branch, reader, writer)?;
     refuse_merged(target, consumer, &consumer_branch, reader, writer)?;
@@ -853,13 +885,13 @@ pub fn run(
     // names the zwanenzang MR; those are published first.
     let parent_of = |path: &str| -> Option<usize> {
         let (parent, _) = path.rsplit_once('/')?;
-        shared.iter().position(|(_, _, paths, _, experiment)| {
-            experiment.is_empty() && paths.iter().any(|p| p == parent)
-        })
+        shared
+            .iter()
+            .position(|(_, _, paths, _)| paths.iter().any(|p| p == parent))
     };
     let parents: Vec<Vec<Option<usize>>> = shared
         .iter()
-        .map(|(_, _, paths, _, _)| paths.iter().map(|p| parent_of(p)).collect())
+        .map(|(_, _, paths, _)| paths.iter().map(|p| parent_of(p)).collect())
         .collect();
     let depth = |paths: &[String]| paths.iter().map(|p| p.matches('/').count()).max();
     let mut order: Vec<usize> = (0..shared.len()).collect();
@@ -870,28 +902,7 @@ pub fn run(
     let mut depends = String::new();
     let mut entries = false;
     for i in order {
-        let (checkout, repo, paths, branch, experiment) = &shared[i];
-        if !experiment.is_empty() {
-            push(report, checkout, branch)?;
-            let inputs: Vec<String> = experiment.iter().map(ToString::to_string).collect();
-            let lock = match inputs.len() {
-                1 => "locks",
-                _ => "lock",
-            };
-            report.end(
-                Tone::Plain,
-                format!(
-                    "{}: {} is the running experiment {}, which {lock} the branch itself, not \
-                     a {MANIFEST_FILE} entry: none is written for {consumer}'s {}; swl \
-                     experiment promote lands its MR",
-                    checkout.name,
-                    branch.name,
-                    inputs.join(", "),
-                    paths.join(", ")
-                ),
-            );
-            continue;
-        }
+        let (checkout, repo, paths, branch) = &shared[i];
         let own = nested.remove(&i).unwrap_or_default();
         let fresh = match own.is_empty() {
             true => None,
