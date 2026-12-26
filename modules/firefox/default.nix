@@ -1,4 +1,9 @@
-{ self, inputs, ... }:
+{
+  self,
+  inputs,
+  lib,
+  ...
+}:
 let
   orgCaptureAddonId = "org-capture-dev@binarin";
 
@@ -39,6 +44,39 @@ let
       amoSlug = "ublock-origin";
     };
     org-capture.id = orgCaptureAddonId;
+  };
+
+  # Firefox's id for an extension's toolbar button (makeWidgetId in
+  # ExtensionCommon.sys.mjs).
+  widgetId =
+    id:
+    lib.concatMapStrings (c: if builtins.match "[a-z0-9_-]" c != null then c else "_") (
+      lib.stringToCharacters (lib.toLower id)
+    )
+    + "-browser-action";
+
+  # Registry names for extension buttons, Firefox widget ids for the rest;
+  # "spring", "spacer" and "separator" are new special widgets.
+  defaultToolbar = {
+    navBar = [
+      "back-button"
+      "forward-button"
+      "stop-reload-button"
+      "spring"
+      "urlbar-container"
+      "alltabs-button"
+      "new-tab-button"
+      "spring"
+      "unified-extensions-button"
+      "bitwarden"
+      "tubearchivist-companion"
+      "downloads-button"
+      "sidebar-button"
+    ];
+    unpinned = [
+      "ublock-origin"
+      "youtube-recommended-videos"
+    ];
   };
 
   # null disables the command. Org Capture's keys repeat its manifest's
@@ -85,7 +123,7 @@ let
     in
     stdenvNoCC.mkDerivation {
       pname = "firefox-profile-setup";
-      version = "0.2.0";
+      version = "0.3.0";
       src = ../../tools/firefox-profile-setup;
       nativeBuildInputs = [ python ];
       buildInputs = [ python ];
@@ -93,7 +131,7 @@ let
       doCheck = true;
       checkPhase = ''
         runHook preCheck
-        python3 -m unittest -v test_firefox_profile_setup test_storage
+        python3 -m unittest -v test_firefox_profile_setup test_storage test_toolbar
         runHook postCheck
       '';
       # Python resolves the symlink, so the script finds moz_idb next to it.
@@ -312,6 +350,21 @@ in
                 writes into the profile. Commands left out keep what the profile has.
               '';
             };
+            options.toolbar = {
+              navBar = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                description = ''
+                  The nav-bar's buttons in order: extension names for their buttons,
+                  Firefox widget ids (such as `urlbar-container`) for the rest, and
+                  `spring`, `spacer` or `separator`. `firefox-profile-setup <profile>`
+                  moves them there; buttons not listed stay where they are.
+                '';
+              };
+              unpinned = lib.mkOption {
+                type = lib.types.listOf (lib.types.enum (lib.attrNames extensions));
+                description = "Extensions whose buttons stay in the extensions panel, in order.";
+              };
+            };
             options.extensionStorage = lib.mkOption {
               type = lib.types.submodule {
                 options = lib.mapAttrs (
@@ -340,6 +393,7 @@ in
               ];
               settings = lib.mapAttrs (_: lib.mkDefault) baseSettings;
               extensionShortcuts = lib.mapAttrs (_: lib.mapAttrs (_: lib.mkDefault)) defaultShortcuts;
+              toolbar = lib.mapAttrs (_: lib.mkDefault) defaultToolbar;
             };
           }
         );
@@ -404,6 +458,17 @@ in
                 inherit (extensions.${name}) id;
                 inherit values;
               }) (lib.filterAttrs (_: values: values != { }) profile.extensionStorage);
+              toolbar =
+                let
+                  widget = name: if extensions ? ${name} then widgetId extensions.${name}.id else name;
+                in
+                {
+                  nav-bar = map widget profile.toolbar.navBar;
+                  unified-extensions-area = map widget profile.toolbar.unpinned;
+                  # Restoring the tab strip's defaults would take new-tab-button
+                  # and alltabs-button from the nav-bar; userChrome.css hides it.
+                  TabsToolbar = [ "tabbrowser-tabs" ];
+                };
             }) config.programs.firefox.profiles;
           }
         );

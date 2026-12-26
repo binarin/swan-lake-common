@@ -147,6 +147,8 @@ pkgs.runCommand "firefox-profile-setup-test"
     grep -qx 'single-file: storage profile___Default_Settings__ set' report
     grep -qx 'tubearchivist-companion: storage access set' report
     grep -q '^single-file: storage needsAbsentSecret skipped, secret unavailable: ' report
+    grep -qx 'toolbar: nav-bar set' report
+    grep -qx 'toolbar: unified-extensions-area set' report
     cp "$dir/extension-settings.json" settings-after-first-run
     setup > report2
     cmp settings-after-first-run "$dir/extension-settings.json"
@@ -184,7 +186,7 @@ pkgs.runCommand "firefox-profile-setup-test"
       ff=
     }
 
-    check --quit --blank-pages
+    check --quit --blank-pages --toolbar
     # Firefox has moved storage.js into IndexedDB.
     uuid=$(python3 -c '
     import json, re, sys
@@ -203,8 +205,32 @@ pkgs.runCommand "firefox-profile-setup-test"
     grep -qx 'single-file: storage profile___Default_Settings__ set' report3
     grep -qx 'single-file: storage rewritten from IndexedDB' report3
     grep -qx 'tubearchivist-companion: storage access set (unchanged)' report3
+    # Firefox kept the layout as written.
+    grep -qx 'toolbar: nav-bar set (unchanged)' report3
+    grep -qx 'toolbar: unified-extensions-area set (unchanged)' report3
+    grep -qx 'toolbar: TabsToolbar set (unchanged)' report3
+    # A state Firefox wrote, rearranged as if by hand: the helper puts the
+    # declared buttons back.
+    python3 - "$dir/prefs.js" spec.json <<'EOF'
+    import json, re, sys
+    path, spec = sys.argv[1:]
+    first = json.load(open(spec))["profiles"][${builtins.toJSON profileName}]["toolbar"]["nav-bar"][0]
+    text = open(path).read()
+    pattern = r'user_pref\("browser\.uiCustomization\.state", (".*")\);'
+    state = json.loads(json.loads(re.search(pattern, text).group(1)))
+    nav = state["placements"]["nav-bar"]
+    nav.remove(first)
+    nav.append(first)
+    state["placements"]["unified-extensions-area"].reverse()
+    line = "user_pref(\"browser.uiCustomization.state\", %s);" % json.dumps(json.dumps(state))
+    open(path, "w").write(re.sub(pattern, lambda _: line, text))
+    EOF
+    setup | tee report3b
+    grep -qx 'toolbar: nav-bar set' report3b
+    grep -qx 'toolbar: unified-extensions-area set' report3b
+    grep -qx 'toolbar: TabsToolbar set (unchanged)' report3b
     [ ! -e "$idb" ] || { echo "IndexedDB of SingleFile not removed"; exit 1; }
-    check --quit --local ${lib.escapeShellArg singleFileId}=standInKept='"first-run"'
+    check --quit --toolbar --local ${lib.escapeShellArg singleFileId}=standInKept='"first-run"'
     [ -d "$idb" ] || { echo "storage.js not imported again"; exit 1; }
 
     setup > report4
