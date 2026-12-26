@@ -30,6 +30,14 @@ let
       amoSlug = "tubearchivist-companion";
       writableStorage = true;
     };
+    kagi-search = {
+      id = "search@kagi.com";
+      amoSlug = "kagi-search-for-firefox";
+    };
+    ublock-origin = {
+      id = "uBlock0@raymondhill.net";
+      amoSlug = "ublock-origin";
+    };
     org-capture.id = orgCaptureAddonId;
   };
 
