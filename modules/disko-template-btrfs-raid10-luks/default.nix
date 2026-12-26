@@ -354,7 +354,8 @@
 
         swanLake.encryptedRoot.luksDevices = map (d: d.luks) disks;
         disko.devices.disk = lib.listToAttrs (map (d: lib.nameValuePair d.name (disk d)) disks);
-        # disko names the device it formatted on, one of the disks.
+        # disko would mount the one disk it ran mkfs on; mount by the label,
+        # which every member carries.
         fileSystems = lib.genAttrs [ "/" "/nix" ] (_: {
           device = lib.mkForce "/dev/disk/by-label/${cfg.label}";
         });
@@ -542,8 +543,8 @@
           in
           {
             swanLake.btrfsRaid10.devices = vmDisks;
-            # The test's own disk names too, the same, which a str option
-            # does not merge.
+            # The test's disko disks get the same devices; disko's `device`
+            # is a plain str, hence mkForce.
             disko.devices.disk = lib.listToAttrs (
               lib.zipListsWith (
                 name: device: lib.nameValuePair name { device = lib.mkForce device; }

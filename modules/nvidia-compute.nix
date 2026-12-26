@@ -1,13 +1,12 @@
 { ... }:
 {
-  # The NVIDIA driver for CUDA on a headless machine: no X server or Wayland.
-  # By default no framebuffer of nvidia-drm either, so the console stays on
-  # whatever drives it at boot; with `consoleFramebuffer`, nvidia-drm takes
-  # the console over from the firmware's framebuffer when it loads, for a
-  # machine whose screen hangs off the NVIDIA GPU. The driver package is hardware.nvidia.package, its kernel
-  # module and its userspace in one: anything that uses the GPU from outside
-  # this system, such as a container given it, takes the userspace from that
-  # option, so that both are the same version.
+  # The NVIDIA driver for CUDA, without X or Wayland. By default nvidia-drm
+  # provides no framebuffer, so the console stays on whatever drives it at
+  # boot; `consoleFramebuffer` hands the console to nvidia-drm, for a screen
+  # on the NVIDIA GPU. The driver package is hardware.nvidia.package, its
+  # kernel module and its userspace in one: anything that uses the GPU from
+  # outside this system, such as a container given it, takes the userspace
+  # from that option, so that both are the same version.
   #
   # GPUs the driver must leave alone are claimed by pci-stub at boot, by
   # their vendor:device IDs, before the NVIDIA module loads.
