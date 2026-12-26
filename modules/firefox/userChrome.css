@@ -18,16 +18,32 @@
 }
 
 #main-window {
-  & #tabbrowser-tabpanels browser[type] {
-    border-radius: 10px 10px 10px 10px !important;
+  & #tabbrowser-tabpanels browser[type],
+  & #tabbrowser-tabpanels .browserStack::after {
     border: none !important;
     margin: var(--frame-gap) var(--frame-gap) var(--frame-gap) 0 !important;
   }
   /* With the sidebar open, its splitter makes the gap left of the page. */
-  & #tabbrowser-tabbox:not([sidebar-panel-open]) #tabbrowser-tabpanels browser[type] {
+  & #tabbrowser-tabbox:not([sidebar-panel-open]) #tabbrowser-tabpanels browser[type],
+  & #tabbrowser-tabbox:not([sidebar-panel-open]) #tabbrowser-tabpanels .browserStack::after {
     margin-inline-start: var(--frame-gap) !important;
   }
-  /* The page's margins and clipped corners show these. */
+  /* The page's rounded corners are painted over it rather than clipped out
+     of it. WebRender clips each item of the page separately, so a clip
+     lets the page's canvas, usually white, show through the antialiased
+     edge of whatever covers it. This overlay lies on the page's box, and
+     its shadow fills what lies outside the rounded edge with the gap
+     colour, antialiased once against the page as painted. */
+  & #tabbrowser-tabpanels .browserStack::after {
+    content: "";
+    grid-area: 1 / 1;
+    z-index: 1;
+    pointer-events: none;
+    border-radius: 10px;
+    box-shadow: 0 0 0 10px var(--toolbar-background-color);
+    clip-path: inset(0);
+  }
+  /* The page's margins show these. */
   & .browserSidebarContainer, .devtools-side-splitter {
     background-color: var(--toolbar-background-color) !important;
   }
