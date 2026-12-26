@@ -216,12 +216,15 @@ in
         "xpinstall.signatures.required" = false;
         "browser.aboutConfig.showWarning" = false;
         "browser.legacyUserProfileCustomizations.stylesheets" = true;
+        "browser.newtabpage.enabled" = false;
         "browser.search.suggest.enabled" = true;
         "browser.sessionstore.restore_on_demand" = true;
         "browser.sessionstore.restore_pinned_tabs_on_demand" = false;
+        "browser.startup.homepage" = "about:blank";
         "browser.startup.page" = 3;
         "browser.tabs.closeWindowWithLastTab" = false;
         "browser.tabs.hoverPreview.enabled" = true;
+        "browser.toolbars.bookmarks.visibility" = "never";
         "browser.urlbar.suggest.searches" = true;
         "devtools.chrome.enabled" = true;
         "devtools.debugger.prompt-connection" = false;

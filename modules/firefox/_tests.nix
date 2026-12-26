@@ -184,7 +184,7 @@ pkgs.runCommand "firefox-profile-setup-test"
       ff=
     }
 
-    check --quit
+    check --quit --blank-pages
     # Firefox has moved storage.js into IndexedDB.
     uuid=$(python3 -c '
     import json, re, sys
