@@ -1,6 +1,8 @@
 # -*- mode: nix; eval: (rainbow-mode 1); -*-
 # Zenburn as in zenburn-emacs (zenburn-theme.el). Each role follows the
-# face Emacs uses for the matching surface, named in its comment.
+# face Emacs uses for the matching surface, named in its comment, except
+# the backgrounds: they go from lighter outside to darker inside, the
+# toolbar on the default background and the sidebars and fields below it.
 let
   # With `#` so that rainbow-mode recognizes them; `-`/`+` are spelt
   # `_minus_`/`_plus_` so that the names work as attribute names everywhere.
@@ -59,16 +61,16 @@ in
   name = "Zenburn";
   inherit palette;
   roles = with palette; {
-    frame = bg_plus_1; # tab-bar
+    frame = bg_minus_1; # darker inside: Sidebery's body
     frameText = fg; # tab-bar-tab-inactive
-    toolbar = bg_minus_1; # mode-line
+    toolbar = bg; # default
     toolbarText = green_plus_1; # mode-line
     icons = green_plus_1; # mode-line
     attention = orange; # mode-line-highlight
     accent = yellow; # link, minibuffer-prompt
-    field = bg; # default: the minibuffer
+    field = bg_minus_05; # between toolbar and frame
     fieldFocus = bg; # default
-    fieldBorder = bg_plus_3; # window-divider
+    fieldBorder = bg; # default: no visible border
     text = fg; # default
     selection = bg_minus_1; # region
     selectionText = fg; # region keeps the default foreground
@@ -82,7 +84,7 @@ in
     popupHighlight = bg_minus_1; # company-tooltip-selection, corfu-current
     border = bg_plus_3; # window-divider
     separator = bg_plus_3; # window-divider
-    contentSeparator = bg_minus_1; # mode-line: no line under it
+    contentSeparator = bg; # default: no line under the toolbar
     page = bg; # default
   };
 }
