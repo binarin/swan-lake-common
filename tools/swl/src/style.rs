@@ -212,6 +212,8 @@ static AT_ONCE: Mutex<Option<Vec<String>>> = Mutex::new(None);
 /// display redraws over what reaches the terminal otherwise, and which
 /// shows them with the run's lines.
 pub fn captured_at_once<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    #[cfg(test)]
+    let _one_at_a_time = tests::at_once_turn();
     let at_once = || AT_ONCE.lock().unwrap_or_else(PoisonError::into_inner);
     let outer = at_once().replace(Vec::new());
     let answer = f();
@@ -251,7 +253,36 @@ pub fn replay(lines: Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, sync::MutexGuard};
+
     use super::*;
+
+    static AT_ONCE_TURN: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static AT_ONCE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Held for the outermost [`captured_at_once`] on a thread. Tests run
+    /// in parallel and share the one [`AT_ONCE`] slot, so without it a
+    /// capture in another test can swap the slot and take this one's lines.
+    pub(super) struct AtOnceTurn {
+        _turn: Option<MutexGuard<'static, ()>>,
+    }
+
+    pub(super) fn at_once_turn() -> AtOnceTurn {
+        let depth = AT_ONCE_DEPTH.with(|d| d.replace(d.get() + 1));
+        AtOnceTurn {
+            _turn: (depth == 0)
+                .then(|| AT_ONCE_TURN.lock().unwrap_or_else(PoisonError::into_inner)),
+        }
+    }
+
+    impl Drop for AtOnceTurn {
+        fn drop(&mut self) {
+            AT_ONCE_DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
 
     #[test]
     fn painted_text_strips_to_the_plain_text() {
