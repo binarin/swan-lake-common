@@ -16,7 +16,7 @@ pub(crate) mod opt;
 pub(crate) mod promote;
 pub(crate) mod start;
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, path::Path};
 
 use serde_json::Value;
 
@@ -24,7 +24,7 @@ use crate::{
     bump::{COMMON_REPO, base_branch},
     common_next::{CommonRoot, common_roots},
     config::Config,
-    git::is_rev,
+    git::{git_ok, is_rev},
     pin_policy,
 };
 
@@ -179,7 +179,121 @@ impl RunningExperiments {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Vec<ExperimentInput>)> {
         self.0.iter()
     }
+
+    /// The running experiment that the checkout of common in `dir`, on
+    /// `branch` (`None` when detached), is on or was made from: its branch
+    /// is `branch`, or the merge base of HEAD and `<remote>/<experiment>`
+    /// is not in `base` (`origin/master`). Nothing when `base` is not known
+    /// here.
+    pub(crate) fn under(
+        &self,
+        dir: &Path,
+        branch: Option<&str>,
+        remote: &str,
+        base: &str,
+    ) -> Option<UnderExperiment> {
+        let tip = |b: &str| format!("refs/remotes/{remote}/{b}");
+        let known = |r: &str| {
+            git_ok(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{r}^{{commit}}"),
+                ],
+            )
+            .is_some()
+        };
+        let ahead = |b: &str| {
+            let tip = tip(b);
+            !known(&tip) || git_ok(dir, &["merge-base", "--is-ancestor", "HEAD", &tip]).is_none()
+        };
+        let found = |b: &str, inputs: &[ExperimentInput], forked| UnderExperiment {
+            branch: b.to_string(),
+            remote_branch: format!("{remote}/{b}"),
+            inputs: inputs.to_vec(),
+            forked,
+            ahead: ahead(b),
+        };
+        if let Some((b, inputs)) = branch.and_then(|b| self.0.get_key_value(b)) {
+            return Some(found(b, inputs, false));
+        }
+        if !known(base) {
+            return None;
+        }
+        self.0.iter().find_map(|(b, inputs)| {
+            let tip = tip(b);
+            if !known(&tip) {
+                return None;
+            }
+            let mb = git_ok(dir, &["merge-base", "HEAD", &tip])?;
+            git_ok(dir, &["merge-base", "--is-ancestor", &mb, base])
+                .is_none()
+                .then(|| found(b, inputs, true))
+        })
+    }
 }
+
+/// A checkout of common on a running experiment's branch, or on a branch
+/// made from it ([`RunningExperiments::under`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnderExperiment {
+    /// The experiment's branch.
+    pub(crate) branch: String,
+    /// It on the remote: `origin/<branch>`.
+    pub(crate) remote_branch: String,
+    pub(crate) inputs: Vec<ExperimentInput>,
+    /// On another branch, made from the experiment's.
+    pub(crate) forked: bool,
+    /// HEAD has commits that the experiment's branch on the remote lacks
+    /// (all of them when that branch is not known here).
+    pub(crate) ahead: bool,
+}
+
+impl UnderExperiment {
+    /// `common-next of swan-lake, …`.
+    pub(crate) fn inputs_text(&self) -> String {
+        self.inputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// What a checkout on `branch` with commits of its own (or `dirty`
+    /// with uncommitted changes) is: `<branch> is the running experiment
+    /// …`, or `<branch> is made from <experiment>, the running experiment
+    /// …`, and what HEAD has.
+    pub(crate) fn local_work(&self, branch: Option<&str>, dirty: bool) -> String {
+        let what = match (self.forked, branch) {
+            (false, _) => format!(
+                "{} is the running experiment {}",
+                self.branch,
+                self.inputs_text()
+            ),
+            (true, b) => format!(
+                "{} is made from {}, the running experiment {}",
+                b.unwrap_or("HEAD"),
+                self.branch,
+                self.inputs_text()
+            ),
+        };
+        let r = &self.remote_branch;
+        let has = match (self.ahead, dirty) {
+            (true, true) => format!("commits not on {r} and uncommitted changes"),
+            (true, false) => format!("commits not on {r}"),
+            (false, _) => "uncommitted changes".to_string(),
+        };
+        format!("{what}, and has {has}")
+    }
+}
+
+/// Why work on a running experiment's branch is not published: the
+/// experiment's branch holds only what swl writes, and fixes go to master.
+pub(crate) const FIX_ON_MASTER: &str = "an experiment's branch carries only its bump: make the \
+     fix on master instead, in a workspace off master, conditional where the experiment's \
+     dependencies differ; the next merge train brings it into the experiment";
 
 #[cfg(test)]
 mod tests {

@@ -24,8 +24,9 @@ consumer branch that changes `flake.lock`, and a remote branch that HEAD
 does not contain: it never force-pushes, so fetch and rebase or merge
 first. It refuses a branch whose MR merged without these commits (they
 predate a rebase): put new work on a new branch, in a new workspace. It
-refuses a branch whose open MR merges into another branch (stacked). It
-needs fj's login (`swl agent-hooks show-document forge`). Without write
+refuses a branch whose open MR merges into another branch (stacked), and
+local work on a running experiment's branch or one made from it (`swl
+agent-hooks show-document experiment`). It needs fj's login (`swl agent-hooks show-document forge`). Without write
 access, MRs go through AGit (`refs/for/<base>/<branch>`).
 
 Rerun it after new commits: it finds the existing MRs, pushes only what
@@ -60,14 +61,11 @@ mr = 24
   common's train head, `swl.toml` dropped) with one CI round; once all
   are green, each master lands at its train head. A shared change boards
   whole or not at all; queuing is the go-ahead for its `WIP:` drafts,
-  which the lander marks ready
-  as they board (title without the prefix); a draft without `WIP:`
-  leaves the change out until someone marks it ready. Changes
-  queued with `--direct` land on their own. A change
-  that stops stays in the queue (`swl ls`). `swl land --all` queues
-  every change that waits only on the owner or CI (`WIP:` drafts too):
-  publish only what is meant to land. The lander moves the views to
-  master after each landing. Not for agents: report the MRs and stop;
+  which the lander marks ready as they board; a draft without `WIP:`
+  leaves the change out until someone marks it ready. A change that
+  stops stays in the queue (`swl ls`). `swl land --all` queues every
+  change that waits only on the owner or CI (`WIP:` drafts too):
+  publish only what is meant to land. Not for agents: report the MRs and stop;
   never push `swl-train*/*` or touch the train MRs.
 
 ## After publishing

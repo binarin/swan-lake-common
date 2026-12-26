@@ -74,8 +74,9 @@ swl start swan-lake#12
 `swl start swan-lake-common#<MR>` of a running experiment gives, not
 common alone, each consumer whose base locks it (on the workspace's
 branch) and `swan-lake-common@<input>` on its branch, so they build
-against it. One workspace per experiment, its branch's name, holds all
-work on it; publish with `swl publish <consumer>`.
+against it. One workspace per experiment, its branch's name, is for
+building and inspecting; fixes go to master (`swl agent-hooks
+show-document experiment`).
 
 Joining needs the forge for MR state; private consumer repos need fj's
 login (`swl agent-hooks show-document forge`).

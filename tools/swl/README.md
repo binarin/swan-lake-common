@@ -884,18 +884,20 @@ after the branch as for any join, holds each consumer whose base locks it,
 on the workspace's branch (new at its base), and one
 `swan-lake-common@<input>` checkout on the experiment's branch, named
 after the input that locks it (`common-next`): only that checkout
-overrides the input, so the consumers' machines build against the work on
-the experiment. It says so first: `swan-lake-common#<MR> is the running
+overrides the input, so the consumers' machines build against the
+experiment. It says so first: `swan-lake-common#<MR> is the running
 experiment common-next of swan-lake: its consumers, and
 swan-lake-common@common-next on <branch>`. Consumers that lock the branch
-as different inputs are refused, naming them. Work there is published
-from the consumer (`swl publish swan-lake`), which pushes the experiment's
-branch and writes no entry for it.
+as different inputs are refused, naming them. The workspace is for
+building and inspecting the experiment; nothing is published from it:
+`swl publish` refuses commits on the experiment's branch (see `swl
+publish` under [Manifest and landing](#manifest-and-landing)), and fixes
+go to master (see [Experiment](#experiment)).
 
 `swl start NAME` without a consumer is refused; when `NAME` (or
 `--branch`) is a running experiment's branch, the refusal names the join:
-`…; <branch> is the running experiment common-next of swan-lake: to work
-on it, swl start swan-lake-common#<MR>`.
+`…; <branch> is the running experiment common-next of swan-lake: to build
+or inspect it, swl start swan-lake-common#<MR>`.
 
 ## Progress output
 
@@ -1214,21 +1216,26 @@ see [Landing](#landing)), open or merged, is `experiment (<input> of
 <consumer>, …)`, e.g. `experiment (common-next of swan-lake)`, next `swl
 experiment promote` (owner), whatever its CI or base: not `publish`,
 `refresh`, `merge` or `land`, none of which takes it further (`land` and
-`refresh` refuse it, `publish` only pushes the branch); a detail line says
+`refresh` refuse it, `publish` publishes nothing for it); a detail line says
 `<repo>#<n> is the running experiment <input> of <consumer>: swl
 experiment promote lands it, not swl land`, and, when a consumer's base
-locks it, `; to work on it: swl start <repo>#<n>` (see [Joining a running
-experiment](#joining-a-running-experiment)). So is a shared checkout of
-common on such a branch without an entry (as `swl publish` leaves it: it
-writes none for it), with or without an MR, its detail line naming `the
-branch <branch>`; and a consumer does not count that checkout as changed
-without an entry, so a consumer at its base stays `no change` or `not a
-change`. A checkout on the experiment's branch whose HEAD the remote
-branch does not have (or that has no remote branch) is still `experiment`,
-but its next step is `git push origin <branch>` (anyone), with a detail
-line `<branch> has commits not on origin: push them; swl experiment
-promote works from the forge`; with uncommitted changes, `commit, then git
-push origin <branch>`. A consumer MR whose entry it is (an entry written
+locks it, `; to build or inspect it: swl start <repo>#<n>` (see [Joining
+a running experiment](#joining-a-running-experiment)). So is a checkout of
+common (shared, or common alone) on such a branch, or on a branch made
+from it (its merge base with the experiment's remote branch not in the
+base), with or without an MR, its detail line naming `the branch
+<experiment branch>`; and a consumer does not count that checkout as
+changed without an entry, so a consumer at its base stays `no change` or
+`not a change`. Such a checkout whose HEAD has commits that the
+experiment's remote branch lacks (all of them when it is not known), or
+that has uncommitted changes, is still `experiment`, but its next step is
+`fix it on master instead (swl publish refuses local work on an
+experiment)` (anyone), with a detail line `<branch> is the running
+experiment <input> of <consumer>, and has commits not on origin/<branch>:
+local work on an experiment, which swl publish refuses; fix it on master
+instead` (`<branch> is made from <experiment branch>, the running
+experiment …` for a branch made from it; `and has uncommitted changes`
+for those). A consumer MR whose entry it is (an entry written
 by an older swl, or by hand) waits for it (`wait for <repo>#<n> (swl
 experiment promote)`, owner). To tell, `status` reads each configured
 consumer's base `flake.lock`, as `swl bump` does (fetching their remotes),
@@ -1281,8 +1288,8 @@ The next steps are `swl publish <consumer>` (anyone), `mark <repo>#N ready`
 wait for CI (nobody), `merge <repo>#N` (owner), `swl land` (owner) for a
 `WIP:` draft with green CI (the lander marks it ready as it boards),
 `promote <branch>` (owner), `swl experiment promote` (owner) for a running
-experiment's MR or branch (`git push origin <branch>`, anyone, while the
-forge lacks its work), `swl refresh` (anyone), `swl land` (owner: only the
+experiment's MR or branch (`fix it on master instead`, anyone, for local
+work on it), `swl refresh` (anyone), `swl land` (owner: only the
 owner lands, also a local landing commit to push), `open the MR`
 (anyone) and `request merge when checks succeed` (owner) once the landing
 is pushed (`fix CI`, anyone, while it fails), and `close <consumer>#N`
@@ -2015,22 +2022,35 @@ From a workspace, for the consumer checkout `<consumer>`:
 4. Push the consumer branch and find or open its MR (not a draft; the body
    lists the dependencies).
 
-A shared checkout of common on a running experiment's branch (see
-[Landing](#landing)) is pushed as in 1, and nothing else: no MR is looked
-up or opened and no entry is written, since the experiment's inputs lock
-the branch itself, not a `swl.toml` entry, and `swl land` refuses such an
-entry. Its section ends `<branch> is the running experiment <input> of
-<consumer>, which locks the branch itself, not a swl.toml entry: none is
-written for <consumer>'s <input paths>; swl experiment promote lands its
-MR`. Its HEAD must contain the rev each such input locks (its lock node's
-`locked.rev`, fetched with the branch when not known here): otherwise the
-branch would lose it, and `publish` refuses before anything is pushed,
-`HEAD does not contain <rev>, which <input> of <consumer> locks: pushing
-it would drop that rev from <branch> (merge it in first)`. To tell, it
-reads each configured consumer's base `flake.lock` (fetching their
-remotes), as `swl status` does; when that fails, `publish` fails before
-anything is pushed. An entry that already names such an MR is left as it
-is (`publish` removes no entry): remove it by hand.
+A checkout of common on a running experiment's branch (see
+[Landing](#landing)), or on a branch made from it (its merge base with
+`origin/<experiment branch>` not in the base), is not published: an
+experiment's branch holds only what swl writes, and fixes land on master
+(see [Experiment](#experiment)). This holds for a shared checkout of
+common and for common alone (`swl publish swan-lake-common`). Each
+running experiment's branch is fetched first. When HEAD has commits that
+`origin/<experiment branch>` lacks, or the checkout has uncommitted
+changes, `publish` refuses before anything is pushed: `<branch> is the
+running experiment <input> of <consumer>, and has commits not on
+origin/<branch>: swl publish does not publish work on an experiment; an
+experiment's branch carries only its bump: make the fix on master
+instead, in a workspace off master, conditional where the experiment's
+dependencies differ; the next merge train brings it into the experiment`
+(`<branch> is made from <experiment branch>, the running experiment …`
+for a branch made from it). Otherwise nothing is pushed for it, no MR is
+looked up or opened and no entry is written, since the experiment's
+inputs lock the branch itself, not a `swl.toml` entry, and `swl land`
+refuses such an entry. A shared checkout's section ends `HEAD is in
+origin/<branch>, the running experiment <input> of <consumer>, which
+locks the branch itself, not a swl.toml entry: none is written for
+<consumer>'s <input paths>; swl experiment promote lands its MR`; common
+alone ends the run with `HEAD is in origin/<branch>, the running
+experiment <input> of <consumer>: nothing to publish; swl experiment
+promote lands its MR`. To tell, it reads each configured consumer's base
+`flake.lock` (fetching their remotes), as `swl status` does; when that
+fails, `publish` fails before anything is pushed. An entry that already
+names such an MR is left as it is (`publish` removes no entry): remove it
+by hand.
 
 Everything is checked before anything is pushed. Refused: a branch that is
 not on `origin`, with commits outside the base, whose MR, looked up as
@@ -2835,8 +2855,8 @@ has a checkout on a running experiment's branch (see [Status](#status))
 stops at that row's step instead of suggesting `swl publish`:
 `<checkout>: the branch <branch> is the running experiment <input> of
 <consumer>: swl experiment promote lands it, not swl land; next: swl
-experiment promote`, for the owner (exit 3), or `next: git push origin
-<branch>`, for anyone (exit 4), while the forge lacks its work. When the
+experiment promote`, for the owner (exit 3), or `next: fix it on master
+instead (…)`, for anyone (exit 4), for local work on it. When the
 consumers' bases cannot be read, whether an MR of common is an experiment
 is not known: its row is `unknown` (see [Status](#status)), and `land`
 stops there, waiting for nobody. A merged MR whose branch was deleted by
@@ -4187,8 +4207,16 @@ its own inputs may point at forks' `swan-lake-next/<X>` branches (see
 CI round, and relocks its consumers' inputs (see [Merge
 trains](#merge-trains)); `swl bump` levels it too, and moves its
 `swan-lake-next/<X>` inputs forward (see [Bump](#bump)). Since the train
-pushes its branch, fetch before more work on it.
-To work on a running experiment, join its common MR: `swl start
+pushes its branch, fetch before building it again.
+The branch holds only what swl writes: its input declarations, its
+`flake.lock` and those merges from master. A fix for what the new
+dependencies break lands on master, written so that it works with both
+the current and the experiment's dependencies (a version check, an option
+or attribute probe), and reaches the experiment with the next train;
+`swl publish` refuses commits on the experiment's branch or a branch made
+from it, and `swl status` flags them (see [Status](#status)). A fix that
+cannot be made conditional is pushed to the branch by the owner, by hand.
+To build or inspect a running experiment, join its common MR: `swl start
 swan-lake-common#<MR>` gives the consumers that lock it and a
 `swan-lake-common@<input>` checkout on its branch (see [Joining a running
 experiment](#joining-a-running-experiment)).
