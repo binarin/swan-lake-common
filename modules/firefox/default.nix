@@ -108,13 +108,23 @@ let
     "browser.legacyUserProfileCustomizations.stylesheets" = true;
     "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
     "browser.toolbars.bookmarks.visibility" = "never";
-    # The built-in theme following the system colour scheme, which the
-    # next pref forces to dark. It must be an int: Firefox ignores a bool.
-    "extensions.activeThemeID" = "default-theme@mozilla.org";
+    # Pages and built-in pages in dark mode. It must be an int: Firefox
+    # ignores a bool.
     "ui.systemUsesDarkTheme" = 1;
     "sidebar.revamp" = true;
     "sidebar.verticalTabs" = false;
   };
+
+  theme = import ./_theme.nix;
+
+  # The id of a profile's generated theme.
+  themeId =
+    profile:
+    "profile-theme-${
+      lib.concatMapStrings (c: if builtins.match "[A-Za-z0-9._-]" c != null then c else "-") (
+        lib.stringToCharacters profile
+      )
+    }@binarin";
 
   firefoxProfileSetupFn =
     {
@@ -204,8 +214,13 @@ in
 
       ciMatrixSystems = [ "test-firefox-profile-setup" ];
       tests.firefox-ui = import ./_ui-test.nix {
-        inherit pkgs frameSettings;
+        inherit pkgs frameSettings theme;
         sidebarId = extensions.sidebery.id;
+      };
+      tests.firefox-profile-themes = import ./_theme-tests.nix {
+        inherit pkgs inputs themeId;
+        inherit (self.lib) colourSchemes;
+        module = self.homeModules.firefox;
       };
       tests.firefox-profile-setup = import ./_tests.nix {
         inherit
@@ -326,9 +341,60 @@ in
     {
       key = "swan-lake-common.modules.home.firefox";
 
-      # stylix.fonts supplies the font settings.
       imports = [
+        # stylix.fonts supplies the font settings.
         self.homeModules.stylix
+        {
+          options.programs.firefox.profiles = lib.mkOption {
+            type = lib.types.attrsOf (
+              lib.types.submodule (
+                { name, config, ... }:
+                {
+                  options.colourScheme = lib.mkOption {
+                    type =
+                      let
+                        colour = lib.types.strMatching "#[0-9a-fA-F]{6}";
+                        scheme = lib.types.submodule {
+                          options.name = lib.mkOption {
+                            type = lib.types.str;
+                            description = "The theme's name in Firefox.";
+                          };
+                          options.palette = lib.mkOption {
+                            type = lib.types.attrsOf colour;
+                            default = { };
+                            description = "The scheme's colours by name.";
+                          };
+                          options.roles = lib.mapAttrs (
+                            _: description:
+                            lib.mkOption {
+                              type = colour;
+                              inherit description;
+                            }
+                          ) theme.roles;
+                        };
+                      in
+                      lib.types.coercedTo (lib.types.enum (lib.attrNames self.lib.colourSchemes)) (
+                        n: self.lib.colourSchemes.${n}
+                      ) scheme;
+                    default = "zenburn";
+                    description = ''
+                      The profile's colours: a name in swan-lake-common's colour
+                      schemes, or a scheme. The profile gets an extension that
+                      applies a theme generated from it, installed in that
+                      profile only.
+                    '';
+                  };
+                  config.extensions.packages = [
+                    (theme.package pkgs {
+                      id = themeId name;
+                      inherit (config.colourScheme) name roles;
+                    })
+                  ];
+                }
+              )
+            );
+          };
+        }
       ];
 
       # Extends home-manager's profile submodule, so the base applies to

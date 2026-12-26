@@ -1,10 +1,12 @@
 """Screenshots the browser frame in every sidebar state and checks it.
 
 Usage: ui_test.py PORT OUTDIR --sidebar-id ID --page-colour HEX --sidebar-colour HEX
+                  --toolbar-colour HEX
 
-Firefox runs with the page fixture in its only tab and the stand-in
-sidebar extension installed. For each state it writes OUTDIR/<state>.png
-and OUTDIR/<state>.json (the chrome layout and the failures), prints a
+Firefox runs with the page fixture in its only tab, the stand-in sidebar
+extension installed and a generated theme selected, whose toolbar colour
+is --toolbar-colour. For each state it writes OUTDIR/<state>.png and
+OUTDIR/<state>.json (the chrome layout and the failures), prints a
 line per state and exits non-zero if any state failed.
 """
 
@@ -148,6 +150,7 @@ def main():
     parser.add_argument("--sidebar-id", required=True)
     parser.add_argument("--page-colour", type=rgb, required=True)
     parser.add_argument("--sidebar-colour", type=rgb, required=True)
+    parser.add_argument("--toolbar-colour", type=rgb, required=True)
     args = parser.parse_args()
     args.outdir.mkdir(parents=True, exist_ok=True)
 
@@ -166,6 +169,12 @@ def main():
         (args.outdir / f"{name}.png").write_bytes(png)
         img = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
         base, gaps, failures = frame_check.check_window(img, layout, args.page_colour, args.sidebar_colour)
+        if not frame_check.close(base, args.toolbar_colour):
+            failures.insert(
+                0,
+                f"theme: the toolbar is {frame_check.hexcolour(base)}, "
+                f"want the theme's {frame_check.hexcolour(args.toolbar_colour)}",
+            )
         report = {
             "state": name,
             "base": frame_check.hexcolour(base),
