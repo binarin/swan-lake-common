@@ -1223,7 +1223,8 @@ fn joining_a_running_experiments_common_mr_gives_its_consumers_and_its_input_che
         &f.swl_env(&work, &["start", branch], &login),
         2,
         "name at least one consumer checkout (a repo without @, e.g. swan-lake); bump-all is the \
-         running experiment common-next of swan-lake: to work on it, swl start swan-lake-common#1",
+         running experiment common-next of swan-lake: to build or inspect it, swl start \
+         swan-lake-common#1",
     );
     assert!(!work.join(branch).exists());
 
@@ -1258,7 +1259,7 @@ fn joining_a_running_experiments_common_mr_gives_its_consumers_and_its_input_che
     // swl status names the join on the experiment's detail line.
     let status = stdout(&f.swl_env(&work, &["status", "swan-lake-common#1"], &login));
     assert!(
-        status.contains("; to work on it: swl start swan-lake-common#1"),
+        status.contains("; to build or inspect it: swl start swan-lake-common#1"),
         "{status}"
     );
 

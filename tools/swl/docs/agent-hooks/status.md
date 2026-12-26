@@ -45,7 +45,9 @@ The stages, from least to most advanced:
   does); then `landed`.
 - `MR stacked onto <branch>`: report it.
 - `experiment (<input> of <consumer>, ...)`: common's MR of a running
-  experiment (`swl agent-hooks show-document experiment`).
+  experiment, or a checkout on (or made from) its branch (`swl
+  agent-hooks show-document experiment`); with local work, next `fix it
+  on master instead`.
 - `landed`: done; the workspace can go (`swl ws remove`). A promoted
   shared checkout is landed once each consumer's base (`origin/master`)
   locks a rev that has its HEAD, even if the workspace's consumer
@@ -79,8 +81,7 @@ All work in progress, from anywhere:
 - the owner's lander queue (`swl land`): each change's stage, such as
   `in train` or `stopped (owner)`. Any swl command may start the
   lander. One that cannot start (no fj login, say)
-  warns why, also under the queue; swl retries it in ten minutes,
-  `swl land` at once.
+  warns why, also under the queue.
 
 It fetches every source and asks the forge;
 `--no-fetch` reads local workspaces and refs only. An unreachable forge
@@ -96,6 +97,5 @@ uncommitted changes:
   SL-0060-foo  swan-lake sl-0060-foo +1 dirty  swan-lake-common sl-0060-foo +2
 ```
 
-Use `swl ls` or `swl status` for where a change stands. Output without
-colour (a pipe) ends each MR line with its URL. Both take `--follow`
-(`swl agent-hooks show-document follow`).
+Output without colour (a pipe) ends each MR line with its URL. Both take
+`--follow` (`swl agent-hooks show-document follow`).

@@ -32,7 +32,7 @@ use crate::{
     common_next::{self, CommonLocks},
     config::Config,
     env::shell_quote,
-    experiment::{ExperimentInput, RunningExperiments},
+    experiment::{ExperimentInput, RunningExperiments, UnderExperiment},
     forge::{
         CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState, agit_mr_of,
         has_wip_title, pull_ref,
@@ -648,7 +648,30 @@ fn mr_head_ref(read: &MrRead) -> Option<&str> {
 const RUNNING_EXPERIMENT: &str = " is the running experiment ";
 
 /// What [`experiment_detail`] says before the `swl start` that joins it.
-const JOIN_EXPERIMENT: &str = "; to work on it: ";
+const JOIN_EXPERIMENT: &str = "; to build or inspect it: ";
+
+/// The next step of a checkout with local work on a running experiment's
+/// branch, or a branch made from one ([`local_work_detail`]).
+const FIX_ON_MASTER_NEXT: &str = "fix it on master instead (swl publish refuses local work on an \
+                                  experiment)";
+
+/// The detail line of a checkout with local work (`branch`, `dirty`) on a
+/// running experiment: what it has, and that it belongs on master.
+fn local_work_detail(under: &UnderExperiment, branch: Option<&str>, dirty: bool) -> String {
+    format!(
+        "{}: local work on an experiment, which swl publish refuses; fix it on master instead",
+        under.local_work(branch, dirty)
+    )
+}
+
+/// The verdict of a checkout with local work on a running experiment.
+fn local_work_verdict(inputs: Vec<ExperimentInput>) -> Verdict {
+    Verdict {
+        next: FIX_ON_MASTER_NEXT.to_string(),
+        waits: Waits::Anyone,
+        ..experiment_verdict(inputs)
+    }
+}
 
 /// The detail line of common's MR (`which`, `<repo>#<n>`) or branch
 /// (`the branch <branch>`) of a running experiment. For its MR (`mr`),
@@ -1443,15 +1466,38 @@ impl Ctx<'_> {
         if repo != COMMON_REPO {
             return Ok(Vec::new());
         }
-        let experiments = self
-            .experiments
+        Ok(self.running()?.of_mr(repo, branch).to_vec())
+    }
+
+    /// The running experiments, read once, for the first MR or checkout
+    /// of common.
+    fn running(&self) -> Result<&RunningExperiments> {
+        self.experiments
             .get_or_init(|| {
                 running_experiments(self.config, self.fetcher, "swl status")
                     .map_err(|e| format!("{e:#}"))
             })
             .as_ref()
-            .map_err(|e| anyhow!("cannot tell whether it is a running experiment: {e}"))?;
-        Ok(experiments.of_mr(repo, branch).to_vec())
+            .map_err(|e| anyhow!("cannot tell whether it is a running experiment: {e}"))
+    }
+
+    /// The running experiment that `repo`'s checkout in `dir`, on `branch`,
+    /// is on or was made from ([`RunningExperiments::under`]), as `dir`'s
+    /// remote-tracking refs say; none unless `repo` is common. An error as
+    /// for [`Ctx::experiment`].
+    fn under_experiment(
+        &self,
+        repo: &str,
+        dir: &Path,
+        branch: Option<&str>,
+    ) -> Result<Option<UnderExperiment>> {
+        if repo != COMMON_REPO {
+            return Ok(None);
+        }
+        let base = self.config.base_for(repo);
+        let remote = base_remote(dir, base)?;
+        let remote = remote.as_deref().unwrap_or("origin");
+        Ok(self.running()?.under(dir, branch, remote, base))
     }
 
     fn declared(&self, src: &FlakeSource, input: &str) -> Result<Declared, String> {
@@ -2165,9 +2211,7 @@ fn shared_row(
         let stacked = ctx.stacked(repo, base_branch, &mr, unlanded_branch, &mut details);
         // Its MR's head branch, else the checkout's branch: a running
         // experiment's branch has no swl.toml entry (`swl publish` writes
-        // none): the consumers lock the branch itself. `on_experiment`: the
-        // checkout is on that branch.
-        let mut on_experiment = false;
+        // none): the consumers lock the branch itself.
         let mut experiment = match &mr {
             MrFacts::Read { number, read } => {
                 let inputs = if read.unmerged_info().is_some_and(PrInfo::do_not_land) {
@@ -2178,28 +2222,35 @@ fn shared_row(
                 if !inputs.is_empty() {
                     let mr = MrRef::new(repo, *number);
                     details.push(experiment_detail(&mr.link(), Some(&mr), &inputs));
-                    on_experiment = branch.is_some() && mr_head_ref(read) == branch.as_deref();
                 }
                 inputs
             }
             _ => Vec::new(),
         };
-        // Unknown for the branch alone: a detail line, the row as it is
-        // (`land` reads only MRs).
+        // The experiment the checkout is on, or made its branch from.
+        // Unknown: a detail line, the row as it is (`land` reads only MRs).
         let held = own_hold(repo, &mr);
-        if held.is_none()
-            && experiment.is_empty()
-            && let Some(b) = &branch
-        {
-            match ctx.experiment_branch(repo, b) {
-                Ok(inputs) if inputs.is_empty() => {}
-                Ok(inputs) => {
-                    details.push(experiment_detail(&format!("the branch {b}"), None, &inputs));
-                    experiment = inputs;
-                    on_experiment = true;
+        let under = match held {
+            Some(_) => None,
+            None if head_in_base => None,
+            None => match ctx.under_experiment(repo, &c.dir, branch.as_deref()) {
+                Ok(under) => under,
+                Err(e) => {
+                    let which = branch.as_deref().unwrap_or("HEAD");
+                    details.push(format!("the branch {which}: {e:#}"));
+                    None
                 }
-                Err(e) => details.push(format!("the branch {b}: {e:#}")),
-            }
+            },
+        };
+        if let Some(u) = &under
+            && experiment.is_empty()
+        {
+            details.push(experiment_detail(
+                &format!("the branch {}", u.branch),
+                None,
+                &u.inputs,
+            ));
+            experiment = u.inputs.clone();
         }
         if let (Some(r), Some(b), Some(rh)) = (&remote, &branch, &remote_head)
             && *rh != head
@@ -2211,35 +2262,13 @@ fn shared_row(
             MrFacts::Read { number, .. } => Some(format!("{repo}#{number}")),
             _ => None,
         };
-        // Work on the experiment's branch that the forge lacks: pushed
-        // first, as `swl experiment promote` works from the forge.
-        let unpushed = match (&remote, &remote_head) {
-            (Some(_), Some(rh)) => ancestor(&c.dir, &head, rh) != Ok(true),
-            _ => true,
-        };
         let dirty = is_dirty(&c.dir)?;
-        let push = match (on_experiment, &branch) {
-            (true, Some(b)) => {
-                let r = remote.as_deref().unwrap_or("origin");
-                match (dirty, unpushed) {
-                    (true, _) => {
-                        details.push(format!(
-                            "{b} has uncommitted changes: commit and push them; swl experiment \
-                             promote works from the forge"
-                        ));
-                        Some(format!("commit, then git push {r} {b}"))
-                    }
-                    (false, true) => {
-                        details.push(format!(
-                            "{b} has commits not on {r}: push them; swl experiment promote works \
-                             from the forge"
-                        ));
-                        Some(format!("git push {r} {b}"))
-                    }
-                    (false, false) => None,
-                }
+        let local_work = match &under {
+            Some(u) if u.ahead || dirty => {
+                details.push(local_work_detail(u, branch.as_deref(), dirty));
+                true
             }
-            _ => None,
+            _ => false,
         };
         let state = remote_state(&c.dir, &head, remote_head.as_deref());
         let force_pushed = force_pushed_facts(
@@ -2274,14 +2303,10 @@ fn shared_row(
         let verdict = if let Some(hold) = held {
             hold
         } else {
-            match (experiment.is_empty(), push) {
+            match (experiment.is_empty(), local_work) {
                 (true, _) => shared_verdict(&facts),
-                (false, None) => experiment_verdict(experiment),
-                (false, Some(push)) => Verdict {
-                    next: push,
-                    waits: Waits::Anyone,
-                    ..experiment_verdict(experiment)
-                },
+                (false, false) => experiment_verdict(experiment),
+                (false, true) => local_work_verdict(experiment),
             }
         };
         Ok((verdict, follows, facts))
@@ -2429,16 +2454,16 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             {
                 continue;
             }
-            // A running experiment's branch is published without an entry:
-            // its row says so (and whether it is one, when that is unknown).
+            // A running experiment's branch, or one made from it, has no
+            // entry: its row says so (and whether it is one, when that is
+            // unknown).
             let on = git_ok(
                 &checkout.dir,
                 &["symbolic-ref", "--quiet", "--short", "HEAD"],
             );
-            if let Some(b) = &on
-                && ctx
-                    .experiment_branch(repo, b)
-                    .is_ok_and(|inputs| !inputs.is_empty())
+            if ctx
+                .under_experiment(repo, &checkout.dir, on.as_deref())
+                .is_ok_and(|u| u.is_some())
             {
                 continue;
             }
@@ -2729,7 +2754,7 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             stacked,
         };
         ctx.read_consumer_promotion(&c.dir, &mut facts, &mut details);
-        let verdict = consumer_experiment_verdict(ctx, &facts, &mut details)?;
+        let verdict = consumer_experiment_verdict(ctx, &facts, Some(&c.dir), &mut details)?;
         Ok((verdict, facts))
     })();
     match result {
@@ -2746,26 +2771,61 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
 }
 
 /// A consumer's verdict: [`consumer_verdict`], but for common's own MR of a
-/// running experiment, with a detail line.
+/// running experiment, or its checkout (in `dir`) on or made from one's
+/// branch, with a detail line; with local work, a flag that it belongs on
+/// master.
 fn consumer_experiment_verdict(
     ctx: &Ctx,
     f: &ConsumerFacts,
+    dir: Option<&Path>,
     details: &mut Vec<String>,
 ) -> Result<Verdict> {
     let v = consumer_verdict(f);
     if v.stage == Stage::DoNotLand {
         return Ok(v);
     }
-    let MrFacts::Read { number, read } = &f.mr else {
-        return Ok(v);
+    let under = match dir {
+        Some(dir) if !f.head_in_base => {
+            match ctx.under_experiment(&f.name, dir, f.topic.as_deref()) {
+                Ok(under) => under,
+                Err(e) => {
+                    let which = f.topic.as_deref().unwrap_or("HEAD");
+                    details.push(format!("the branch {which}: {e:#}"));
+                    None
+                }
+            }
+        }
+        _ => None,
     };
-    let inputs = ctx.experiment(&f.name, read)?;
-    if inputs.is_empty() {
-        return Ok(v);
+    let mut inputs = Vec::new();
+    if let MrFacts::Read { number, read } = &f.mr {
+        inputs = ctx.experiment(&f.name, read)?;
+        if !inputs.is_empty() {
+            let mr = MrRef::new(&f.name, *number);
+            details.push(experiment_detail(&mr.link(), Some(&mr), &inputs));
+        }
     }
-    let mr = MrRef::new(&f.name, *number);
-    details.push(experiment_detail(&mr.link(), Some(&mr), &inputs));
-    Ok(experiment_verdict(inputs))
+    let Some(under) = under else {
+        return Ok(match inputs.is_empty() {
+            true => v,
+            false => experiment_verdict(inputs),
+        });
+    };
+    if inputs.is_empty() {
+        details.push(experiment_detail(
+            &format!("the branch {}", under.branch),
+            None,
+            &under.inputs,
+        ));
+        inputs = under.inputs.clone();
+    }
+    Ok(match under.ahead || f.dirty {
+        true => {
+            details.push(local_work_detail(&under, f.topic.as_deref(), f.dirty));
+            local_work_verdict(inputs)
+        }
+        false => experiment_verdict(inputs),
+    })
 }
 
 /// The verdicts of a manifest's entries, from the rows that follow their MRs.
@@ -3400,7 +3460,7 @@ fn collect_from_rows(
             stacked,
         };
         ctx.read_consumer_promotion(&source, &mut facts, &mut details);
-        let verdict = consumer_experiment_verdict(&ctx, &facts, &mut details)?;
+        let verdict = consumer_experiment_verdict(&ctx, &facts, None, &mut details)?;
         Ok((verdict, facts))
     })();
     // The MR head is the head of no branch: unknown, unless landed or
