@@ -22,21 +22,29 @@ let
 
       # Keep the child boundary in Pi's structured prompt when available,
       # falling back to appending to the rendered prompt.
-      patches = [ ./pi-subagents-child-boundary-section.patch ];
+      patches = [
+        ./pi-subagents-child-boundary-section.patch
+        # Upstream 0.91.0 fix: the compiled Pi binary supplies typebox only
+        # through its loader aliases, which a lazy dynamic import misses, so
+        # structured output validation failed. Drop on bump.
+        ./pi-subagents-static-typebox.patch
+      ];
 
       nodejs = nodejs_24;
       npmDepsHash = "sha256-qtYTJJ+BN715N9tzLOOPyAM5wymO0jfbVPi0HtRNkZo=";
       npmRebuildFlags = [ "--ignore-scripts" ];
       npmBuildScript = "build:pkg";
 
-      # Upstream's prompt tests cover the patched boundary. The watchdog test
-      # in the second file needs git.
+      # Upstream's tests for the patched prompt boundary and structured
+      # output validation. Some tests need git.
       doCheck = true;
       nativeCheckInputs = [ git ];
       checkPhase = ''
         runHook preCheck
         node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test \
-          test/unit/child-prompt-sections.test.ts test/unit/subagent-prompt-runtime.test.ts
+          test/unit/child-prompt-sections.test.ts test/unit/subagent-prompt-runtime.test.ts \
+          test/unit/host-peer-runtime-imports.test.ts test/unit/structured-output-rejection.test.ts \
+          test/unit/typed-gate-output.test.ts test/unit/dynamic-fanout.test.ts
         runHook postCheck
       '';
 
