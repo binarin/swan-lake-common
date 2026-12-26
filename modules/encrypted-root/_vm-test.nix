@@ -11,9 +11,11 @@
 #      `switch-to-configuration boot`, and the next boot unlocks every
 #      device without anyone typing;
 #   3. with `degradedChecks`, the system then boots once without each disk in
-#      turn, again unattended, from the remaining disks' ESPs. These boots run
-#      on throwaway overlays of the disks and a copy of the firmware
-#      variables, so the disks never diverge.
+#      turn, again unattended, from the remaining disks' ESPs, or with
+#      `degradedInitrdCommands` run over the initrd's SSH once the remaining
+#      disks are unlocked, for a layout whose root is mounted degraded by
+#      hand. These boots run on throwaway overlays of the disks and a copy of
+#      the firmware variables, so the disks never diverge.
 # `disks` are the template's disko disks, in the order the VM attaches them;
 # each has its LUKS partition named `luks`.
 # The JWE is a path on the machine here, so that one system covers both boots;
@@ -36,6 +38,9 @@
   # Shell commands that must succeed on each degraded boot; when empty, there
   # are no degraded boots.
   degradedChecks ? [ ],
+  # Shell commands that must succeed in the initrd of each degraded boot, run
+  # over its SSH once the remaining disks' LUKS devices are open.
+  degradedInitrdCommands ? [ ],
   # Shell commands that must succeed on each degraded boot once the missing
   # disk is plugged in again and its LUKS device, named in $reattached, is
   # opened with the TPM.
@@ -146,6 +151,7 @@ pkgs.testers.runNixOSTest {
     root_checks = ${builtins.toJSON rootChecks}
     install_checks = ${builtins.toJSON installChecks}
     degraded_checks = ${builtins.toJSON degradedChecks}
+    degraded_initrd_commands = ${builtins.toJSON degradedInitrdCommands}
     reattach_checks = ${builtins.toJSON reattachChecks}
     disks = ${builtins.toJSON disks}
     disk_luks_devices = ${builtins.toJSON diskLuksDevices}
@@ -359,6 +365,16 @@ pkgs.testers.runNixOSTest {
             degraded = make_machine(f"without-{disks[missing]}", present, degraded_vars, snapshot=True)
             tpm.start()
             degraded.start()
+            if degraded_initrd_commands:
+                opened = " && ".join(f"test -b /dev/mapper/{disk_luks_devices[i]}" for i in present)
+                retry(
+                    lambda _: initrd_ssh(f"test -e /etc/initrd-release && {opened}").returncode == 0,
+                    timeout_seconds=300,
+                )
+                for command in degraded_initrd_commands:
+                    result = initrd_ssh(command)
+                    print(result.stdout, result.stderr)
+                    assert result.returncode == 0, f"in the initrd: {command!r} failed"
             degraded.wait_for_unit("multi-user.target")
             for i in present:
                 degraded.succeed(
