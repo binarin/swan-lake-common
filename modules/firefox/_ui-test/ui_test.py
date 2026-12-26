@@ -76,8 +76,8 @@ const rect = el => {
 };
 const shown = el => el && !el.hidden && getComputedStyle(el).display != "none"
   && el.getBoundingClientRect().width > 0;
-const radii = el => {
-  const s = getComputedStyle(el);
+const radii = (el, pseudo) => {
+  const s = getComputedStyle(el, pseudo);
   return {
     "top-left": parseFloat(s.borderTopLeftRadius),
     "top-right": parseFloat(s.borderTopRightRadius),
@@ -108,7 +108,8 @@ return {
   toolbox: rect(document.getElementById("navigator-toolbox")),
   navbar: rect(navbar),
   navbarItems,
-  page: { rect: rect(page), radii: radii(page) },
+  // userChrome.css rounds the page by an overlay in its stack.
+  page: { rect: rect(page), radii: radii(page.parentElement, "::after") },
   sidebar: shown(box) ? {
     rect: rect(box),
     radii: radii(box),

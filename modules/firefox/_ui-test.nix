@@ -13,7 +13,7 @@ let
     ps.numpy
     ps.pillow
   ]);
-  pageColour = "#e0a030";
+  pageColour = "#d04010";
   sidebarColour = "#3070c0";
 
   scripts = lib.fileset.toSource {
@@ -80,8 +80,11 @@ let
     mkdir $out
     zip -X -q "$out/${sidebarId}.xpi" manifest.json panel.html
   '';
+  # A white canvas under a coloured body, as on many sites: corners that
+  # antialias the two separately show the white through the edge.
   page = pkgs.writeText "page.html" ''
-    <!doctype html><title>Page</title><style>html { background: ${pageColour}; }</style>
+    <!doctype html><title>Page</title>
+    <style>html { background: white; } body { margin: 0; min-height: 100vh; background: ${pageColour}; }</style>
   '';
 
   major = lib.toInt (lib.versions.major firefox.version);
