@@ -13,7 +13,9 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
+    bump::{self, COMMON_REPO},
     config::Config,
+    experiment::{ExperimentInput, RunningExperiments},
     forge::{PrReader, PrState, pull_ref},
     git::{
         checkout_record, force_pushed, force_pushed_message, git, git_ok, record, refresh_record,
@@ -76,6 +78,10 @@ pub struct Item {
     pub note: Option<String>,
 }
 
+/// What the merge train's branches start with: `swl-train/<repo>` and
+/// `swl-train-next/<experiment>`.
+const TRAIN_BRANCH_PREFIX: &str = "swl-train";
+
 /// `<consumer>#<MR>`.
 pub fn parse_from(from: &str) -> Result<(String, u64)> {
     let parse = || {
@@ -98,7 +104,8 @@ pub fn parse_ls_remote(text: &str) -> Vec<(String, String)> {
 
 /// The head of `refs/pull/<n>/head` and the one branch at that head, from
 /// `ls-remote` lines. The base branch is not a candidate: an MR whose head
-/// it is was merged.
+/// it is was merged. Nor are the merge train's branches (`swl-train*`),
+/// whose legs often sit at a branch's head after a train.
 pub fn mr_branch(
     refs: &[(String, String)],
     repo: &str,
@@ -115,16 +122,21 @@ pub fn mr_branch(
         .filter(|(sha, _)| sha == head)
         .filter_map(|(_, r)| r.strip_prefix("refs/heads/"))
         .collect();
-    let topics: Vec<&str> = branches
+    let (trains, topics): (Vec<&str>, Vec<&str>) = branches
         .iter()
         .copied()
         .filter(|b| *b != base_branch)
-        .collect();
+        .partition(|b| b.starts_with(TRAIN_BRANCH_PREFIX));
     match topics.as_slice() {
         [b] => Ok((head.clone(), b.to_string())),
         [] if branches.contains(&base_branch) => bail!(
             "{which}: its head {} is the head of {base_branch}: the MR is merged; nothing to join",
             short(head)
+        ),
+        [] if !trains.is_empty() => bail!(
+            "{which}: its head {} is the head of the merge train's {} alone; nothing to join",
+            short(head),
+            trains.join(", ")
         ),
         [] => bail!(
             "{which}: its head {} is not the head of any branch: the MR was merged and its \
@@ -299,6 +311,51 @@ pub fn from_items(consumer: &str, mr: &ConsumerMr, reader: &dyn PrReader) -> Res
     Ok(items)
 }
 
+/// The checkouts that join common's MR `which` of the running experiment on
+/// `branch`, which `inputs` of the consumers' bases lock: each of those
+/// consumers on `ws_branch` (new ones at their base), and
+/// `swan-lake-common@<input>` on `branch`. Only that checkout overrides
+/// the consumers' input, so their machines build against the experiment;
+/// common alone, as its own consumer, would override nothing. Inputs of
+/// different names are refused: one checkout overrides one name.
+fn experiment_items(
+    which: &str,
+    branch: &str,
+    ws_branch: &str,
+    inputs: &[&ExperimentInput],
+) -> Result<Vec<Item>> {
+    let mut names: Vec<&str> = inputs.iter().map(|i| i.input.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let [input] = names.as_slice() else {
+        bail!(
+            "{which}: the consumers lock its branch {branch} as different inputs ({}), and one \
+             {COMMON_REPO}@<input> checkout overrides only one; nothing was changed",
+            inputs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    };
+    let mut items: Vec<Item> = Vec::new();
+    for i in inputs {
+        if items.iter().all(|item| item.name != i.consumer) {
+            items.push(Item {
+                name: i.consumer.clone(),
+                target: Target::Branch(ws_branch.to_string()),
+                note: None,
+            });
+        }
+    }
+    items.push(Item {
+        name: format!("{COMMON_REPO}@{input}"),
+        target: Target::Branch(branch.to_string()),
+        note: None,
+    });
+    Ok(items)
+}
+
 /// Adds `item` to `items`, unless a checkout of its name is there at its
 /// target already; one at another target is refused (`which` says what
 /// wants it).
@@ -420,9 +477,50 @@ pub fn new_items(config: &Config, checkouts: &[String], branch: &str) -> Result<
         .iter()
         .any(|i| parse_shared_name(&i.name).is_ok_and(|s| s.is_none()))
     {
-        bail!("name at least one consumer checkout (a repo without @, e.g. swan-lake)");
+        return Err(NoConsumer.into());
     }
     Ok(items)
+}
+
+/// [`new_items`]' refusal of a start that names no consumer checkout.
+#[derive(Debug)]
+struct NoConsumer;
+
+impl std::fmt::Display for NoConsumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("name at least one consumer checkout (a repo without @, e.g. swan-lake)")
+    }
+}
+
+impl std::error::Error for NoConsumer {}
+
+/// The refusal of `swl start <name>` without a consumer: when `name` or
+/// `branch` is a running experiment's branch, it names the join of the
+/// experiment's common MR (`mr`, when found), which gives its consumers.
+fn no_consumer_refusal(
+    candidates: &[&str],
+    running: &RunningExperiments,
+    mr: impl Fn(&str) -> Option<u64>,
+) -> anyhow::Error {
+    let Some((branch, inputs)) = candidates
+        .iter()
+        .map(|b| (*b, running.locked_by_bases(b)))
+        .find(|(_, inputs)| !inputs.is_empty())
+    else {
+        return NoConsumer.into();
+    };
+    let join = match mr(branch) {
+        Some(n) => format!("swl start {}", MrRef::new(COMMON_REPO, n).link()),
+        None => format!("swl start {COMMON_REPO}#<MR>, its MR of {branch}"),
+    };
+    anyhow!(
+        "{NoConsumer}; {branch} is the running experiment {}: to work on it, {join}",
+        inputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Where an existing checkout is: its branch, or `detached at <sha>`.
@@ -850,6 +948,7 @@ pub fn run_new(
     workspace: Option<&Path>,
     branch: Option<&str>,
     fetcher: &Fetcher,
+    reader: &dyn PrReader,
     swl: &Path,
 ) -> Result<Started> {
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
@@ -864,7 +963,17 @@ pub fn run_new(
         bail!("--branch {b:?}: # is reserved for <consumer>#<MR>");
     }
     let branch = branch.map_or_else(|| name.to_lowercase(), str::to_string);
-    let items = new_items(config, checkouts, &branch)?;
+    let items = new_items(config, checkouts, &branch).map_err(|e| {
+        if !e.is::<NoConsumer>() {
+            return e;
+        }
+        let Ok(running) = bump::running_experiments(config, fetcher, "swl start") else {
+            return e;
+        };
+        let master = bump::base_branch(config.base_for(COMMON_REPO));
+        let mr = |b: &str| Some(reader.open_pr_from(COMMON_REPO, master, b).ok()??.number);
+        no_consumer_refusal(&[name, &branch], &running, mr)
+    })?;
     check_sources(config, &items)?;
     let root = crate::workspace_location::for_start(config, cwd, name, workspace)?;
     execute(config, &root, &items, &[], fetcher, swl, false)
@@ -968,6 +1077,26 @@ pub fn run_from(
     for item in &items[1..] {
         config.repo(&ws_add::checkout_repo(&item.name)?)?;
     }
+    if consumer == COMMON_REPO && !mr.agit {
+        let running = bump::running_experiments(config, fetcher, "swl start")
+            .context("reading the running experiments, to tell whether the MR is one")?;
+        let inputs = running.locked_by_bases(&mr.branch);
+        if !inputs.is_empty() {
+            let which = MrRef::new(&consumer, n).mention();
+            let joined = experiment_items(&which, &mr.branch, &mr.branch.to_lowercase(), &inputs)?;
+            style::out(format!(
+                "{which} is the running experiment {}: its consumers, and {} on {}",
+                inputs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                joined.last().map_or("", |i| i.name.as_str()),
+                mr.branch
+            ));
+            items.splice(0..1, joined);
+        }
+    }
     let (through, needed) = through_items(config, &consumer, n, &mr);
     for item in through {
         let which = MrRef::new(&consumer, n).mention();
@@ -1053,6 +1182,119 @@ mod tests {
             e.ends_with("is the head of master: the MR is merged; nothing to join"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn the_merge_trains_branches_are_no_candidates() {
+        let shared = refs(&[
+            ("aaa", "refs/heads/master"),
+            ("bbb", "refs/heads/bump-all"),
+            ("bbb", "refs/heads/swl-train-next/bump-all"),
+            ("bbb", "refs/pull/331/head"),
+            ("ccc", "refs/heads/swl-train/swan-lake"),
+            ("ccc", "refs/pull/7/head"),
+        ]);
+        assert_eq!(
+            mr_branch(&shared, "swan-lake-common", 331, "master").unwrap(),
+            ("bbb".into(), "bump-all".into())
+        );
+        let e = mr_branch(&shared, "swan-lake", 7, "master")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.ends_with(
+                "is the head of the merge train's swl-train/swan-lake alone; nothing to join"
+            ),
+            "{e}"
+        );
+    }
+
+    fn inputs(of: &[(&str, &str)]) -> Vec<ExperimentInput> {
+        of.iter()
+            .map(|(consumer, input)| ExperimentInput {
+                consumer: consumer.to_string(),
+                input: input.to_string(),
+                rev: None,
+                starting: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_running_experiment_is_joined_with_its_consumers_and_its_input_checkout() {
+        let locking = inputs(&[
+            ("swan-lake", "common-next"),
+            ("nixos-config", "common-next"),
+        ]);
+        let items = experiment_items(
+            "swan-lake-common#331",
+            "Bump-All",
+            "bump-all",
+            &locking.iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let got: Vec<(&str, &Target)> =
+            items.iter().map(|i| (i.name.as_str(), &i.target)).collect();
+        assert_eq!(
+            got,
+            [
+                ("swan-lake", &Target::Branch("bump-all".into())),
+                ("nixos-config", &Target::Branch("bump-all".into())),
+                (
+                    "swan-lake-common@common-next",
+                    &Target::Branch("Bump-All".into())
+                ),
+            ]
+        );
+
+        let differ = inputs(&[
+            ("swan-lake", "common-next-x"),
+            ("nixos-config", "common-next"),
+        ]);
+        let e = experiment_items(
+            "swan-lake-common#331",
+            "bump-all",
+            "bump-all",
+            &differ.iter().collect::<Vec<_>>(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "swan-lake-common#331: the consumers lock its branch bump-all as different inputs \
+             (common-next-x of swan-lake, common-next of nixos-config), and one \
+             swan-lake-common@<input> checkout overrides only one; nothing was changed"
+        );
+    }
+
+    #[test]
+    fn a_start_without_a_consumer_on_a_running_experiments_branch_names_its_join() {
+        let running =
+            RunningExperiments::of_branch("bump-all", &[("swan-lake", "common-next", false)]);
+        let link = MrRef::new("swan-lake-common", 331).link();
+        let e = no_consumer_refusal(&["Bump-All", "bump-all"], &running, |b| {
+            (b == "bump-all").then_some(331)
+        });
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "name at least one consumer checkout (a repo without @, e.g. swan-lake); \
+                 bump-all is the running experiment common-next of swan-lake: to work on it, \
+                 swl start {link}"
+            )
+        );
+        let e = no_consumer_refusal(&["bump-all"], &running, |_| None);
+        assert!(
+            e.to_string()
+                .ends_with("swl start swan-lake-common#<MR>, its MR of bump-all"),
+            "{e}"
+        );
+        // Another branch, or one only starting: the plain refusal.
+        let starting =
+            RunningExperiments::of_branch("bump-all", &[("swan-lake", "common-next", true)]);
+        for (branch, running) in [("sl-1-x", &running), ("bump-all", &starting)] {
+            let e = no_consumer_refusal(&[branch], running, |_| Some(331));
+            assert!(e.is::<NoConsumer>(), "{e}");
+        }
     }
 
     #[test]
@@ -1309,7 +1551,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(items.len(), 2);
-        assert!(new_items(&config, &names(&["swan-lake-common@common"]), "b").is_err());
+        let e = new_items(&config, &names(&["swan-lake-common@common"]), "b").unwrap_err();
+        assert!(e.is::<NoConsumer>(), "{e}");
         assert!(new_items(&config, &names(&["swan-lake", "swan-lake"]), "b").is_err());
         assert!(new_items(&config, &names(&["swan-lake", "unknown@x"]), "b").is_err());
     }

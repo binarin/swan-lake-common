@@ -149,6 +149,32 @@ impl RunningExperiments {
         }
     }
 
+    /// The inputs that the consumers' bases lock common's `branch` as, the
+    /// starting ones left out: those `swl start` joins the experiment
+    /// through. Empty when `branch` is no running experiment's.
+    pub(crate) fn locked_by_bases(&self, branch: &str) -> Vec<&ExperimentInput> {
+        self.of_mr(COMMON_REPO, branch)
+            .iter()
+            .filter(|i| !i.starting)
+            .collect()
+    }
+
+    /// Running experiments of `branch` alone, for tests: `(consumer, input,
+    /// starting)` each.
+    #[cfg(test)]
+    pub(crate) fn of_branch(branch: &str, inputs: &[(&str, &str, bool)]) -> Self {
+        let inputs = inputs
+            .iter()
+            .map(|(consumer, input, starting)| ExperimentInput {
+                consumer: consumer.to_string(),
+                input: input.to_string(),
+                rev: None,
+                starting: *starting,
+            })
+            .collect();
+        Self(BTreeMap::from([(branch.to_string(), inputs)]))
+    }
+
     /// The experiments' branches, with their inputs.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Vec<ExperimentInput>)> {
         self.0.iter()
@@ -234,6 +260,8 @@ mod tests {
             ["common-next of swan-lake, starting in swl-experiment-start-common-next"]
         );
         assert!(running.of_mr(COMMON_REPO, "sl-0147-other").is_empty());
+        assert!(running.locked_by_bases("sl-0147-new").is_empty());
+        assert_eq!(running.locked_by_bases("sl-0108-exp").len(), 2);
         let exp: Vec<String> = running
             .of_mr(COMMON_REPO, "sl-0108-exp")
             .iter()

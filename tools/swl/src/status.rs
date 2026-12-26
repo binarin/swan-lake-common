@@ -647,17 +647,25 @@ fn mr_head_ref(read: &MrRead) -> Option<&str> {
 /// What [`experiment_detail`] says after the MR or branch.
 const RUNNING_EXPERIMENT: &str = " is the running experiment ";
 
+/// What [`experiment_detail`] says before the `swl start` that joins it.
+const JOIN_EXPERIMENT: &str = "; to work on it: ";
+
 /// The detail line of common's MR (`which`, `<repo>#<n>`) or branch
-/// (`the branch <branch>`) of a running experiment.
-fn experiment_detail(which: &str, inputs: &[ExperimentInput]) -> String {
-    format!(
+/// (`the branch <branch>`) of a running experiment. For its MR (`mr`),
+/// when a consumer's base locks it, also the `swl start` that joins it.
+fn experiment_detail(which: &str, mr: Option<&MrRef>, inputs: &[ExperimentInput]) -> String {
+    let mut line = format!(
         "{which}{RUNNING_EXPERIMENT}{}: swl experiment promote lands it, not swl land",
         inputs
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
-    )
+    );
+    if let Some(mr) = mr.filter(|_| inputs.iter().any(|i| !i.starting)) {
+        line.push_str(&format!("{JOIN_EXPERIMENT}swl start {}", mr.link()));
+    }
+    line
 }
 
 fn title_hold(which: &str, info: &PrInfo) -> Option<Verdict> {
@@ -1296,7 +1304,7 @@ impl Row {
     }
 
     /// For a row at [`Stage::Experiment`], its detail line that says which
-    /// experiment it is ([`experiment_detail`]).
+    /// experiment it is ([`experiment_detail`]), without how to join it.
     pub fn experiment_detail(&self) -> Option<&str> {
         if !matches!(self.verdict.stage, Stage::Experiment(_)) {
             return None;
@@ -1304,7 +1312,7 @@ impl Row {
         self.details
             .iter()
             .find(|d| d.contains(RUNNING_EXPERIMENT))
-            .map(String::as_str)
+            .and_then(|d| d.split(JOIN_EXPERIMENT).next())
     }
 
     fn unknown(name: &str, e: anyhow::Error, details: Vec<String>) -> Self {
@@ -2168,10 +2176,8 @@ fn shared_row(
                     ctx.experiment(repo, read)?
                 };
                 if !inputs.is_empty() {
-                    details.push(experiment_detail(
-                        &MrRef::new(repo, *number).link(),
-                        &inputs,
-                    ));
+                    let mr = MrRef::new(repo, *number);
+                    details.push(experiment_detail(&mr.link(), Some(&mr), &inputs));
                     on_experiment = branch.is_some() && mr_head_ref(read) == branch.as_deref();
                 }
                 inputs
@@ -2188,7 +2194,7 @@ fn shared_row(
             match ctx.experiment_branch(repo, b) {
                 Ok(inputs) if inputs.is_empty() => {}
                 Ok(inputs) => {
-                    details.push(experiment_detail(&format!("the branch {b}"), &inputs));
+                    details.push(experiment_detail(&format!("the branch {b}"), None, &inputs));
                     experiment = inputs;
                     on_experiment = true;
                 }
@@ -2757,10 +2763,8 @@ fn consumer_experiment_verdict(
     if inputs.is_empty() {
         return Ok(v);
     }
-    details.push(experiment_detail(
-        &MrRef::new(&f.name, *number).link(),
-        &inputs,
-    ));
+    let mr = MrRef::new(&f.name, *number);
+    details.push(experiment_detail(&mr.link(), Some(&mr), &inputs));
     Ok(experiment_verdict(inputs))
 }
 
@@ -2912,7 +2916,7 @@ fn mr_row(
     } {
         Ok(inputs) if inputs.is_empty() => {}
         Ok(inputs) => {
-            details.push(experiment_detail(&mr.link(), &inputs));
+            details.push(experiment_detail(&mr.link(), Some(&mr), &inputs));
             verdict = experiment_verdict(inputs);
         }
         Err(e) => {
