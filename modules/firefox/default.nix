@@ -1,4 +1,9 @@
-{ self, inputs, ... }:
+{
+  self,
+  inputs,
+  lib,
+  ...
+}:
 let
   orgCaptureAddonId = "org-capture-dev@binarin";
 
@@ -30,7 +35,51 @@ let
       amoSlug = "tubearchivist-companion";
       writableStorage = true;
     };
+    kagi-search = {
+      id = "search@kagi.com";
+      amoSlug = "kagi-search-for-firefox";
+    };
+    ublock-origin = {
+      id = "uBlock0@raymondhill.net";
+      amoSlug = "ublock-origin";
+    };
     org-capture.id = orgCaptureAddonId;
+  };
+
+  # Firefox's id for an extension's toolbar button (makeWidgetId in
+  # ExtensionCommon.sys.mjs).
+  widgetId =
+    id:
+    lib.concatMapStrings (c: if builtins.match "[a-z0-9_-]" c != null then c else "_") (
+      lib.stringToCharacters (lib.toLower id)
+    )
+    + "-browser-action";
+
+  # Names in `extensions` for extension buttons, Firefox widget ids for the
+  # rest; "spring", "spacer" and "separator" are new special widgets.
+  defaultToolbar = {
+    navBar = [
+      "sidebar-button"
+      "back-button"
+      "forward-button"
+      "stop-reload-button"
+      "spring"
+      "urlbar-container"
+      "spring"
+      "unified-extensions-button"
+      "tubearchivist-companion"
+      "org-capture"
+      "ublock-origin"
+      "bitwarden"
+      "sidebery"
+      "single-file"
+      "developer-button"
+      "downloads-button"
+    ];
+    unpinned = [
+      "youtube-recommended-videos"
+      "kagi-search"
+    ];
   };
 
   # null disables the command. Org Capture's keys repeat its manifest's
@@ -53,6 +102,20 @@ let
     };
   };
 
+  # Prefs that shape the window frame userChrome.css styles; the UI test
+  # starts Firefox with these alone.
+  frameSettings = {
+    "browser.legacyUserProfileCustomizations.stylesheets" = true;
+    "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
+    "browser.toolbars.bookmarks.visibility" = "never";
+    # The built-in theme following the system colour scheme, which the
+    # next pref forces to dark. It must be an int: Firefox ignores a bool.
+    "extensions.activeThemeID" = "default-theme@mozilla.org";
+    "ui.systemUsesDarkTheme" = 1;
+    "sidebar.revamp" = true;
+    "sidebar.verticalTabs" = false;
+  };
+
   firefoxProfileSetupFn =
     {
       stdenvNoCC,
@@ -63,7 +126,7 @@ let
     in
     stdenvNoCC.mkDerivation {
       pname = "firefox-profile-setup";
-      version = "0.2.0";
+      version = "0.3.0";
       src = ../../tools/firefox-profile-setup;
       nativeBuildInputs = [ python ];
       buildInputs = [ python ];
@@ -71,7 +134,7 @@ let
       doCheck = true;
       checkPhase = ''
         runHook preCheck
-        python3 -m unittest -v test_firefox_profile_setup test_storage
+        python3 -m unittest -v test_firefox_profile_setup test_storage test_toolbar
         runHook postCheck
       '';
       # Python resolves the symlink, so the script finds moz_idb next to it.
@@ -140,6 +203,10 @@ in
       packages.firefox-profile-setup = pkgs.callPackage firefoxProfileSetupFn { };
 
       ciMatrixSystems = [ "test-firefox-profile-setup" ];
+      tests.firefox-ui = import ./_ui-test.nix {
+        inherit pkgs frameSettings;
+        sidebarId = extensions.sidebery.id;
+      };
       tests.firefox-profile-setup = import ./_tests.nix {
         inherit
           pkgs
@@ -212,10 +279,9 @@ in
           profilesPath
         else
           "${config.home.homeDirectory}/${profilesPath}";
-      baseSettings = {
+      baseSettings = frameSettings // {
         "xpinstall.signatures.required" = false;
         "browser.aboutConfig.showWarning" = false;
-        "browser.legacyUserProfileCustomizations.stylesheets" = true;
         "browser.newtabpage.enabled" = false;
         "browser.search.suggest.enabled" = true;
         "browser.sessionstore.restore_on_demand" = true;
@@ -224,15 +290,10 @@ in
         "browser.startup.page" = 3;
         "browser.tabs.closeWindowWithLastTab" = false;
         "browser.tabs.hoverPreview.enabled" = true;
-        "browser.toolbars.bookmarks.visibility" = "never";
         "browser.urlbar.suggest.searches" = true;
         "devtools.chrome.enabled" = true;
         "devtools.debugger.prompt-connection" = false;
         "devtools.debugger.remote-enabled" = true;
-        # The built-in theme following the system colour scheme, which the
-        # next pref forces to dark. It must be an int: Firefox ignores a bool.
-        "extensions.activeThemeID" = "default-theme@mozilla.org";
-        "ui.systemUsesDarkTheme" = 1;
         "extensions.autoDisableScopes" = 0;
         # Otherwise Firefox marks an extension's storage as migrated when it
         # installs it, and never imports the storage.js that
@@ -255,10 +316,7 @@ in
         "privacy.clearOnShutdown_v2.cookiesAndStorage" = false;
         "privacy.clearOnShutdown_v2.historyFormDataAndDownloads" = false;
         "privacy.sanitize.sanitizeOnShutdown" = false;
-        "sidebar.revamp" = true;
-        "sidebar.verticalTabs" = false;
         "svg.context-properties.content.enabled" = true;
-        "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
         "toolkit.tabbox.switchByScrolling" = false;
         "ui.key.chromeAccess" = 3; # Ctrl-Shift
         "ui.key.contentAccess" = 5; # Alt-Shift
@@ -295,6 +353,21 @@ in
                 writes into the profile. Commands left out keep what the profile has.
               '';
             };
+            options.toolbar = {
+              navBar = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                description = ''
+                  The nav-bar's buttons in order: extension names for their buttons,
+                  Firefox widget ids (such as `urlbar-container`) for the rest, and
+                  `spring`, `spacer` or `separator`. `firefox-profile-setup <profile>`
+                  moves them there; buttons not listed stay where they are.
+                '';
+              };
+              unpinned = lib.mkOption {
+                type = lib.types.listOf (lib.types.enum (lib.attrNames extensions));
+                description = "Extensions whose buttons stay in the extensions panel, in order.";
+              };
+            };
             options.extensionStorage = lib.mkOption {
               type = lib.types.submodule {
                 options = lib.mapAttrs (
@@ -323,6 +396,7 @@ in
               ];
               settings = lib.mapAttrs (_: lib.mkDefault) baseSettings;
               extensionShortcuts = lib.mapAttrs (_: lib.mapAttrs (_: lib.mkDefault)) defaultShortcuts;
+              toolbar = lib.mapAttrs (_: lib.mkDefault) defaultToolbar;
             };
           }
         );
@@ -387,6 +461,22 @@ in
                 inherit (extensions.${name}) id;
                 inherit values;
               }) (lib.filterAttrs (_: values: values != { }) profile.extensionStorage);
+              toolbar =
+                let
+                  widget = name: if extensions ? ${name} then widgetId extensions.${name}.id else name;
+                in
+                {
+                  nav-bar = map widget profile.toolbar.navBar;
+                  unified-extensions-area = map widget profile.toolbar.unpinned;
+                  # userChrome.css hides the tab strip; this takes its buttons
+                  # off the nav-bar, and declaring it keeps Firefox from
+                  # restoring its defaults.
+                  TabsToolbar = [
+                    "tabbrowser-tabs"
+                    "new-tab-button"
+                    "alltabs-button"
+                  ];
+                };
             }) config.programs.firefox.profiles;
           }
         );
