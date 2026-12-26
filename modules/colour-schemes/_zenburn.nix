@@ -2,7 +2,8 @@
 # Zenburn as in zenburn-emacs (zenburn-theme.el). Each role follows the
 # face Emacs uses for the matching surface, named in its comment, except
 # the backgrounds: they go from lighter outside to darker inside, the
-# toolbar on the default background and the sidebars and fields below it.
+# toolbar on the default background and the sidebars and fields below it,
+# which suits sites in dark mode, darkest of all.
 let
   # With `#` so that rainbow-mode recognizes them; `-`/`+` are spelt
   # `_minus_`/`_plus_` so that the names work as attribute names everywhere.
