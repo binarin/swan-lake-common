@@ -1,0 +1,201 @@
+diff --git i/src/index.ts w/src/index.ts
+index 84e6c1e..8020976 100644
+--- i/src/index.ts
++++ w/src/index.ts
+@@ -922,6 +922,12 @@ function sortedKeys(value: unknown): unknown {
+ 	return Object.fromEntries(Object.keys(object).sort().map((key) => [key, sortedKeys(object[key])]));
+ }
+ 
++/** Declares the SDK servers for --mcp-config, so Claude Code knows them before initialize. */
++function sdkMcpConfig(servers: Record<string, unknown> | undefined): string | undefined {
++	if (!servers || Object.keys(servers).length === 0) return undefined;
++	return JSON.stringify({ mcpServers: Object.fromEntries(Object.keys(servers).map((name) => [name, { type: "sdk", name }])) });
++}
++
+ // Creates an MCP server that bridges pi tools to the SDK. Each tool handler
+ // blocks on a Promise until pi delivers the tool result via streamSimple.
+ // Handlers receive their toolCallId from Claude's tools/call _meta, so results
+@@ -2103,10 +2109,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
+ 		// server for them and waits up to 250ms. Our tools/list handler answers
+ 		// synchronously, so it always makes it. If the handler ever becomes async, or
+ 		// CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS=1 is set in pi's environment, CC fetches
+-		// the tools later and an inline resume can again start without them. Declaring
+-		// the server up front fixed that in a probe on CC 2.1.321:
+-		// --mcp-config '{"mcpServers":{"custom-tools":{"type":"sdk","name":"custom-tools"}}}'
+-		if (inlinePromptUuid) extraArgs["await-initialize"] = null;
++		// the tools later and an inline resume can again start without them.
++		//
++		// The SDK registers its in-process servers through initialize only. Claude Code
++		// 2.1.354 takes the resumed turn's environment snapshot before that server
++		// counts, records hasNoTools, and the model is told it has no tools for that
++		// turn, even though the request lists them. Declaring the server on the command
++		// line as well makes CC count it from startup; initialize still connects it.
++		if (inlinePromptUuid) {
++			extraArgs["await-initialize"] = null;
++			const declared = sdkMcpConfig(mcpServers);
++			if (declared) extraArgs["mcp-config"] = declared;
++		}
+ 		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
+ 		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
+ 		if (effort) extraArgs["thinking-display"] = "summarized";
+diff --git i/tests/unit-inline-resume-tools.mjs w/tests/unit-inline-resume-tools.mjs
+new file mode 100644
+index 0000000..14ef42d
+--- /dev/null
++++ w/tests/unit-inline-resume-tools.mjs
+@@ -0,0 +1,125 @@
++// Real SDK and Claude Code against a local API stub: after Esc during a running
++// pi tool, the next prompt is written into the transcript and Claude Code
++// resumes it inline. Claude Code 2.1.354 snapshots the environment for that
++// turn and records hasNoTools when pi's tools come only through the SDK's
++// initialize, so the model is told it has no tools though the request lists
++// them. With the server declared by --mcp-config as well, the resumed turn
++// keeps pi's tools in both the request and the snapshot.
++import { it, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { createServer } from "node:http";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++process.env.CLAUDE_BRIDGE_DEBUG = "1";
++const mod = await import("../src/index.js");
++const handlers = {};
++let provider;
++mod.default({ on: (name, fn) => { (handlers[name] ??= []).push(fn); }, registerProvider: (_id, value) => { provider = value; } });
++const model = provider.models[0];
++const tools = ["probe", "fast"].map((name) => ({ name, description: name, parameters: { type: "object", properties: { path: { type: "string" } } } }));
++const cwd = mkdtempSync(join(tmpdir(), "inline-resume-tools-"));
++const sid = "inline-resume-tools";
++const env = {};
++const offeredTools = [];
++/** The tool calls of each model response to come, in order. A response with none, or past the end, ends the turn. */
++let plan = [];
++let requests = 0;
++const server = createServer(async (request, response) => {
++	const chunks = [];
++	for await (const chunk of request) chunks.push(chunk);
++	if (request.method !== "POST" || !request.url.startsWith("/v1/messages") || request.url.includes("count_tokens")) {
++		response.writeHead(200, { "content-type": "application/json" }).end('{"input_tokens":10}');
++		return;
++	}
++	const body = JSON.parse(Buffer.concat(chunks).toString());
++	offeredTools.push(body.tools?.map((tool) => tool.name) ?? []);
++	const n = ++requests;
++	const calls = plan.shift() ?? [];
++	const event = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
++	const block = (index, content_block, delta) => [
++		event("content_block_start", { index, content_block }),
++		event("content_block_delta", { index, delta }),
++		event("content_block_stop", { index }),
++	];
++	response.writeHead(200, { "content-type": "text/event-stream" });
++	response.end([
++		event("message_start", { message: { id: `msg_${n}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
++		...block(0, { type: "text", text: "" }, { type: "text_delta", text: `Step ${n}.` }),
++		...calls.flatMap((name, i) => block(i + 1, { type: "tool_use", id: `toolu_${n}_${i}`, name: `mcp__custom-tools__${name}`, input: {} }, { type: "input_json_delta", partial_json: "{}" })),
++		event("message_delta", { delta: { stop_reason: calls.length ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } }),
++		event("message_stop", {}),
++	].join(""));
++});
++
++before(async () => {
++	mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
++	writeFileSync(join(process.env.CLAUDE_CONFIG_DIR, "settings.json"), "{}");
++	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++	Object.assign(env, { ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, ANTHROPIC_API_KEY: "offline-test", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" });
++	for (const [key, value] of Object.entries(env)) process.env[key] = value;
++});
++after(async () => {
++	for (const fn of handlers.session_shutdown) fn({}, { sessionManager: { getSessionId: () => sid } });
++	for (const key of Object.keys(env)) delete process.env[key];
++	server.closeAllConnections();
++	await new Promise((resolve) => server.close(resolve));
++	rmSync(cwd, { recursive: true, force: true });
++});
++
++/** Every environment attachment Claude Code recorded in any transcript. */
++function environmentAttachments() {
++	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
++	if (!existsSync(projects)) return [];
++	const found = [];
++	for (const dir of readdirSync(projects)) {
++		for (const file of readdirSync(join(projects, dir)).filter((name) => name.endsWith(".jsonl"))) {
++			for (const line of readFileSync(join(projects, dir, file), "utf8").split("\n")) {
++				if (!line.includes('"environment"')) continue;
++				const record = JSON.parse(line);
++				if (record.type === "attachment" && record.attachment?.type === "environment") found.push(record.attachment);
++			}
++		}
++	}
++	return found;
++}
++
++it("the turn resumed after Esc during a tool keeps pi's tools", { timeout: 60_000 }, async () => {
++	plan = [["probe"]];
++	for (const fn of handlers.session_start) fn({}, { cwd, ui: { notify() {} }, sessionManager: { getSessionId: () => sid } });
++	const agentStart = async () => {
++		for (const fn of handlers.agent_start ?? []) await fn({ type: "agent_start" }, { getSystemPrompt: () => "", sessionManager: { getSessionId: () => sid } });
++	};
++	const history = [{ role: "user", content: "call probe", timestamp: 1 }];
++	const call = async (signal) => {
++		const stream = provider.streamSimple(model, { messages: history, tools }, { sessionId: sid, signal });
++		const message = await stream.result();
++		for await (const _ of stream) {}
++		return message;
++	};
++
++	await agentStart();
++	const esc = new AbortController();
++	const first = await call(esc.signal);
++	assert.equal(first.stopReason, "toolUse");
++	history.push(first);
++	// The tool is running when the user presses Esc; pi records it as aborted.
++	esc.abort();
++	const toolCall = first.content.find((block) => block.type === "toolCall");
++	history.push({ role: "toolResult", toolCallId: toolCall.id, toolName: toolCall.name, content: [{ type: "text", text: "Command aborted" }], isError: true, timestamp: 2 });
++	const orphan = await call(esc.signal);
++	history.push({ ...orphan, content: [], stopReason: "aborted", errorMessage: "Operation aborted" });
++
++	await agentStart();
++	history.push({ role: "user", content: "continue", timestamp: 3 });
++	const before = requests;
++	const reply = await call(new AbortController().signal);
++	assert.equal(reply.stopReason, "stop");
++
++	const log = readFileSync(process.env.CLAUDE_BRIDGE_DEBUG_PATH, "utf8");
++	assert.match(log, /fresh query .* resume=(?!none)\S+ .* prompt=continue/, "the continue turn must be an inline resume");
++	assert.ok(requests > before, "the continue turn reached the API");
++	assert.deepEqual(offeredTools[before].filter((name) => name.startsWith("mcp__custom-tools__")).sort(), ["mcp__custom-tools__fast", "mcp__custom-tools__probe"]);
++	const noTools = environmentAttachments().filter((attachment) => attachment.snapshot?.hasNoTools);
++	assert.deepEqual(noTools, [], "Claude Code recorded the resumed turn as having no tools");
++});
+diff --git i/tests/unit-orphan-result-after-restart.mjs w/tests/unit-orphan-result-after-restart.mjs
+index 92672bc..e588e56 100644
+--- i/tests/unit-orphan-result-after-restart.mjs
++++ w/tests/unit-orphan-result-after-restart.mjs
+@@ -165,6 +165,25 @@ describe("tool result with no parked query", () => {
+ 		assert.equal(replyText(reply), "continued with notice");
+ 	});
+ 
++	it("an inline resume declares pi's tool server on the command line too", async () => {
++		const readTool = { name: "read", description: "read", parameters: { type: "object", properties: { path: { type: "string" } } } };
++		scripts.push({ label: "inline", steps: [init("cc-declared"), ...text("continued"), result("continued")] });
++		await streamSimple(model, {
++			messages: [user("read a"), toolCall("toolu_13"), toolResult("toolu_13"), user("go on")],
++			tools: [readTool],
++		}, { sessionId: "pi-declared" }).result();
++		assert.equal(calls[0].resumed, true);
++		assert.deepEqual(Object.keys(calls[0].options.mcpServers), ["custom-tools"]);
++		assert.deepEqual(JSON.parse(calls[0].options.extraArgs["mcp-config"]),
++			{ mcpServers: { "custom-tools": { type: "sdk", name: "custom-tools" } } },
++			"CC 2.1.354 records hasNoTools on an inline resume that learns of the server only from initialize");
++
++		scripts.push({ label: "prompt", steps: [init("cc-undeclared"), ...text("hi"), result("hi")] });
++		await streamSimple(model, { messages: [user("hello")], tools: [readTool] }, { sessionId: "pi-undeclared" }).result();
++		assert.equal(calls[1].resumed, false);
++		assert.ok(!("mcp-config" in calls[1].options.extraArgs), "a prompt on stdin leaves the server to initialize");
++	});
++
+ 	it("after compaction rewrote the history, tells Claude Code its context was compacted", async () => {
+ 		// An overflow: pi compacts with no query parked, then retries from the
+ 		// rewritten history, which ends at a tool result.

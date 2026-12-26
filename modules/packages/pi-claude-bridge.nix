@@ -27,9 +27,16 @@ let
       # in a tool argument, such as \u00e9, as typed instead of decoding it.
       # The bridge passes on the arguments Claude Code runs and records, so
       # only the test's expectation changes. Local until it lands upstream.
+      #
+      # Claude Code 2.1.354 records a turn resumed inline (the next prompt
+      # after Esc during a tool) as having no tools, and the model is told so
+      # for that turn, when the bridge's MCP server reaches it only through
+      # the SDK's initialize. Declaring the server with --mcp-config too
+      # keeps the tools in the turn's snapshot. Local only (SL-0739).
       patches = [
         ./pi-claude-bridge-midturn-tools.patch
         ./pi-claude-bridge-literal-escapes.patch
+        ./pi-claude-bridge-inline-resume-tools.patch
       ];
 
       nodejs = nodejs_24;
