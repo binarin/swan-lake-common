@@ -885,17 +885,17 @@ on the workspace's branch (new at its base), and one
 `swan-lake-common@<input>` checkout on the experiment's branch, named
 after the input that locks it (`common-next`): only that checkout
 overrides the input, so the consumers' machines build against the work on
-the experiment. It says so first: `swan-lake-common#331 is the running
+the experiment. It says so first: `swan-lake-common#<MR> is the running
 experiment common-next of swan-lake: its consumers, and
-swan-lake-common@common-next on bump-all`. Consumers that lock the branch
+swan-lake-common@common-next on <branch>`. Consumers that lock the branch
 as different inputs are refused, naming them. Work there is published
 from the consumer (`swl publish swan-lake`), which pushes the experiment's
 branch and writes no entry for it.
 
 `swl start NAME` without a consumer is refused; when `NAME` (or
 `--branch`) is a running experiment's branch, the refusal names the join:
-`…; bump-all is the running experiment common-next of swan-lake: to work
-on it, swl start swan-lake-common#331`.
+`…; <branch> is the running experiment common-next of swan-lake: to work
+on it, swl start swan-lake-common#<MR>`.
 
 ## Progress output
 

@@ -1218,7 +1218,7 @@ fn joining_a_running_experiments_common_mr_gives_its_consumers_and_its_input_che
     let keys = f.login();
     let login = [("SWL_FJ_KEYS", keys.to_str().unwrap())];
 
-    // A bare branch name stays refused, naming the join.
+    // A bare branch name is refused, naming the join.
     failed(
         &f.swl_env(&work, &["start", branch], &login),
         2,

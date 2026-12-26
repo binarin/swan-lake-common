@@ -543,7 +543,7 @@ mod tests {
             start_line(g, &consumers, &running),
             format!("swl start {link}")
         );
-        // Only starting, or another branch's: common alone, as before.
+        // Only starting, or another branch's: common alone.
         let starting =
             RunningExperiments::of_branch("bump-all", &[("swan-lake", "common-next", true)]);
         let other = RunningExperiments::of_branch("sl-1-x", &[("swan-lake", "common-next", false)]);
