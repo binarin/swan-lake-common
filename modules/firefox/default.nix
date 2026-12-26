@@ -68,14 +68,18 @@ let
       "new-tab-button"
       "spring"
       "unified-extensions-button"
-      "bitwarden"
       "tubearchivist-companion"
+      "org-capture"
+      "ublock-origin"
+      "bitwarden"
+      "sidebery"
+      "single-file"
       "downloads-button"
       "sidebar-button"
     ];
     unpinned = [
-      "ublock-origin"
       "youtube-recommended-videos"
+      "kagi-search"
     ];
   };
 
