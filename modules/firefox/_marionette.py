@@ -8,8 +8,9 @@ disabled one), every declared storage.local value whose secrets exist
 is what the extension reads (with secret leaves read from their files),
 each --managed manifest's data is the extension's storage.managed, and
 each --local ID=KEY=JSON is in the extension's storage.local. The
-storage checks open the stand-in extensions' check.html. --quit shuts
-Firefox down afterwards, so that it writes its prefs.
+storage checks open the stand-in extensions' check.html. --blank-pages
+checks that a new tab and the home page are blank and show no bookmarks
+toolbar. --quit shuts Firefox down afterwards, so that it writes its prefs.
 """
 
 import argparse
@@ -55,6 +56,38 @@ return result;
 
 HOSTNAME_SCRIPT = """
 return WebExtensionPolicy.getByID(arguments[0])?.mozExtensionHostname ?? null;
+"""
+
+# Opens a new tab (Ctrl+T) or goes home in the selected one, and reports
+# what the selected tab then shows.
+NAVIGATE_SCRIPT = """
+return (async action => {
+const win = Services.wm.getMostRecentWindow("navigator:browser");
+await win.delayedStartupPromise;
+const before = win.gBrowser.selectedBrowser.browsingContext.currentWindowGlobal;
+if (action === "newtab") {
+  win.BrowserCommands.openTab();
+} else {
+  win.BrowserCommands.home();
+}
+const b = win.gBrowser.selectedBrowser;
+const deadline = Date.now() + 60000;
+while (b.browsingContext.currentWindowGlobal === before || b.webProgress.isLoadingDocument
+       || b.currentURI.spec === "about:blank") {
+  if (Date.now() > deadline) throw new Error(`${action}: still loading ${b.currentURI.spec}`);
+  await new Promise(r => setTimeout(r, 100));
+}
+const pref = "browser.toolbars.bookmarks.visibility";
+return {
+  uri: b.currentURI.spec,
+  toolbarCollapsed: win.document.getElementById("PersonalToolbar").collapsed,
+  toolbarPref: Services.prefs.prefHasUserValue(pref) ? Services.prefs.getCharPref(pref) : null,
+};
+})(...arguments);
+"""
+
+PAGE_CONTENT_SCRIPT = """
+return {title: document.title, elements: document.body ? document.body.childElementCount : 0};
 """
 
 OUTPUT_SCRIPT = """
@@ -133,6 +166,37 @@ def extension_storage(m, addon_id):
         time.sleep(0.25)
 
 
+def check_blank_pages(m, failures):
+    def navigate(action):
+        m.call("Marionette:SetContext", {"value": "chrome"})
+        page = m.script(NAVIGATE_SCRIPT, [action])
+        print(f"{action}: {page['uri']}, bookmarks toolbar collapsed: {page['toolbarCollapsed']}")
+        # Marionette hides the toolbar through the default branch, so only a
+        # user value tells that the profile's user.js hides it.
+        if not page["toolbarCollapsed"] or page["toolbarPref"] != "never":
+            failures.append(f"{action}: bookmarks toolbar: {page!r}")
+        return page
+
+    def tabs():
+        m.call("Marionette:SetContext", {"value": "content"})
+        return set(m.call("WebDriver:GetWindowHandles", {}))
+
+    # about:newtab stays the URL of a new tab; only its content tells the
+    # blank page from Firefox's New Tab page.
+    before = tabs()
+    page = navigate("newtab")
+    (tab,) = tabs() - before
+    m.call("WebDriver:SwitchToWindow", {"handle": tab})
+    content = m.script(PAGE_CONTENT_SCRIPT, [])
+    if page["uri"] != "about:newtab" or content != {"title": "", "elements": 0}:
+        failures.append(f"newtab: not blank: {page['uri']} {content!r}")
+
+    # Firefox loads blanktab.html for a home page of about:blank.
+    page = navigate("home")
+    if page["uri"] != "chrome://browser/content/blanktab.html":
+        failures.append(f"home: not blank: {page['uri']}")
+
+
 def resolve(value):
     """The declared value as the extension should see it, or None when a
     secret file is missing (the helper then skips the key)."""
@@ -167,6 +231,7 @@ def main():
     parser.add_argument("--active", action="append", default=[])
     parser.add_argument("--managed", action="append", default=[], help="managed storage manifest")
     parser.add_argument("--local", action="append", default=[], help="ID=KEY=JSON")
+    parser.add_argument("--blank-pages", action="store_true")
     parser.add_argument("--quit", action="store_true")
     args = parser.parse_args()
 
@@ -209,6 +274,9 @@ def main():
         got = seen(addon_id)["local"].get(key)
         if got != json.loads(value):
             failures.append(f"{addon_id}: storage {key}: want {value}, got {got!r}")
+
+    if args.blank_pages:
+        check_blank_pages(m, failures)
 
     if args.quit:
         m.call("Marionette:Quit", {"flags": ["eForceQuit"]})
