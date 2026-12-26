@@ -26,8 +26,9 @@ first. It refuses a branch whose MR merged without these commits (they
 predate a rebase): put new work on a new branch, in a new workspace. It
 refuses a branch whose open MR merges into another branch (stacked), and
 local work on a running experiment's branch or one made from it (`swl
-agent-hooks show-document experiment`). It needs fj's login (`swl agent-hooks show-document forge`). Without write
-access, MRs go through AGit (`refs/for/<base>/<branch>`).
+agent-hooks show-document experiment`). It needs fj's login (`swl
+agent-hooks show-document forge`). Without write access, MRs go through
+AGit (`refs/for/<base>/<branch>`).
 
 Rerun it after new commits: it finds the existing MRs, pushes only what
 is new and leaves a current `swl.toml` as it is. A shared branch

@@ -1813,8 +1813,8 @@ fn a_checkout_on_a_running_experiments_branch_is_an_experiment_and_its_local_wor
                    experiment promote lands it, not swl land";
     let fix = "fix it on master instead (swl publish refuses local work on an experiment)";
     let refused = "swl publish does not publish work on an experiment; an experiment's branch \
-                   carries only its bump: make the fix on master instead, in a workspace off \
-                   master, conditional where the experiment's dependencies differ; the next merge \
+                   holds only what swl writes: make the fix on master instead, in a workspace \
+                   off master, conditional where the experiment's dependencies differ; the next merge \
                    train brings it into the experiment";
 
     // At the experiment's branch on origin: the owner's promotion is next,
@@ -2002,7 +2002,8 @@ fn common_alone_on_a_running_experiment_is_refused_and_other_branches_keep_the_l
         2,
         "swan-lake-common: sl-0108-exp is the running experiment common-next of swan-lake, and \
          has commits not on origin/sl-0108-exp: swl publish does not publish work on an \
-         experiment; an experiment's branch carries only its bump: make the fix on master instead",
+         experiment; an experiment's branch holds only what swl writes: make the fix on master \
+         instead",
     );
     assert!(
         !support::text(&out).contains("flake.lock"),
@@ -2050,7 +2051,7 @@ fn common_alone_on_a_running_experiment_is_refused_and_other_branches_keep_the_l
     support::failed(&publish(), 2, "must not change flake.lock");
     assert_eq!(on_forge("sl-0111-plain"), None);
 
-    // Without the lock change: published as before.
+    // Without the lock change: published.
     f.git(&common, &["reset", "-q", "--hard", "origin/master"]);
     commit("plain");
     let head = f.git(&common, &["rev-parse", "HEAD"]);

@@ -2033,8 +2033,8 @@ running experiment's branch is fetched first. When HEAD has commits that
 changes, `publish` refuses before anything is pushed: `<branch> is the
 running experiment <input> of <consumer>, and has commits not on
 origin/<branch>: swl publish does not publish work on an experiment; an
-experiment's branch carries only its bump: make the fix on master
-instead, in a workspace off master, conditional where the experiment's
+experiment's branch holds only what swl writes: make the fix on
+master instead, in a workspace off master, conditional where the experiment's
 dependencies differ; the next merge train brings it into the experiment`
 (`<branch> is made from <experiment branch>, the running experiment …`
 for a branch made from it). Otherwise nothing is pushed for it, no MR is

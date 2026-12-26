@@ -241,7 +241,7 @@ impl RunningExperiments {
 pub(crate) struct UnderExperiment {
     /// The experiment's branch.
     pub(crate) branch: String,
-    /// It on the remote: `origin/<branch>`.
+    /// The experiment's branch on the remote: `<remote>/<branch>`.
     pub(crate) remote_branch: String,
     pub(crate) inputs: Vec<ExperimentInput>,
     /// On another branch, made from the experiment's.
@@ -291,8 +291,8 @@ impl UnderExperiment {
 
 /// Why work on a running experiment's branch is not published: the
 /// experiment's branch holds only what swl writes, and fixes go to master.
-pub(crate) const FIX_ON_MASTER: &str = "an experiment's branch carries only its bump: make the \
-     fix on master instead, in a workspace off master, conditional where the experiment's \
+pub(crate) const FIX_ON_MASTER: &str = "an experiment's branch holds only what swl writes: make \
+     the fix on master instead, in a workspace off master, conditional where the experiment's \
      dependencies differ; the next merge train brings it into the experiment";
 
 #[cfg(test)]
