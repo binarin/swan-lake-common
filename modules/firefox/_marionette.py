@@ -90,11 +90,12 @@ return {
 
 # Where each widget is: the nav-bar's widgets as shown, and the area and
 # position of each of the given widgets, from the browser window's
-# CustomizableUI.
+# CustomizableUI, counting unregistered widgets and areas: the tab strip and
+# its buttons are found only that way.
 TOOLBAR_SCRIPT = """
 return {
   navBar: CustomizableUI.getWidgetIdsInArea("nav-bar"),
-  placements: Object.fromEntries(arguments[0].map(id => [id, CustomizableUI.getPlacementOfWidget(id)])),
+  placements: Object.fromEntries(arguments[0].map(id => [id, CustomizableUI.getPlacementOfWidget(id, false, true)])),
 };
 """
 
@@ -220,7 +221,8 @@ def check_toolbar(m, toolbar, failures):
     m.call("Marionette:SetContext", {"value": "chrome"})
     declared = toolbar.get("nav-bar", [])
     panel = toolbar.get("unified-extensions-area", [])
-    seen = m.script(TOOLBAR_SCRIPT, [panel])
+    others = {w: a for a, ws in toolbar.items() if a not in ("nav-bar", "unified-extensions-area") for w in ws}
+    seen = m.script(TOOLBAR_SCRIPT, [panel + list(others)])
     shown = [special_type(w) or w for w in seen["navBar"]]
     shown = [w for w in shown if w in declared]
     print(f"nav-bar: {shown}")
@@ -234,6 +236,10 @@ def check_toolbar(m, toolbar, failures):
         else:
             positions.append(placement["position"])
     print(f"extensions panel positions: {positions}")
+    for widget, area in others.items():
+        placement = seen["placements"][widget]
+        if not placement or placement["area"] != area:
+            failures.append(f"{widget}: want it in {area}, got {placement}")
     if positions != sorted(positions):
         failures.append(f"extensions panel: want {panel} in this order, got positions {positions}")
 

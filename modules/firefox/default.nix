@@ -59,13 +59,12 @@ let
   # rest; "spring", "spacer" and "separator" are new special widgets.
   defaultToolbar = {
     navBar = [
+      "sidebar-button"
       "back-button"
       "forward-button"
       "stop-reload-button"
       "spring"
       "urlbar-container"
-      "alltabs-button"
-      "new-tab-button"
       "spring"
       "unified-extensions-button"
       "tubearchivist-companion"
@@ -74,8 +73,8 @@ let
       "bitwarden"
       "sidebery"
       "single-file"
+      "developer-button"
       "downloads-button"
-      "sidebar-button"
     ];
     unpinned = [
       "youtube-recommended-videos"
@@ -469,9 +468,14 @@ in
                 {
                   nav-bar = map widget profile.toolbar.navBar;
                   unified-extensions-area = map widget profile.toolbar.unpinned;
-                  # Restoring the tab strip's defaults would take new-tab-button
-                  # and alltabs-button from the nav-bar; userChrome.css hides it.
-                  TabsToolbar = [ "tabbrowser-tabs" ];
+                  # userChrome.css hides the tab strip; this takes its buttons
+                  # off the nav-bar, and declaring it keeps Firefox from
+                  # restoring its defaults.
+                  TabsToolbar = [
+                    "tabbrowser-tabs"
+                    "new-tab-button"
+                    "alltabs-button"
+                  ];
                 };
             }) config.programs.firefox.profiles;
           }
