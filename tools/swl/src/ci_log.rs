@@ -498,6 +498,7 @@ mod tests {
             commit_sha: "a".repeat(40),
             number: 0,
             html_url: String::new(),
+            created: None,
         }
     }
 

@@ -128,7 +128,8 @@ pub enum MergeReply {
 /// merges answer as programmed with [`FakeApi::on_merge`]; marking an MR
 /// merged by hand (`manually-merged`) answers as Forgejo does. Actions runs
 /// ([`FakeApi::add_run`]) are listed (`GET .../actions/runs`) and cancelled
-/// (`POST .../actions/runs/{id}/cancel`) as Forgejo 17 does.
+/// (`POST .../actions/runs/{id}/cancel`) as Forgejo 17 does. Jobs
+/// ([`FakeApi::set_job`]) can be read and rerun too.
 #[derive(Clone, Default)]
 pub struct FakeApi {
     pub port: u16,
@@ -918,6 +919,13 @@ impl FakeApi {
         {
             return self.cancel_run(repo, id);
         }
+        if let Some(id) = path
+            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/actions/jobs/"))
+            .and_then(|r| r.strip_suffix("/rerun"))
+            .filter(|_| method == "POST")
+        {
+            return self.rerun_job(repo, id);
+        }
         if path
             .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/issues/"))
             .and_then(|r| r.strip_suffix("/comments"))
@@ -1338,6 +1346,64 @@ impl FakeApi {
             .push(run);
     }
 
+    /// The job `id` of `repo`'s run `run`, its latest attempt started at
+    /// `started` (RFC 3339).
+    pub fn set_job(
+        &self,
+        repo: &str,
+        run: u64,
+        id: u64,
+        name: &str,
+        status: &str,
+        started: Option<&str>,
+    ) {
+        let actions = format!("/api/v1/repos/binarin/{repo}/actions");
+        let mut job = serde_json::json!({
+            "id": id, "run_id": run, "name": name, "status": status, "attempt": 1,
+        });
+        let mut responses = self.responses.lock().unwrap();
+        let list = responses
+            .entry(format!("{actions}/runs/{run}/jobs"))
+            .or_insert_with(|| "[]".into());
+        let mut jobs: Vec<serde_json::Value> = serde_json::from_str(list).unwrap();
+        jobs.retain(|j| j["id"] != id);
+        jobs.push(job.clone());
+        *list = serde_json::Value::from(jobs).to_string();
+        if let Some(started) = started {
+            job["steps"] = serde_json::json!([{ "number": 0, "started": started }]);
+        }
+        responses.insert(format!("{actions}/jobs/{id}"), job.to_string());
+    }
+
+    /// `POST .../actions/jobs/{id}/rerun`: 204, and the job waits for a
+    /// runner; 400 for one that has not finished; 403 in a repo of
+    /// [`FakeApi::refuse_cancel`].
+    fn rerun_job(&self, repo: &str, id: &str) -> (String, String) {
+        if self.uncancellable.lock().unwrap().contains(repo) {
+            return ("403 Forbidden".into(), r#"{"message":"forbidden"}"#.into());
+        }
+        let path = format!("/api/v1/repos/binarin/{repo}/actions/jobs/{id}");
+        let Some(job) = self.responses.lock().unwrap().get(&path).cloned() else {
+            return ("404 Not Found".into(), r#"{"message":"not found"}"#.into());
+        };
+        let job: serde_json::Value = serde_json::from_str(&job).unwrap();
+        if matches!(job["status"].as_str(), Some("running" | "waiting")) {
+            return (
+                "400 Bad Request".into(),
+                r#"{"message":"job is still running"}"#.into(),
+            );
+        }
+        self.set_job(
+            repo,
+            job["run_id"].as_u64().unwrap(),
+            job["id"].as_u64().unwrap(),
+            job["name"].as_str().unwrap(),
+            "waiting",
+            None,
+        );
+        ("204 No Content".into(), String::new())
+    }
+
     /// The status of `repo`'s run `id`.
     pub fn run_status(&self, repo: &str, id: u64) -> String {
         self.runs.lock().unwrap()[repo]
@@ -1356,7 +1422,7 @@ impl FakeApi {
             .insert(repo.to_string(), code);
     }
 
-    /// Cancelling the runs of `repo` is refused (403).
+    /// Cancelling the runs of `repo` and rerunning their jobs is refused (403).
     pub fn refuse_cancel(&self, repo: &str, refused: bool) {
         let mut repos = self.uncancellable.lock().unwrap();
         match refused {

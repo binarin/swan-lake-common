@@ -3460,6 +3460,7 @@ mod tests {
                     commit_sha: head.into(),
                     number: 0,
                     html_url: String::new(),
+                    created: None,
                 })
                 .into_iter()
                 .collect())

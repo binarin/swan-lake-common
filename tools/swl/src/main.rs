@@ -8,6 +8,7 @@ mod ci;
 mod ci_common;
 mod ci_link;
 mod ci_log;
+mod ci_rerun;
 mod common_next;
 mod common_repo;
 mod config;
@@ -1016,6 +1017,40 @@ Exit status:
     Link {
         #[arg(value_name = "REPO#MR", help = "The MR [default: the one CI runs for]")]
         mr: Option<String>,
+    },
+    #[command(
+        about = "Rerun the consumers' landing checks that waited for common's master",
+        after_long_help = "\
+Uses $SWL_FORGE_TOKEN, else fj's login; it needs write access to the consumers.
+
+Exit status:
+  0  done, also when there is nothing to rerun
+  1  something could not be read or rerun, or still runs after --timeout
+  2  error"
+    )]
+    RerunLanding {
+        #[arg(
+            required = true,
+            value_name = "CONSUMER",
+            help = "Consumers' repo names"
+        )]
+        consumers: Vec<String>,
+        #[arg(long, help = "Print the reruns, change nothing")]
+        dry_run: bool,
+        #[arg(
+            long,
+            default_value_t = 900,
+            value_name = "SECONDS",
+            help = "Seconds to wait for running landing jobs"
+        )]
+        timeout: u64,
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
+        interval: u64,
     },
     #[command(
         about = "Print CI's runs and jobs, and the failed jobs' logs; read-only",
@@ -2068,6 +2103,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Ci {
             command: CiCommands::Link { mr },
         } => return ci_link::run(mr.as_deref(), &Config::load(config_flag)?),
+        Commands::Ci {
+            command:
+                CiCommands::RerunLanding {
+                    consumers,
+                    dry_run,
+                    timeout,
+                    interval,
+                },
+        } => {
+            let options = ci_rerun::Options {
+                dry_run,
+                timeout: Duration::from_secs(timeout),
+                interval: Duration::from_secs(interval),
+            };
+            return ci_rerun::run(&consumers, &options, &Config::load(config_flag)?);
+        }
         Commands::Ci {
             command: CiCommands::Env { dir, snapshot },
         } => {

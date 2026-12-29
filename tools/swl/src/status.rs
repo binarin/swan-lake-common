@@ -929,7 +929,7 @@ pub struct ConsumerFacts {
 
 /// What the name of a consumer's CI job that runs `swl ci landing-check`
 /// contains, in any case.
-const LANDING_JOB: &str = "landing";
+pub(crate) const LANDING_JOB: &str = "landing";
 
 impl ConsumerFacts {
     /// The entry that the consumer's MR waits for: the first whose row is

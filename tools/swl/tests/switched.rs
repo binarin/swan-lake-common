@@ -9,7 +9,7 @@ use std::{
     process::Output,
 };
 
-use support::{Forge, TOKEN, failed, stdout, text};
+use support::{Forge, TOKEN, failed, mr_run, stdout, text};
 
 struct Switched {
     f: Forge,
@@ -458,6 +458,227 @@ fn link_makes_the_mr_wait_for_common_and_for_the_mr_below() {
             ("binarin/swan-lake".to_string(), 1),
         ]
     );
+}
+
+const BEFORE: &str = "2026-01-01T10:00:00+01:00";
+const PUSHED: &str = "2026-01-01T09:30:00Z";
+const AFTER: &str = "2026-01-01T09:30:01Z";
+
+/// swan-lake#1 with two failed jobs: the landing job 101, and a build that is
+/// not to be rerun.
+fn waiting_mr(name: &str) -> Switched {
+    let s = Switched::new(name);
+    s.f.api.make_private("swan-lake");
+    let (consumer, _) = s.workspace();
+    stdout(&s.swl(&consumer, &["publish", "swan-lake"]));
+    let head = s.head(&consumer);
+    s.f.api
+        .add_run("swan-lake", mr_run(10, "pr.yaml", "failure", 1, &head));
+    let job = |id, name, status| {
+        s.f.api
+            .set_job("swan-lake", 10, id, name, status, Some(BEFORE))
+    };
+    job(100, "build", "failure");
+    job(101, "common landing", "failure");
+    s
+}
+
+impl Switched {
+    /// Common's MR 1 merged by a push at [`PUSHED`].
+    fn push_common(&self) {
+        self.merge_common();
+        let master = self.f.git(
+            &self.f.forge_repo("swan-lake-common"),
+            &["rev-parse", "master"],
+        );
+        let mut run = mr_run(5, "cache.yaml", "running", 0, &master);
+        run["event"] = "push".into();
+        run["prettyref"] = "master".into();
+        run["created"] = PUSHED.into();
+        self.f.api.add_run("swan-lake-common", run);
+    }
+
+    fn rerun(&self, args: &[&str]) -> Output {
+        let args = [&["ci", "rerun-landing", "swan-lake"], args].concat();
+        self.swl_env(
+            &self.f.root,
+            &args,
+            &[("SWL_FORGE_TOKEN", TOKEN), ("SWL_FJ_KEYS", "/none")],
+        )
+    }
+
+    /// The jobs that were rerun, by repo and id.
+    fn reruns(&self) -> Vec<String> {
+        let writes = self.f.api.writes();
+        writes
+            .iter()
+            .filter_map(|w| {
+                let path = w.strip_prefix("POST /api/v1/repos/binarin/")?;
+                let (repo, job) = path.trim().split_once("/actions/jobs/")?;
+                Some(format!("{repo} {}", job.strip_suffix("/rerun")?))
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn rerun_landing_reruns_the_check_that_waited_for_common_once() {
+    let s = waiting_mr("rerun-landing");
+    // Common's MR is still open.
+    let out = stdout(&s.rerun(&[]));
+    assert!(out.contains("nothing to rerun"), "{out}");
+    s.push_common();
+    let out = stdout(&s.rerun(&["--dry-run"]));
+    assert!(
+        out.contains("swan-lake#1: would rerun common landing"),
+        "{out}"
+    );
+    assert!(s.reruns().is_empty());
+
+    let out = text(&s.rerun(&[]));
+    assert!(out.contains("swan-lake#1: reran common landing"), "{out}");
+    // The log is public: no URL or branch of the consumer.
+    assert!(!out.contains("http") && !out.contains("sl-0010"), "{out}");
+    assert_eq!(s.reruns(), ["swan-lake 101"]);
+
+    // The job still waits for a runner.
+    stdout(&s.rerun(&[]));
+    // It failed again, with common's new master.
+    s.f.api.set_job(
+        "swan-lake",
+        10,
+        101,
+        "common landing",
+        "failure",
+        Some(AFTER),
+    );
+    let out = stdout(&s.rerun(&[]));
+    assert!(out.contains("nothing to rerun"), "{out}");
+    assert_eq!(s.reruns(), ["swan-lake 101"]);
+}
+
+#[test]
+fn rerun_landing_looks_at_the_newest_run_only() {
+    let s = waiting_mr("rerun-landing-newest");
+    s.push_common();
+    let head = s.f.api.runs.lock().unwrap()["swan-lake"][0]["commit_sha"].clone();
+    let head = head.as_str().unwrap();
+    s.f.api
+        .add_run("swan-lake", mr_run(11, "pr.yaml", "success", 1, head));
+    s.f.api.set_job(
+        "swan-lake",
+        11,
+        111,
+        "common landing",
+        "success",
+        Some(BEFORE),
+    );
+    stdout(&s.rerun(&[]));
+    assert!(s.reruns().is_empty());
+}
+
+#[test]
+fn rerun_landing_waits_for_a_check_that_started_before_the_push() {
+    let s = waiting_mr("rerun-landing-running");
+    s.push_common();
+    let landing = |status| {
+        s.f.api
+            .set_job("swan-lake", 10, 101, "common landing", status, Some(BEFORE))
+    };
+    landing("running");
+    failed(
+        &s.rerun(&["--timeout", "1", "--interval", "1"]),
+        1,
+        "gave up waiting for common landing",
+    );
+    assert!(s.reruns().is_empty());
+
+    let asked = |s: &Switched| {
+        let all = s.f.api.requests.lock().unwrap();
+        all.iter()
+            .filter(|r| r.path.ends_with("/actions/jobs/101"))
+            .count()
+    };
+    let before = asked(&s);
+    std::thread::scope(|t| {
+        let run = t.spawn(|| s.rerun(&["--timeout", "120", "--interval", "1"]));
+        while asked(&s) == before && !run.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        landing("failure");
+        stdout(&run.join().unwrap());
+    });
+    assert_eq!(s.reruns(), ["swan-lake 101"]);
+}
+
+#[test]
+fn rerun_landing_goes_on_past_what_it_cannot_do() {
+    let s = waiting_mr("rerun-landing-errors");
+    s.push_common();
+    s.f.api.fail_reads("nixos-config", 500);
+    // An MR whose jobs cannot be read, before the one that waits.
+    let head = s.f.git(
+        &s.f.forge_repo("swan-lake"),
+        &["rev-parse", "refs/pull/1/head"],
+    );
+    s.f.git(
+        &s.f.forge_repo("swan-lake"),
+        &["update-ref", "refs/pull/0/head", &head],
+    );
+    s.f.api.set_pr("swan-lake", 0, "open", "other", &head, None);
+    s.f.api
+        .add_run("swan-lake", mr_run(9, "pr.yaml", "failure", 0, &head));
+    let out = s.rerun(&["nixos-config"]);
+    failed(&out, 1, "warning: nixos-config: cannot list its MRs");
+    assert!(text(&out).contains("warning: swan-lake#0: cannot read it"));
+    assert_eq!(s.reruns(), ["swan-lake 101"]);
+
+    s.f.api.set_job(
+        "swan-lake",
+        10,
+        101,
+        "common landing",
+        "failure",
+        Some(BEFORE),
+    );
+    s.f.api.refuse_cancel("swan-lake", true);
+    failed(&s.rerun(&[]), 1, "could not rerun common landing");
+    failed(
+        &s.f.swl_env(
+            &s.f.root,
+            &["ci", "rerun-landing", "swan-lake"],
+            &[(s.git_env.0, &s.git_env.1)],
+        ),
+        2,
+        "fj auth login",
+    );
+}
+
+#[test]
+fn rerun_landing_passes_over_a_consumer_that_did_not_switch() {
+    let s = waiting_mr("rerun-landing-unswitched");
+    s.f.declare_common("swan-lake-current");
+    let ci = s.ci_checkout("ci", "master");
+    s.f.git(&ci, &["checkout", "-qb", "old"]);
+    let head = s.commit(&ci, "value.txt", "old");
+    s.f.git(&ci, &["push", "-q", "origin", "HEAD:old"]);
+    s.f.git(
+        &s.f.forge_repo("swan-lake"),
+        &["update-ref", "refs/pull/1/head", &head],
+    );
+    s.push_common();
+    s.f.api
+        .add_run("swan-lake", mr_run(12, "pr.yaml", "failure", 1, &head));
+    s.f.api.set_job(
+        "swan-lake",
+        12,
+        120,
+        "common landing",
+        "failure",
+        Some(BEFORE),
+    );
+    stdout(&s.rerun(&[]));
+    assert!(s.reruns().is_empty());
 }
 
 #[test]

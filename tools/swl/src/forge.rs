@@ -64,8 +64,13 @@ pub fn pull_head_url(repo: &str, number: u64, head_sha: &str) -> String {
     )
 }
 
-/// The token of a CI job that writes to the forge (`swl ci link`).
+/// The token of a CI job that writes to the forge.
 pub const TOKEN_ENV: &str = "SWL_FORGE_TOKEN";
+
+/// Whether [`TOKEN_ENV`] has a token.
+pub fn has_token() -> bool {
+    env::var_os(TOKEN_ENV).is_some_and(|t| !t.is_empty())
+}
 
 /// [`TOKEN_ENV`]'s token, for the API `base` when that is the forge.
 fn env_token(base: &str) -> Result<String> {
@@ -346,6 +351,8 @@ pub struct ActionRun {
     pub number: u64,
     /// The run's web page; empty when the API gives none.
     pub html_url: String,
+    /// When it was created, in Unix seconds.
+    pub created: Option<i64>,
 }
 
 impl ActionRun {
@@ -364,6 +371,7 @@ impl ActionRun {
             commit_sha: s("commit_sha").to_string(),
             number: v.get("index_in_repo").and_then(Value::as_u64).unwrap_or(0),
             html_url: s("html_url").to_string(),
+            created: v.get("created").and_then(expiry_seconds),
         })
     }
 
@@ -910,6 +918,40 @@ fn read_head_runs(
     Ok(out)
 }
 
+/// The newest runs of `repo` that a push started, up to
+/// [`RUNS_PAGE_LIMIT`]. Without `page`, Forgejo 17 lists every run.
+fn read_push_runs(get: Get, repo: &str) -> Result<Vec<ActionRun>> {
+    let path = format!(
+        "repos/{}/actions/runs?event=push&limit={RUNS_PAGE_LIMIT}&page=1",
+        slug(repo)
+    );
+    let answer = get(&path)?;
+    if answer.code != 200 {
+        return Err(http_error(&path, &answer));
+    }
+    let v: Value =
+        serde_json::from_str(&answer.body).with_context(|| format!("GET {path}: not JSON"))?;
+    let runs = v.get("workflow_runs").and_then(Value::as_array);
+    Ok(runs
+        .into_iter()
+        .flatten()
+        .filter_map(ActionRun::from_api)
+        .collect())
+}
+
+/// When the latest attempt of the job `job` started, in Unix seconds: the
+/// start of its first step, by the same clock as a run's `created`.
+fn read_job_started(get: Get, repo: &str, job: u64) -> Result<Option<i64>> {
+    let path = format!("repos/{}/actions/jobs/{job}", slug(repo));
+    let answer = get(&path)?;
+    if answer.code != 200 {
+        return Err(http_error(&path, &answer));
+    }
+    let v: Value =
+        serde_json::from_str(&answer.body).with_context(|| format!("GET {path}: not JSON"))?;
+    Ok(v.pointer("/steps/0/started").and_then(expiry_seconds))
+}
+
 /// The run `id` of `repo`, from `GET /repos/{owner}/{repo}/actions/runs/{id}`.
 fn read_action_run(get: Get, repo: &str, id: u64) -> Result<Option<ActionRun>> {
     let path = format!("repos/{}/actions/runs/{id}", slug(repo));
@@ -1167,7 +1209,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// Unix seconds of an `expires_at`: the `time` crate's default form
+/// Unix seconds of a timestamp of the forge or fj: the `time` crate's default form
 /// `[year, ordinal, hour, minute, second, nanosecond, offset h, m, s]` that
 /// fj writes, Unix seconds, or RFC 3339. `None` for anything else.
 pub fn expiry_seconds(v: &Value) -> Option<i64> {
@@ -1486,6 +1528,17 @@ impl ForgeReader {
 
     pub fn run_jobs(&self, repo: &str, run: u64) -> Result<Option<Vec<ActionJob>>> {
         self.found(read_run_jobs(&|p| self.get(p), repo, run))
+    }
+
+    /// The newest runs that a push to `repo` started.
+    pub fn push_runs(&self, repo: &str) -> Result<Vec<ActionRun>> {
+        read_push_runs(&|p| self.get(p), repo)
+    }
+
+    /// When the latest attempt of a job started, in Unix seconds; `None` for
+    /// one that no runner has taken.
+    pub fn job_started(&self, repo: &str, job: u64) -> Result<Option<i64>> {
+        read_job_started(&|p| self.get(p), repo, job)
     }
 
     pub fn job_log(&self, repo: &str, job: u64, attempt: Option<u64>) -> Result<Option<String>> {
@@ -1831,6 +1884,17 @@ impl FjWriter {
 }
 
 impl FjWriter {
+    /// Reruns the finished job `job` and those that need it; Forgejo answers
+    /// 400 while the job runs or waits.
+    pub fn rerun_job(&self, repo: &str, job: u64) -> Result<()> {
+        let path = format!("repos/{}/actions/jobs/{job}/rerun", slug(repo));
+        match self.send("POST", &path, None)? {
+            (200 | 204, _) => Ok(()),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
+        }
+    }
+
     /// `PATCH /repos/{owner}/{repo}/pulls/{n}` with `fields`.
     fn edit_pr(&self, repo: &str, number: u64, fields: Value) -> Result<()> {
         let path = format!("repos/{}/pulls/{number}", slug(repo));

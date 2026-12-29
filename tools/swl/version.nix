@@ -13,6 +13,6 @@
 # it, resolve it by hand the same way. Keep the two settings one per line,
 # as the driver parses them.
 {
-  changeNumber = 53;
-  changeTimestamp = "2026-12-29T17:03:15Z";
+  changeNumber = 54;
+  changeTimestamp = "2026-12-29T19:15:13Z";
 }

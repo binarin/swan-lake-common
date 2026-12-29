@@ -89,6 +89,7 @@ swl ci env                                # CI: nix wrapper with the MR override
 swl ci landing-check                      # CI: a moved common is in common's master, and no step back
 swl ci lock-check                         # CI: flake.lock's entry of common is what its commit gives
 swl ci link                               # CI: the MR depends on the common MR it locks
+swl ci rerun-landing swan-lake [--dry-run]   # CI on common's master: reruns the landing checks that waited for it
 swl ci log swan-lake#12 [JOB] [--full]    # CI's runs and jobs at the MR's head, the failed jobs' logs (or JOB's); with fj's login, read-only
 swl finalize [--wait]                     # landed entries -> one lock commit
 swl land [sl-60|swan-lake#12...] [--keep]   # queued for the lander's merge train: a leg per repo, one CI round each, merge commits on master, consumers relocked, common promoted, running experiments levelled, no bump MRs; returns at once
@@ -2459,7 +2460,8 @@ the open one of the same branch name.
 
 **`swl status`** shows that MR below the consumer and waits for it. A CI job
 with `landing` in its name that fails alone does not count as broken CI;
-once common's MR has merged, the next step is to rerun it.
+once common's MR has merged, the next step is to rerun it, which common's
+CI does by itself (`swl ci rerun-landing`, below).
 
 **`swl check`** accepts the switch itself (the declaration and the lock's
 `original` moved to `master` in one MR), refuses `swl.toml`, and judges the
@@ -2470,7 +2472,8 @@ rest of the lock as for any consumer. Two other checks judge the commit that
   common's `master` on the forge has the new commit, and that one contains
   the commit locked at the merge base with the consumer's `master`, whatever
   branch the MR targets. It fails until common's MR has merged, so give it a
-  job of its own that nothing needs, and rerun that job then.
+  job of its own that nothing needs, with `landing` in its name: `swl ci
+  rerun-landing` reruns it then.
 - `swl ci lock-check [DIR]`: the entry of `common` is the one that its
   commit on the forge gives (`lock-entry check`). For MRs and for master.
 
@@ -2505,6 +2508,26 @@ command exits 1, so the job stays red until the MR is retargeted. Rerunning
 is safe. It needs `SWL_FORGE_TOKEN`, whose user may write to the consumer's repo (scopes
 `write:issue`, `read:repository`), and no checkout: it reads the MR's
 `flake.lock` through the API, as data.
+
+**`swl ci rerun-landing <consumer>... [--dry-run]`** reruns the landing check
+of the consumers' MRs once common's `master` has the commit they wait for.
+Common's `landing-rerun.yaml` runs it on each push to `master`; by hand it
+does the same, with fj's login when `SWL_FORGE_TOKEN` is not set. The user
+needs write access to the consumers (scope `write:repository`).
+
+It takes each open MR whose head locks a commit that common's `master` has,
+and in the newest run of each workflow there, the jobs with `landing` in
+their name:
+
+- one that failed is rerun when it started before the push that brought the
+  commit; the failure of a later one stands;
+- one that was running at that push is waited for, up to `--timeout` seconds,
+  and rerun if it fails;
+- one that has not started will read the new `master`.
+
+What cannot be read or rerun is a warning, the rest is still done, and the
+exit status is 1. As common's CI log is public, the output names only repos,
+MR numbers and jobs; run it by hand with `SWL_LOG=debug` to see the errors.
 
 A job gets swl itself from the forge, at a commit of common's `master`: the
 one that the checkout locks when it is there, else the newest. For `swl ci
