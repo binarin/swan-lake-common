@@ -70,6 +70,18 @@ let
   # (see `llm-agents` below).
   llmAgentsOverlay = inputs.llm-agents.overlays.shared-nixpkgs;
 
+  # Patch Codex to drop cloud sandbox/approval allowlists so explicit CLI choices win (SL-756).
+  codexAllowYoloOverlay = _final: prev: {
+    codex = prev.codex.overrideAttrs (old: {
+      patches = (old.patches or [ ]) ++ [ ./codex/allow-yolo.patch ];
+    });
+    llm-agents = prev.llm-agents // {
+      codex = prev.llm-agents.codex.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./codex/allow-yolo.patch ];
+      });
+    };
+  };
+
   importNixpkgs =
     {
       input,
@@ -102,13 +114,19 @@ let
       nixpkgs-unstable = importNixpkgs {
         inherit system;
         input = inputs.nixpkgs-unstable;
-        extraOverlays = [ llmAgentsOverlay ];
+        extraOverlays = [
+          llmAgentsOverlay
+          codexAllowYoloOverlay
+        ];
       };
 
       nixpkgs-unstable-cuda = importNixpkgs {
         inherit system;
         input = inputs.nixpkgs-unstable;
-        extraOverlays = [ llmAgentsOverlay ];
+        extraOverlays = [
+          llmAgentsOverlay
+          codexAllowYoloOverlay
+        ];
         extraConfig.cudaSupport = true;
       };
 
