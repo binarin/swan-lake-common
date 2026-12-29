@@ -1,6 +1,7 @@
 //! The waybar custom module: hidden when there is nothing to show, else the
 //! recording in progress, or the latest stopped one still in the queue, with
-//! its keep flag.
+//! its keep flag. The project is only in the tooltip: it would make the bar
+//! text wide.
 
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde_json::{Value, json};
@@ -118,7 +119,7 @@ pub fn render(metas: &[Meta], now: DateTime<FixedOffset>, grace: TimeDelta) -> V
         }
         tooltip.push("Click: keep or discard the audio".into());
         return json!({
-            "text": format!("{RECORDING} {} {} {}", project(active), elapsed(active.started_at, now), icon(active)),
+            "text": format!("{RECORDING} {} {}", elapsed(active.started_at, now), icon(active)),
             "tooltip": tooltip.join("\n"),
             "class": ["recording", keep_class(active)],
         });
@@ -138,12 +139,7 @@ pub fn render(metas: &[Meta], now: DateTime<FixedOffset>, grace: TimeDelta) -> V
     }
     tooltip.push("Click: keep or discard the latest one's audio".into());
     json!({
-        "text": format!(
-            "{} {}{more}{left} {}",
-            stage.mark,
-            project(latest),
-            icon(latest)
-        ),
+        "text": format!("{}{more}{left} {}", stage.mark, icon(latest)),
         "tooltip": tooltip.join("\n"),
         "class": [stage.class, keep_class(latest)],
     })
@@ -184,24 +180,23 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_shows_project_time_and_flag() {
+    fn a_recording_shows_time_and_flag() {
         let mut m = meta("a", "2026-12-22T14:00:00Z", State::Recording, true);
         m.mic = Some(Source {
             node: "aec".into(),
             echo_cancel: true,
         });
         let out = render(&[m.clone()], at("2026-12-22T14:05:09Z"), GRACE_PERIOD);
-        assert_eq!(out["text"], "\u{23FA}\u{FE0F} work 05:09 💾");
+        assert_eq!(out["text"], "\u{23FA}\u{FE0F} 05:09 💾");
         assert_eq!(out["class"], json!(["recording", "keep"]));
-        assert!(out["tooltip"].as_str().unwrap().contains("echo-cancelled"));
+        let tooltip = out["tooltip"].as_str().unwrap();
+        assert!(tooltip.contains("echo-cancelled"), "{tooltip}");
+        assert!(tooltip.contains("Recording work since"), "{tooltip}");
 
         m.keep = false;
         m.project = None;
         let out = render(&[m], at("2026-12-22T15:00:01Z"), GRACE_PERIOD);
-        assert_eq!(
-            out["text"],
-            format!("\u{23FA}\u{FE0F} no project 1:00:01 {DISCARD}")
-        );
+        assert_eq!(out["text"], format!("\u{23FA}\u{FE0F} 1:00:01 {DISCARD}"));
         assert_eq!(out["class"], json!(["recording", "discard"]));
     }
 
@@ -212,7 +207,7 @@ mod tests {
             meta("b", "2026-12-22T10:00:00Z", State::Queued, true),
         ];
         let out = render(&metas, at("2026-12-22T14:00:00Z"), GRACE_PERIOD);
-        assert_eq!(out["text"], "⏳ work +1 💾");
+        assert_eq!(out["text"], "⏳ +1 💾");
         assert_eq!(out["class"], json!(["queued", "keep"]));
     }
 
@@ -225,10 +220,7 @@ mod tests {
             at("2026-12-22T11:00:00Z"),
             GRACE_PERIOD,
         );
-        assert_eq!(
-            out["text"],
-            format!("\u{23F8}\u{FE0F} work 05:00 {DISCARD}")
-        );
+        assert_eq!(out["text"], format!("\u{23F8}\u{FE0F} 05:00 {DISCARD}"));
         assert_eq!(out["class"], json!(["grace", "discard"]));
         let tooltip = out["tooltip"].as_str().unwrap();
         assert!(tooltip.contains("starts in 05:00"), "{tooltip}");
@@ -239,10 +231,7 @@ mod tests {
             at("2026-12-22T11:04:59.2Z"),
             GRACE_PERIOD,
         );
-        assert_eq!(
-            out["text"],
-            format!("\u{23F8}\u{FE0F} work 00:01 {DISCARD}")
-        );
+        assert_eq!(out["text"], format!("\u{23F8}\u{FE0F} 00:01 {DISCARD}"));
         let out = render(&[m], at("2026-12-22T11:05:00Z"), GRACE_PERIOD);
         assert_eq!(out["class"], json!(["queued", "discard"]));
     }
@@ -252,12 +241,12 @@ mod tests {
         let now = at("2026-12-22T14:00:00Z");
         let m = meta("a", "2026-12-22T10:00:00Z", State::Processing, false);
         let out = render(&[m], now, GRACE_PERIOD);
-        assert_eq!(out["text"], format!("\u{270D}\u{FE0F} work {DISCARD}"));
+        assert_eq!(out["text"], format!("\u{270D}\u{FE0F} {DISCARD}"));
         assert_eq!(out["class"], json!(["processing", "discard"]));
 
         let m = meta("a", "2026-12-22T10:00:00Z", State::Transcribed, true);
         let out = render(&[m], now, GRACE_PERIOD);
-        assert_eq!(out["text"], "🔒 work 💾");
+        assert_eq!(out["text"], "🔒 💾");
         assert_eq!(out["class"], json!(["transcribed", "keep"]));
         let tooltip = out["tooltip"].as_str().unwrap();
         assert!(tooltip.starts_with("Transcribed"), "{tooltip}");

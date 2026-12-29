@@ -184,16 +184,17 @@ anyway.
 
 The module shows the recording in progress, else the latest stopped one
 still in the queue, with its keep flag (💾 keep, 🗑️ discard); a click
-toggles that flag. `+N` counts older ones. Its CSS classes are the stage
+toggles that flag. `+N` counts older ones. The project is only in the
+tooltip, to keep the module narrow. Its CSS classes are the stage
 and `keep` or `discard`:
 
 | Class | Text | Stage |
 |---|---|---|
-| `recording` | `⏺ project 12:34` | recording, time since the start |
-| `grace` | `⏸ project 04:12` | stopped, time left of the grace period |
-| `queued` | `⏳ project` | waiting for the transcriber |
-| `processing` | `✍ project` | being transcribed |
-| `transcribed` | `🔒 project` | transcribed, the kept audio not stored yet |
+| `recording` | `⏺ 12:34` | recording, time since the start |
+| `grace` | `⏸ 04:12` | stopped, time left of the grace period |
+| `queued` | `⏳` | waiting for the transcriber |
+| `processing` | `✍` | being transcribed |
+| `transcribed` | `🔒` | transcribed, the kept audio not stored yet |
 
 ## Transcripts
 
