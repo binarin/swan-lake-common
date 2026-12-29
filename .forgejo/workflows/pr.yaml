@@ -58,7 +58,7 @@ jobs:
       - id: define
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: bash scripts/pr-matrix-entries.sh "$PR_HEAD_SHA"
+        run: nix run --no-write-lock-file .#pr-matrix-entries -- --swl-status "$PR_HEAD_SHA"
   nix-build:
     # Titled by the entry's short label; the build steps use its name.
     name: ${{ matrix.entry.label }}

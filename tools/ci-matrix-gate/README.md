@@ -27,6 +27,28 @@ as the ordinary workflow. Hit roots are opaque paths in the
 By default `swl.toml` falls back to the full matrix. A different effective
 checker app is not assumed to use common's exit codes in any mode.
 
+## The matrix of a PR workflow
+
+`pr-matrix-entries` is the step that defines the matrix. A consumer that
+declares common at its master runs it from the clean PR checkout, after
+`swl ci env`:
+
+```sh
+nix run --no-write-lock-file "$SWL_COMMON#pr-matrix-entries" -- "$PR_HEAD_SHA"
+```
+
+It evaluates the checkout's `ciMatrixLabels.x86_64-linux` with the job's
+`nix`, runs the gate it is packaged with, and writes the entries to build as
+the step output `entries`. It keeps the original matrix when the gate fails,
+when the gate's output is not an ordered subset of the labels, or when the
+checkout is at another commit. Invalid labels and a source leak (exit 3)
+fail the job.
+
+Common runs it with `--swl-status`, for its required `?:swl*` status: this
+adds one status-only `t:swl gate result` entry when the original matrix had
+labels that match and all of them were verified. If any SWL build is queued, its
+real status supplies the required context instead.
+
 ## Clean stacked PRs
 
 Opt in with `ci-matrix-gate --swl-snapshot FILE <expected-head-sha>`, with
@@ -57,16 +79,13 @@ both flags as described below.
 
 ## Local integration fixtures
 
-From the common checkout, test the PR producer's matrix output without
-Nix or Forgejo access:
+From the common checkout, test `pr-matrix-entries` without Nix or Forgejo
+access. CI's `test-pr-matrix-entries` runs this too, plus one
+case for the packaged tool:
 
 ```sh
 bash tools/ci-matrix-gate/pr-workflow-fixture.sh
 ```
-
-The producer adds one status-only `t:swl gate result` entry when the
-original matrix had SWL labels and all of them were verified. If any SWL
-build is queued, its real status supplies the required context instead.
 
 With both Nix clients and `ci-gcroot` on PATH, test the gate itself:
 

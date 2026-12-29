@@ -22,5 +22,40 @@
             --checker-drv ${builtins.unsafeDiscardStringContext checker.drvPath} "$@"
         '';
       };
+
+      # Runs this gate, and nix from the caller's PATH.
+      legacyPackages.pr-matrix-entries = pkgs.writeShellApplication {
+        name = "pr-matrix-entries";
+        runtimeInputs = [
+          config.legacyPackages.ci-matrix-gate
+          pkgs.coreutils
+          pkgs.gitMinimal
+          pkgs.jq
+        ];
+        text = builtins.readFile ../scripts/pr-matrix-entries.sh;
+      };
+
+      tests.pr-matrix-entries =
+        pkgs.runCommand "pr-matrix-entries-test"
+          {
+            nativeBuildInputs = [
+              pkgs.gitMinimal
+              pkgs.jq
+              pkgs.shellcheck
+            ];
+            src = lib.fileset.toSource {
+              root = ../.;
+              fileset = lib.fileset.unions [
+                ../scripts/pr-matrix-entries.sh
+                ../tools/ci-matrix-gate/pr-workflow-fixture.sh
+              ];
+            };
+          }
+          ''
+            fixture=$src/tools/ci-matrix-gate/pr-workflow-fixture.sh
+            shellcheck "$fixture"
+            bash "$fixture" ${lib.getExe config.legacyPackages.pr-matrix-entries}
+            touch $out
+          '';
     };
 }
