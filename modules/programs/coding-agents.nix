@@ -8,7 +8,7 @@
 
       programs.codex = {
         enable = true;
-        package = pkgs.llm-agents.codex;
+        package = self.packages.${pkgs.stdenv.hostPlatform.system}.codex;
       };
     };
 
