@@ -134,13 +134,14 @@ fn string(out: &mut Sha256, s: &[u8]) {
 mod tests {
     use super::*;
 
-    fn tar(entries: &[(&str, tar::EntryType, u32, &str)]) -> Vec<u8> {
+    fn tar(entries: &[(impl AsRef<[u8]>, tar::EntryType, u32, &str)]) -> Vec<u8> {
         let mut tar = tar::Builder::new(Vec::new());
         for (path, kind, mode, data) in entries {
+            let path = path.as_ref();
             let mut header = tar::Header::new_ustar();
             header.set_entry_type(*kind);
             header.set_mode(*mode);
-            header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+            header.as_mut_bytes()[..path.len()].copy_from_slice(path);
             let mut data = data.as_bytes();
             if kind.is_symlink() {
                 header.as_mut_bytes()[157..157 + data.len()].copy_from_slice(data);
@@ -170,6 +171,17 @@ mod tests {
         assert_eq!(
             tree.nar_hash(),
             "sha256-cH2gFOjrbOO6GtneSmpmpT/wbTw1NZK4VNS5bzDgmng="
+        );
+    }
+
+    /// In memory, as some file systems refuse such a name. The expected hash
+    /// is also `nix-hash`'s.
+    #[test]
+    fn names_need_not_be_utf_8() {
+        let tree = Tree::from_tar(&*tar(&[(b"caf\xe9", FILE, 0o664, "latin1")])).unwrap();
+        assert_eq!(
+            tree.nar_hash(),
+            "sha256-o0QjlKtg/9KlD3r4AR1dSJlVVl8HEUXJaB4O6j+kWMQ="
         );
     }
 

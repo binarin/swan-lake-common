@@ -3,10 +3,7 @@
 
 use std::{
     fs,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{PermissionsExt, symlink},
-    },
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -694,7 +691,7 @@ fn trees_are_hashed_as_nix_does() {
     fs::set_permissions(repo.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
     symlink("a/x", repo.join("link")).unwrap();
     symlink("t".repeat(300), repo.join("long-link")).unwrap();
-    fs::write(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe9")), "latin1").unwrap();
+    write("café", "not ASCII");
     write("ignored/file", "not in the archive");
     write("ignored-file", "not in the archive");
     write("subst", "$Format:%H$\n");
