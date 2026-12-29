@@ -515,7 +515,7 @@ Exit status:
         #[command(subcommand)]
         command: ExperimentCommands,
     },
-    #[command(about = "Push the change, open its MRs and record them in the consumer's swl.toml")]
+    #[command(about = "Push the change, open its MRs and record them in the consumer")]
     Publish {
         #[arg(help = "Consumer checkout, e.g. swan-lake")]
         consumer: String,
@@ -955,7 +955,9 @@ enum ExperimentCommands {
 
 #[derive(Subcommand)]
 enum CiCommands {
-    #[command(about = "Print the pending shared inputs of this checkout as one JSON line")]
+    #[command(
+        about = "Print the shared inputs that CI builds this checkout with, as one JSON line"
+    )]
     Snapshot {
         #[arg(help = "Repo CI checked out [default: current directory]")]
         dir: Option<PathBuf>,

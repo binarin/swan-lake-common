@@ -82,7 +82,7 @@ pub fn nested_zwanenzang(config: &Config, lock: &Value, common: &str) -> Option<
 /// branch.
 pub fn open_common_mr(reader: &dyn PrReader, mr: &MrRef, branch: &str) -> Result<Option<PrInfo>> {
     let common = slug(COMMON_REPO);
-    // Who may not read the dependencies still finds it by its branch.
+    // When the dependencies cannot be read, the branch name decides.
     let on: Vec<u64> = reader
         .dependencies(&mr.repo, mr.number)
         .unwrap_or_else(|e| {

@@ -70,9 +70,10 @@ mr = 24
 
 ## A consumer that declares common at `master`
 
-No `swl.toml`: `publish` opens common's MR ready, commits the consumer's
-`flake.lock` at its head and makes the consumer's MR depend on it. Rerun it
-after new common commits. CI's landing job is red until common's MR merged.
+No `swl.toml`, and its branch may change `flake.lock`: `publish` opens
+common's MR ready, commits the lock at its head and makes the consumer's MR
+depend on it. Rerun it after new common commits. CI's landing job is red
+until common's MR merged.
 
 ## After publishing
 
@@ -100,8 +101,7 @@ statuses.
 ## swl's version bumps
 
 A change to swl's user-visible behaviour bumps `tools/swl/version.nix`
-(its header says how). Bumps on both sides of a rebase or merge are
-merged by swl's merge driver (interim until SL-493), in a plain `git
-rebase` once `swl views` has set the git config. A conflict means the
-config is missing: take the larger `changeNumber` plus one and the later
-time.
+(its header says how). swl's merge driver merges bumps on both sides, in
+swl's own rebases and, once `swl views` has set the git config, in a
+plain `git rebase`. On a conflict, take the larger `changeNumber` plus
+one and the later time.

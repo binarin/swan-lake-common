@@ -38,9 +38,9 @@ fn mr_of_event() -> Result<MrRef> {
     Ok(MrRef::new(repo, number))
 }
 
-/// The open MR of common that has the locked `rev`: of several, stacked on
-/// one another, the one with the fewest commits after it. `None` when
-/// common's master has `rev`, or no open MR does.
+/// Where common has the locked `rev`: its master, else an open MR (of
+/// several stacked ones, the one with the fewest commits after it), else
+/// nowhere.
 pub fn common_mr(reader: &dyn PrReader, rev: &str) -> Result<Holder> {
     let repo = CommonRepo::scratch()?;
     let master = repo.master()?;
@@ -73,7 +73,7 @@ pub enum Holder {
     Nothing,
 }
 
-/// Makes `mr` depend on `on`; whether it did not yet.
+/// Makes `mr` depend on `on`; false when it did already.
 pub fn depend(
     reader: &dyn PrReader,
     writer: &dyn ForgeWriter,

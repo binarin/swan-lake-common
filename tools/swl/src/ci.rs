@@ -1,5 +1,6 @@
 //! Resolve a CI input graph from the manifest, then install job-local wrappers:
 //! `ci env` resolves per job, or `ci snapshot` resolves once for all workers.
+//! A consumer that declares common at its master goes through [`ci_common`].
 
 use std::{
     collections::BTreeSet,
@@ -208,7 +209,8 @@ fn resolution_errors(prefix: &str, errors: Vec<String>) -> ExitCode {
 
 enum WrapperInputs<'a> {
     Live(&'a OverrideArgs),
-    /// As `Live`, for any client and for every way to name the flake.
+    /// Overrides that also apply to `#x` and to no flake reference at all,
+    /// for `client`.
     Fixed {
         overrides: &'a OverrideArgs,
         client: CiClient,

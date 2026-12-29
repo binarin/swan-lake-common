@@ -219,8 +219,8 @@ fn locked_field<'a>(lock: &'a Value, key: &str, field: &str) -> Option<&'a Value
     lock.pointer(&format!("/nodes/{key}/locked/{field}"))
 }
 
-/// `old` with its direct root input `name` as `new` locks it: what is left
-/// to compare is every other change.
+/// `old` with its direct root input `name` taken from `new`, so that a
+/// comparison with `new` shows only the other changes.
 pub fn with_input_of(old: &Value, new: &Value, name: &str) -> Result<Value> {
     let new_key = root_inputs(new)?
         .get(name)

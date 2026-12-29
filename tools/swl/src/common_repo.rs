@@ -37,7 +37,7 @@ pub struct CommonRepo {
 }
 
 impl CommonRepo {
-    /// One that goes with the value.
+    /// In a temporary directory, removed on drop.
     pub fn scratch() -> Result<Self> {
         let tmp = TempDir::new("swl-common")?;
         let repo = Self::create(tmp.path())?;
@@ -47,7 +47,7 @@ impl CommonRepo {
         })
     }
 
-    /// One made in `dir`, to stay.
+    /// In `dir`, which is kept.
     pub fn create(dir: &Path) -> Result<Self> {
         let path = dir.to_string_lossy();
         git(
@@ -79,7 +79,7 @@ impl CommonRepo {
         git(&self.dir, &["rev-parse", "--verify", MASTER])
     }
 
-    /// Whether `tip` contains `commit`; not when the repository lacks one.
+    /// Whether `tip` contains `commit`; false when either is not fetched.
     pub fn contains(&self, tip: &str, commit: &str) -> bool {
         crate::bump::is_ancestor(&self.dir, commit, tip)
     }

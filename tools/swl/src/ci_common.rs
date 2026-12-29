@@ -152,9 +152,9 @@ pub fn resolve(root: &Path, config: &Config, common: &Common) -> Result<Snapshot
     })
 }
 
-/// Puts wrappers of nix and determinate-nix on the job's `PATH` that build
-/// the checkout with `snapshot`, and names its common's flake in
-/// [`COMMON_ENV`] for the job's later steps.
+/// Puts wrappers of the job's Nix clients on its `PATH` that build the
+/// checkout with `snapshot`, and names its common's flake in [`COMMON_ENV`]
+/// for the job's later steps.
 pub fn install(
     root: &Path,
     config: &Config,

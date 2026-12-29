@@ -1246,7 +1246,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             ..own
         };
     }
-    // The common MR merged, or is about to: the job has to run again.
+    // No common MR is left to wait for: the job has to run again.
     if f.only_landing_fails {
         return Verdict {
             next: format!("rerun the {LANDING_JOB} job of CI"),

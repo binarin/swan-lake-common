@@ -1931,8 +1931,9 @@ for deploying overrides to a real host is for later.
 ### `swl.toml`
 
 A repo's branch lists the shared-repo MRs it depends on in `swl.toml` at its
-root, one table per input path (but for [consumers at common's
-master](#consumers-at-commons-master)). A consumer names common's MR:
+root, one table per input path (for a consumer that declares common at its
+master, see [Consumers at common's master](#consumers-at-commons-master)). A
+consumer names common's MR:
 
 ```toml
 [inputs.common]
@@ -1984,8 +1985,8 @@ lock commit comes from `swl finalize`.
 
 ### `swl publish [--workspace NAME|TICKET|PATH] <consumer>`
 
-From a workspace, for the consumer checkout `<consumer>` (one that declares
-common at its master differs: [Consumers at common's
+From a workspace, for the consumer checkout `<consumer>` (for one that
+declares common at its master, see [Consumers at common's
 master](#consumers-at-commons-master)):
 
 1. For each shared checkout that overrides one of the consumer's inputs and
@@ -2310,8 +2311,9 @@ inputs, as any lock does. No nix call of swl gets `SWL_GITHUB_TOKEN`,
 
 ### `swl ci env [DIR]`
 
-For a consumer that declares common at a promotion branch, and for common;
-another one: [Consumers at common's master](#consumers-at-commons-master).
+This section is for common and for consumers that declare it at a promotion
+branch. For the others, see [Consumers at common's
+master](#consumers-at-commons-master).
 
 For a CI job, in the repo it checked out. For each manifest entry it asks
 the anonymous API for the MR's state:
@@ -2438,12 +2440,12 @@ building the new head. No real forge access is needed for the fixture.
 A consumer whose `flake.nix` declares `common` at `master`
 (`github:binarin/swan-lake-common/master`, or without a ref) lands by plain
 merges on the forge, with no `swl.toml`, promotion or relock: its MR locks
-the commit of common's open MR, depends on that MR, and merges after it as
-it is. swl reads this from the declaration in `flake.lock`; consumers of
+the commit of common's open MR, depends on that MR, and merges unchanged
+after it. swl reads this from the declaration in `flake.lock`; consumers of
 both kinds work side by side.
 
-**`swl publish <consumer>`** opens common's MR ready, not as a draft, then
-commits the consumer's `flake.lock` with `common` at that MR's head
+**`swl publish <consumer>`** opens common's MR ready, not as a draft (one
+that is open as a draft stays so), then commits the consumer's `flake.lock` with `common` at that MR's head
 (`lock-entry write`) and pushes the consumer. Rerun after new commits of
 common, it moves the lock to the new head. It makes the consumer's MR depend
 on common's; when the login may not, it says so and leaves that to `swl ci
@@ -2453,13 +2455,16 @@ HEAD that is in common's master already is locked by hand, with the
 `lock-entry write` command that it prints.
 
 **`swl start <consumer>#<MR>`** takes common's MR from the dependency, else
-the open one of the same branch name. **`swl status`** shows that MR below
-the consumer, which waits for it, also when the only failing CI job has
-`landing` in its name.
+the open one of the same branch name.
+
+**`swl status`** shows that MR below the consumer and waits for it. A CI job
+with `landing` in its name that fails alone does not count as broken CI;
+once common's MR has merged, the next step is to rerun it.
 
 **`swl check`** accepts the switch itself (the declaration and the lock's
 `original` moved to `master` in one MR), refuses `swl.toml`, and judges the
-rest of the lock as ever. What `common` moves to is for two other checks:
+rest of the lock as for any consumer. Two other checks judge the commit that
+`common` moves to:
 
 - `swl ci landing-check [DIR] [--base REV]`: when the MR moves `common`,
   common's `master` on the forge has the new commit, and that one contains
@@ -2471,32 +2476,33 @@ rest of the lock as ever. What `common` moves to is for two other checks:
 
 **`swl ci env`** builds with common and its zwanenzang from the forge, as
 GitHub has no commit of an open MR. On an MR that moves `common` it takes
-the locked commit merged into common's current `master`, as both will be
-once merged; when they conflict, the locked commit alone, and it says so.
-`swl ci snapshot` reads the commits once for all jobs:
+the locked commit merged into common's current `master`, or the newer of the
+two when one contains the other; on a conflict it takes the locked commit
+alone, and says so. Otherwise it takes the locked commit. `swl ci snapshot` reads the commits once for all jobs:
 
 ```json
 {"version":2,"checkout":"<HEAD>","locked":"<commit>","tested":"<commit>","master":"<commit>","zwanenzang":"<commit>"}
 ```
 
-`tested` is what the jobs build. With `master` it is a merge commit, which
-each job makes again from `master` and `locked` (fixed identity, dates from
-the two). Both wrappers, `nix` and
-`determinate-nix`, carry the overrides. `SWL_COMMON` in `$GITHUB_ENV` is the
-flake of `tested`, for later steps that run common's tools:
+`tested` is what the jobs build. `master` is there only when `tested` is a
+merge commit, which each job makes again from `master` and `locked` (fixed
+identity, dates from the two). The `nix` wrapper, and the `determinate-nix`
+one where the job has it, carry the overrides. `SWL_COMMON` in `$GITHUB_ENV`
+is the flake of `tested`, for later steps that run common's tools:
 
 ```sh
 nix run --no-write-lock-file "$SWL_COMMON#ci-matrix-gate" -- "$PR_HEAD_SHA"
 ```
 
-The gate takes no `--swl-snapshot` here: it evaluates through the wrappers.
+Run the gate without `--swl-snapshot`: the wrappers already carry the
+overrides.
 
 **`swl ci link [<repo>#<MR>]`** is for a `pull_request_target` job. It makes
 the MR depend on the open common MR that has the locked commit (of several,
-the one with the fewest commits after it), and, when it targets another
-branch than `master`, on the MR of that branch; then it exits 1, for a red
-job until the MR is retargeted. Rerun, it changes nothing. It needs
-`SWL_FORGE_TOKEN`, whose user may write to the consumer's repo (scopes
+the one with the fewest commits after it). When the MR targets another
+branch than `master`, it also depends on that branch's open MR, and the
+command exits 1, so the job stays red until the MR is retargeted. Rerunning
+is safe. It needs `SWL_FORGE_TOKEN`, whose user may write to the consumer's repo (scopes
 `write:issue`, `read:repository`), and no checkout: it reads the MR's
 `flake.lock` through the API, as data.
 

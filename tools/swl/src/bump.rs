@@ -1079,9 +1079,8 @@ pub(crate) fn target_of(
     target_from(config, &consumers.iter().collect::<Vec<_>>(), cmd)
 }
 
-/// [`target_of`] the consumers that still pin a promotion branch: one that
-/// declares common at its master needs no promotion. Common's master when
-/// all of them do.
+/// [`target_of`] the consumers that declare a promotion branch; of all of
+/// them, so common's master, when none does.
 fn unswitched_target(
     config: &Config,
     consumers: &[Consumer],
