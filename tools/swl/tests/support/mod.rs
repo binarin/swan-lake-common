@@ -179,8 +179,25 @@ pub struct FakeApi {
     pub delays: Arc<Mutex<BTreeMap<String, std::time::Duration>>>,
     /// The path of each delayed GET, when it came, and its delay.
     pub delayed: Arc<Mutex<Vec<(String, std::time::Instant, std::time::Duration)>>>,
+    /// What each MR or issue (`<repo>#<n>`) depends on.
+    pub dependencies: Dependencies,
+    /// The repos whose dependencies the user may not set.
+    pub undependable: Arc<Mutex<BTreeSet<String>>>,
     /// The login that `GET /user` answers for the token, if any.
     pub user: Arc<Mutex<Option<String>>>,
+}
+
+type Dependencies = Arc<Mutex<BTreeMap<String, Vec<(String, u64)>>>>;
+
+/// The `n` of a path `…/<repo>/issues/<n>/dependencies`, with or without a
+/// query.
+fn dependencies_of(path: &str, repo: &str) -> Option<u64> {
+    path.split('?')
+        .next()?
+        .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/issues/"))?
+        .strip_suffix("/dependencies")?
+        .parse()
+        .ok()
 }
 
 /// A pre-receive hook of a forge repo that takes AGit pushes as Forgejo
@@ -518,6 +535,24 @@ impl FakeApi {
                     r#"{"message":"The target couldn't be found."}"#.to_string(),
                 ),
             };
+        }
+        if let Some(n) = dependencies_of(path, &repo).filter(|_| allowed) {
+            return (
+                "200 OK".into(),
+                self.list_dependencies(&format!("{repo}#{n}")),
+            );
+        }
+        if let Some((file, rev)) = path
+            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/raw/"))
+            .and_then(|r| r.split_once("?ref="))
+            .filter(|_| allowed)
+            && let Some(forge) = self.forge.lock().unwrap().clone()
+            && let Some(text) = git_in(
+                &forge.join("binarin").join(&repo),
+                &["show", &format!("{rev}:{file}")],
+            )
+        {
+            return ("200 OK".into(), text);
         }
         let found = allowed
             .then(|| {
@@ -894,6 +929,9 @@ impl FakeApi {
                 serde_json::json!({ "id": 1, "body": req["body"] }).to_string(),
             );
         }
+        if let Some(n) = dependencies_of(path, repo).filter(|_| method == "POST") {
+            return self.add_dependency(repo, n, &req);
+        }
         let Some(pr_path) = path.strip_suffix("/merge") else {
             return not_found();
         };
@@ -1165,6 +1203,41 @@ impl FakeApi {
             .insert(pr_path.to_string(), v.to_string());
         self.scheduled.lock().unwrap().remove(pr_path);
         ("200 OK".into(), String::new())
+    }
+
+    fn list_dependencies(&self, of: &str) -> String {
+        let all = self.dependencies.lock().unwrap();
+        let listed: Vec<serde_json::Value> = all
+            .get(of)
+            .into_iter()
+            .flatten()
+            .map(
+                |(repo, n)| serde_json::json!({ "number": n, "repository": { "full_name": repo } }),
+            )
+            .collect();
+        serde_json::Value::from(listed).to_string()
+    }
+
+    /// As Forgejo: 404 for who may not write, 500 for one that is there.
+    fn add_dependency(&self, repo: &str, n: u64, req: &serde_json::Value) -> (String, String) {
+        if self.undependable.lock().unwrap().contains(repo) {
+            return ("404 Not Found".into(), r#"{"message":"not found"}"#.into());
+        }
+        let on = (
+            format!(
+                "{}/{}",
+                req["owner"].as_str().unwrap(),
+                req["repo"].as_str().unwrap()
+            ),
+            req["index"].as_u64().unwrap(),
+        );
+        let mut all = self.dependencies.lock().unwrap();
+        let list = all.entry(format!("{repo}#{n}")).or_default();
+        if list.contains(&on) {
+            return ("500 Internal Server Error".into(), String::new());
+        }
+        list.push(on);
+        ("201 Created".into(), "{}".into())
     }
 
     /// The next `times` markings of `repo`'s MR `n` merged by hand answer
@@ -1747,6 +1820,73 @@ impl Forge {
             source.display()
         ));
         fs::write(config, text).unwrap();
+    }
+
+    /// Common gives any commit by its ID, as the real forge does; the env of
+    /// swl that reaches it.
+    pub fn commits_by_id(&self) -> (&'static str, String) {
+        for repo in ["swan-lake-common", "zwanenzang"] {
+            self.git(
+                &self.forge_repo(repo),
+                &["config", "uploadpack.allowAnySHA1InWant", "true"],
+            );
+        }
+        ("SWL_FORGE_GIT", format!("file://{}", self.forge.display()))
+    }
+
+    /// Swan-lake's master declares common from GitHub at `branch`, as its
+    /// input `common`, locked at common's master.
+    pub fn declare_common(&self, branch: &str) {
+        let config = self.root.join("repos.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        if !text.contains("github:") {
+            let text = text.replacen(
+                "url_patterns = [",
+                "url_patterns = [\"github:binarin/{repo}\", ",
+                1,
+            );
+            fs::write(&config, text).unwrap();
+        }
+        let dir = self.clone_elsewhere("swan-lake", "declare-common");
+        let flake = |url: &str| {
+            format!(
+                "{{\n  inputs.common.url = \"{url}\";\n  outputs = {{ self, common, ... }}: {{\n    \
+                 value = builtins.readFile ./value.txt + \"+\" + common.value + \"+\" + common.zw;\n  }};\n}}\n"
+            )
+        };
+        let common = self.forge_repo("swan-lake-common");
+        fs::write(
+            dir.join("flake.nix"),
+            flake(&format!("git+file://{}?ref=master", common.display())),
+        )
+        .unwrap();
+        stdout(&self.nix(&dir, &["flake", "lock"]));
+        let path = dir.join("flake.lock");
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let node = &mut lock["nodes"]["common"];
+        let source = serde_json::json!({
+            "type": "github", "owner": "binarin", "repo": "swan-lake-common",
+        });
+        let mut locked = source.clone();
+        for k in ["rev", "narHash", "lastModified"] {
+            locked[k] = node["locked"][k].clone();
+        }
+        node["locked"] = locked;
+        node["original"] = source;
+        node["original"]["ref"] = branch.into();
+        fs::write(&path, serde_json::to_string_pretty(&lock).unwrap() + "\n").unwrap();
+        fs::write(
+            dir.join("flake.nix"),
+            flake(&format!("github:binarin/swan-lake-common/{branch}")),
+        )
+        .unwrap();
+        self.git(
+            &dir,
+            &["commit", "-qam", &format!("common at its {branch}")],
+        );
+        self.git(&dir, &["push", "-q", "origin", "HEAD:master"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A mirror of common's forge repo, as GitHub's, which has what the

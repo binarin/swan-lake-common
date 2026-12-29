@@ -1,0 +1,483 @@
+//! A consumer that declares common at its master: its MR locks the commit
+//! of common's open MR, and depends on it.
+
+mod support;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+};
+
+use support::{Forge, TOKEN, failed, stdout, text};
+
+struct Switched {
+    f: Forge,
+    keys: String,
+    git_env: (&'static str, String),
+}
+
+impl Switched {
+    fn new(name: &str) -> Self {
+        let f = Forge::new(name);
+        let git_env = f.commits_by_id();
+        f.declare_common("master");
+        f.follow_pull_refs("swan-lake-common");
+        f.follow_pull_refs("swan-lake");
+        let keys = f.login().display().to_string();
+        Self { f, keys, git_env }
+    }
+
+    fn swl(&self, dir: &Path, args: &[&str]) -> Output {
+        self.swl_env(dir, args, &[])
+    }
+
+    fn swl_env(&self, dir: &Path, args: &[&str], more: &[(&str, &str)]) -> Output {
+        let mut env = vec![
+            ("SWL_FJ_KEYS", self.keys.as_str()),
+            (self.git_env.0, self.git_env.1.as_str()),
+        ];
+        env.extend(more);
+        self.f.swl_env(dir, args, &env)
+    }
+
+    /// A workspace of a change in both repos, and its two checkouts.
+    fn workspace(&self) -> (PathBuf, PathBuf) {
+        let work = self.f.root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        stdout(&self.swl(
+            &work,
+            &["start", "SL-0010-x", "swan-lake", "swan-lake-common@common"],
+        ));
+        let ws = work.join("SL-0010-x");
+        let (consumer, common) = (ws.join("swan-lake"), ws.join("swan-lake-common@common"));
+        self.commit(&common, "value.txt", "c2");
+        self.commit(&consumer, "value.txt", "consumer-2");
+        (consumer, common)
+    }
+
+    fn commit(&self, dir: &Path, file: &str, value: &str) -> String {
+        fs::write(dir.join(file), value).unwrap();
+        self.f.git(dir, &["add", file]);
+        self.f.git(dir, &["commit", "-qm", value]);
+        self.head(dir)
+    }
+
+    fn head(&self, dir: &Path) -> String {
+        self.f.git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn locked(&self, dir: &Path) -> String {
+        let lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("flake.lock")).unwrap()).unwrap();
+        lock["nodes"]["common"]["locked"]["rev"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn dependencies(&self, mr: &str) -> Vec<(String, u64)> {
+        let all = self.f.api.dependencies.lock().unwrap();
+        all.get(mr).cloned().unwrap_or_default()
+    }
+
+    /// The consumer's branch checked out as CI does.
+    fn ci_checkout(&self, name: &str, branch: &str) -> PathBuf {
+        let dir = self.f.clone_elsewhere("swan-lake", name);
+        self.f
+            .git(&dir, &["checkout", "-q", &format!("origin/{branch}")]);
+        dir
+    }
+
+    fn ci(&self, dir: &Path, args: &[&str], more: &[(&str, &str)]) -> Output {
+        let mut env = vec![
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_BASE_REF", "master"),
+            ("GITHUB_REPOSITORY", "binarin/swan-lake"),
+        ];
+        env.extend(more);
+        self.swl_env(dir, &[&["ci"], args].concat(), &env)
+    }
+
+    /// `value` of the checkout as a job evaluates it after `ci env`, and the
+    /// common it was told.
+    fn built(&self, dir: &Path, snapshot: Option<&str>, event: &str) -> (String, String) {
+        let job = self.f.root.join("job");
+        let _ = fs::remove_dir_all(&job);
+        fs::create_dir_all(&job).unwrap();
+        let path = |n: &str| job.join(n).display().to_string();
+        let (p, e, t) = (path("path"), path("env"), path(""));
+        let env = [
+            ("GITHUB_EVENT_NAME", event),
+            ("GITHUB_PATH", p.as_str()),
+            ("GITHUB_ENV", e.as_str()),
+            ("RUNNER_TEMP", t.as_str()),
+        ];
+        let out = match snapshot {
+            None => self.ci(dir, &["env"], &env),
+            Some(s) => {
+                fs::write(job.join("snapshot"), s).unwrap();
+                self.ci(dir, &["env", "--snapshot", &path("snapshot")], &env)
+            }
+        };
+        stdout(&out);
+        let bin = fs::read_to_string(&p).unwrap();
+        let common = fs::read_to_string(&e).unwrap();
+        let mut c = std::process::Command::new(Path::new(bin.trim()).join("nix"));
+        self.f.env(&mut c, &self.f.base_path);
+        let value = c
+            .current_dir(dir)
+            .args(["eval", "--raw", ".#value"])
+            .output()
+            .unwrap();
+        (
+            stdout(&value),
+            common
+                .trim()
+                .strip_prefix("SWL_COMMON=")
+                .unwrap()
+                .to_string(),
+        )
+    }
+
+    /// Common's MR 1 merged with a merge commit.
+    fn merge_common(&self) {
+        let dir = self.f.clone_elsewhere("swan-lake-common", "merge");
+        self.f.git(
+            &dir,
+            &["merge", "-q", "--no-ff", "-m", "merge", "origin/sl-0010-x"],
+        );
+        self.f.git(&dir, &["push", "-q", "origin", "HEAD:master"]);
+        let head = self.head(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        self.f.api.set_pr(
+            "swan-lake-common",
+            1,
+            "merged",
+            "sl-0010-x",
+            &head,
+            Some(&head),
+        );
+    }
+}
+
+#[test]
+fn publish_locks_the_commit_of_the_common_mr_and_depends_on_it() {
+    let s = Switched::new("switched-publish");
+    let (consumer, common) = s.workspace();
+    let ws = consumer.parent().unwrap().to_path_buf();
+    let base = s.locked(&consumer);
+
+    let before = stdout(&s.swl(&ws, &["status"]));
+    assert!(before.contains("swl publish swan-lake"), "{before}");
+
+    let out = text(&s.swl(&ws, &["publish", "swan-lake"]));
+    assert!(out.contains("depends on swan-lake-common#1"), "{out}");
+    assert_eq!(s.locked(&consumer), s.head(&common));
+    assert_ne!(s.locked(&consumer), base);
+    assert!(!consumer.join("swl.toml").exists());
+    assert_eq!(
+        s.dependencies("swan-lake#1"),
+        [("binarin/swan-lake-common".to_string(), 1)]
+    );
+    let opened = s.f.api.writes();
+    assert!(!opened.iter().any(|w| w.contains("WIP:")), "{opened:?}");
+
+    // Nothing to do; then a new commit of common.
+    let head = s.head(&consumer);
+    stdout(&s.swl(&ws, &["publish", "swan-lake"]));
+    assert_eq!(s.head(&consumer), head);
+    let c3 = s.commit(&common, "value.txt", "c3");
+    let out = stdout(&s.swl(&ws, &["status"]));
+    assert!(
+        out.contains("changed, not at the commit in flake.lock: common"),
+        "{out}"
+    );
+    stdout(&s.swl(&ws, &["publish", "swan-lake"]));
+    assert_eq!(s.locked(&consumer), c3);
+    assert_eq!(s.dependencies("swan-lake#1").len(), 1);
+
+    // The consumer waits for common, also when only its landing job fails.
+    let consumer_head = s.head(&consumer);
+    s.f.api.set_status("swan-lake-common", &c3, "success");
+    s.f.api.set_statuses(
+        "swan-lake",
+        &consumer_head,
+        &[
+            ("checks / build", "success"),
+            ("checks / common landing", "failure"),
+        ],
+    );
+    for args in [&["status"][..], &["status", "swan-lake#1"]] {
+        let out = stdout(&s.swl(&ws, args));
+        assert!(
+            out.contains("wait for swan-lake-common#1 (merge swan-lake-common#1)"),
+            "{out}"
+        );
+        assert!(out.contains("flake.lock: common at"), "{out}");
+    }
+    stdout(&s.swl(&ws, &["ls"]));
+
+    // Common merged: the job is to run again.
+    let open = s.f.api.responses.lock().unwrap().clone();
+    s.merge_common();
+    let out = stdout(&s.swl(&ws, &["status"]));
+    assert!(out.contains("rerun the landing job of CI"), "{out}");
+    *s.f.api.responses.lock().unwrap() = open;
+
+    // Another machine starts from the MR, by the dependency or the branch.
+    for dir in [&consumer, &common] {
+        s.f.git(dir, &["checkout", "-q", "--detach"]);
+    }
+    for (n, by_branch) in [("a", false), ("b", true)] {
+        if by_branch {
+            s.f.api.dependencies.lock().unwrap().clear();
+        }
+        let dir = s.f.root.join("work").join(n);
+        stdout(&s.swl(
+            &s.f.root,
+            &[
+                "start",
+                "swan-lake#1",
+                "--workspace",
+                &dir.display().to_string(),
+            ],
+        ));
+        assert_eq!(s.head(&dir.join("swan-lake-common@common")), c3);
+        assert_eq!(s.head(&dir.join("swan-lake")), consumer_head);
+        for repo in ["swan-lake", "swan-lake-common@common"] {
+            s.f.git(&dir.join(repo), &["checkout", "-q", "--detach"]);
+        }
+    }
+}
+
+#[test]
+fn publish_says_when_the_login_may_not_set_the_dependency() {
+    let s = Switched::new("switched-no-right");
+    let (consumer, _) = s.workspace();
+    s.f.api
+        .undependable
+        .lock()
+        .unwrap()
+        .insert("swan-lake".into());
+    let out = text(&s.swl(&consumer, &["publish", "swan-lake"]));
+    assert!(out.contains("CI's swl ci link sets it"), "{out}");
+    assert!(s.dependencies("swan-lake#1").is_empty());
+}
+
+#[test]
+fn publish_refuses_a_manifest_and_a_common_behind_the_lock() {
+    let s = Switched::new("switched-refusals");
+    let (consumer, common) = s.workspace();
+    fs::write(
+        consumer.join("swl.toml"),
+        "[inputs.common]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+    )
+    .unwrap();
+    failed(
+        &s.swl(&consumer, &["publish", "swan-lake"]),
+        2,
+        "remove swl.toml",
+    );
+    fs::remove_file(consumer.join("swl.toml")).unwrap();
+
+    // Common's branch without what the consumer's master locks.
+    s.f.commit_on_forge("swan-lake-common", "master", "newer");
+    s.f.declare_common("master");
+    s.f.git(&consumer, &["fetch", "-q", "origin"]);
+    s.f.git(&consumer, &["rebase", "-q", "origin/master"]);
+    failed(
+        &s.swl(&consumer, &["publish", "swan-lake"]),
+        2,
+        "rebase it onto origin/master",
+    );
+    assert_eq!(s.head(&common), s.f.git(&common, &["rev-parse", "@"]));
+    assert!(s.f.api.writes().is_empty());
+}
+
+#[test]
+fn ci_builds_with_common_as_it_will_be_merged() {
+    let s = Switched::new("switched-ci");
+    let (consumer, common) = s.workspace();
+    s.commit(&common, "own.txt", "own");
+    stdout(&s.swl(&consumer, &["publish", "swan-lake"]));
+    let locked = s.head(&common);
+    let ci = s.ci_checkout("ci", "sl-0010-x");
+
+    // Common's master has nothing new: the locked commit has it all.
+    let (value, flake) = s.built(&ci, None, "pull_request");
+    assert_eq!(value, "consumer-2+c2+z1");
+    assert!(flake.contains(&format!("?rev={locked}")), "{flake}");
+    failed(&s.ci(&ci, &["landing-check"], &[]), 1, "merge its MR first");
+    stdout(&s.ci(&ci, &["lock-check"], &[]));
+    stdout(&s.swl_env(
+        &ci,
+        &["check"],
+        &[
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_BASE_REF", "master"),
+        ],
+    ));
+
+    // Common's master moves on: a merge that every job makes alike.
+    s.f.commit_file_on_forge("swan-lake-common", "master", "other.txt", "other");
+    let snapshot = stdout(&s.ci(&ci, &["snapshot"], &[]));
+    let (value, first) = s.built(&ci, Some(&snapshot), "pull_request");
+    assert_eq!(value, "consumer-2+c2+z1");
+    let (_, second) = s.built(&ci, Some(&snapshot), "pull_request");
+    let rev = |f: &str| f.split_once("?rev=").unwrap().1.to_string();
+    assert_eq!(rev(&first), rev(&second));
+    let (repo, _) = second
+        .strip_prefix("git+file://")
+        .and_then(|f| f.split_once('?'))
+        .unwrap();
+    let files =
+        s.f.git(Path::new(repo), &["ls-tree", "--name-only", &rev(&second)]);
+    assert!(files.contains("other.txt") && files.contains("own.txt"));
+
+    // On master the lock is built as it is.
+    let (_, flake) = s.built(&ci, None, "push");
+    assert!(flake.contains(&format!("?rev={locked}")), "{flake}");
+
+    // A conflict: the locked commit alone, and it says so.
+    s.f.commit_on_forge("swan-lake-common", "master", "conflicting");
+    let out = s.ci(&ci, &["snapshot"], &[]);
+    assert!(text(&out).contains("NOT merged"), "{}", text(&out));
+    let (value, _) = s.built(&ci, Some(&stdout(&out)), "pull_request");
+    assert_eq!(value, "consumer-2+c2+z1");
+}
+
+#[test]
+fn a_landed_common_passes_the_landing_check_and_a_step_back_does_not() {
+    let s = Switched::new("switched-landing");
+    let (consumer, _) = s.workspace();
+    stdout(&s.swl(&consumer, &["publish", "swan-lake"]));
+    s.merge_common();
+    let ci = s.ci_checkout("ci", "sl-0010-x");
+    stdout(&s.ci(&ci, &["landing-check"], &[]));
+    // Also for an MR that targets another branch.
+    stdout(&s.ci(&ci, &["landing-check"], &[("GITHUB_BASE_REF", "other")]));
+
+    // Master locks a newer common than the MR.
+    s.f.commit_on_forge("swan-lake-common", "master", "newest");
+    s.f.declare_common("master");
+    let old = fs::read_to_string(ci.join("flake.lock")).unwrap();
+    s.f.git(&ci, &["fetch", "-q", "origin"]);
+    s.f.git(&ci, &["checkout", "-q", "origin/master"]);
+    stdout(&s.ci(&ci, &["landing-check"], &[]));
+    fs::write(ci.join("flake.lock"), old).unwrap();
+    s.f.git(&ci, &["commit", "-qam", "an older common"]);
+    failed(&s.ci(&ci, &["landing-check"], &[]), 1, "does not contain");
+
+    // An entry that its commit does not give.
+    let lock = fs::read_to_string(ci.join("flake.lock")).unwrap();
+    fs::write(
+        ci.join("flake.lock"),
+        lock.replacen("\"narHash\": \"sha256-", "\"narHash\": \"sha256-A", 1),
+    )
+    .unwrap();
+    failed(&s.ci(&ci, &["lock-check"], &[]), 1, "common");
+}
+
+#[test]
+fn check_accepts_the_switch_and_refuses_the_manifest() {
+    let s = Switched::new("switched-check");
+    let check = |dir: &Path| s.swl(dir, &["check", "--event", "mr", "--base", "origin/base"]);
+    s.f.declare_common("swan-lake-current");
+    let ci = s.ci_checkout("ci", "master");
+    s.f.git(&ci, &["update-ref", "refs/remotes/origin/base", "HEAD"]);
+    // The switch moves the lock too.
+    s.f.commit_on_forge("swan-lake-common", "master", "c2");
+    s.f.declare_common("master");
+    s.f.git(&ci, &["pull", "-q", "origin", "master"]);
+    let out = stdout(&check(&ci));
+    assert!(out.contains("swl ci landing-check"), "{out}");
+    stdout(&s.swl(&ci, &["check", "--event", "master"]));
+    stdout(&s.ci(&ci, &["landing-check", "--base", "origin/base"], &[]));
+
+    // Another input's change is still judged.
+    let path = ci.join("flake.lock");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lock: serde_json::Value = serde_json::from_str(&text).unwrap();
+    lock["nodes"]["extra"] = lock["nodes"]["zwanenzang"].clone();
+    lock["nodes"]["root"]["inputs"]["extra"] = "extra".into();
+    fs::write(&path, serde_json::to_string_pretty(&lock).unwrap() + "\n").unwrap();
+    s.f.git(&ci, &["commit", "-qam", "extra"]);
+    failed(&check(&ci), 1, "extra: the root input was added");
+    s.f.git(&ci, &["reset", "-q", "--hard", "HEAD^"]);
+
+    s.commit(
+        &ci,
+        "swl.toml",
+        "[inputs.common]\nrepo = \"swan-lake-common\"\nmr = 1\n",
+    );
+    failed(&check(&ci), 1, "swl.toml: remove it");
+}
+
+#[test]
+fn link_makes_the_mr_wait_for_common_and_for_the_mr_below() {
+    let s = Switched::new("switched-link");
+    let (consumer, _) = s.workspace();
+    stdout(&s.swl(&consumer, &["publish", "swan-lake"]));
+    s.f.api.dependencies.lock().unwrap().clear();
+    let event = s.f.root.join("event.json");
+    fs::write(&event, r#"{"pull_request":{"number":1}}"#).unwrap();
+    let event = event.display().to_string();
+    let env = [("GITHUB_EVENT_PATH", event.as_str())];
+    failed(&s.ci(&s.f.root, &["link"], &env), 2, "no SWL_FORGE_TOKEN");
+    let env = [env[0], ("SWL_FORGE_TOKEN", TOKEN)];
+    for _ in 0..2 {
+        let out = stdout(&s.ci(&s.f.root, &["link"], &env));
+        assert!(out.contains("depends on swan-lake-common#1"), "{out}");
+        assert_eq!(
+            s.dependencies("swan-lake#1"),
+            [("binarin/swan-lake-common".to_string(), 1)]
+        );
+    }
+
+    // An MR onto that one's branch.
+    s.f.git(&consumer, &["checkout", "-qb", "above"]);
+    let above = s.commit(&consumer, "above.txt", "above");
+    s.f.git(&consumer, &["push", "-q", "origin", "above"]);
+    s.f.git(
+        &s.f.forge_repo("swan-lake"),
+        &["update-ref", "refs/pull/7/head", &above],
+    );
+    s.f.api
+        .set_pr("swan-lake", 7, "open", "above", &above, None);
+    s.f.api.set_pr_base("swan-lake", 7, "sl-0010-x");
+    failed(
+        &s.ci(&s.f.root, &["link", "swan-lake#7"], &env),
+        1,
+        "targets sl-0010-x",
+    );
+    assert_eq!(
+        s.dependencies("swan-lake#7"),
+        [
+            ("binarin/swan-lake-common".to_string(), 1),
+            ("binarin/swan-lake".to_string(), 1),
+        ]
+    );
+}
+
+#[test]
+fn a_consumer_that_did_not_switch_works_beside_one_that_did() {
+    let s = Switched::new("switched-mixed");
+    s.f.add_consumer("nixos-config");
+    let work = s.f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&s.swl(
+        &work,
+        &["start", "SL-0011-y", "nixos-config", "swan-lake-common@lib"],
+    ));
+    let ws = work.join("SL-0011-y");
+    s.commit(&ws.join("swan-lake-common@lib"), "value.txt", "c2");
+    s.commit(&ws.join("nixos-config"), "value.txt", "n2");
+    stdout(&s.swl(&ws, &["publish", "nixos-config"]));
+    let manifest = fs::read_to_string(ws.join("nixos-config/swl.toml")).unwrap();
+    assert!(manifest.contains("mr = 1"), "{manifest}");
+    for args in [&["status"][..], &["ls"], &["status", "nixos-config#1"]] {
+        let out = text(&s.swl(&ws, args));
+        assert!(!out.contains("different branches"), "{out}");
+    }
+}

@@ -14,6 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
     bump::{self, COMMON_REPO},
+    check,
     config::Config,
     experiment::{ExperimentInput, RunningExperiments},
     forge::{PrReader, PrState, pull_ref},
@@ -22,11 +23,12 @@ use crate::{
         short, unpushed,
     },
     lock::{InputRef, Lock, Node},
-    manifest::{MANIFEST_FILE, Manifest},
+    manifest::{Entry, MANIFEST_FILE, Manifest},
     mr_ref::MrRef,
     report::{self, Report},
     shim::find_real_tool,
     style::{self, BOLD, Tone, pad, paint, width},
+    switched,
     workspace::parse_shared_name,
     workspace_link,
     ws_add::{self, Fetcher, Start},
@@ -1066,13 +1068,25 @@ pub fn run_from(
 ) -> Result<Started> {
     let (consumer, n) = parse_from(from)?;
     crate::ws_clone::check(config, [consumer.as_str()])?;
-    let mr = read_consumer_mr(config, &consumer, n, fetcher, reader)?;
+    let mut mr = read_consumer_mr(config, &consumer, n, fetcher, reader)?;
     style::out(format!(
         "{}: branch {} at {}",
         MrRef::new(&consumer, n).mention(),
         mr.branch,
         short(&mr.head)
     ));
+    // A consumer that declares common at its master names no MR in swl.toml.
+    let (source, _) = source_remote(config, &consumer)?;
+    if let Some(common) =
+        check::lock_at(&source, &mr.head)?.and_then(|l| switched::switched(config, &l))
+        && let Some(on) = switched::open_common_mr(reader, &MrRef::new(&consumer, n), &mr.branch)?
+    {
+        let entry = Entry {
+            repo: COMMON_REPO.to_string(),
+            mr: on.number,
+        };
+        mr.manifest.inputs.entry(common.input).or_insert(entry);
+    }
     let mut items = from_items(&consumer, &mr, reader)?;
     for item in &items[1..] {
         config.repo(&ws_add::checkout_repo(&item.name)?)?;

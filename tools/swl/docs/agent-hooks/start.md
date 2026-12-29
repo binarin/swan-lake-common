@@ -54,7 +54,8 @@ swl start swan-lake#12
 - The consumer tracks its MR branch; each `swl.toml` entry gets its
   `<repo>@<input>` checkout on the entry's MR branch when open, detached
   at its merge commit when merged. A closed or unknown MR is an error
-  before anything is added.
+  before anything is added. For a consumer that declares common at
+  `master`, common's MR is the one that its MR depends on.
 - For a nested entry (`common/zwanenzang`) without a parent entry, it adds
   the parent's checkout too, detached at the rev the consumer locks, as CI
   builds it.
@@ -78,8 +79,8 @@ against it. One workspace per experiment, its branch's name, is for
 building and inspecting; fixes go to master (`swl agent-hooks
 show-document experiment`).
 
-Joining needs the forge for MR state; private consumer repos need fj's
-login (`swl agent-hooks show-document forge`).
+Private consumer repos need fj's login (`swl agent-hooks show-document
+forge`).
 
 ## Getting the workspace path
 
@@ -94,8 +95,7 @@ workspace=$(command swl start --print-workspace 'swan-lake#12') &&
   cd "$workspace/swan-lake"
 ```
 
-Check for the option with `swl start --help` on the host running the
-command. Do not construct the path from an MR branch or parse human
+Do not construct the path from an MR branch or parse human
 output. `command swl` bypasses the interactive shell function; that
 function still gets its first consumer checkout through `SWL_CD_FILE`,
 not through stdout.

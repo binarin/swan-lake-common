@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::{
     memo::Memo,
+    mr_ref::MrRef,
     remote_hosts::{self, STALL_SECONDS},
 };
 
@@ -61,6 +62,20 @@ pub fn pull_head_url(repo: &str, number: u64, head_sha: &str) -> String {
         git_base().trim_end_matches('/'),
         slug(repo)
     )
+}
+
+/// The token of a CI job that writes to the forge (`swl ci link`).
+pub const TOKEN_ENV: &str = "SWL_FORGE_TOKEN";
+
+/// [`TOKEN_ENV`]'s token, for the API `base` when that is the forge.
+fn env_token(base: &str) -> Result<String> {
+    let Some(token) = env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()) else {
+        bail!("no {TOKEN_ENV}");
+    };
+    if !token_allowed(base) {
+        bail!("not sending {TOKEN_ENV} to {base}, which is not the forge");
+    }
+    Ok(token)
 }
 
 /// What the API says about an MR.
@@ -468,6 +483,11 @@ pub trait PrReader {
     fn required_checks(&self, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
         let _ = (repo, branch);
         bail!("this reader does not read branch protections")
+    }
+    /// The MRs and issues that the MR depends on, each `owner/name` and
+    /// number, without those the login cannot read.
+    fn dependencies(&self, _repo: &str, _number: u64) -> Result<Vec<(String, u64)>> {
+        bail!("this reader does not read dependencies")
     }
     /// What a 404 means for this reader.
     fn not_found(&self) -> &'static str {
@@ -996,6 +1016,36 @@ fn read_commit_sha(get: Get, repo: &str, rev: &str) -> Result<Option<String>> {
     }
 }
 
+/// The dependencies of an MR, from `GET
+/// /repos/{owner}/{repo}/issues/{n}/dependencies`, page by page (up to 20
+/// pages). Forgejo lists one that the caller cannot read without its repo;
+/// such ones are left out.
+fn read_dependencies(get: Get, repo: &str, number: u64) -> Result<Option<Vec<(String, u64)>>> {
+    let mut out = Vec::new();
+    for page in 1..=20 {
+        let path = format!(
+            "repos/{}/issues/{number}/dependencies?limit={OPEN_PAGE_LIMIT}&page={page}",
+            slug(repo)
+        );
+        let answer = get(&path)?;
+        let listed: Vec<Value> = match answer.code {
+            200 => serde_json::from_str::<Option<_>>(&answer.body)
+                .with_context(|| format!("GET {path}: not a JSON list"))?
+                .unwrap_or_default(),
+            404 => return Ok(None),
+            _ => return Err(http_error(&path, &answer)),
+        };
+        out.extend(listed.iter().filter_map(|i| {
+            let name = i.pointer("/repository/full_name")?.as_str()?;
+            Some((name.to_string(), i.get("number")?.as_u64()?))
+        }));
+        if listed.len() < OPEN_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
 /// `s` for a URL path: anything but letters, digits, `._-` and, with
 /// `keep_slash`, `/` percent-encoded.
 fn encode_path(s: &str, keep_slash: bool) -> String {
@@ -1250,6 +1300,17 @@ impl ForgeReader {
         }
     }
 
+    /// With [`TOKEN_ENV`]'s token.
+    pub fn from_token_env() -> Result<Self> {
+        let base = api_base();
+        Ok(Self {
+            token: Some(env_token(&base)?),
+            base,
+            rejected: AtomicBool::new(false),
+            answers: None,
+        })
+    }
+
     /// This reader, asking each URL once and an unreachable forge no more.
     pub fn memoised(self) -> Self {
         Self {
@@ -1391,6 +1452,11 @@ impl PrReader for ForgeReader {
         read_head_runs(&get, repo, head, None)
     }
 
+    fn dependencies(&self, repo: &str, number: u64) -> Result<Vec<(String, u64)>> {
+        self.found(read_dependencies(&|p| self.get(p), repo, number))?
+            .with_context(|| self.missing(repo, &format!("MR {number}")))
+    }
+
     fn status_checks(&self, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
         self.found(read_status_checks(&|p| self.get(p), repo, sha))
     }
@@ -1424,6 +1490,23 @@ impl ForgeReader {
 
     pub fn job_log(&self, repo: &str, job: u64, attempt: Option<u64>) -> Result<Option<String>> {
         self.found(read_job_log(&|p| self.get(p), repo, job, attempt))
+    }
+
+    /// The text of the file at `path` in the commit `rev`; `None` when the
+    /// commit has none.
+    pub fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
+        let path = format!(
+            "repos/{}/raw/{}?ref={}",
+            slug(repo),
+            encode_path(path, true),
+            encode_path(rev, false)
+        );
+        let answer = self.get(&path)?;
+        self.found(match answer.code {
+            200 => Ok(Some(answer.body)),
+            404 => Ok(None),
+            _ => Err(http_error(&path, &answer)),
+        })
     }
 
     pub fn commit_sha(&self, repo: &str, rev: &str) -> Result<Option<String>> {
@@ -1622,6 +1705,12 @@ pub enum CloseOutcome {
 /// closing one; for `swl land --direct`, cancelling a scheduled merge and
 /// marking an MR merged; cancelling a landed MR's CI runs.
 pub trait ForgeWriter {
+    /// Makes the MR `repo#number` depend on `on`: it merges only after it.
+    /// Forgejo answers an existing dependency with HTTP 500: ask
+    /// [`PrReader::dependencies`] first.
+    fn add_dependency(&self, _repo: &str, _number: u64, _on: &MrRef) -> Result<()> {
+        bail!("this writer does not set dependencies")
+    }
     /// Sets the MR's title (a draft is marked ready by dropping `WIP:`).
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()>;
     /// Sets the MR's description.
@@ -1718,6 +1807,16 @@ impl FjWriter {
         }
     }
 
+    /// With [`TOKEN_ENV`]'s token.
+    pub fn from_token_env() -> Result<Self> {
+        let base = api_base();
+        Ok(Self {
+            token: env_token(&base)?,
+            base,
+            login: std::sync::OnceLock::new(),
+        })
+    }
+
     fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String)> {
         http(&Request {
             method,
@@ -1787,6 +1886,22 @@ impl FjWriter {
 }
 
 impl ForgeWriter for FjWriter {
+    fn add_dependency(&self, repo: &str, number: u64, on: &MrRef) -> Result<()> {
+        let path = format!("repos/{}/issues/{number}/dependencies", slug(repo));
+        let on_slug = slug(&on.repo);
+        let (owner, name) = on_slug.split_once('/').unwrap_or(("", &on_slug));
+        let body = serde_json::json!({ "owner": owner, "repo": name, "index": on.number });
+        match self.send("POST", &path, Some(&body))? {
+            (200 | 201, _) => Ok(()),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (code @ (403 | 404), _) => bail!(
+                "HTTP {code}: the login may not set dependencies of {repo} (it needs write access \
+                 and the scope write:issue)"
+            ),
+            (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
+        }
+    }
+
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()> {
         self.edit_pr(repo, number, serde_json::json!({ "title": title }))
     }

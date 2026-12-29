@@ -5,8 +5,11 @@ mod bump;
 mod cd;
 mod check;
 mod ci;
+mod ci_common;
+mod ci_link;
 mod ci_log;
 mod common_next;
+mod common_repo;
 mod config;
 mod env;
 mod experiment;
@@ -37,6 +40,7 @@ mod package;
 mod pin_policy;
 mod promote;
 mod publish;
+mod publish_switched;
 mod refresh;
 mod remote_hosts;
 mod report;
@@ -47,6 +51,7 @@ mod start;
 mod status;
 mod status_tree;
 mod style;
+mod switched;
 mod tempdir;
 mod version;
 mod views;
@@ -950,7 +955,7 @@ enum ExperimentCommands {
 
 #[derive(Subcommand)]
 enum CiCommands {
-    #[command(about = "Print a CI snapshot of this checkout's swl.toml as one JSON line")]
+    #[command(about = "Print the pending shared inputs of this checkout as one JSON line")]
     Snapshot {
         #[arg(help = "Repo CI checked out [default: current directory]")]
         dir: Option<PathBuf>,
@@ -965,6 +970,50 @@ enum CiCommands {
             help = "Use this CI snapshot, with no MR lookup; - for stdin"
         )]
         snapshot: Option<PathBuf>,
+    },
+    #[command(
+        about = "Check that a moved common is in common's master and is no step back",
+        after_long_help = "\
+Exit status:
+  0  it is, or this MR leaves common alone
+  1  it is not
+  2  error"
+    )]
+    LandingCheck {
+        #[arg(help = "Repo CI checked out [default: current directory]")]
+        dir: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "REV",
+            help = "Compare with the merge base with REV [default: origin/master, fetched]"
+        )]
+        base: Option<String>,
+    },
+    #[command(
+        about = "Check flake.lock's entry of common against its commit on the forge",
+        after_long_help = "\
+Exit status:
+  0  it is what the commit gives
+  1  it is not
+  2  error"
+    )]
+    LockCheck {
+        #[arg(help = "Repo CI checked out [default: current directory]")]
+        dir: Option<PathBuf>,
+    },
+    #[command(
+        about = "Make an MR depend on the common MR it locks and on the MR it targets",
+        after_long_help = "\
+Needs $SWL_FORGE_TOKEN, a token that may edit the MR.
+
+Exit status:
+  0  done
+  1  the MR targets another branch than master
+  2  error"
+    )]
+    Link {
+        #[arg(value_name = "REPO#MR", help = "The MR [default: the one CI runs for]")]
+        mr: Option<String>,
     },
     #[command(
         about = "Print CI's runs and jobs, and the failed jobs' logs; read-only",
@@ -1001,7 +1050,7 @@ Exit status:
         flake: PathBuf,
         #[arg(long = "override", num_args = 2, value_names = ["INPUT", "URL"], conflicts_with = "snapshot_json")]
         overrides: Vec<String>,
-        #[arg(long, value_enum, requires = "snapshot_json")]
+        #[arg(long, value_enum)]
         client: Option<shim::CiClient>,
         #[arg(long, requires = "client")]
         snapshot_json: Option<String>,
@@ -1995,15 +2044,37 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Ci {
             command: CiCommands::Snapshot { dir },
-        } => return ci::run_snapshot(&workspace_dir(dir)?, &AnonApi::from_env()),
+        } => {
+            return ci::run_snapshot(
+                &workspace_dir(dir)?,
+                &Config::load(config_flag)?,
+                &AnonApi::from_env(),
+            );
+        }
+        Commands::Ci {
+            command: CiCommands::LandingCheck { dir, base },
+        } => {
+            return ci_common::run_landing_check(
+                &workspace_dir(dir)?,
+                base.as_deref(),
+                &Config::load(config_flag)?,
+            );
+        }
+        Commands::Ci {
+            command: CiCommands::LockCheck { dir },
+        } => return ci_common::run_lock_check(&workspace_dir(dir)?, &Config::load(config_flag)?),
+        Commands::Ci {
+            command: CiCommands::Link { mr },
+        } => return ci_link::run(mr.as_deref(), &Config::load(config_flag)?),
         Commands::Ci {
             command: CiCommands::Env { dir, snapshot },
         } => {
             let dir = workspace_dir(dir)?;
+            let config = Config::load(config_flag)?;
             let swl = swl_exe()?;
             return match snapshot {
-                Some(source) => ci::run_env_snapshot(&dir, &source, &swl),
-                None => ci::run_env(&dir, &AnonApi::from_env(), &swl),
+                Some(source) => ci::run_env_snapshot(&dir, &source, &config, &swl),
+                None => ci::run_env(&dir, &config, &AnonApi::from_env(), &swl),
             };
         }
         Commands::Ci {
@@ -2038,14 +2109,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     args,
                 },
         } => {
-            if let Some((client, json)) = client.zip(snapshot_json) {
-                return shim::run_ci_snapshot(&flake, client, &json, args);
-            }
             let pairs = overrides
                 .chunks(2)
                 .map(|p| (p[0].clone(), p[1].clone()))
                 .collect();
-            return shim::run_ci(&flake, pairs, args);
+            return match (client, snapshot_json) {
+                (Some(client), Some(json)) => shim::run_ci_snapshot(&flake, client, &json, args),
+                (Some(client), None) => shim::run_ci_fixed(&flake, client, pairs, args),
+                (None, _) => shim::run_ci(&flake, pairs, args),
+            };
         }
         Commands::LanderDaemon { log_file } => {
             return lander::daemon::run(&Config::load(config_flag)?, log_file.as_deref());

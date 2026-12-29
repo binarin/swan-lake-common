@@ -21,7 +21,7 @@ committed. For the consumer checkout `<consumer>`:
 Everything is checked before anything is pushed. It refuses a detached
 HEAD, the base branch itself, uncommitted changes to tracked files, a
 consumer branch that changes `flake.lock`, and a remote branch that HEAD
-does not contain: it never force-pushes, so fetch and rebase or merge
+does not contain (it never force-pushes): fetch and rebase or merge
 first. It refuses a branch whose MR merged without these commits (they
 predate a rebase): put new work on a new branch, in a new workspace. It
 refuses a branch whose open MR merges into another branch (stacked), and
@@ -30,10 +30,9 @@ agent-hooks show-document experiment`). It needs fj's login (`swl
 agent-hooks show-document forge`). Without write access, MRs go through
 AGit (`refs/for/<base>/<branch>`).
 
-Rerun it after new commits: it finds the existing MRs, pushes only what
-is new and leaves a current `swl.toml` as it is. A shared branch
+Rerun it after new commits: it pushes only what is new. A shared branch
 behind its base is published with a warning (`swl refresh` rebases it
-once its MR is open).
+after its MR opens).
 
 Common alone (no consumer beside it) is published with
 `swl publish swan-lake-common`: its MR, with no consumer MR.
@@ -51,8 +50,8 @@ mr = 24
 - A zwanenzang MR goes in common's own `swl.toml`, which `publish`
   writes with both checked out; a nested entry (`common/zwanenzang`) is
   refused.
-- `publish` writes it (adds or updates entries, never removes one) and
-  rewrites it in a fixed form. Master never has one.
+- `publish` writes it (adds or updates entries, never removes one).
+  Master never has one.
 - CI builds the consumer MR with those inputs overridden by the MRs'
   heads, and `swl check` gates it.
 - The owner lands the change (`swl land`), which queues it for the
@@ -69,10 +68,16 @@ mr = 24
   publish only what is meant to land. Not for agents: report the MRs and stop;
   never push `swl-train*/*` or touch the train MRs.
 
+## A consumer that declares common at `master`
+
+No `swl.toml`: `publish` opens common's MR ready, commits the consumer's
+`flake.lock` at its head and makes the consumer's MR depend on it. Rerun it
+after new common commits. CI's landing job is red until common's MR merged.
+
 ## After publishing
 
-`swl status` shows each MR's stage, CI and next step
-(`swl agent-hooks show-document status`). Typical next steps for you:
+`swl status` shows each MR's stage and next step
+(`swl agent-hooks show-document status`). Typical for you:
 `swl publish <consumer>` again (new or unpushed commits), fixing CI,
 or `swl refresh` (below). Steps that wait for the owner (merge, promote,
 land) are not yours.
@@ -87,8 +92,7 @@ Each checkout must be clean, on the MR's branch and at its remote head;
 an MR with merge commits since its base waits for you to rebase it by
 hand. A conflict that rerere resolves from a recorded resolution does
 not stop it; it names those files, to review. With nothing to rebase it
-names each MR and why (contains its base, already in it, merged or
-closed), or a checkout without an MR with its stage and next step. A
+names each MR and why, or a checkout without an MR with its stage. A
 running experiment's MR is never rebased (exit 3). Exit 0 when every MR
 branch contains its base or was rebased; otherwise the overview's exit
 statuses.
@@ -96,8 +100,8 @@ statuses.
 ## swl's version bumps
 
 A change to swl's user-visible behaviour bumps `tools/swl/version.nix`
-(its header says how). A bump on both sides of a rebase or merge is no
-conflict: swl's merge driver (interim until SL-493) takes the larger
-`changeNumber` plus one and the later time, in `swl refresh` and the
-train, and in a plain `git rebase` once `swl views` has set the git
-config. A conflict in it means the config is missing: resolve it so.
+(its header says how). Bumps on both sides of a rebase or merge are
+merged by swl's merge driver (interim until SL-493), in a plain `git
+rebase` once `swl views` has set the git config. A conflict means the
+config is missing: take the larger `changeNumber` plus one and the later
+time.

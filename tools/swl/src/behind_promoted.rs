@@ -18,6 +18,7 @@ use crate::{
     config::Config,
     git::git,
     style::{BOLD, paint},
+    switched::switched,
     ws_add::{Fetcher, base_remote},
 };
 
@@ -140,9 +141,13 @@ pub(crate) struct Unpromoted {
 /// consumer's base lock `base` locks behind `tip`: `<input> locked <rev> is
 /// behind <branch> at <rev> by N`; for one that cannot be compared, `<input>
 /// locked <rev> against <branch> at <rev>: unknown (<why>)`. Nothing for one
-/// at the tip or ahead of it.
+/// at the tip or ahead of it, or for a consumer that declares common at its
+/// master, whose own MRs move it.
 pub(crate) fn lines(config: &Config, base: &BaseLock, tip: &PromotedTip) -> Vec<String> {
     let mut out = Vec::new();
+    if switched(config, &base.lock).is_some() {
+        return out;
+    }
     for common in CommonLocks::of(config, &base.lock).common {
         let at = format!("{} at {}", tip.branch, short7(&tip.rev));
         let locked = format!("{} locked {}", common.name, short7(&common.rev));

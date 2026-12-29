@@ -65,6 +65,8 @@ in
         # `publish`, `land`, `bump`) read it from fj's keys.json.
         env.SWL_GIT = lib.getExe pkgs.git;
         env.SWL_CURL = lib.getExe pkgs.curl;
+        # It writes and checks the consumers' lock entries of common.
+        env.SWL_LOCK_ENTRY = lib.getExe self'.packages.lock-entry;
         meta = meta // {
           description = "${meta.description} (without its change number)";
         };

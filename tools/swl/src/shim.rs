@@ -149,6 +149,19 @@ pub fn run_ci(flake_dir: &Path, overrides: OverrideArgs, args: Vec<OsString>) ->
     })
 }
 
+/// The wrapper of `client` with the fixed `overrides`, for the flake in
+/// `flake_dir` named in any way (`.#x`, `#x`, no flake at all).
+pub fn run_ci_fixed(
+    flake_dir: &Path,
+    client: CiClient,
+    overrides: OverrideArgs,
+    args: Vec<OsString>,
+) -> Result<ExitCode> {
+    run_ci_with(flake_dir, client, GraphPolicy::Snapshot, args, |_| {
+        Ok(nonempty(overrides.clone()))
+    })
+}
+
 pub fn run_ci_snapshot(
     flake_dir: &Path,
     client: CiClient,

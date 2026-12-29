@@ -7,6 +7,10 @@
 //! input declares a `swan-lake-next…` fork branch (MRs may, but the landing
 //! path refuses them).
 //!
+//! A consumer that declares common at its master ([`switched`]) has no
+//! `swl.toml`, and its MRs may move `common` to any commit here: `swl ci
+//! landing-check` and `swl ci lock-check` judge the commit.
+//!
 //! Merge commits, on an MR or on its base (a merge train's), are commits
 //! like any other: an MR is compared with its one merge base, and a moved
 //! rev is judged by ancestry, never by a linear history.
@@ -23,12 +27,13 @@ use crate::{
     forge::{PrReader, PrState},
     git::{git, git_ok, short},
     lock::{Lock, attrs_url},
-    lock_rules,
+    lock_change, lock_rules,
     manifest::{Entry, MANIFEST_FILE, Manifest},
     mr_ref::MrRef,
     nix::Nix,
     pin_policy,
     style::{self, Tone},
+    switched,
     tempdir::TempDir,
 };
 
@@ -58,7 +63,7 @@ pub fn event_from_env(var: &dyn Fn(&str) -> Option<String>) -> Result<Event> {
 }
 
 /// The revision to diff an MR against: `--base`, else `origin/<GITHUB_BASE_REF>`
-/// after fetching it (and the history, in a shallow CI checkout).
+/// ([`fetch_base`]).
 fn mr_base(
     root: &Path,
     flag: Option<&str>,
@@ -70,6 +75,12 @@ fn mr_base(
     let Some(branch) = var("GITHUB_BASE_REF").filter(|b| !b.is_empty()) else {
         bail!("no GITHUB_BASE_REF; pass --base REV");
     };
+    fetch_base(root, &branch)
+}
+
+/// `origin/<branch>` after fetching it (and the history, in a shallow CI
+/// checkout).
+pub(crate) fn fetch_base(root: &Path, branch: &str) -> Result<String> {
     let tracking = format!("refs/remotes/origin/{branch}");
     let mut args = vec!["fetch", "--quiet", "--no-tags"];
     if git_ok(root, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true") {
@@ -83,7 +94,7 @@ fn mr_base(
 
 /// The one merge base of HEAD and `base`; several (criss-cross merges) are
 /// refused.
-fn merge_base(root: &Path, base: &str) -> Result<String> {
+pub(crate) fn merge_base(root: &Path, base: &str) -> Result<String> {
     let all = git(root, &["merge-base", "--all", "HEAD", base]).with_context(|| {
         format!("no merge base of HEAD and {base} (a shallow checkout needs fetch-depth: 0)")
     })?;
@@ -247,13 +258,31 @@ fn check_lock_change(
     decls: &mut Decls,
     out: &mut Outcome,
 ) -> Result<()> {
-    let (Some(old), Some(new)) = (lock_at(root, mb)?, lock_at(root, "HEAD")?) else {
+    let (Some(mut old), Some(new)) = (lock_at(root, mb)?, lock_at(root, "HEAD")?) else {
         out.errors.push(format!(
             "flake.lock is added or removed against the merge base {}: an MR must not do that",
             short(mb)
         ));
         return Ok(());
     };
+    if let Some(common) = switched::switched(config, &new)
+        && lock_change::root_changes(&old, &new)?
+            .changed
+            .contains(&common.input)
+    {
+        out.notes.push(format!(
+            "{}: at {}; swl ci landing-check and swl ci lock-check judge it",
+            common.input,
+            short(&common.rev)
+        ));
+        old = lock_change::with_input_of(&old, &new, &common.input)?;
+        if lock_change::root_changes(&old, &new)?.all().is_empty()
+            && lock_change::verify(&old, &new, &[]).is_ok()
+        {
+            head_pin_policy(decls, &new, out);
+            return Ok(());
+        }
+    }
     let (removed, notes) = lock_rules::removed_entries(root, mb, head)?;
     out.notes.extend(notes);
     let decls = std::cell::RefCell::new(decls);
@@ -445,6 +474,14 @@ pub fn check_mr(
         // would break master's pin policy once merged.
         let lock = lock_at(root, "HEAD")?.unwrap_or(Value::Null);
         head_pin_policy(&mut decls, &lock, &mut out);
+    }
+    if root.join(MANIFEST_FILE).exists()
+        && lock_at(root, "HEAD")?.is_some_and(|l| switched::switched(config, &l).is_some())
+    {
+        out.errors.push(format!(
+            "{MANIFEST_FILE}: remove it; this repo declares common at its master, so flake.lock \
+             names the commit of the common MR (swl publish)"
+        ));
     }
     if let Some(why) = manifest.nested_refusal() {
         out.errors.push(why);

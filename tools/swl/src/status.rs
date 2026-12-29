@@ -34,8 +34,8 @@ use crate::{
     env::shell_quote,
     experiment::{ExperimentInput, RunningExperiments, UnderExperiment},
     forge::{
-        CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState, agit_mr_of,
-        has_wip_title, pull_ref,
+        CiState, LOGIN_REJECTED, NOT_FOUND_WITHOUT_LOGIN, PrInfo, PrReader, PrState, StatusCheck,
+        agit_mr_of, has_wip_title, pull_ref,
     },
     git::{behind, branch_record, force_pushed, git, git_ok, short, unpushed, valid_branch},
     lock::Lock,
@@ -46,6 +46,7 @@ use crate::{
     stacked::{self, Stacked},
     start::{parse_from, parse_ls_remote, source_remote},
     style::{self, Tone},
+    switched::{self, Common},
     tempdir::TempDir,
     workspace::{Checkout, Workspace},
     ws_add::{Fetcher, Worktree, base_remote, worktrees},
@@ -918,7 +919,17 @@ pub struct ConsumerFacts {
     pub promotion: Option<Box<ConsumerPromotion>>,
     /// Its open MR merges into another branch than the base.
     pub stacked: Option<Stacked>,
+    /// Declares common at its master: `entries` is the common MR that its MR
+    /// waits for.
+    pub switched: bool,
+    /// Only the CI job that waits for that MR fails
+    /// ([`LANDING_JOB`]).
+    pub only_landing_fails: bool,
 }
+
+/// What the name of a consumer's CI job that runs `swl ci landing-check`
+/// contains, in any case.
+const LANDING_JOB: &str = "landing";
 
 impl ConsumerFacts {
     /// The entry that the consumer's MR waits for: the first whose row is
@@ -1220,7 +1231,7 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
     };
     // A consumer MR with entries waits for them, then lands; but a draft to
     // mark ready or failing CI is its own step first.
-    if own.waits == Waits::Anyone {
+    if own.waits == Waits::Anyone && !f.only_landing_fails {
         return own;
     }
     // An entry's open MR whose base lock moved: refresh rebases it (and
@@ -1234,6 +1245,16 @@ pub fn consumer_verdict(f: &ConsumerFacts) -> Verdict {
             waits: v.waits,
             ..own
         };
+    }
+    // The common MR merged, or is about to: the job has to run again.
+    if f.only_landing_fails {
+        return Verdict {
+            next: format!("rerun the {LANDING_JOB} job of CI"),
+            ..own
+        };
+    }
+    if f.switched {
+        return own;
     }
     // A base whose lock moved: refresh first, for CI to test the new lock;
     // a base that merely moved on is rebased by land itself.
@@ -1608,6 +1629,38 @@ impl Ctx<'_> {
                 declared_source,
             }),
         }
+    }
+
+    /// Whether nothing but [`LANDING_JOB`] fails in the CI of the consumer's
+    /// MR.
+    fn only_landing_fails(&self, f: &ConsumerFacts) -> bool {
+        let MrFacts::Read {
+            read:
+                MrRead::Open {
+                    info,
+                    ci: Ok(Some(CiState::Failing(_))),
+                    ..
+                },
+            ..
+        } = &f.mr
+        else {
+            return false;
+        };
+        if !f.switched {
+            return false;
+        }
+        let checks = self.reader.status_checks(&f.name, &info.head_sha);
+        let failing: Vec<StatusCheck> = checks
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !c.pending() && !matches!(c.state.as_str(), "success" | "skipped"))
+            .collect();
+        !failing.is_empty()
+            && failing
+                .iter()
+                .all(|c| c.context.to_lowercase().contains(LANDING_JOB))
     }
 
     /// For common as a consumer whose MR merged: the promotion of its merge
@@ -2032,6 +2085,37 @@ fn with_nested(ws: &Workspace, hops: &[Hop], target: &str, mut m: Manifest) -> M
     m
 }
 
+/// The common that the consumer checkout `c` locks, when it declares common
+/// at its master.
+fn switched_common(ctx: &Ctx, c: &Checkout) -> Option<Common> {
+    let lock = lock_at(&c.dir, "HEAD").ok()??;
+    switched::switched(ctx.config, &lock)
+}
+
+/// The pending MRs of the consumer checkout `c`: its `swl.toml`, and for
+/// one that declares common at its master the open MR of the workspace's
+/// common.
+fn pending(ctx: &Ctx, ws: &Workspace, hops: &[Hop], c: &Checkout) -> Result<Manifest> {
+    let mut m = Manifest::read(&c.dir)?.unwrap_or_default();
+    if ctx.fetcher.enabled()
+        && let Some(common) = switched_common(ctx, c)
+        && let Some(h) = hops
+            .iter()
+            .find(|h| h.target == c.name && h.input_path == common.input)
+        && let Some(shared) = ws.checkouts.iter().find(|s| s.name == h.checkout)
+        && let Some(branch) = git_ok(&shared.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        && let Some(open) = ctx.reader.open_prs(COMMON_REPO)?
+        && let Some(p) = open.iter().find(|p| p.branch() == branch)
+    {
+        let entry = Entry {
+            repo: COMMON_REPO.to_string(),
+            mr: p.number,
+        };
+        m.inputs.entry(common.input).or_insert(entry);
+    }
+    Ok(m)
+}
+
 fn hops(ws: &Workspace, config: &Config) -> Result<Vec<Hop>> {
     let mut out = Vec::new();
     for target in &ws.checkouts {
@@ -2382,7 +2466,20 @@ fn lock_changed(dir: &Path, at: &str, base: &str) -> Result<bool> {
     Ok(!git(dir, &["diff", "--name-only", &mb, at, "--", "flake.lock"])?.is_empty())
 }
 
-fn entry_lines(manifest: &Manifest) -> String {
+fn entry_lines(manifest: &Manifest, switched: Option<&Common>) -> String {
+    if let Some(c) = switched {
+        let mrs: Vec<String> = manifest
+            .inputs
+            .values()
+            .map(|e| format!(", {}", MrRef::new(&e.repo, e.mr).link()))
+            .collect();
+        return format!(
+            "flake.lock: {} at {}{}",
+            c.input,
+            short(&c.rev),
+            mrs.concat()
+        );
+    }
     if manifest.is_empty() {
         return format!("no pending {MANIFEST_FILE} entries");
     }
@@ -2399,8 +2496,9 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
     let mut details = Vec::new();
     let result = (|| -> Result<(Verdict, ConsumerFacts)> {
         details.push(head_line(&c.dir)?);
-        let manifest = Manifest::read(&c.dir)?.unwrap_or_default();
-        details.push(entry_lines(&manifest));
+        let switched = switched_common(ctx, c);
+        let manifest = pending(ctx, ws, hops, c)?;
+        details.push(entry_lines(&manifest, switched.as_ref()));
         let manifest = with_nested(ws, hops, &c.name, manifest);
         let base = ctx.config.base_for(&c.name).to_string();
         let base_branch = base.split_once('/').map_or(base.as_str(), |(_, b)| b);
@@ -2447,7 +2545,8 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             };
             let ch = git(&checkout.dir, &["rev-parse", "HEAD"])?;
             // Uncommitted changes are a change too: Nix builds them.
-            if manifest.inputs.contains_key(&h.input_path)
+            let locks = switched.as_ref().is_some_and(|s| s.input == h.input_path);
+            if (!locks && manifest.inputs.contains_key(&h.input_path))
                 || (!is_dirty(&checkout.dir)?
                     && (h.locked.as_deref() == Some(ch.as_str())
                         || ancestor(&checkout.dir, &ch, ctx.config.base_for(repo)) == Ok(true)))
@@ -2470,10 +2569,11 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             unpublished_inputs.push(h.input_path.clone());
         }
         if !unpublished_inputs.is_empty() {
-            details.push(format!(
-                "changed without a {MANIFEST_FILE} entry: {}",
-                unpublished_inputs.join(", ")
-            ));
+            let lacks = match &switched {
+                Some(_) => "changed, not at the commit in flake.lock".to_string(),
+                None => format!("changed without a {MANIFEST_FILE} entry"),
+            };
+            details.push(format!("{lacks}: {}", unpublished_inputs.join(", ")));
         }
         if let Ok(Some(lock)) = common_next::read_lock(&c.dir) {
             details.extend(ctx.next_behind(&lock));
@@ -2752,7 +2852,10 @@ fn consumer_row(ctx: &Ctx, hops: &[Hop], ws: &Workspace, rows: &[Row], c: &Check
             branch_mr_error,
             promotion: None,
             stacked,
+            switched: switched.is_some(),
+            only_landing_fails: false,
         };
+        facts.only_landing_fails = ctx.only_landing_fails(&facts);
         ctx.read_consumer_promotion(&c.dir, &mut facts, &mut details);
         let verdict = consumer_experiment_verdict(ctx, &facts, Some(&c.dir), &mut details)?;
         Ok((verdict, facts))
@@ -3185,8 +3288,8 @@ fn collect_rows(
     let hops = hops(ws, config)?;
     let mut manifests = BTreeMap::new();
     for c in ws.checkouts.iter().filter(|c| c.is_consumer()) {
-        if let Ok(m) = Manifest::read(&c.dir) {
-            let m = with_nested(ws, &hops, &c.name, m.unwrap_or_default());
+        if let Ok(m) = pending(&ctx, ws, &hops, c) {
+            let m = with_nested(ws, &hops, &c.name, m);
             if !m.is_empty() {
                 manifests.insert(c.name.clone(), m);
             }
@@ -3344,12 +3447,24 @@ fn collect_from_rows(
         );
     }
     let file = format!("{head}:{MANIFEST_FILE}");
-    let manifest = if git_ok(&source, &["cat-file", "-e", &file]).is_some() {
+    let mut manifest = if git_ok(&source, &["cat-file", "-e", &file]).is_some() {
         Manifest::parse(&git(&source, &["show", &file])?)
             .with_context(|| format!("{}: parsing {MANIFEST_FILE}", mr.mention()))?
     } else {
         Manifest::default()
     };
+    let switched = lock_at(&source, &head)?.and_then(|l| switched::switched(config, &l));
+    if let Some(common) = &switched
+        && fetcher.enabled()
+        && let Some(p) =
+            switched::open_common_mr(reader, &mr, branches.first().copied().unwrap_or_default())?
+    {
+        let entry = Entry {
+            repo: COMMON_REPO.to_string(),
+            mr: p.number,
+        };
+        manifest.inputs.entry(common.input.clone()).or_insert(entry);
+    }
 
     let mut rows = Vec::new();
     for (path, e) in &manifest.inputs {
@@ -3404,7 +3519,7 @@ fn collect_from_rows(
                 (None, bs) => format!("the head of {}", bs.join(", ")),
             }
         ),
-        entry_lines(&manifest),
+        entry_lines(&manifest, switched.as_ref()),
     ];
     details.push(describe_mr(&mr, &read));
     let head_in_base = ancestor(&source, &head, &base) == Ok(true);
@@ -3458,7 +3573,10 @@ fn collect_from_rows(
             branch_mr_error: None,
             promotion: None,
             stacked,
+            switched: switched.is_some(),
+            only_landing_fails: false,
         };
+        facts.only_landing_fails = ctx.only_landing_fails(&facts);
         ctx.read_consumer_promotion(&source, &mut facts, &mut details);
         let verdict = consumer_experiment_verdict(&ctx, &facts, None, &mut details)?;
         Ok((verdict, facts))
@@ -3875,6 +3993,8 @@ mod tests {
             branch_mr_error: None,
             promotion: None,
             stacked: None,
+            switched: false,
+            only_landing_fails: false,
         }
     }
 

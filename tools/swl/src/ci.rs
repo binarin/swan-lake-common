@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     check::usable_mr,
+    ci_common,
+    config::Config,
     env::shell_quote,
     forge::{PrReader, pull_head_url},
     git::git,
@@ -47,13 +49,13 @@ struct Input {
     rev: String,
 }
 
-fn full_sha(s: &str) -> bool {
+pub(crate) fn full_sha(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn checkout_head(root: &Path) -> Result<String> {
+pub(crate) fn checkout_head(root: &Path) -> Result<String> {
     let head = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     ensure!(
         full_sha(&head),
@@ -161,8 +163,13 @@ pub fn manifest_overrides(
     resolve(manifest, api).map(|(inputs, _)| override_args(&inputs))
 }
 
-pub fn run_snapshot(dir: &Path, api: &dyn PrReader) -> Result<ExitCode> {
+pub fn run_snapshot(dir: &Path, config: &Config, api: &dyn PrReader) -> Result<ExitCode> {
     let root = checkout_root(dir)?;
+    if let Some(common) = ci_common::switched_checkout(&root, config)? {
+        let snapshot = ci_common::resolve(&root, config, &common)?;
+        writeln!(io::stdout().lock(), "{}", serde_json::to_string(&snapshot)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let checkout = checkout_head(&root)?;
     let manifest = Manifest::read(&root)?.unwrap_or_default();
     let (inputs, notes) = match resolve(&manifest, api) {
@@ -188,7 +195,7 @@ pub fn run_snapshot(dir: &Path, api: &dyn PrReader) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn checkout_root(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn checkout_root(dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?))
 }
 
@@ -201,7 +208,15 @@ fn resolution_errors(prefix: &str, errors: Vec<String>) -> ExitCode {
 
 enum WrapperInputs<'a> {
     Live(&'a OverrideArgs),
-    Snapshot { json: &'a str, client: CiClient },
+    /// As `Live`, for any client and for every way to name the flake.
+    Fixed {
+        overrides: &'a OverrideArgs,
+        client: CiClient,
+    },
+    Snapshot {
+        json: &'a str,
+        client: CiClient,
+    },
 }
 
 fn wrapper(swl: &Path, flake: &Path, inputs: WrapperInputs<'_>) -> String {
@@ -210,15 +225,20 @@ fn wrapper(swl: &Path, flake: &Path, inputs: WrapperInputs<'_>) -> String {
         shell_quote(swl.as_os_str()),
         shell_quote(flake.as_os_str())
     );
+    let mut push_overrides = |overrides: &OverrideArgs| {
+        for (path, url) in overrides {
+            line.push_str(&format!(
+                " --override {} {}",
+                shell_quote(path.as_ref()),
+                shell_quote(url.as_ref())
+            ));
+        }
+    };
     match inputs {
-        WrapperInputs::Live(overrides) => {
-            for (path, url) in overrides {
-                line.push_str(&format!(
-                    " --override {} {}",
-                    shell_quote(path.as_ref()),
-                    shell_quote(url.as_ref())
-                ));
-            }
+        WrapperInputs::Live(overrides) => push_overrides(overrides),
+        WrapperInputs::Fixed { overrides, client } => {
+            push_overrides(overrides);
+            line.push_str(&format!(" --client {}", client.name()));
         }
         WrapperInputs::Snapshot { json, client } => line.push_str(&format!(
             " --client {} --snapshot-json {}",
@@ -229,7 +249,7 @@ fn wrapper(swl: &Path, flake: &Path, inputs: WrapperInputs<'_>) -> String {
     format!("#!/bin/sh\n{CI_MARKER}; rerun it rather than editing.\n{line} -- \"$@\"\n")
 }
 
-fn wrapper_dir() -> Result<PathBuf> {
+pub(crate) fn wrapper_dir() -> Result<PathBuf> {
     let base = env::var_os("RUNNER_TEMP")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -245,8 +265,11 @@ fn wrapper_dir() -> Result<PathBuf> {
     anyhow::bail!("no free directory name under {}", base.display())
 }
 
-pub fn run_env(dir: &Path, api: &dyn PrReader, swl: &Path) -> Result<ExitCode> {
+pub fn run_env(dir: &Path, config: &Config, api: &dyn PrReader, swl: &Path) -> Result<ExitCode> {
     let root = checkout_root(dir)?;
+    if let Some(common) = ci_common::switched_checkout(&root, config)? {
+        return ci_common::run_env(&root, config, &common, swl);
+    }
     let manifest = Manifest::read(&root)?.unwrap_or_default();
     if manifest.is_empty() {
         style::say(
@@ -269,7 +292,12 @@ pub fn run_env(dir: &Path, api: &dyn PrReader, swl: &Path) -> Result<ExitCode> {
     register_wrappers(&bin, &args)
 }
 
-pub fn run_env_snapshot(dir: &Path, source: &Path, swl: &Path) -> Result<ExitCode> {
+pub fn run_env_snapshot(
+    dir: &Path,
+    source: &Path,
+    config: &Config,
+    swl: &Path,
+) -> Result<ExitCode> {
     let root = checkout_root(dir)?;
     let text = if source.as_os_str() == "-" {
         io::read_to_string(io::stdin().lock()).context("reading CI snapshot from stdin")?
@@ -277,26 +305,18 @@ pub fn run_env_snapshot(dir: &Path, source: &Path, swl: &Path) -> Result<ExitCod
         fs::read_to_string(source)
             .with_context(|| format!("reading CI snapshot {}", source.display()))?
     };
+    if let Some(common) = ci_common::switched_checkout(&root, config)? {
+        let snapshot = ci_common::Snapshot::parse(&text)?;
+        return ci_common::install(&root, config, &common, &snapshot, swl);
+    }
     let snapshot = Snapshot::parse_for_checkout(&text, &root)?;
     let json = serde_json::to_string(&snapshot)?;
     let args = snapshot.overrides();
     let bin = wrapper_dir()?;
-    for client in [CiClient::Nix, CiClient::DeterminateNix] {
-        if matches!(client, CiClient::DeterminateNix)
-            && find_real_tool(client.name(), None).is_err()
-        {
-            continue;
-        }
-        write_wrapper(
-            &bin.join(client.name()),
-            swl,
-            &root,
-            WrapperInputs::Snapshot {
-                json: &json,
-                client,
-            },
-        )?;
-    }
+    write_wrappers(&bin, swl, &root, |client| WrapperInputs::Snapshot {
+        json: &json,
+        client,
+    })?;
     style::say(
         "swl ci env",
         Tone::Plain,
@@ -307,6 +327,39 @@ pub fn run_env_snapshot(dir: &Path, source: &Path, swl: &Path) -> Result<ExitCod
         ),
     );
     register_wrappers(&bin, &args)
+}
+
+/// A wrapper in `bin` for each Nix client that the job has.
+fn write_wrappers<'a>(
+    bin: &Path,
+    swl: &Path,
+    root: &Path,
+    inputs: impl Fn(CiClient) -> WrapperInputs<'a>,
+) -> Result<()> {
+    for client in [CiClient::Nix, CiClient::DeterminateNix] {
+        if matches!(client, CiClient::DeterminateNix)
+            && find_real_tool(client.name(), None).is_err()
+        {
+            continue;
+        }
+        write_wrapper(&bin.join(client.name()), swl, root, inputs(client))?;
+    }
+    Ok(())
+}
+
+/// Wrappers in `bin` that build the flake at `root` with `args`, put on the
+/// job's `PATH`.
+pub(crate) fn install_overrides(
+    bin: &Path,
+    swl: &Path,
+    root: &Path,
+    args: &OverrideArgs,
+) -> Result<ExitCode> {
+    write_wrappers(bin, swl, root, |client| WrapperInputs::Fixed {
+        overrides: args,
+        client,
+    })?;
+    register_wrappers(bin, args)
 }
 
 fn write_wrapper(path: &Path, swl: &Path, root: &Path, inputs: WrapperInputs<'_>) -> Result<()> {

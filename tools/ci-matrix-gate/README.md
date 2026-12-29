@@ -1,7 +1,8 @@
 # PR matrix gate
 
 Build `.#ci-matrix-gate` from common, or from the consumer's matching
-locked common revision. It is a `legacyPackages.x86_64-linux` tool, not
+locked common revision (`$SWL_COMMON#ci-matrix-gate` after `swl ci env`, for a
+consumer that declares common at its master). It is a `legacyPackages.x86_64-linux` tool, not
 itself a CI matrix entry. Common uses it on pull requests only.
 
 From the clean PR checkout, run `ci-matrix-gate <expected-head-sha>` with

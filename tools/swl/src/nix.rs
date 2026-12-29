@@ -32,7 +32,11 @@ fn nix_string(s: &str) -> String {
 
 /// swl's own secrets, which nix (evaluating the MR's flake.nix, fetching its
 /// inputs) never sees.
-const SECRET_ENV: [&str; 2] = [crate::github::TOKEN_ENV, crate::forge::FJ_KEYS_ENV];
+const SECRET_ENV: [&str; 3] = [
+    crate::github::TOKEN_ENV,
+    crate::forge::FJ_KEYS_ENV,
+    crate::forge::TOKEN_ENV,
+];
 
 impl Nix {
     pub fn find() -> Result<Self> {
@@ -181,6 +185,9 @@ mod tests {
             .filter(|(_, v)| v.is_none())
             .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(removed, ["SWL_FJ_KEYS", "SWL_GITHUB_TOKEN"]);
+        assert_eq!(
+            removed,
+            ["SWL_FJ_KEYS", "SWL_FORGE_TOKEN", "SWL_GITHUB_TOKEN"]
+        );
     }
 }

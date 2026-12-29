@@ -59,6 +59,7 @@ use crate::{
     start,
     status::Waits,
     style::{self, Tone},
+    switched,
     tempdir::TempDir,
     workspace::Workspace,
     workspace_location::directories,
@@ -962,7 +963,7 @@ pub(crate) fn consumer_base_locks(
     cmd: &str,
 ) -> Result<ConsumerBaseLocks> {
     let (consumers, unread) = consumers_and_unread(config, fetcher)?;
-    let target = target_of(config, &consumers, cmd)?;
+    let target = unswitched_target(config, &consumers, cmd)?;
     let locks = consumers
         .into_iter()
         .map(|c| BaseLock {
@@ -1033,7 +1034,7 @@ pub(crate) fn running_experiments(
     if consumers.is_empty() {
         return Ok(RunningExperiments::default());
     }
-    let target = target_of(config, &consumers, cmd)?;
+    let target = unswitched_target(config, &consumers, cmd)?;
     let bases = consumers.iter().map(|c| (c.name.as_str(), &c.lock));
     let mut running = RunningExperiments::of(config, bases, &target.branch);
     add_starting(config, &consumers, fetcher, &target.branch, &mut running)?;
@@ -1075,6 +1076,28 @@ pub(crate) fn target_of(
     consumers: &[Consumer],
     cmd: &str,
 ) -> Result<PromotionTarget> {
+    target_from(config, &consumers.iter().collect::<Vec<_>>(), cmd)
+}
+
+/// [`target_of`] the consumers that still pin a promotion branch: one that
+/// declares common at its master needs no promotion. Common's master when
+/// all of them do.
+fn unswitched_target(
+    config: &Config,
+    consumers: &[Consumer],
+    cmd: &str,
+) -> Result<PromotionTarget> {
+    let all: Vec<&Consumer> = consumers.iter().collect();
+    let promoted: Vec<&Consumer> = all
+        .iter()
+        .filter(|c| switched::switched(config, &c.lock).is_none())
+        .copied()
+        .collect();
+    let of = if promoted.is_empty() { &all } else { &promoted };
+    target_from(config, of, cmd)
+}
+
+fn target_from(config: &Config, consumers: &[&Consumer], cmd: &str) -> Result<PromotionTarget> {
     if consumers.is_empty() {
         bail!(
             "no repo of the swl config locks {COMMON_REPO}: {cmd} needs its consumers, whose \
@@ -1110,7 +1133,7 @@ pub(crate) fn promotion_target(
     fetcher: &Fetcher,
     cmd: &str,
 ) -> Result<PromotionTarget> {
-    target_of(config, &consumers(config, fetcher)?, cmd)
+    unswitched_target(config, &consumers(config, fetcher)?, cmd)
 }
 
 /// Common's promotion target as [`promotion_target`] reads it, but from
@@ -1129,7 +1152,7 @@ pub(crate) fn promotion_target_of(
             consumers.push(c);
         }
     }
-    target_of(config, &consumers, cmd)
+    unswitched_target(config, &consumers, cmd)
 }
 
 /// What a merge train's closing commit moves in the consumer lock `lock` to

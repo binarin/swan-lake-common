@@ -12,6 +12,9 @@
 //! refused; one without is left alone, with no MR and no `swl.toml`
 //! entry, since the consumers lock the branch itself.
 //!
+//! A consumer that declares common at its master gets no `swl.toml`: the
+//! commit of common's MR goes into its `flake.lock` ([`publish_switched`]).
+//!
 //! A user who may not push branches (a bot's read-only account) publishes
 //! through Forgejo's AGit flow: when the forge refuses the push of a
 //! branch, a push to `refs/for/<base>/<branch>` opens its MR, titled and
@@ -34,6 +37,7 @@ use crate::{
     lock::Lock,
     manifest::{Entry, MANIFEST_FILE, Manifest},
     mr_ref::MrRef,
+    publish_switched,
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace},
@@ -773,6 +777,7 @@ pub fn run(
         .find(|c| c.name == consumer && c.is_consumer())
         .ok_or_else(|| anyhow!("no consumer checkout {consumer:?} in {}", ws.root.display()))?;
     let report = &Report::new("swl publish");
+    let switched = publish_switched::common_of(target, config)?;
     let lock = Lock::read(&target.dir)?;
     // input paths per shared checkout whose HEAD differs from the consumer's lock.
     let mut changed: BTreeMap<&str, (&Checkout, Vec<String>)> = BTreeMap::new();
@@ -811,11 +816,19 @@ pub fn run(
         fetch_base(checkout, base)?;
         let head = git(&checkout.dir, &["rev-parse", "HEAD"])?;
         if git_ok(&checkout.dir, &["merge-base", "--is-ancestor", &head, base]).is_some() {
+            let how = match &switched {
+                Some(common) if paths.contains(&common.input) => format!(
+                    " (lock-entry write --input {} --repo {} --rev {head})",
+                    common.input,
+                    checkout.dir.display()
+                ),
+                _ => String::new(),
+            };
             report.section(&checkout.name);
             report.end(
                 Tone::Plain,
                 format!(
-                    "{}: HEAD is already in {base}; that is a lock bump, not an MR",
+                    "{}: HEAD is already in {base}; that is a lock bump, not an MR{how}",
                     checkout.name
                 ),
             );
@@ -876,8 +889,25 @@ pub fn run(
     refuse_merged(target, consumer, &consumer_branch, reader, writer)?;
     refuse_stacked(target, consumer, &consumer_branch, reader, writer)?;
     let consumer_agit = consumer_branch.agit.take();
-    if let Some(e) = crate::check::lock_change(&target.dir, config.base_for(consumer))? {
-        bail!("{consumer}: {e}");
+    match &switched {
+        Some(common) => {
+            for (checkout, _, paths, branch) in &shared {
+                publish_switched::check_shared(
+                    target,
+                    config.base_for(consumer),
+                    common,
+                    config,
+                    checkout,
+                    paths,
+                    &branch.head,
+                )?;
+            }
+        }
+        None => {
+            if let Some(e) = crate::check::lock_change(&target.dir, config.base_for(consumer))? {
+                bail!("{consumer}: {e}");
+            }
+        }
     }
 
     // A nested path (`common/zwanenzang`) is named in the swl.toml of the
@@ -901,6 +931,7 @@ pub fn run(
     let mut manifest = Manifest::read(&target.dir)?.unwrap_or_default();
     let mut depends = String::new();
     let mut entries = false;
+    let mut common_mr = None;
     for i in order {
         let (checkout, repo, paths, branch) = &shared[i];
         let own = nested.remove(&i).unwrap_or_default();
@@ -910,9 +941,16 @@ pub fn run(
         };
         let branch = fresh.as_ref().unwrap_or(branch);
         let extra = format!("\nUsed by {consumer} as {}.\n", paths.join(", "));
+        // The consumer's MR waits for a common MR that merges on its own.
+        let locks = switched.as_ref().filter(|c| paths.contains(&c.input));
+        let draft = locks.is_none();
         let mr = publish_branch(
-            report, writer, reader, repo, checkout, branch, true, &extra, false,
+            report, writer, reader, repo, checkout, branch, draft, &extra, false,
         )?;
+        if let Some(common) = locks {
+            publish_switched::lock_common(report, target, common, checkout, &branch.head)?;
+            common_mr = Some(mr);
+        }
         for (p, parent) in paths.iter().zip(&parents[i]) {
             depends.push_str(&format!("- {repo}#{mr} ({p})\n"));
             let entry = Entry {
@@ -920,6 +958,9 @@ pub fn run(
                 mr,
             };
             if !p.contains('/') {
+                if locks.is_some() {
+                    continue;
+                }
                 entries = true;
                 manifest.inputs.insert(p.clone(), entry);
                 continue;
@@ -1012,10 +1053,12 @@ pub fn run(
     }
     let extra = if depends.is_empty() {
         String::new()
+    } else if switched.is_some() {
+        format!("\nDepends on:\n{depends}")
     } else {
         format!("\nDepends on (see {MANIFEST_FILE}):\n{depends}")
     };
-    publish_branch(
+    let mr = publish_branch(
         report,
         writer,
         reader,
@@ -1024,8 +1067,12 @@ pub fn run(
         &consumer_branch,
         false,
         &extra,
-        true,
+        switched.is_none(),
     )?;
+    if let Some(common) = publish_switched::common_of(target, config)? {
+        let mr = MrRef::new(consumer, mr);
+        publish_switched::link(report, reader, writer, &mr, &common.rev, common_mr);
+    }
     Ok(())
 }
 

@@ -219,6 +219,48 @@ fn locked_field<'a>(lock: &'a Value, key: &str, field: &str) -> Option<&'a Value
     lock.pointer(&format!("/nodes/{key}/locked/{field}"))
 }
 
+/// `old` with its direct root input `name` as `new` locks it: what is left
+/// to compare is every other change.
+pub fn with_input_of(old: &Value, new: &Value, name: &str) -> Result<Value> {
+    let new_key = root_inputs(new)?
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("{name} is not a direct root input"))?;
+    let mut out = old.clone();
+    // `/` is in no key that nix makes.
+    let own = |key: &str| format!("{name}/{key}");
+    let mut left = vec![new_key.clone()];
+    let mut seen = BTreeSet::new();
+    while let Some(key) = left.pop() {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let mut node = nodes(new)?
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| anyhow!("flake.lock has no node {key:?}"))?;
+        if let Some(inputs) = node.get_mut("inputs").and_then(Value::as_object_mut) {
+            for edge in inputs.values_mut() {
+                if let Some(k) = edge.as_str().map(str::to_string) {
+                    *edge = own(&k).into();
+                    left.push(k);
+                }
+            }
+        }
+        out["nodes"][own(&key)] = node;
+    }
+    let root = root_key(old)?;
+    out["nodes"][root]["inputs"][name] = own(&new_key).into();
+    // Nothing leads to the replaced node and what it alone had.
+    let mut reach = BTreeSet::new();
+    closure(&out, root, &mut reach)?;
+    if let Some(nodes) = out["nodes"].as_object_mut() {
+        nodes.retain(|k, _| reach.contains(k));
+    }
+    Ok(out)
+}
+
 /// Checks that `new` differs from `old` only below the root inputs in
 /// `updated`: the other root inputs keep their `follows` paths or their
 /// resolved graphs (shared nodes included), no root input appears or goes
