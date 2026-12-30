@@ -73,7 +73,7 @@ pub fn run_opt(
     bumper.lander().set_rerun(args.rerun.clone());
     let report = &bumper.lander().report;
     let consumers = bumper.consumers()?;
-    let target = bumper.promotion_target(&consumers)?;
+    let target = bumper.experiment_target(&consumers)?;
     let c = consumers
         .iter()
         .find(|c| c.name == consumer)

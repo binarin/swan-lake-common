@@ -13,7 +13,7 @@ use crate::{
     forge::{PrInfo, PrReader, slug},
     lock_change::{resolve_path, root_inputs},
     mr_ref::MrRef,
-    pin_policy::is_next_name,
+    pin_policy::{self, is_next_name},
 };
 
 /// A consumer's direct root input of common, experiment inputs aside.
@@ -35,7 +35,8 @@ pub fn common(config: &Config, lock: &Value) -> Option<Common> {
             let original = &r.node["original"];
             Common {
                 rev: r.rev().unwrap_or_default().to_string(),
-                at_master: original["type"] == "github"
+                at_master: (original["type"] == "github"
+                    || pin_policy::file_common(original, pin_policy::file_urls_allowed()))
                     && original.get("rev").is_none()
                     && original
                         .get("ref")
@@ -48,6 +49,22 @@ pub fn common(config: &Config, lock: &Value) -> Option<Common> {
 /// [`common`] of a consumer that declares it at common's master.
 pub fn switched(config: &Config, lock: &Value) -> Option<Common> {
     common(config, lock).filter(|c| c.at_master)
+}
+
+/// The inputs of running experiments in the `lock` of a consumer, each with
+/// the rev it locks: the experiment inputs that neither follow another input
+/// nor are declared as `common` is.
+pub fn running(config: &Config, lock: &Value) -> Vec<(String, String)> {
+    let roots = common_roots(config, lock);
+    let idle = roots
+        .iter()
+        .find(|r| !r.follows && !is_next_name(&r.name))
+        .map(|r| &r.node["original"]);
+    roots
+        .iter()
+        .filter(|r| !r.follows && is_next_name(&r.name) && Some(&r.node["original"]) != idle)
+        .filter_map(|r| Some((r.name.clone(), r.rev()?.to_string())))
+        .collect()
 }
 
 /// The name of common's own input zwanenzang in common's lock, and the rev
@@ -157,6 +174,26 @@ mod tests {
                 at_master: false,
             })
         );
+    }
+
+    #[test]
+    fn a_running_experiments_input_is_neither_a_follows_nor_declared_as_common() {
+        let mut l = lock(declared(json!({ "ref": "master" })));
+        l["nodes"]["root"]["inputs"]["common-next"] = json!(["common"]);
+        assert!(running(&Config::default(), &l).is_empty());
+        let next = "2222222222222222222222222222222222222222";
+        for (branch, want) in [("master", None), ("sl-0106-x", Some(next))] {
+            let mut node = l["nodes"]["common"].clone();
+            node["original"]["ref"] = json!(branch);
+            node["locked"]["rev"] = json!(next);
+            l["nodes"]["next"] = node;
+            l["nodes"]["root"]["inputs"]["common-next"] = json!("next");
+            let want: Vec<_> = want
+                .map(|r| ("common-next".to_string(), r.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(running(&Config::default(), &l), want, "{branch}");
+        }
     }
 
     #[test]

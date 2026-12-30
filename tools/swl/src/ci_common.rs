@@ -4,7 +4,8 @@
 //! An MR that moves `common` is built with a test merge of the locked commit
 //! into common's current master, as both will be once merged. The commits
 //! are read once ([`resolve`]), and each job makes the same merge commit of
-//! them again ([`install`]); it is never pushed.
+//! them again ([`install`]); it is never pushed. The inputs of running
+//! experiments are built as they are locked.
 
 use std::{env, path::Path, process::ExitCode};
 
@@ -195,13 +196,23 @@ pub fn install(
     };
     let mut args: OverrideArgs = vec![(common.input.clone(), flake.clone())];
     // An input that the consumer makes follow one of its own stays so.
-    let nested =
-        lock_at(root, "HEAD")?.and_then(|l| switched::nested_zwanenzang(config, &l, &common.input));
+    let lock = lock_at(root, "HEAD")?.context("no flake.lock")?;
+    let nested = switched::nested_zwanenzang(config, &lock, &common.input);
     if let (Some((name, _)), Some(rev)) = (nested, &snapshot.zwanenzang) {
         args.push((
             format!("{}/{name}", common.input),
             forge_flake(ZWANENZANG_REPO, rev),
         ));
+    }
+    // The snapshot leaves these out: every job reads the same from the lock.
+    for (input, rev) in switched::running(config, &lock) {
+        args.push((input.clone(), forge_flake(COMMON_REPO, &rev)));
+        if let Some((name, rev)) = switched::nested_zwanenzang(config, &lock, &input) {
+            args.push((
+                format!("{input}/{name}"),
+                forge_flake(ZWANENZANG_REPO, &rev),
+            ));
+        }
     }
     append_env(COMMON_ENV, &flake)?;
     install_overrides(&bin, swl, root, &args)

@@ -265,7 +265,8 @@ pub fn with_input_of(old: &Value, new: &Value, name: &str) -> Result<Value> {
 /// `updated`: the other root inputs keep their `follows` paths or their
 /// resolved graphs (shared nodes included), no root input appears or goes
 /// but updated ones, and every node is reachable from the root. An updated
-/// input whose revision stayed the same must keep its whole graph.
+/// input whose revision stayed the same must keep its whole graph, unless it
+/// follows another input in one of the locks.
 ///
 /// Nodes are compared as graphs, never by key: nix names keys after their
 /// inputs in lock order, so an updated input that gains or drops a
@@ -316,6 +317,11 @@ pub fn verify(old: &Value, new: &Value, updated: &[String]) -> Result<()> {
         let Some(edge) = old_inputs.get(name) else {
             continue;
         };
+        // One that follows another input in either lock has no graph of its
+        // own there.
+        if !edge.is_string() || !new_inputs[name].is_string() {
+            continue;
+        }
         let (old_key, new_key) = (resolve(old, edge)?, resolve(new, &new_inputs[name])?);
         if locked_field(old, &old_key, "rev") != locked_field(new, &new_key, "rev") {
             continue;

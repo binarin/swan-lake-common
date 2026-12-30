@@ -10,14 +10,18 @@
 //! it has nothing but its own commit; merged as `land` merges
 //! ([`Bumper::owned_mr`]). `swl experiment abandon` opens the same MR from
 //! `swl-experiment-abandon-<input>` with `common` left where it is
-//! ([`Ending::Abandoned`]).
+//! ([`Ending::Abandoned`]); in a consumer that declares common at its
+//! master, the inputs follow `common` again.
 
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{Bumper, Consumer, Scratch, locked_branch, locked_rev, owned::OwnedMr, relock};
+use super::{
+    Bumper, Consumer, Scratch, follows_common, locked_branch, locked_rev, owned::OwnedMr,
+    relock_with,
+};
 use crate::{
     check,
     experiment::START_BRANCH_PREFIX,
@@ -120,6 +124,8 @@ impl Ending<'_> {
 /// [`relock`] takes them; the rev the idle slot gets.
 struct EndPlan {
     moves: Vec<(String, Value, String)>,
+    /// The inputs that follow `common` again.
+    follows: Vec<String>,
     idle_rev: String,
     /// The common inputs that move, for the title.
     common: Vec<String>,
@@ -248,8 +254,9 @@ impl Bumper<'_> {
     }
 
     /// What `c`'s end MR moves: its common inputs forward to the promoted
-    /// rev (none when abandoned), and each of `inputs` to the idle slot at
-    /// the rev `common` gets, as `common`'s locked source.
+    /// rev (none when abandoned), and each of `inputs` to the idle slot:
+    /// at the rev `common` gets, as `common`'s locked source, or following
+    /// `common`.
     fn plan_end(
         &self,
         c: &Consumer,
@@ -289,11 +296,17 @@ impl Bumper<'_> {
         }
         let (locked, idle_rev) =
             idle.ok_or_else(|| anyhow!("{}: no input of common to end the experiment at", c.name))?;
-        for input in inputs {
-            moves.push((input.clone(), locked.clone(), idle_rev.clone()));
+        let mut follows = Vec::new();
+        if ending == Ending::Abandoned && c.switched(self.config) {
+            follows = inputs.to_vec();
+        } else {
+            for input in inputs {
+                moves.push((input.clone(), locked.clone(), idle_rev.clone()));
+            }
         }
         Ok(EndPlan {
             moves,
+            follows,
             idle_rev,
             common,
         })
@@ -341,10 +354,14 @@ impl Bumper<'_> {
             ),
         };
         let push = format!(
-            "push {name}'s {verb} of {branch} ({} at {}, {} declared as common is{sets})",
+            "push {name}'s {verb} of {branch} ({} at {}, {} {}{sets})",
             names.join(", "),
             short(&plan.idle_rev),
             inputs.join(", "),
+            match plan.follows.is_empty() {
+                true => "declared as common is",
+                false => "following common",
+            },
         );
         let said = match ending {
             Ending::Promoted(target) => format!(
@@ -366,6 +383,7 @@ impl Bumper<'_> {
                 plan.moves
                     .iter()
                     .all(|(n, _, rev)| locked_rev(&l, n).as_deref() == Some(rev.as_str()))
+                    && plan.follows.iter().all(|n| follows_common(&l, n))
             }))
         };
         let build = |scratch: &Scratch| self.build_end(c, scratch, branch, &inputs, &plan, &title);
@@ -389,12 +407,13 @@ impl Bumper<'_> {
     }
 
     /// The end commit in the scratch worktree of `c`'s base: `flake.nix`
-    /// declaring `inputs` as `common` is (each URL string replaced where it
-    /// stands, the declarations evaluated again to check that nothing else
-    /// changed), `common-sets.toml` (when there is one) with their machines
-    /// on common, `flake.lock` relocked as `plan` says and held to the pin
-    /// policy; the new HEAD. A `flake.nix` that this text edit cannot
-    /// change so waits for anyone, to end the experiment there by hand.
+    /// declaring `inputs` as `common` is, or following it (each URL replaced
+    /// where it stands, the declarations evaluated again to check that
+    /// nothing else changed), `common-sets.toml` (when there is one) with
+    /// their machines on common, `flake.lock` relocked as `plan` says and
+    /// held to the pin policy; the new HEAD. A `flake.nix` that this text
+    /// edit cannot change so waits for anyone, to end the experiment there
+    /// by hand.
     fn build_end(
         &self,
         c: &Consumer,
@@ -442,7 +461,13 @@ impl Bumper<'_> {
                     "flake.nix does not declare {input}'s url as a string"
                 ));
             };
-            match flake_text::replace_url(&text, input, url, &idle_url) {
+            let edited = match plan.follows.contains(input) {
+                true => {
+                    flake_text::replace_attr(&text, input, ("url", url), ("follows", COMMON_SET))
+                }
+                false => flake_text::replace_url(&text, input, url, &idle_url),
+            };
+            match edited {
                 Some(edited) => text = edited,
                 None => return by_hand(flake_text::not_found(input, url)),
             }
@@ -454,7 +479,11 @@ impl Bumper<'_> {
             if inputs.contains(input)
                 && let Some(w) = &mut want
             {
-                w["url"] = idle_url.as_str().into();
+                if plan.follows.contains(input) {
+                    *w = json!({ "follows": COMMON_SET });
+                } else {
+                    w["url"] = idle_url.as_str().into();
+                }
             }
             if Some(decl) != want.as_ref() {
                 bail!("{name}: the edit of flake.nix changed the declaration of {input}: {decl}");
@@ -474,7 +503,8 @@ impl Bumper<'_> {
             files.push(SETS_FILE);
             machines = moved;
         }
-        let bytes = relock(nix, dir, &c.lock, &plan.moves).context("relocking")?;
+        let bytes =
+            relock_with(nix, dir, &c.lock, &plan.moves, &plan.follows).context("relocking")?;
         let new: Value = serde_json::from_slice(&bytes)?;
         pin_policy::check(&after, &new, &|url| nix.parse_flake_ref(url))
             .context("the end's flake.lock breaks the common pin policy")?;
@@ -494,6 +524,14 @@ impl Bumper<'_> {
                 }
             })
             .collect();
+        for input in &plan.follows {
+            let old = locked_rev(&c.lock, input).unwrap_or_default();
+            body.push(format!(
+                "{input}: {} ({branch}) -> {} (follows common)",
+                short(&old),
+                short(&plan.idle_rev)
+            ));
+        }
         if !machines.is_empty() {
             body.push(format!(
                 "{SETS_FILE}: {} back to common",
@@ -524,10 +562,16 @@ fn end_description(plan: &EndPlan, inputs: &[String]) -> String {
     if !plan.common.is_empty() {
         said.push(format!("moves {} to {rev}", plan.common.join(", ")));
     }
-    said.push(format!(
-        "declares {} as common is (the idle slot), locked at {rev}",
-        inputs.join(", ")
-    ));
+    said.push(match plan.follows.is_empty() {
+        true => format!(
+            "declares {} as common is (the idle slot), locked at {rev}",
+            inputs.join(", ")
+        ),
+        false => format!(
+            "has {} follow common (the idle slot), at {rev}",
+            inputs.join(", ")
+        ),
+    });
     said.push(format!(
         "sets the machines of {SETS_FILE} on it back to common"
     ));

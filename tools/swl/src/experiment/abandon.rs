@@ -10,9 +10,10 @@
 //! 1. Common's MR closed (the forge refusing it waits for the owner).
 //! 2. Each consumer: a start branch that starts it closed and deleted
 //!    ([`Bumper::drop_start`]); where its base locks it, its abandon MR
-//!    ([`Bumper::abandon_experiment`]): the inputs back to the idle slot at
-//!    `common`'s rev, their machines in `common-sets.toml` back on
-//!    `common`, merged when green.
+//!    ([`Bumper::abandon_experiment`]): the inputs back to the idle slot
+//!    (following `common` where that is declared at master, else at its
+//!    rev), their machines in `common-sets.toml` back on `common`, merged
+//!    when green.
 //! 3. Once its MR is closed: the experiment's branch and the
 //!    `swan-lake-next…` fork branches its commits declare (those of its
 //!    MR's head not in master) deleted once no base lock references them
@@ -61,7 +62,7 @@ pub fn run(
     let p = Promoter::new(CMD, config, reader, writer, history, opts, false)?;
     p.fetch()?;
     let consumers = p.bumper.consumers()?;
-    let target = p.bumper.promotion_target(&consumers)?;
+    let target = p.bumper.experiment_target(&consumers)?;
     let bases = consumers.iter().map(|c| (c.name.as_str(), c.lock()));
     let mut running = RunningExperiments::of(config, bases, &target.branch);
     bump::add_starting(

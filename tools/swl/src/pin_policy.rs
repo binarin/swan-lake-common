@@ -2,7 +2,8 @@
 //! promoted `swan-lake-current`, or common's `master` in a consumer whose
 //! common changes land by plain merges; each experiment input `common-next` or
 //! `common-next-<label>` may be at any ref or rev of swan-lake-common, and is
-//! reported as based on the locked `common` or not. With
+//! reported as based on the locked `common` or not; an idle one may follow
+//! `common`. With
 //! [`ancestry::ALLOW_FILE_URLS_ENV`] (tests only), a `file://` git source of
 //! swan-lake-common stands in for the GitHub and Forgejo forms
 //! ([`file_common`]).
@@ -37,20 +38,30 @@ fn canonical_original(branch: Option<&str>) -> Value {
 
 /// Whether [`ancestry::ALLOW_FILE_URLS_ENV`] is `1`: the offline tests'
 /// forge serves swan-lake-common from a `file://` URL.
-fn file_urls_allowed() -> bool {
+pub(crate) fn file_urls_allowed() -> bool {
     std::env::var(ancestry::ALLOW_FILE_URLS_ENV).is_ok_and(|v| v == "1")
 }
 
 /// A git source (`original`) of swan-lake-common at a `file://` URL, as
 /// the tests' forge serves it: it stands in for the GitHub and Forgejo
 /// forms when `file_ok`.
-fn file_common(original: &Value, file_ok: bool) -> bool {
+pub(crate) fn file_common(original: &Value, file_ok: bool) -> bool {
     let url = str_of(original, "url").unwrap_or("");
     let base = url.strip_suffix(".git").unwrap_or(url);
     file_ok
         && str_of(original, "type") == Some("git")
         && url.starts_with("file://")
         && base.ends_with("/swan-lake-common")
+}
+
+/// The declaration of an idle experiment input: `follows = "common"`.
+pub fn is_idle_declaration(decl: &Value) -> bool {
+    decl == &json!({"follows": "common"})
+}
+
+/// The lock's edge of an idle experiment input, for that declaration.
+pub fn is_idle_edge(edge: &Value) -> bool {
+    edge == &json!(["common"])
 }
 
 /// `common-next` or `common-next-<label>`.
@@ -62,7 +73,7 @@ pub fn is_next_name(name: &str) -> bool {
 }
 
 /// What a passing check found: the locked common revision and the
-/// experiment inputs' locked sources.
+/// experiment inputs' locked sources (common's for one that follows it).
 #[derive(Debug)]
 pub struct Pins {
     pub common_rev: String,
@@ -253,13 +264,22 @@ fn check_next(
     parse: &dyn Fn(&str) -> Result<Value>,
     file_ok: bool,
 ) -> Result<Value> {
-    let in_lock = root_inputs(lock).is_some_and(|i| i.contains_key(name));
-    let Some(decl) = decl.filter(|_| in_lock) else {
+    let edge = root_inputs(lock).and_then(|i| i.get(name));
+    let (Some(decl), Some(edge)) = (decl, edge) else {
         bail!("{name} declaration/lock mismatch; run nix flake lock");
     };
+    if is_idle_declaration(decl) {
+        if !is_idle_edge(edge) {
+            bail!("{name} declaration/lock mismatch; run nix flake lock");
+        }
+        return Ok(direct_node(lock, "common")?["locked"].clone());
+    }
     let url = match str_of(decl, "url") {
         Some(u) if decl == &json!({ "url": u }) => u,
-        _ => bail!("{name} declaration must be exactly a url (no follows or options)"),
+        _ => bail!(
+            "{name} declaration must be exactly a url, or follows = \"common\" (no other follows \
+             or options)"
+        ),
     };
     let original = parse(url)?;
     check_next_original_with(name, &original, file_ok)?;
@@ -725,13 +745,43 @@ mod tests {
         for d in [
             json!({"url": url, "inputs": {"nixpkgs": {"follows": "nixpkgs"}}}),
             json!({"url": url, "flake": false}),
-            json!({"follows": "common"}),
+            json!({"follows": "nixpkgs"}),
+            json!({"follows": "common/zwanenzang"}),
+            json!({"follows": ""}),
+            json!({"follows": "common", "url": url}),
+            json!({"follows": "common", "flake": false}),
+            json!({"follows": "common", "inputs": {"nixpkgs": {"follows": "nixpkgs"}}}),
         ] {
             assert!(
                 err(run(&next_decl(d.clone()), &l)).contains("exactly a url"),
                 "{d}"
             );
         }
+    }
+
+    #[test]
+    fn an_idle_experiment_input_follows_common() {
+        let idle = json!({"follows": "common"});
+        for name in ["common-next", "common-next-disko"] {
+            let d = decls(canonical_decl(), &[(name, idle.clone())]);
+            let mut l = lock();
+            assert!(err(run(&d, &l)).contains("mismatch"), "not in the lock");
+            l["nodes"]["root"]["inputs"][name] = json!(["common"]);
+            let pins = run(&d, &l).unwrap().unwrap();
+            assert_eq!(pins.next[0].0, name);
+            assert_eq!(pins.next[0].1["rev"], REV);
+            // Declared at a url, locked as a follows.
+            let at = decls(canonical_decl(), &[(name, json!({"url": MASTER[0]}))]);
+            assert!(err(run(&at, &l)).contains("not follows"));
+            // The lock follows something else, or locks a node.
+            for edge in [json!(["other"]), json!(["common", "dep"]), json!("renamed")] {
+                l["nodes"]["root"]["inputs"][name] = edge.clone();
+                assert!(err(run(&d, &l)).contains("mismatch"), "{edge}");
+            }
+        }
+        // Only an experiment input may: common itself is always direct.
+        let l = lock();
+        assert!(run(&decls(Some(idle), &[]), &l).is_err());
     }
 
     #[test]

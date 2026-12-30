@@ -251,12 +251,13 @@ impl T {
     /// swan-lake running `next` as common-next, with `sets` as its
     /// common-sets.toml.
     fn swan_lake_with(&self, next: &str, sets: &str) {
+        self.swan_lake_flake(&SWAN_LAKE.replace("@NEXT@", next), sets);
+    }
+
+    /// swan-lake with the flake `flake`, locked, and `sets`.
+    fn swan_lake_flake(&self, flake: &str, sets: &str) {
         let dir = self.f.clone_elsewhere("swan-lake", "declare-swan-lake");
-        fs::write(
-            dir.join("flake.nix"),
-            self.fill(SWAN_LAKE).replace("@NEXT@", next),
-        )
-        .unwrap();
+        fs::write(dir.join("flake.nix"), self.fill(flake)).unwrap();
         fs::remove_file(dir.join("flake.lock")).unwrap();
         stdout(&self.f.nix(&dir, &["flake", "lock"]));
         fs::write(dir.join("common-sets.toml"), sets).unwrap();
@@ -1337,6 +1338,176 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
     assert!(log.contains("gone already"), "{log}");
     assert_eq!(t.refs(), refs);
     let _ = e1;
+}
+
+/// swan-lake with `common` at common's master, its idle slot following it.
+const SWITCHED: &str = r#"{
+  inputs.common.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=master";
+  # The slot for the running experiment.
+  inputs.common-next.follows = "common"; # idle
+  outputs = { self, common, ... }: {
+    value = builtins.readFile ./value.txt + "+" + common.value;
+  };
+}
+"#;
+
+/// Beside nixos-config, which declares common at `current`.
+#[test]
+fn an_experiment_in_a_consumer_at_commons_master() {
+    let t = T::new("experiment-switched");
+    let branch = "sl-0753-exp";
+    let u05 = t.commit("NixOS/nixpkgs", "nixos-26.05", "26.05");
+    let fork = "swan-lake-current/nixos-26.05";
+    let c1 = t.common("master", None, fork, &u05, "value.txt", "c1");
+    t.f.git(
+        &t.f.forge_repo(COMMON),
+        &["update-ref", "refs/heads/current", &c1],
+    );
+    let e1 = t.common(branch, None, fork, &u05, "exp.txt", "e1");
+    t.swan_lake_flake(SWITCHED, IDLE_SETS);
+    t.f.add_consumer("nixos-config");
+    for c in CONSUMERS {
+        t.f.api.make_private(c);
+        t.f.follow_pull_refs(c);
+    }
+    t.f.follow_pull_refs(COMMON);
+    let idle_flake = t.show("swan-lake", "master", "flake.nix");
+    let idle_lock = t.show("swan-lake", "master", "flake.lock");
+    let edge =
+        |rev: &str| t.lock("swan-lake", rev)["nodes"]["root"]["inputs"]["common-next"].clone();
+    assert_eq!(edge("master"), json!(["common"]));
+    let work = t.f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&t.f.swl(&work, &["start", "SL-0753-exp", "swan-lake-common"]));
+    let w = work.join("SL-0753-exp").display().to_string();
+    let start = |extra: &[&str]| {
+        let mut args = vec!["start", "swan-lake", "--workspace", &w];
+        args.extend(extra);
+        t.experiment(&args, false)
+    };
+
+    // Start: the follows becomes a url at the branch, the comments kept.
+    failed(
+        &t.experiment(&["opt-in", "swan-lake", "beta"], false),
+        2,
+        "swan-lake: common-next is not a running experiment",
+    );
+    failed(
+        &start(&["--input", "common-next-x"]),
+        2,
+        "declare it as the idle slot (common-next-x.follows = \"common\")",
+    );
+    let refs = t.refs();
+    let log = stdout(&start(&["beta", "--dry-run"]));
+    assert!(
+        log.contains(&format!(
+            "would push swan-lake's start of {branch} (common-next declared at {branch}"
+        )),
+        "{log}"
+    );
+    assert_eq!(t.refs(), refs);
+    failed(&start(&["beta"]), 5, "swan-lake#1 waits for CI");
+    let opened =
+        t.f.api
+            .writes()
+            .into_iter()
+            .find(|w| w.contains("/swan-lake-common/pulls "))
+            .unwrap();
+    assert!(opened.contains("it lands by its merge"), "{opened}");
+    let tip = t.rev("swan-lake", START);
+    let running = idle_flake.replace(
+        "common-next.follows = \"common\";",
+        &format!(
+            "common-next.url = \"{}\";",
+            t.fill("git+file://@FORGE@/binarin/swan-lake-common?ref=") + branch
+        ),
+    );
+    assert_ne!(running, idle_flake);
+    assert_eq!(t.show("swan-lake", &tip, "flake.nix"), running);
+    assert_eq!(t.locked("swan-lake", &tip, "common-next"), e1);
+    assert_eq!(t.locked("swan-lake", &tip, "common"), c1);
+    let log = t.check("swan-lake", START);
+    assert!(
+        log.contains(&format!("common-next: retargeted to {branch} of")),
+        "{log}"
+    );
+    assert!(log.contains("MR checks passed"), "{log}");
+    let lands = format!(
+        "swan-lake declares swan-lake-common at master: merge {branch}'s MR there, then an MR of \
+         swan-lake that moves common to it and restores `common-next.follows = \"common\"`"
+    );
+    failed(&t.promote(&["--dry-run"], false), 2, &lands);
+    t.f.api.set_status("swan-lake", &tip, "success");
+    assert_eq!(t.rev("swan-lake", "master"), tip);
+    let log = stdout(&start(&["beta"]));
+    assert!(
+        log.ends_with(&format!(
+            "swl experiment start: done: common-next of swan-lake runs {branch}"
+        )),
+        "{log}"
+    );
+
+    // Its lines of common-sets.toml, both ways.
+    failed(
+        &t.experiment(&["opt-in", "swan-lake", "gamma"], false),
+        5,
+        "swan-lake#2 waits for CI",
+    );
+    let tip = t.rev("swan-lake", OPT_IN);
+    t.f.api.set_status("swan-lake", &tip, "success");
+    failed(
+        &t.experiment(&["opt-out", "swan-lake", "beta"], false),
+        5,
+        "swan-lake#3 waits for CI",
+    );
+    let tip = t.rev("swan-lake", OPT_OUT);
+    t.f.api.set_status("swan-lake", &tip, "success");
+    assert_eq!(t.rev("swan-lake", "master"), tip);
+
+    // Promote refuses it, however it is named.
+    let refs = t.refs();
+    for args in [&[][..], &[branch], &["swan-lake-common#1"]] {
+        failed(&t.promote(args, false), 2, &lands);
+    }
+    let log = stdout(&t.experiment(&["abandon", "--dry-run"], false));
+    assert!(
+        log.contains("would push swan-lake's abandonment of sl-0753-exp"),
+        "{log}"
+    );
+    assert_eq!(t.refs(), refs);
+
+    // Abandon restores the follows, its lock and the machines' lines.
+    failed(
+        &t.experiment(&["abandon"], true),
+        5,
+        "swan-lake#4 waits for CI",
+    );
+    let tip = t.rev("swan-lake", ABANDON);
+    assert_eq!(t.show("swan-lake", &tip, "flake.nix"), idle_flake);
+    assert_eq!(t.show("swan-lake", &tip, "flake.lock"), idle_lock);
+    assert_eq!(edge(&tip), json!(["common"]));
+    assert_eq!(
+        t.show("swan-lake", &tip, "common-sets.toml"),
+        IDLE_SETS.trim_end()
+    );
+    let log = t.check("swan-lake", ABANDON);
+    assert!(
+        log.contains("common-next: idle, it follows common"),
+        "{log}"
+    );
+    assert!(log.contains("MR checks passed"), "{log}");
+    // A rerun leaves the MR as it is.
+    failed(
+        &t.experiment(&["abandon", branch], true),
+        5,
+        "swan-lake#4 waits for CI",
+    );
+    assert_eq!(t.rev("swan-lake", ABANDON), tip);
+    t.f.api.set_status("swan-lake", &tip, "success");
+    assert_eq!(t.rev("swan-lake", "master"), tip);
+    let log = stdout(&t.experiment(&["abandon", branch], true));
+    assert!(log.contains(&format!("└─ deleted {branch}")), "{log}");
+    assert!(!t.has_branch(COMMON, branch));
 }
 
 #[test]

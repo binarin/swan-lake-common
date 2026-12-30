@@ -16,6 +16,8 @@
 //!   at a rev in the declared branch (the default branch without one; not
 //!   asked for a declared rev). An experiment input with a label may also be
 //!   removed, with its declaration; `common-next` stays, as the idle slot.
+//!   An idle one may follow `common` (`follows = "common"`): a move to that
+//!   form, or from it to a URL, is a retarget too.
 //! - (iv) a merge train's relock: on an MR whose head branch is this repo's
 //!   own train leg (`swl-train/<repo>`), an input of swan-lake-common
 //!   (`common`, or an idle `common-next…`: declared at `common`'s branch and
@@ -145,6 +147,8 @@ pub struct Declaration {
     /// HEAD's declaration differs from the merge base's: also absent there,
     /// but for a new input.
     pub changed: bool,
+    /// An experiment input declared idle, as `follows = "common"`.
+    pub idle: bool,
     /// The attribute form of its URL when the declaration is exactly a URL
     /// (no `flake` attribute, nested overrides or follows): what an
     /// experiment input may be retargeted to.
@@ -213,6 +217,16 @@ fn root_node<'v>(lock: &'v Value, name: &str) -> Option<&'v Value> {
 /// The `locked` attributes that may change when an input moves: the rev and
 /// what nix derives from it.
 const MOVING: [&str; 4] = ["rev", "narHash", "lastModified", "revCount"];
+
+/// Whether the root input `name` is a direct node in `lock`, or not in it.
+fn is_direct(lock: &Value, name: &str) -> bool {
+    lock_change::root_inputs(lock).is_ok_and(|i| i.get(name).is_none_or(Value::is_string))
+}
+
+/// Whether the root input `name` of `lock` follows `common`.
+fn follows_common(lock: &Value, name: &str) -> bool {
+    lock_change::root_inputs(lock).is_ok_and(|i| i.get(name).is_some_and(pin_policy::is_idle_edge))
+}
 
 fn without_moving(locked: Option<&Value>) -> Value {
     let mut v = locked.cloned().unwrap_or(Value::Null);
@@ -327,7 +341,10 @@ impl Rules<'_> {
             if landing_roots.contains(name.as_str()) {
                 self.added_landing(name, &landed, &mut out);
             } else if pin_policy::is_next_name(name) {
-                self.retarget(name, (self.declared)(name, true), &mut out);
+                match (self.declared)(name, true) {
+                    Ok(Some(d)) if d.idle => self.idle(name, &mut out),
+                    decl => self.retarget(name, decl, &mut out),
+                }
             } else {
                 out.errors.push(format!(
                     "{name}: the root input was added to flake.lock without a landed {MANIFEST_FILE} \
@@ -336,7 +353,18 @@ impl Rules<'_> {
             }
         }
         for name in &changes.changed {
-            if !self.direct(name) {
+            let next_decl = pin_policy::is_next_name(name).then(|| (self.declared)(name, false));
+            if matches!(&next_decl, Some(Ok(Some(d))) if d.idle) {
+                if landing_roots.contains(name.as_str()) {
+                    self.merged_in(name, &landed, &mut out);
+                }
+                self.idle(name, &mut out);
+                continue;
+            }
+            // A retarget may start from a follows, so only its new lock must
+            // be a direct node.
+            let retargeted = matches!(&next_decl, Some(Ok(Some(d))) if d.changed);
+            if !is_direct(self.new, name) || !retargeted && !is_direct(self.old, name) {
                 out.errors.push(format!(
                     "{name}: its follows changed in flake.lock; not {ACCEPTED_ONE}"
                 ));
@@ -344,7 +372,6 @@ impl Rules<'_> {
             }
             // An experiment input whose declaration changed, or cannot be
             // read (which retarget reports), is a retarget.
-            let next_decl = pin_policy::is_next_name(name).then(|| (self.declared)(name, false));
             if let Some(decl) = next_decl
                 .as_ref()
                 .filter(|d| !matches!(d, Ok(Some(d)) if !d.changed))
@@ -400,7 +427,7 @@ impl Rules<'_> {
         if name == "common-next" {
             out.errors.push(
                 "common-next: the root input was removed from flake.lock; it stays as the idle \
-                 slot: retarget it to swan-lake-current instead"
+                 slot: declare it as common is, or as follows = \"common\""
                     .into(),
             );
             return;
@@ -473,18 +500,6 @@ impl Rules<'_> {
             ));
         }
         landed
-    }
-
-    /// Whether the root input is a direct node in both locks (or new).
-    fn direct(&self, name: &str) -> bool {
-        let edge = |lock: &Value| {
-            lock_change::root_inputs(lock)
-                .ok()
-                .and_then(|i| i.get(name).cloned())
-        };
-        [edge(self.old), edge(self.new)]
-            .iter()
-            .all(|e| e.as_ref().is_none_or(Value::is_string))
     }
 
     /// A moved input keeps its source: the same `original` and `flake`, and
@@ -648,6 +663,19 @@ impl Rules<'_> {
         }
     }
 
+    /// Rule (iii) for the experiment input `name`, declared idle: the lock
+    /// has it follow `common`.
+    fn idle(&self, name: &str, out: &mut Judgement) {
+        if follows_common(self.new, name) {
+            out.notes.push(format!("{name}: idle, it follows common"));
+        } else {
+            out.errors.push(format!(
+                "{name}: flake.nix has it follow common, but flake.lock does not; run nix flake \
+                 lock"
+            ));
+        }
+    }
+
     /// Rule (iii): the experiment input `name`, whose HEAD declaration is
     /// `decl`, is declared exactly as a URL of swan-lake-common, its lock
     /// node is that source, and the locked rev is in the declared branch.
@@ -670,7 +698,7 @@ impl Rules<'_> {
             ));
             return;
         };
-        if !self.direct(name) {
+        if !is_direct(self.new, name) {
             out.errors.push(format!(
                 "{name}: a retargeted experiment input must be direct, not follows"
             ));
@@ -946,8 +974,8 @@ impl Rules<'_> {
 
     /// The lock below the moved inputs is what nix locks for them at their
     /// new revisions: the merge base's lock `old` (without removed inputs)
-    /// without them, relocked with each overridden to its new locked source,
-    /// equals HEAD's.
+    /// without them, relocked with each overridden to its new locked source
+    /// (but for one that follows `common`, which has none), equals HEAD's.
     fn compare_relock(&self, old: &Value, moved: &[String], out: &mut Judgement) {
         let mut reference = old.clone();
         let root = old["root"].as_str().unwrap_or("root").to_string();
@@ -957,7 +985,7 @@ impl Rules<'_> {
             }
         }
         let mut overrides = Vec::new();
-        for name in moved {
+        for name in moved.iter().filter(|n| !follows_common(self.new, n)) {
             let locked = root_node(self.new, name).and_then(|n| n.get("locked"));
             match locked.map(locked_ref) {
                 Some(Ok(r)) => overrides.push((name.clone(), r)),
@@ -1156,6 +1184,7 @@ mod tests {
         Ok(Some(Declaration {
             branch: Some(branch.into()),
             changed: false,
+            idle: false,
             plain_original: Some(
                 json!({"type": "github", "owner": owner, "repo": repo, "ref": branch}),
             ),
@@ -1502,6 +1531,7 @@ mod tests {
             Ok(Some(Declaration {
                 branch: None,
                 changed: false,
+                idle: false,
                 plain_original: Some(url.clone()),
                 url_attrs: Some(url),
             }))
@@ -1576,6 +1606,7 @@ mod tests {
             "common-next" => Ok(Some(Declaration {
                 branch: Some("sl-1-exp".into()),
                 changed: false,
+                idle: false,
                 plain_original: None,
                 url_attrs: None,
             })),
@@ -1774,6 +1805,7 @@ mod tests {
             declared(name, new).map(|d| {
                 d.map(|d| Declaration {
                     changed: name == "nixpkgs",
+                    idle: false,
                     ..d
                 })
             })
@@ -1972,6 +2004,7 @@ mod tests {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 changed: !new,
+                idle: pin_policy::is_idle_declaration(original),
                 plain_original: Some(original.clone()),
                 url_attrs: Some(original.clone()),
             })),
@@ -2224,6 +2257,95 @@ mod tests {
         ok(&judge_retarget(&old, &legit, &targets, &h, Some(legit.clone())).0);
     }
 
+    /// `lock()` with the experiment input `name` following `path`.
+    fn with_follows(name: &str, path: &[&str]) -> Value {
+        let mut l = lock();
+        l["nodes"]["root"]["inputs"][name] = json!(path);
+        l
+    }
+
+    #[test]
+    fn an_idle_slot_may_follow_common() {
+        let h = experiment_history();
+        let follows = json!({"follows": "common"});
+        let branch = common_at("sl-0106-x");
+        for name in ["common-next", "common-next-x"] {
+            let idle = with_follows(name, &["common"]);
+            let running = with_next(lock(), name, &branch, 'f', '5');
+            let current = with_next(lock(), name, &common_at("swan-lake-current"), 'a', '4');
+            // Into the idle form: from an experiment, from the other idle
+            // form at common's own rev, and as a new input.
+            for old in [&running, &current, &lock()] {
+                let (j, asked) = judge_retarget(old, &idle, &[(name, follows.clone())], &h, None);
+                ok(&j);
+                let want = format!("{name}: idle, it follows common");
+                assert!(j.notes.contains(&want), "{:?}", j.notes);
+                // Relocked without it, and with nothing to override.
+                let (reference, overrides) = &asked[0];
+                assert!(reference["nodes"]["root"]["inputs"].get(name).is_none());
+                assert!(overrides.is_empty(), "{overrides:?}");
+            }
+            // Out of it, to an experiment.
+            let (j, asked) = judge_retarget(&idle, &running, &[(name, branch.clone())], &h, None);
+            ok(&j);
+            assert_eq!(asked[0].1.len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_a_declared_follows_of_common_is_idle() {
+        let h = experiment_history();
+        let idle = with_follows("common-next", &["common"]);
+        let running = with_next(lock(), "common-next", &common_at("sl-0106-x"), 'f', '5');
+        let follows = [("common-next", json!({"follows": "common"}))];
+        // The lock follows something else, or nothing.
+        for path in [&["nixpkgs"][..], &["common", "zwanenzang"]] {
+            let new = with_follows("common-next", path);
+            fails(
+                &judge_retarget(&running, &new, &follows, &h, None).0,
+                "common-next: flake.nix has it follow common, but flake.lock does not",
+            );
+        }
+        let current = with_next(
+            lock(),
+            "common-next",
+            &common_at("swan-lake-current"),
+            'a',
+            '4',
+        );
+        fails(
+            &judge_retarget(&running, &current, &follows, &h, None).0,
+            "common-next: flake.nix has it follow common, but flake.lock does not",
+        );
+        // The lock alone changes, either way.
+        for (old, new) in [(&current, &idle), (&idle, &running)] {
+            fails(
+                &judge_retarget(old, new, &[], &h, None).0,
+                "common-next: its follows changed in flake.lock",
+            );
+        }
+        // Not to a rev outside the declared branch.
+        let stray = with_next(lock(), "common-next", &common_at("sl-0106-x"), '3', '5');
+        let target = [("common-next", common_at("sl-0106-x"))];
+        assert!(
+            !judge_retarget(&idle, &stray, &target, &h, None)
+                .0
+                .errors
+                .is_empty()
+        );
+        // Nothing else moves with it, and the rest is what nix locks.
+        let mut churn = idle.clone();
+        set_rev(&mut churn, "nixpkgs", '2');
+        let j = judge_retarget(&running, &idle, &follows, &h, Some(churn)).0;
+        fails(&j, "flake.lock is not what nix locks for common-next");
+        // No other input.
+        let new = with_follows("nixpkgs", &["common"]);
+        fails(
+            &judge_retarget(&lock(), &new, &[], &h, None).0,
+            "nixpkgs: its follows changed in flake.lock",
+        );
+    }
+
     fn case<'a>(old: &'a Value, new: &'a Value) -> Case<'a> {
         Case {
             old,
@@ -2289,10 +2411,6 @@ mod tests {
             "common-next-x: a retargeted experiment input must be direct, not follows",
         );
         let new = with_next(lock(), "common-next-x", &target, 'f', '5');
-        fails(
-            &judge_retarget(&follows, &new, &targets, &h, None).0,
-            "common-next-x: its follows changed in flake.lock",
-        );
         let mut not_flake = new.clone();
         not_flake["nodes"]["common-next-x-node"]["flake"] = json!(false);
         fails(
@@ -2494,6 +2612,7 @@ mod tests {
             "nixpkgs" => Ok(Some(Declaration {
                 branch: original["ref"].as_str().map(str::to_string),
                 changed,
+                idle: false,
                 plain_original: Some(original.clone()),
                 url_attrs: Some(original.clone()),
             })),

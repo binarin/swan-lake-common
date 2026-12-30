@@ -1975,14 +1975,14 @@ manifest entries whose MRs merged and were promoted, made by `swl
 finalize`, with those entries removed), a forward move (a routine bump to
 a descendant of the old rev on the declared branch), the retarget of an
 experiment input (`common-next`, `common-next-<label>`) to another branch
-or rev of swan-lake-common, with its `flake.nix` declaration (a labelled
-one may also be removed with it), or a fork input moved from
-`swan-lake-current[/<X>]` to `swan-lake-next[/<X>]` of the same fork, with
-its declaration, as an experiment pins its forks. Anything else in the lock
-is refused. Master never locks a `swan-lake-next…` branch: `swl land` and
-the lander's train refuse a head that declares one, and `swl check` on
-master fails on one. A branch with entries lands once they are merged: its
-lock commit comes from `swl finalize`.
+or rev of swan-lake-common, or to `follows = "common"`, with its
+`flake.nix` declaration (a labelled one may also be removed with it), or a
+fork input moved from `swan-lake-current[/<X>]` to `swan-lake-next[/<X>]` of
+the same fork, with its declaration, as an experiment pins its forks.
+Anything else in the lock is refused. Master never locks a `swan-lake-next…`
+branch: `swl land` and the lander's train refuse a head that declares one,
+and `swl check` on master fails on one. A branch with entries lands once
+they are merged: its lock commit comes from `swl finalize`.
 
 ### `swl publish [--workspace NAME|TICKET|PATH] <consumer>`
 
@@ -2186,7 +2186,10 @@ Exit status 1 with one line per problem.
       `flake.nix` change, any other files (opt-ins) and, for an end,
       `common`'s forward move. A `common-next-<label>` input may instead be
       removed from the lock with its `flake.nix` declaration; `common-next`
-      may not (it stays as the idle slot). Any other input whose declaration
+      may not (it stays as the idle slot). An idle slot may also be declared
+      `follows = "common"`, exactly that, with the lock's edge `["common"]`:
+      a move to that form, or from it to a URL, is a retarget too, and so is
+      a new input declared so. Any other input whose declaration
       changes is still refused, `common` included.
     - (iv) a merge train's relock (see [Merge trains](#merge-trains)): on an
       MR whose head branch (`--head-ref`, else `$GITHUB_HEAD_REF`) is this
@@ -2281,17 +2284,19 @@ Exit status 1 with one line per problem.
 - On master:
   - there is no `swl.toml`;
   - the common pin policy: `common` is
-    exactly `github:binarin/swan-lake-common/swan-lake-current` in
-    `flake.nix` and canonical in the lock (full rev, SHA256 NAR hash, no extra
-    source options); every `common-next` or `common-next-<label>` input is a
-    plain URL at any ref or rev of swan-lake-common (GitHub or Forgejo),
-    matching its lock node. For each, an informational line says whether it
+    exactly `github:binarin/swan-lake-common/swan-lake-current` (or at
+    `master`, see [Consumers at common's
+    master](#consumers-at-commons-master)) in `flake.nix` and canonical in
+    the lock (full rev, SHA256 NAR hash, no extra source options); every
+    `common-next` or `common-next-<label>` input is a plain URL at any ref
+    or rev of swan-lake-common (GitHub or Forgejo), matching its lock node,
+    or `follows = "common"`. For each, an informational line says whether it
     is based on the locked `common`; offline that is "cannot determine", not
     a failure. A flake with neither `common` nor an experiment input skips
-    the policy. With `SWL_ALLOW_FILE_URLS=1` (for tests) a `git+file:`
-    URL of a repo named `swan-lake-common` stands in for the GitHub and
-    Forgejo forms: for `common` at a branch, locked as it declares, and for
-    the experiment inputs; nothing else of the policy changes;
+    the policy. With `SWL_ALLOW_FILE_URLS=1` (for tests) a `git+file:` URL
+    of a repo named `swan-lake-common` stands in for the GitHub and Forgejo
+    forms: for `common` at a branch, locked as it declares, and for the
+    experiment inputs; nothing else of the policy changes;
   - no root input of the lock declares (in its `original`) a
     `swan-lake-next…` fork branch: `master declares <input> at <ref>, … in
     flake.lock: swan-lake-next fork branches are an experiment's, and master
@@ -2481,7 +2486,11 @@ rest of the lock as for any consumer. Two other checks judge the commit that
 GitHub has no commit of an open MR. On an MR that moves `common` it takes
 the locked commit merged into common's current `master`, or the newer of the
 two when one contains the other; on a conflict it takes the locked commit
-alone, and says so. Otherwise it takes the locked commit. `swl ci snapshot` reads the commits once for all jobs:
+alone, and says so. Otherwise it takes the locked commit. The input of a
+running experiment (`common-next`, declared at a branch) comes from the
+forge too, at the commits that the lock has for it and for the zwanenzang
+below it; the snapshot leaves these out. An idle slot has no commit of its
+own. `swl ci snapshot` reads the commits once for all jobs:
 
 ```json
 {"version":2,"checkout":"<HEAD>","locked":"<commit>","tested":"<commit>","master":"<commit>","zwanenzang":"<commit>"}
@@ -2499,6 +2508,13 @@ nix run --no-write-lock-file "$SWL_COMMON#ci-matrix-gate" -- "$PR_HEAD_SHA"
 
 Run the gate without `--swl-snapshot`: the wrappers already carry the
 overrides.
+
+**An idle `common-next`** is declared `follows = "common"` there. `swl
+experiment start` turns that into the url of the experiment's branch, and
+`swl experiment abandon` restores it. An experiment that works lands with
+plain merges: common's MR, then an MR of the consumer that moves `common` to
+it and restores the `follows`; `swl experiment promote` refuses it and says
+so.
 
 **`swl ci link [<repo>#<MR>]`** is for a `pull_request_target` job. It makes
 the MR depend on the open common MR that has the locked commit (of several,
@@ -4367,15 +4383,14 @@ opted in. Steps:
 1. Checks, before anything is written: the checkout on a branch (not
    master or the promotion branch), clean, with commits master lacks, its
    origin branch in HEAD (as `swl publish` checks); the consumer's input
-   declared at the promotion branch (the idle slot, as
-   `common-next.url = "github:binarin/swan-lake-common/swan-lake-current"`
-   is) or at this branch (a rerun). One that runs another experiment is
-   refused, naming `--input common-next-<label>`; an input `flake.nix` does
-   not declare is refused too: start adds no input, declare
-   `common-next-<label>` as the idle slot in an MR first. So is a start
-   branch of the input (not in the consumer's base) that starts another
-   experiment: abandon that one, or use a label. Each machine must have a
-   line in `common-sets.toml`.
+   idle (`common-next.follows = "common"`, or a `url` at `common`'s branch,
+   such as `github:binarin/swan-lake-common/swan-lake-current`) or at this
+   branch (a rerun). One that runs another experiment is refused, naming
+   `--input common-next-<label>`; an input `flake.nix` does not declare is
+   refused too: start adds no input, declare `common-next-<label>` as the
+   idle slot in an MR first. So is a start branch of the input (not in the
+   consumer's base) that starts another experiment: abandon that one, or use
+   a label. Each machine must have a line in `common-sets.toml`.
 2. The branch pushed to origin fast-forward.
 3. The declared sources of common (the consumers' `common` URLs: the
    GitHub mirror) waited for, to have the branch's head.
@@ -4384,8 +4399,9 @@ opted in. Steps:
    the input's URL string in `flake.nix` replaced where it stands (the one
    on a line that names the input, when `common`'s has the same URL) by the
    same source at the branch (`github:<owner>/<repo>/<branch>`, or the
-   `ref` query parameter; checked against what nix parses), the
-   declarations evaluated again (only that `url` may change);
+   `ref` query parameter; checked against what nix parses); an input with
+   `follows = "common"` gets such a `url` instead, made from `common`'s. The
+   declarations are evaluated again: only that input's may change;
    `flake.lock` relocked with the input at the branch's head as `bump`
    relocks, held to the pin policy; the machines' lines set to the input.
    `swl check` accepts it: a retarget of `common-next` (rule (iii)). A
@@ -4427,7 +4443,10 @@ is refused. Deploying the machines is the owner's.
 ### `swl experiment promote [<experiment>] [--dry-run] [--direct] [--timeout S] [--interval S]`
 
 Promotes a running experiment: it becomes common's master and
-`swan-lake-current`, and each consumer goes back to common alone.
+`swan-lake-current`, and each consumer goes back to common alone. One that
+a consumer at common's master runs lands by plain merges instead (see
+[Consumers at common's master](#consumers-at-commons-master)): promote
+refuses it.
 `<experiment>` is `swan-lake-common#<MR>` or the experiment's branch;
 without it, the one running experiment (an error when none or several run).
 Once the consumers' end MRs have landed no experiment runs any more: name it
@@ -4575,7 +4594,8 @@ must have been one, as `promote` tells it. Steps:
    the experiment, an abandon MR from `swl-experiment-abandon-<input>`,
    built as promote's end MR (step 5 there) but with `common` left where
    it is: the inputs that run it declared as `common` is and locked at
-   `common`'s rev, their machines in `common-sets.toml` back on `common`;
+   `common`'s rev, or following `common` in a consumer that declares it at
+   common's master, their machines in `common-sets.toml` back on `common`;
    one commit `swl: abandon experiment <branch>: common-next at <rev>`.
    `swl check` accepts it (a retarget of `common-next`).
 3. Once common's MR is closed and no start branch starts it any more (its

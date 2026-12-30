@@ -4,9 +4,10 @@
 //!
 //! - Start ([`Bumper::start_experiment`]), from
 //!   `swl-experiment-start-<input>`: the idle slot `<input>` declared at the
-//!   experiment's branch (its URL from the idle one's: the same source, the
-//!   ref replaced), locked at the branch's head as `swl check` relocks, and
-//!   the named machines' `common-sets.toml` lines set to `<input>`.
+//!   experiment's branch (its URL from the idle one's, or from `common`'s
+//!   when it follows that: the same source, the ref replaced), locked at the
+//!   branch's head as `swl check` relocks, and the named machines'
+//!   `common-sets.toml` lines set to `<input>`.
 //! - Opt-in and opt-out ([`Bumper::opt_machines`]), from
 //!   `swl-experiment-opt-in-<input>` or `swl-experiment-opt-out-<input>`:
 //!   the machines' lines alone, to `<input>` or back to `common`.
@@ -14,7 +15,7 @@
 use std::fs;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     Bumper, Consumer, SETS_FILE, Scratch, base_branch,
@@ -96,7 +97,7 @@ pub(crate) fn set_machines(
     Ok((doc.to_string(), moved))
 }
 
-/// `url`, the declaration of an idle slot (common at its promoted branch),
+/// `url`, the declaration of an idle slot or of the `common` it follows,
 /// at `branch` instead: the same source with its ref replaced, as
 /// `github:<owner>/<repo>/<branch>` (a `?ref=` for a branch with a slash)
 /// or a `ref` query parameter; `None` for a URL pinned to a rev or with a
@@ -265,7 +266,7 @@ impl Bumper<'_> {
         let name = &c.name;
         let cmd = self.lander.rerun();
         match c.next_branch(input) {
-            Some(b) if b == promoted => {}
+            _ if c.idle(self.config, input, promoted) => {}
             Some(b) if b == branch && machines.is_empty() => {
                 self.report()
                     .end(Tone::Good, format!("{name}: {input} runs {branch} already"));
@@ -393,13 +394,19 @@ impl Bumper<'_> {
             .map(Err)
         };
         let decls = nix.declarations(dir)?;
-        let Some(url) = declared_url(&decls, input).map(str::to_string) else {
+        let follows = decls
+            .get(input)
+            .is_some_and(pin_policy::is_idle_declaration);
+        let source = if follows { COMMON_SET } else { input };
+        let Some(url) = declared_url(&decls, source).map(str::to_string) else {
             return by_hand(format!(
-                "flake.nix does not declare {input}'s url as a string"
+                "flake.nix does not declare {source}'s url as a string"
             ));
         };
         let Some(new_url) = retarget_url(&url, branch) else {
-            return by_hand(format!("{input}'s url {url:?} cannot be moved to a branch"));
+            return by_hand(format!(
+                "{source}'s url {url:?} cannot be moved to a branch"
+            ));
         };
         let mut want = nix.parse_flake_ref(&url)?;
         if let Some(o) = want.as_object_mut() {
@@ -414,8 +421,20 @@ impl Bumper<'_> {
         }
         let path = dir.join("flake.nix");
         let mut text = fs::read_to_string(&path).context("reading flake.nix")?;
-        let Some(edited) = flake_text::replace_url(&text, input, &url, &new_url) else {
-            return by_hand(flake_text::not_found(input, &url));
+        let edited = match follows {
+            true => {
+                flake_text::replace_attr(&text, input, ("follows", COMMON_SET), ("url", &new_url))
+            }
+            false => flake_text::replace_url(&text, input, &url, &new_url),
+        };
+        let Some(edited) = edited else {
+            return by_hand(match follows {
+                true => format!(
+                    "flake.nix does not have follows = \"{COMMON_SET}\" once, nor once on a line \
+                     that names {input}"
+                ),
+                false => flake_text::not_found(input, &url),
+            });
         };
         text = edited;
         fs::write(&path, &text).context("writing flake.nix")?;
@@ -425,6 +444,9 @@ impl Bumper<'_> {
             if i == input
                 && let Some(w) = &mut want
             {
+                if follows {
+                    *w = json!({});
+                }
                 w["url"] = new_url.as_str().into();
             }
             if Some(decl) != want.as_ref() {
@@ -452,7 +474,7 @@ impl Bumper<'_> {
         let mut body = vec![format!(
             "{input}: {} ({}) -> {} ({branch})",
             short(&old),
-            c.next_branch(input).unwrap_or("?"),
+            c.next_branch(input).unwrap_or(COMMON_SET),
             short(head)
         )];
         let mut files = vec!["flake.nix", "flake.lock"];

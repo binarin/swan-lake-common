@@ -179,6 +179,15 @@ fn declaration(
     let base = base
         .as_ref()
         .map_err(|e| format!("cannot read the merge base's flake.nix: {e}"))?;
+    if pin_policy::is_next_name(input) && pin_policy::is_idle_declaration(decl) {
+        return Ok(Some(lock_rules::Declaration {
+            branch: None,
+            changed: declaration_changed(base.get(input), decl, new),
+            idle: true,
+            plain_original: None,
+            url_attrs: None,
+        }));
+    }
     let (attrs, plain, url_attrs) = match decl.get("url").and_then(Value::as_str) {
         Some(url) => {
             let attrs = nix.parse_flake_ref(url).map_err(|e| format!("{e:#}"))?;
@@ -191,6 +200,7 @@ fn declaration(
     Ok(Some(lock_rules::Declaration {
         branch: attrs.get("ref").and_then(Value::as_str).map(str::to_string),
         changed: declaration_changed(base.get(input), decl, new),
+        idle: false,
         plain_original: plain.then_some(attrs),
         url_attrs,
     }))

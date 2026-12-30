@@ -1075,6 +1075,48 @@ impl<'a> Promoter<'a> {
     }
 }
 
+/// Refuses the experiment that `arg` names, or the one running, when a
+/// consumer that declares common at its master runs it: that one lands by
+/// plain merges.
+fn refuse_switched(p: &Promoter, arg: Option<&str>, consumers: &[bump::Consumer]) -> Result<()> {
+    let config = p.config;
+    if !consumers.iter().any(|c| c.switched(config)) {
+        return Ok(());
+    }
+    let promoted = p.bumper.experiment_target(consumers)?.branch;
+    let switched = consumers.iter().filter(|c| c.switched(config));
+    let bases = switched.clone().map(|c| (c.name.as_str(), c.lock()));
+    let mut running = RunningExperiments::of(config, bases, &promoted);
+    for c in switched {
+        let one = std::slice::from_ref(c);
+        bump::add_starting(config, one, &Fetcher::new(true), &promoted, &mut running)?;
+    }
+    let branch = match arg {
+        None => match running
+            .iter()
+            .map(|(b, _)| b)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [one] => (*one).clone(),
+            _ => return Ok(()),
+        },
+        Some(a) if a.contains('#') => p.resolve(arg, &running)?.0,
+        Some(a) => a.to_string(),
+    };
+    let Some(input) = running.of_mr(COMMON_REPO, &branch).first() else {
+        return Ok(());
+    };
+    bail!(
+        "{} declares {COMMON_REPO} at {}: merge {branch}'s MR there, then an MR of {} that \
+         moves common to it and restores `{}.follows = \"common\"`",
+        input.consumer,
+        p.master,
+        input.consumer,
+        input.input
+    )
+}
+
 /// `swl experiment promote [<experiment>]`.
 pub fn run(
     config: &Config,
@@ -1102,6 +1144,7 @@ pub fn run(
     let p = Promoter::new(CMD, config, reader, writer, history, &inner, direct)?;
     p.fetch()?;
     let consumers = p.bumper.consumers()?;
+    refuse_switched(&p, experiment, &consumers)?;
     let target = p.bumper.promotion_target(&consumers)?;
     let bases = consumers.iter().map(|c| (c.name.as_str(), c.lock()));
     let running = RunningExperiments::of(config, bases, &target.branch);

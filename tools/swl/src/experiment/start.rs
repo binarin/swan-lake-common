@@ -6,7 +6,8 @@
 //!
 //! 1. Checks, before anything is written: the consumer's input
 //!    (`common-next`, or `--input common-next-<label>`) is the idle slot
-//!    (declared at common's promoted branch) or runs this branch already;
+//!    (it follows `common`, or is declared at the branch common is) or runs
+//!    this branch already;
 //!    the machines are in its `common-sets.toml`. Another experiment in the
 //!    slot is refused, so is a start branch of the input that starts
 //!    another, and so is an input that `flake.nix` does not declare (start
@@ -103,7 +104,7 @@ pub fn run_start(
     let report = &lander.report;
     let dry_run = opts.land.dry_run;
     let consumers = bumper.consumers()?;
-    let target = bumper.promotion_target(&consumers)?;
+    let target = bumper.experiment_target(&consumers)?;
     let promoted = target.branch.as_str();
     let c = consumers
         .iter()
@@ -136,7 +137,7 @@ pub fn run_start(
     publish::refuse_merged(checkout, COMMON_REPO, &b, reader, writer)?;
     // 1. The slot and the machines.
     let running = match c.next_branch(input) {
-        Some(at) if at == promoted => false,
+        _ if c.idle(config, input, promoted) => false,
         Some(at) if at == branch => true,
         Some(at) => bail!(
             "{consumer}'s {input} is not idle: it runs {at}; start {branch} in another slot, \
@@ -145,8 +146,11 @@ pub fn run_start(
         ),
         None => bail!(
             "{consumer}'s flake.nix declares no {input} at a branch of {COMMON_REPO}; {START} \
-             adds none: declare it as common is (the idle slot, at {promoted}) in an MR first, \
-             then rerun"
+             adds none: declare it as the idle slot ({}) in an MR first, then rerun",
+            match c.switched(config) {
+                true => format!("{input}.follows = \"common\""),
+                false => format!("as common is, at {promoted}"),
+            }
         ),
     };
     if !machines.is_empty() {
@@ -264,9 +268,16 @@ pub fn run_start(
             let guarded = !bump::running_experiments(config, &Fetcher::new(true), START)?
                 .of_mr(COMMON_REPO, branch)
                 .is_empty();
+            let lands = match c.switched(config) {
+                true => format!(
+                    "it lands by its merge, then an MR of {consumer} that moves \
+                     common to it and restores `{input}.follows = \"common\"`"
+                ),
+                false => "swl experiment promote lands this MR".to_string(),
+            };
             let extra = format!(
-                "\nAn experiment: {consumer} runs it as {input} once its start MR lands; swl \
-                 experiment promote lands this MR, swl experiment abandon closes it.\n"
+                "\nAn experiment: {consumer} runs it as {input} once its start MR lands; {lands}; \
+                 swl experiment abandon closes it.\n"
             );
             let (title, body) = publish::title_and_body(checkout, &b, &extra, START)?;
             let title = format!("WIP: {title}");

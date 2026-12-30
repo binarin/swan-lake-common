@@ -347,6 +347,55 @@ fn ci_builds_with_common_as_it_will_be_merged() {
     assert_eq!(value, "consumer-2+c2+z1");
 }
 
+/// Common's commits come from the forge alone: nothing else serves the
+/// GitHub sources that the consumer declares.
+#[test]
+fn ci_builds_a_running_experiment_as_locked_and_an_idle_slot_with_common() {
+    let s = Switched::new("switched-next");
+    let exp =
+        s.f.commit_on_forge("swan-lake-common", "sl-0753-exp", "exp");
+    let ci = s.ci_checkout("ci", "master");
+    let flake = fs::read_to_string(ci.join("flake.nix")).unwrap();
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(ci.join("flake.lock")).unwrap()).unwrap();
+    let mut declare = |decl: &str, edge: serde_json::Value| {
+        let flake = flake
+            .replace(
+                "  outputs",
+                &format!("  inputs.common-next.{decl};\n  outputs"),
+            )
+            .replace("self, common,", "self, common, common-next,")
+            .replace(
+                "common.zw;",
+                "common.zw + \"+\" + common-next.value + \"+\" + common-next.zw;",
+            );
+        fs::write(ci.join("flake.nix"), flake).unwrap();
+        lock["nodes"]["root"]["inputs"]["common-next"] = edge.clone();
+        if let Some(node) = edge.as_str() {
+            let mut next = lock["nodes"]["common"].clone();
+            next["original"]["ref"] = "sl-0753-exp".into();
+            next["locked"]["rev"] = exp.as_str().into();
+            lock["nodes"][node] = next;
+        }
+        let text = serde_json::to_string_pretty(&lock).unwrap() + "\n";
+        fs::write(ci.join("flake.lock"), text).unwrap();
+        s.f.git(&ci, &["commit", "-qam", decl]);
+    };
+    declare("follows = \"common\"", serde_json::json!(["common"]));
+    let snapshot = stdout(&s.ci(&ci, &["snapshot"], &[]));
+    for (snapshot, event) in [(Some(snapshot.as_str()), "pull_request"), (None, "push")] {
+        let (value, _) = s.built(&ci, snapshot, event);
+        assert_eq!(value, "consumer-1+c1+z1+c1+z1", "{event}");
+    }
+    let url = "url = \"github:binarin/swan-lake-common/sl-0753-exp\"";
+    declare(url, "common-next".into());
+    let snapshot = stdout(&s.ci(&ci, &["snapshot"], &[]));
+    for (snapshot, event) in [(Some(snapshot.as_str()), "pull_request"), (None, "push")] {
+        let (value, _) = s.built(&ci, snapshot, event);
+        assert_eq!(value, "consumer-1+c1+z1+exp+z1", "{event}");
+    }
+}
+
 #[test]
 fn a_landed_common_passes_the_landing_check_and_a_step_back_does_not() {
     let s = Switched::new("switched-landing");

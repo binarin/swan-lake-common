@@ -27,9 +27,9 @@ swl experiment abandon [<experiment>] --dry-run
 
 - `start` runs in a workspace whose common checkout is on a branch with
   commits master lacks, and clean. A real run pushes the branch,
-  opens the consumer's MR retargeting its idle slot (`common-next`,
-  declared at `swan-lake-current`) to the branch with the machines set,
-  then common's draft MR. A slot already running another experiment is
+  opens the consumer's MR retargeting its idle slot (`common-next`, declared
+  as `common` or following it) to the branch with the machines set, then
+  common's draft MR. A slot already running another experiment is
   refused, naming `--input common-next-<label>`.
 - `opt-in`/`opt-out` move machines onto the running experiment or back to
   common, by an MR of `common-sets.toml` alone.
@@ -39,8 +39,10 @@ swl experiment abandon [<experiment>] --dry-run
   and moves its `swan-lake-next` inputs.
 - `promote` lands a running experiment: its branch brought level, its fork
   branches promoted, its inputs declared at `swan-lake-current…` again, its
-  common MR landed, each consumer back on common. `swl land` refuses any
-  head that declares a `swan-lake-next…` fork branch.
+  common MR landed, each consumer back on common. It refuses one that a
+  consumer at common's `master` runs: merge common's MR, then a consumer MR
+  that moves `common` to it and restores `common-next.follows = "common"`.
+  `swl land` refuses any head that declares a `swan-lake-next…` fork branch.
 - `abandon` closes common's MR and puts the consumers' slots back to idle.
 - `<experiment>` is `swan-lake-common#<MR>` or the branch; without it, the
   one running experiment.
@@ -59,8 +61,8 @@ status` flags them. A fix that cannot be conditional is the owner's.
 
 ## Joining a running experiment
 
-To build or inspect one, join its common MR:
-`swl start swan-lake-common#<MR>`, as `swl ls` and `swl status` name it.
+To build or inspect one, join its common MR, as `swl ls` names it:
+`swl start swan-lake-common#<MR>`.
 The workspace has the consumers that lock it and
 `swan-lake-common@common-next` on its branch, to build their machines
 against it (`swl agent-hooks show-document start`). Not `swl start
@@ -92,8 +94,7 @@ swl fork cleanup <fork>:<branch>... [--common-branch <branch>] --dry-run
 - `cleanup` deletes fork branches and experiment branches that no base
   branch's lock references.
 
-A fork is `<owner>/<repo>` (`binarin/nixpkgs`) or just its repo name. Each
-fork branch is a section of the output; one that waits or fails does not
-stop the others. GitHub limits anonymous reads to 60 an hour, and a dry
-run of `set --auto` takes about 26 of them
+A fork is `<owner>/<repo>` or its repo name. A fork branch that waits or
+fails does not stop the others. GitHub limits anonymous reads to 60 an
+hour, and a dry run of `set --auto` takes about 26
 (`swl agent-hooks show-document forge`).

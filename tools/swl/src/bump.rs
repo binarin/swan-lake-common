@@ -397,6 +397,12 @@ fn locked_rev(lock: &Value, path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether the root input `name` of `lock` follows `common`, as an idle
+/// experiment input does.
+fn follows_common(lock: &Value, name: &str) -> bool {
+    lock_change::root_inputs(lock).is_ok_and(|i| i.get(name).is_some_and(pin_policy::is_idle_edge))
+}
+
 /// A relock: the lock nix makes for the flake in `dir` from `old` with each
 /// moved input `(name, its locked source, the new rev)` locked at that rev,
 /// as `swl check` relocks to compare; and the bytes nix wrote. Nothing else
@@ -408,10 +414,22 @@ pub(crate) fn relock(
     old: &Value,
     moves: &[(String, Value, String)],
 ) -> Result<Vec<u8>> {
+    relock_with(nix, dir, old, moves, &[])
+}
+
+/// [`relock`], with the inputs `idle`, which the flake in `dir` has follow
+/// `common`, following it in the new lock too.
+fn relock_with(
+    nix: &Nix,
+    dir: &Path,
+    old: &Value,
+    moves: &[(String, Value, String)],
+    idle: &[String],
+) -> Result<Vec<u8>> {
     let mut reference = old.clone();
     let root = old["root"].as_str().unwrap_or("root").to_string();
     if let Some(inputs) = reference["nodes"][&root]["inputs"].as_object_mut() {
-        for (name, _, _) in moves {
+        for name in moves.iter().map(|(n, _, _)| n).chain(idle) {
             inputs.remove(name);
         }
     }
@@ -441,7 +459,15 @@ pub(crate) fn relock(
             );
         }
     }
-    let names: Vec<String> = moves.iter().map(|(n, _, _)| n.clone()).collect();
+    if let Some(name) = idle.iter().find(|n| !follows_common(&new, n)) {
+        bail!("{name} does not follow common in the new lock");
+    }
+    let names: Vec<String> = moves
+        .iter()
+        .map(|(n, _, _)| n)
+        .chain(idle)
+        .cloned()
+        .collect();
     lock_change::verify(old, &new, &names)
         .context("the relock changed more than the moved inputs")?;
     Ok(bytes)
@@ -559,6 +585,27 @@ impl Consumer {
             .iter()
             .find(|i| i.name == input)
             .and_then(|i| i.branch.as_deref())
+    }
+
+    /// Whether its base declares the experiment input `input` as an idle
+    /// slot: it follows `common`, or is declared at the branch that `common`
+    /// is, or at `promoted`.
+    pub(crate) fn idle(&self, config: &Config, input: &str, promoted: &str) -> bool {
+        let master = base_branch(config.base_for(COMMON_REPO));
+        follows_common(&self.lock, input)
+            || self.next_branch(input).is_some_and(|at| {
+                at == promoted
+                    || self
+                        .inputs
+                        .iter()
+                        .any(|i| i.branch.as_deref().unwrap_or(master) == at)
+            })
+    }
+
+    /// Whether its base declares common at common's master
+    /// ([`switched::switched`]).
+    pub(crate) fn switched(&self, config: &Config) -> bool {
+        switched::switched(config, &self.lock).is_some()
     }
 
     /// Its start branches ([`START_BRANCH_PREFIX`]) that its base does not
@@ -1089,7 +1136,7 @@ fn unswitched_target(
     let all: Vec<&Consumer> = consumers.iter().collect();
     let promoted: Vec<&Consumer> = all
         .iter()
-        .filter(|c| switched::switched(config, &c.lock).is_none())
+        .filter(|c| !c.switched(config))
         .copied()
         .collect();
     let of = if promoted.is_empty() { &all } else { &promoted };
@@ -1400,6 +1447,18 @@ impl<'a> Bumper<'a> {
     /// Where common is promoted for `consumers` ([`target_of`]).
     pub(crate) fn promotion_target(&self, consumers: &[Consumer]) -> Result<PromotionTarget> {
         target_of(self.config, consumers, self.lander.cmd)
+    }
+
+    /// The promotion branch that tells idle slots from running experiments:
+    /// the one of [`unswitched_target`], with the declared sources of all
+    /// `consumers`.
+    pub(crate) fn experiment_target(&self, consumers: &[Consumer]) -> Result<PromotionTarget> {
+        let mut target = unswitched_target(self.config, consumers, self.lander.cmd)?;
+        let sources = consumers.iter().flat_map(|c| &c.inputs);
+        target
+            .mirrors
+            .extend(sources.filter_map(|i| i.declared_source.clone()));
+        Ok(target)
     }
 
     /// Step 4 of `bump` for one consumer outside a bump run: its bump MR
