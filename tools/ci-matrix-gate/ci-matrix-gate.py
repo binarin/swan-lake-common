@@ -6,13 +6,10 @@ import os
 import platform
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import time
-import tomllib
-from functools import cache
 from pathlib import Path
 
 SYSTEM = "x86_64-linux"
@@ -32,7 +29,6 @@ SOURCE_LEAK = 3
 NAME = re.compile(r"[A-Za-z0-9_-]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 NAR_HASH = re.compile(r"sha256-[A-Za-z0-9+/]{43}=")
-SWL_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 SWL_PUBLIC_REPOS = "https://forgejo.lynx-lizard.ts.net/binarin/"
 STORE_PATH = re.compile(
     r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-(?!\.{1,2}(?:-|$))[A-Za-z0-9+._?=-]{1,211}"
@@ -105,10 +101,7 @@ def label_names(labels):
     return names
 
 
-def check_head(commit, *, stacked=False):
-    # Even a dangling symlink or an untracked manifest means we cannot prove
-    # the stock and alternate clients have the same input overrides.
-    require(stacked or not os.path.lexists("swl.toml"), "unsupported_swl_toml")
+def check_head(commit):
     reason = "checkout_mismatch"
     require(SHA.fullmatch(commit), reason)
     require(checked(reason, "git", "rev-parse", "--show-prefix") == b"\n", reason)
@@ -119,228 +112,19 @@ def check_head(commit, *, stacked=False):
     )
 
 
-def check_checkout(commit, *, stacked=False):
-    check_head(commit, stacked=stacked)
+def check_checkout(commit):
+    check_head(commit)
     checked("checkout_mismatch", "git", "diff", "--quiet", "HEAD", "--")
 
 
-def verify_pr_fixture(commit, source=None, *, stacked=False):
-    check_head(commit, stacked=stacked)
-    args = ["--stacked"] if stacked else []
-    if source is not None:
-        args.extend(["--source", source])
+def verify_pr_fixture(commit, source=None):
+    check_head(commit)
+    args = [] if source is None else ["--source", source]
     proof = checked(
         "nixos_config_pr_fixture", "ncf", "ci", "verify-pr-fixture", commit, *args
     )
     require(re.fullmatch(rb"[0-9a-f]{64}\n", proof), "nixos_config_pr_fixture")
     return proof
-
-
-def committed_file(commit, name, reason):
-    mode = checked(reason, "git", "ls-tree", commit, "--", name).split(b" ", 1)[0]
-    path = Path(name)
-    require(
-        mode in (b"100644", b"100755") and stat.S_ISREG(path.lstat().st_mode), reason
-    )
-    content = checked(reason, "git", "show", f"{commit}:{name}")
-    require(path.read_bytes() == content, reason)
-    return content
-
-
-def snapshot_inputs(commit, path):
-    reason = "invalid_swl_snapshot"
-    data = json_data(path.read_bytes(), reason)
-    require(
-        isinstance(data, dict)
-        and data.keys() == {"version", "checkout", "inputs"}
-        and type(data["version"]) is int
-        and data["version"] == 1
-        and data["checkout"] == commit
-        and isinstance(data["inputs"], list)
-        and data["inputs"],
-        reason,
-    )
-    try:
-        manifest = tomllib.loads(committed_file(commit, "swl.toml", reason).decode())
-    except (ValueError, RecursionError) as exc:
-        raise Fallback(reason) from exc
-    require(
-        manifest.keys() == {"inputs"} and isinstance(manifest["inputs"], dict), reason
-    )
-    pins = {}
-    for item in data["inputs"]:
-        require(
-            isinstance(item, dict) and item.keys() == {"path", "repo", "mr", "rev"},
-            reason,
-        )
-        name, repo, mr, rev = (item[key] for key in ("path", "repo", "mr", "rev"))
-        require(
-            isinstance(name, str)
-            and all(SWL_NAME.fullmatch(part) for part in name.split("/"))
-            and name not in pins
-            and isinstance(repo, str)
-            and SWL_NAME.fullmatch(repo)
-            and type(mr) is int
-            and 0 < mr < 2**64
-            and isinstance(rev, str)
-            and SHA.fullmatch(rev),
-            reason,
-        )
-        entry = manifest["inputs"].get(name)
-        require(
-            isinstance(entry, dict)
-            and type(entry.get("mr")) is int
-            and entry == {"repo": repo, "mr": mr},
-            reason,
-        )
-        pins[name] = {
-            "type": "git",
-            "url": SWL_PUBLIC_REPOS + repo,
-            "ref": f"refs/pull/{mr}/head",
-            "rev": rev,
-        }
-    require(pins.keys() == manifest["inputs"].keys(), reason)
-    return pins
-
-
-def prove_snapshot_graph(lock, committed, pins):
-    reason = "swl_snapshot_graph"
-    require(
-        isinstance(lock, dict)
-        and lock.keys() == {"nodes", "root", "version"}
-        and type(lock["version"]) is int
-        and lock["version"] == 7
-        and isinstance(lock["nodes"], dict)
-        and isinstance(lock["root"], str)
-        and lock["root"] in lock["nodes"],
-        reason,
-    )
-    nodes, root = lock["nodes"], lock["root"]
-    for name, node in nodes.items():
-        require(
-            isinstance(node, dict) and isinstance(node.get("inputs", {}), dict), reason
-        )
-        locked = node.get("locked")
-        if name != root:
-            require(
-                isinstance(locked, dict)
-                and isinstance(locked.get("narHash"), str)
-                and NAR_HASH.fullmatch(locked["narHash"]),
-                reason,
-            )
-        for edge in node.get("inputs", {}).values():
-            require(
-                (isinstance(edge, str) and edge in nodes)
-                or (
-                    isinstance(edge, list)
-                    and edge
-                    and all(isinstance(part, str) for part in edge)
-                ),
-                reason,
-            )
-
-    @cache
-    def resolve(path):
-        name = root
-        for part in path:
-            edge = nodes[name].get("inputs", {}).get(part)
-            require(edge is not None, reason)
-            # Nix encodes follows as an absolute input path, not a node ID.
-            name = edge if isinstance(edge, str) else resolve(tuple(edge))
-        return name
-
-    visited = set()
-
-    def visit(name):
-        if name not in visited:
-            # A resolved edge may point back to a concrete node in the graph.
-            visited.add(name)
-            for edge in nodes[name].get("inputs", {}).values():
-                visit(edge if isinstance(edge, str) else resolve(tuple(edge)))
-
-    require(
-        isinstance(committed, dict) and isinstance(committed.get("nodes"), dict), reason
-    )
-    expected_nodes = committed["nodes"].copy()
-    try:
-        visit(root)
-        require(visited == nodes.keys(), reason)
-        for path, expected in pins.items():
-            name = resolve(tuple(path.split("/")))
-            node = nodes[name]
-            locked = node["locked"]
-            require(
-                node.get("flake", True) is True
-                and locked.keys()
-                <= expected.keys() | {"narHash", "lastModified", "revCount"}
-                and all(locked.get(key) == value for key, value in expected.items()),
-                "swl_snapshot_pin_mismatch",
-            )
-            original = expected_nodes.get(name)
-            require(
-                isinstance(original, dict) and isinstance(original.get("locked"), dict),
-                "swl_snapshot_graph_changed",
-            )
-            expected_nodes[name] = original | {"locked": locked}
-    except RecursionError as exc:
-        raise Fallback(reason) from exc
-    # Do not let either client relock anything the snapshot does not freeze.
-    # Unknown topology or node identity changes are deliberately not inferred.
-    require(
-        json.dumps(lock, sort_keys=True)
-        == json.dumps(committed | {"nodes": expected_nodes}, sort_keys=True),
-        "swl_snapshot_graph_changed",
-    )
-    require(lock != committed, "swl_snapshot_no_override")
-
-
-def snapshot_source(commit, env, *, fixture=False):
-    reason = "swl_snapshot_metadata"
-    metadata = json_data(
-        checked(reason, "nix", "flake", "metadata", *LOCKED_EVAL[1:], ".", env=env),
-        reason,
-    )
-    locator = {"type": "git", "url": Path.cwd().as_uri()}
-    shallow = checked(reason, "git", "rev-parse", "--is-shallow-repository")
-    require(shallow in (b"true\n", b"false\n"), reason)
-    if shallow == b"true\n":
-        locator["shallow"] = True
-    require(
-        isinstance(metadata, dict)
-        and store_path(metadata.get("path"))
-        and metadata.get("original") == locator
-        and metadata.get("resolved") == locator
-        and isinstance(metadata.get("locked"), dict)
-        and all(metadata["locked"].get(k) == v for k, v in locator.items()),
-        reason,
-    )
-    locked = metadata["locked"]
-    if fixture:
-        require(
-            "revision" not in metadata
-            and "rev" not in locked
-            and metadata.get("dirtyRevision")
-            == locked.get("dirtyRev")
-            == commit + "-dirty",
-            reason,
-        )
-    else:
-        require(
-            metadata.get("revision") == locked.get("rev") == commit
-            and "dirtyRevision" not in metadata,
-            reason,
-        )
-    # The stock client reports a lazy root narHash and __final marker that
-    # Determinate omits. Compare the exact store path and the other Git facts.
-    source = {
-        "path": metadata["path"],
-        "locked": {
-            key: value
-            for key, value in locked.items()
-            if key not in {"__final", "narHash"}
-        },
-    }
-    return source, metadata.get("locks")
 
 
 def forge_copy(locked, committed, repo):
@@ -464,7 +248,7 @@ def store_env():
     return dict(os.environ, NIX_REMOTE="daemon")
 
 
-def generate_manifest(commit, projection, fixture_proof=None, snapshot_pins=None):
+def generate_manifest(commit, projection, fixture_proof=None):
     require(
         platform.system() == "Linux" and platform.machine() == "x86_64",
         "unsupported_system",
@@ -487,10 +271,8 @@ def generate_manifest(commit, projection, fixture_proof=None, snapshot_pins=None
     wrapper = ["ci-gcroot", "nix", "--name", "ci-matrix-manifest", "--"]
     eval_cores = ["--option", "eval-cores", "4"]
     fixture = fixture_proof is not None
-    stacked = snapshot_pins is not None
-    bind_source = fixture or stacked
-    attrs = "view: let matrix = view.matrix; in" if bind_source else "matrix:"
-    source_fields = "inherit (view) sourcePath dirtyRev;" if bind_source else ""
+    attrs = "view: let matrix = view.matrix; in" if fixture else "matrix:"
+    source_fields = "inherit (view) sourcePath dirtyRev;" if fixture else ""
     apply = f"""{attrs} {{
         {source_fields}
         version = {MANIFEST_VERSION};
@@ -499,46 +281,20 @@ def generate_manifest(commit, projection, fixture_proof=None, snapshot_pins=None
         entries = builtins.mapAttrs (_: ({project})) matrix;
     }}"""
     source = None
-    stock_env = store_env()
-    if stacked:
-        stock_source, stock_lock = snapshot_source(commit, stock_env, fixture=fixture)
-        source = stock_source["path"]
-        reason = "swl_snapshot_graph"
-        committed_lock = json_data(committed_file(commit, "flake.lock", reason), reason)
-        prove_snapshot_graph(stock_lock, committed_lock, snapshot_pins)
-        if fixture:
-            check_fixture_lock(stock_lock, reason)
-        # --no-update-lock-file still permits the clients to compute an override
-        # graph with --no-write-lock-file. Keep the usual flags and prove the graph.
-        expected = json.dumps((stock_source, stock_lock), sort_keys=True)
-    elif fixture:
-        source, stock_lock = locked_source(commit, stock_env)
+    if fixture:
+        source, stock_lock = locked_source(commit, store_env())
 
     with tempfile.TemporaryDirectory(prefix="ci-matrix-eval-") as alias_dir:
         Path(alias_dir, "nix").symlink_to(client)
         env = store_env()
         env["PATH"] = alias_dir + os.pathsep + env["PATH"]
-        if fixture and not stacked:
+        if fixture:
             require(
                 locked_source(commit, env) == (source, stock_lock),
                 "fixture_source_mismatch",
             )
 
-        def recheck_snapshot(client_env):
-            actual = snapshot_source(commit, client_env, fixture=fixture)
-            require(
-                json.dumps(actual, sort_keys=True) == expected, "swl_snapshot_parity"
-            )
-
-        if stacked:
-            recheck_snapshot(env)
-            if fixture:
-                # Bind the acquired dirty source before trusting its projection.
-                require(
-                    verify_pr_fixture(commit, source, stacked=True) == fixture_proof,
-                    "nixos_config_pr_fixture",
-                )
-        attr = "ciMatrixGateView" if bind_source else "ciMatrix"
+        attr = "ciMatrixGateView" if fixture else "ciMatrix"
         data = checked(
             "manifest_eval",
             *wrapper,
@@ -550,29 +306,24 @@ def generate_manifest(commit, projection, fixture_proof=None, snapshot_pins=None
             seconds=300,
             env=env,
         )
-        if stacked:
-            recheck_snapshot(env)
-            recheck_snapshot(stock_env)
     print(
         f"ci-matrix-gate: manifest evaluated in {time.monotonic() - started:.1f}s",
         file=sys.stderr,
     )
     require(len(data) <= 1024 * 1024, "invalid_manifest")
     manifest = json_data(data, "invalid_manifest")
-    if bind_source:
+    if fixture:
         require(
             isinstance(manifest, dict)
             and manifest.pop("sourcePath", None) == source
-            and "dirtyRev" in manifest
-            and manifest.pop("dirtyRev") == (commit + "-dirty" if fixture else None),
-            "fixture_source_mismatch" if fixture else "swl_snapshot_parity",
+            and manifest.pop("dirtyRev", None) == commit + "-dirty",
+            "fixture_source_mismatch",
         )
-    if fixture:
         require(
-            verify_pr_fixture(commit, source, stacked=stacked) == fixture_proof,
+            verify_pr_fixture(commit, source) == fixture_proof,
             "nixos_config_pr_fixture",
         )
-    return manifest, source
+    return manifest
 
 
 def candidates(manifest, commit, names):
@@ -729,19 +480,15 @@ def check_hits(executable, hits):
 
 def gate(args, labels):
     names = label_names(labels)
-    stacked = args.swl_snapshot is not None
     fixture = args.nixos_config_pr_fixture
     fixture_proof = None
     if fixture:
-        fixture_proof = verify_pr_fixture(args.commit, stacked=stacked)
+        fixture_proof = verify_pr_fixture(args.commit)
     else:
-        check_checkout(args.commit, stacked=stacked)
-    pins = snapshot_inputs(args.commit, args.swl_snapshot) if stacked else None
-    manifest, source = generate_manifest(
-        args.commit, args.projection, fixture_proof, pins
-    )
+        check_checkout(args.commit)
+    manifest = generate_manifest(args.commit, args.projection, fixture_proof)
     if not fixture:
-        check_checkout(args.commit, stacked=stacked)
+        check_checkout(args.commit)
     hits = local_candidates(candidates(manifest, args.commit, names))
     if hits:
         root_hits(hits)
@@ -749,14 +496,9 @@ def gate(args, labels):
         check_hits(args.checker, hits)
         if fixture:
             require(
-                verify_pr_fixture(
-                    args.commit, source if stacked else None, stacked=stacked
-                )
-                == fixture_proof,
+                verify_pr_fixture(args.commit) == fixture_proof,
                 "nixos_config_pr_fixture",
             )
-        elif stacked:
-            check_checkout(args.commit, stacked=True)
     print(
         f"ci-matrix-gate: skipped={len(hits)} queued={len(labels) - len(hits)}",
         file=sys.stderr,
@@ -770,9 +512,6 @@ def main():
     parser.add_argument("--checker", required=True)
     parser.add_argument("--checker-drv", required=True)
     parser.add_argument("--nixos-config-pr-fixture", action="store_true")
-    parser.add_argument(
-        "--swl-snapshot", type=Path, help="frozen swl CI input snapshot file"
-    )
     parser.add_argument("commit", help="expected PR head SHA")
     args = parser.parse_args()
     original = sys.stdin.read().strip()
