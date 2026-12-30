@@ -70,10 +70,10 @@ Right now it's my fork of upstream package with not all patches making
 it through code-review yet. Unlike emacs niri awareness, its pin is owned
 by ~swan-lake-common~: ~emacs-tramp-rpc~ follows ~common/emacs-tramp-rpc~.
 
-To upgrade, first arrange the desired TRAMP RPC pin in common, then
-advance common's ~swan-lake-current~ branch and deliberately run
-~nix flake update common~ here. Never independently repin
-~emacs-tramp-rpc~ in this configuration.
+To upgrade, change the TRAMP RPC pin in common, in a workspace with the
+consumer; ~swl publish~ then locks that commit of common in the
+consumer's MR.
+Never independently repin ~emacs-tramp-rpc~ in this configuration.
 
 * Live debugging
 

@@ -6,8 +6,8 @@ on:
     types: [opened, synchronize, reopened]
 jobs:
   # The swl gate, as the consumers run it: flake.lock changes only as swl
-  # changes it, and swl.toml names valid MRs. Common locks no common to take
-  # swl from, so this checkout's swl runs it.
+  # changes it. Common locks no common to take swl from, so this checkout's
+  # swl runs it.
   swl-check:
     name: swl check
     runs-on: native

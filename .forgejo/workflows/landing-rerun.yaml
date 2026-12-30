@@ -1,6 +1,6 @@
 # Reruns the landing check of the consumers' merge requests that waited for
-# what this push brought to master (tools/swl/README.md, "Consumers at
-# common's master").
+# what this push brought to master (tools/swl/README.md, "How a change
+# lands").
 name: Rerun landing checks
 on:
   push:
