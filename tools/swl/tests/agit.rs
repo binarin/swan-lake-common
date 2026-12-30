@@ -1,6 +1,6 @@
 //! A user without write access (a bot's read-only account) publishes
 //! through Forgejo's AGit flow, and works with the MRs so made: `publish`,
-//! `status`, `ls`, joining with `start`, `ws remove` and `refresh`, on a
+//! `status`, `ls`, joining with `start` and `ws remove`, on a
 //! forge whose repos take AGit pushes as Forgejo does ([`Forge::agit`]).
 
 mod support;
@@ -154,7 +154,7 @@ fn a_bot_publishes_through_agit_and_works_with_its_mrs() {
         "{log}"
     );
     assert!(log.contains("opened MR swan-lake-common#1"), "{log}");
-    assert!(log.contains("through AGit: WIP: SL-10: c2"), "{log}");
+    assert!(log.contains("through AGit: SL-10: c2"), "{log}");
     assert!(log.contains("opened MR swan-lake#1"), "{log}");
     for repo in ["swan-lake-common", "swan-lake"] {
         assert!(!b.has_branch(repo, "sl-0010-x"), "{repo}\n{log}");
@@ -163,10 +163,7 @@ fn a_bot_publishes_through_agit_and_works_with_its_mrs() {
         assert_eq!(mr["head"]["label"], "bot/sl-0010-x", "{mr}");
     }
     let mr = b.mr("swan-lake-common", 1);
-    assert_eq!(
-        (&mr["title"], &mr["draft"]),
-        (&"WIP: SL-10: c2".into(), &true.into())
-    );
+    assert_eq!(mr["title"], "SL-10: c2");
     let body = mr["body"].as_str().unwrap();
     assert!(body.starts_with("Ticket: SL-10\n\n- c2\n"), "{body}");
     assert!(body.contains("Used by swan-lake as lib."), "{body}");
@@ -182,11 +179,8 @@ fn a_bot_publishes_through_agit_and_works_with_its_mrs() {
     );
     let consumer_head = b.f.git(&consumer, &["rev-parse", "HEAD"]);
     assert_eq!(b.pull_head("swan-lake", 1), consumer_head);
-    assert!(
-        !b.f.api.writes().iter().any(|w| w.starts_with("POST")),
-        "{:?}",
-        b.f.api.writes()
-    );
+    let writes = b.f.api.writes();
+    assert!(!writes.iter().any(|w| w.ends_with("/pulls")), "{writes:?}");
 
     // Status reads the MRs' heads as the branches' heads; the `WIP:` draft
     // waits for CI.
@@ -194,7 +188,7 @@ fn a_bot_publishes_through_agit_and_works_with_its_mrs() {
     let out = status(&ws);
     assert_eq!(
         row(&out, "swan-lake-common@lib"),
-        "swan-lake-common@lib MR open (draft) waits: nobody next: wait for CI",
+        "swan-lake-common@lib CI pending (no status yet) waits: nobody next: wait for CI",
         "{out}"
     );
     let consumer_row = row(&out, "swan-lake");
@@ -206,20 +200,26 @@ fn a_bot_publishes_through_agit_and_works_with_its_mrs() {
     // A rerun with nothing new pushes nothing.
     let log = stdout(&b.swl(&ws, &["publish", "swan-lake"]));
     assert!(
-        log.contains("sl-0010-x is pushed to swan-lake-common#1"),
+        log.contains("at the rev swan-lake locks for lib")
+            && log.contains("sl-0010-x is pushed to swan-lake#1"),
         "{log}"
     );
-    assert!(log.contains("sl-0010-x is pushed to swan-lake#1"), "{log}");
+    assert!(
+        log.contains("swan-lake#1: depends on swan-lake-common#1"),
+        "{log}"
+    );
     assert_eq!(b.mr_count("swan-lake-common"), 1);
     assert_eq!(b.mr_count("swan-lake"), 1);
 
-    // A new commit updates the same MR, by its pull ref.
+    // A new commit updates the same MRs, by their pull refs: common's, and
+    // the consumer's with the new lock.
     let c3 = b.commit(&common, "c3");
     let log = stdout(&b.swl(&ws, &["publish", "swan-lake"]));
     assert!(log.contains("to swan-lake-common#1"), "{log}");
     assert_eq!(b.pull_head("swan-lake-common", 1), c3);
     assert_eq!(b.mr_count("swan-lake-common"), 1);
-    assert_eq!(b.f.git(&consumer, &["rev-parse", "HEAD"]), consumer_head);
+    let consumer_head = b.f.git(&consumer, &["rev-parse", "HEAD"]);
+    assert_eq!(b.pull_head("swan-lake", 1), consumer_head);
 
     // status --from reads the published change without a workspace.
     let out = stdout(&b.swl(&b.f.root, &["status", "swan-lake#1"]));
@@ -271,26 +271,10 @@ fn a_bot_publishes_through_agit_and_works_with_its_mrs() {
     assert!(out.contains("a fast-forward"), "{out}");
     assert_eq!(b.f.git(&common, &["rev-parse", "HEAD"]), c4);
 
-    // The base moves: refresh rebases the MR and pushes it to the pull
-    // ref with a lease, as the bot.
-    let master =
-        b.f.commit_file_on_forge("swan-lake-common", "master", "other.txt", "o");
-    let out = stdout(&b.swl(&ws, &["refresh"]));
-    assert!(out.contains("pushed sl-0010-x at"), "{out}");
-    let rebased = b.pull_head("swan-lake-common", 1);
-    assert_ne!(rebased, c4);
-    assert_eq!(b.f.git(&common, &["rev-parse", "HEAD"]), rebased);
-    assert!(
-        support::git_in(
-            &b.f.forge_repo("swan-lake-common"),
-            &["merge-base", "--is-ancestor", &master, &rebased]
-        )
-        .is_some()
-    );
-    assert_eq!(b.mr_count("swan-lake-common"), 1);
     // And publish goes on from there.
     let log = stdout(&b.swl(&ws, &["publish", "swan-lake"]));
     assert!(log.contains("is pushed to swan-lake-common#1"), "{log}");
+    assert!(log.contains("to swan-lake#1"), "{log}");
 }
 
 #[test]
@@ -378,8 +362,8 @@ fn an_agit_mr_into_another_base_is_stacked() {
     // The bot opened common's MR into another branch by hand.
     b.agit_push(&common, "release", "sl-0013-x");
     let stacked_onto = "the MR of sl-0013-x, merges into release, not master: it is stacked \
-                        onto release, and swl neither publishes nor lands stacked MRs, nor \
-                        opens a second MR for sl-0013-x";
+                        onto release, and swl publish neither pushes stacked MRs nor opens a \
+                        second MR for sl-0013-x";
     let out = b.swl(&ws, &["publish", "swan-lake"]);
     support::failed(
         &out,
@@ -392,7 +376,6 @@ fn an_agit_mr_into_another_base_is_stacked() {
     support::failed(&out, 2, "retarget swan-lake-common#1 to master");
     assert_eq!(b.mr_count("swan-lake-common"), 1);
     assert_eq!(b.mr_count("swan-lake"), 0);
-    assert!(!consumer.join("swl.toml").exists());
     let status = || stdout(&b.swl(&b.f.root, &["status", &ws.display().to_string()]));
     let out = status();
     assert!(

@@ -24,7 +24,7 @@ direnv exec . nix build .#nixosConfigurations.<machine>.config.system.build.topl
   files only, in consumers and shared checkouts alike.
 - While overrides apply, the shim refuses every lock update (`nix flake
   lock`/`update`, `--update-input` and the like, nh's `-u`/`-U`), exit 1.
-  A new lock comes by the MR's landing, not by hand.
+  `swl publish` and `swl bump` make the new locks.
 - After adding or removing a checkout, rerun `swl env` (then
   `direnv reload` in the consumers).
 - A shared checkout has no `.envrc.local`. To build it with the
@@ -41,13 +41,13 @@ MRs, and `legacyPackages.<system>.heavy.<name>`, long-running ones (VM
 tests and the like), which run nightly on master and on dispatch.
 
 `nix flake check` evaluates the packages, devShells and tests, and builds
-none of them. It does not evaluate the systems: no machine, deploy
-profile, home or system-manager configuration, and no test or heavy
-entry that evaluates one (VM tests, guest toplevels, checks of the
-machines' configurations), which the flake names in
-`perSystem.ciMatrixSystems`. Nix keeps every configuration it evaluates
-in memory until the process ends, so several systems in one process
-take minutes and many GB; evaluate a system alone, one per command:
+none of them. It does not evaluate the systems: no machine, deploy profile,
+home or system-manager configuration, and no test or heavy entry that
+evaluates one (VM tests, guest toplevels, checks of the machines'
+configurations), which the flake names in `perSystem.ciMatrixSystems`. Nix
+keeps every configuration it evaluates in memory until the process ends, so
+several systems in one process take minutes and many GB; evaluate a system
+alone, one per command:
 
 ```
 direnv exec . nix eval --raw .#nixosConfigurations.<machine>.config.system.build.toplevel.drvPath
@@ -67,23 +67,22 @@ or `test-<name>`.
   the brief where it names them, and the outputs you changed.
 - Do not build `heavy` tests during development unless one is crucial to
   the change.
-- Leave the full matrix to CI: `nix eval --json
-  .#ciMatrix.x86_64-linux --apply builtins.attrNames` lists its entries,
-  and CI evaluates and builds each one, every system included, by its own
-  job as `.#ciMatrix.x86_64-linux.<entry>`; `ciMatrixHeavy` is the heavy
-  set.
+- Leave the full matrix to CI: `nix eval --json .#ciMatrix.x86_64-linux
+  --apply builtins.attrNames` lists its entries, and CI evaluates and
+  builds each one, every system included, by its own job as
+  `.#ciMatrix.x86_64-linux.<entry>`; `ciMatrixHeavy` is the heavy set.
 
 ## CI
 
-CI builds an MR against the heads of the MRs its `swl.toml` names, and
-gates the MR with `swl check`: `flake.lock` may change only by a landing,
-a forward move, an experiment retarget, a merge train's relock (swl makes
-these) or a fork input moved from `swan-lake-current[/<X>]` to
-`swan-lake-next[/<X>]` of the same fork with its `flake.nix` declaration,
-as an experiment pins its forks. Master never locks `swan-lake-next…`:
-`swl land` and the train refuse a head that declares one. `CI green`,
-`CI failing` or `CI pending` in `swl status` is the MR head's combined
-commit status.
+CI builds a consumer's MR with the common that its `flake.lock` names,
+merged into common's current master, and gates every MR with `swl check`:
+`flake.lock` may change only by forward moves on the declared branch, a
+consumer's `common`, an experiment's retarget, or a fork input moved from
+`swan-lake-current[/<X>]` to `swan-lake-next[/<X>]` with its `flake.nix`
+declaration. Master never locks `swan-lake-next…`. The landing check of a
+consumer's MR is red until common's MR has merged; it then runs again by
+itself. `CI green`, `CI failing` or `CI pending` in `swl status` is the MR
+head's combined commit status.
 
 ## Testing swl itself
 

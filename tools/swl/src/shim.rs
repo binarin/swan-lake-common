@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
 
 use crate::{
-    ci::{CI_MARKER, Snapshot},
+    ci::CI_MARKER,
     config::Config,
     env::{GENERATED_MARKER, store_dir},
     nix_args::{InstallablesCall, NixCall, classify_nix, nh_lock_flag},
@@ -95,25 +95,26 @@ pub type OverrideArgs = Vec<(String, String)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GraphPolicy {
-    Legacy,
-    Snapshot,
+    /// A workspace's checkouts, built from where the user is.
+    Workspace,
+    /// The checkout of a CI job, however the call names it.
+    Ci,
 }
 
 impl GraphPolicy {
     fn flake_dir(self, flake_ref: &str, cwd: &Path) -> Option<PathBuf> {
-        let flake_ref =
-            if self == Self::Snapshot && (flake_ref.is_empty() || flake_ref.starts_with('#')) {
-                "."
-            } else {
-                flake_ref
-            };
+        let flake_ref = if self == Self::Ci && (flake_ref.is_empty() || flake_ref.starts_with('#'))
+        {
+            "."
+        } else {
+            flake_ref
+        };
         flake_ref_dir(flake_ref, cwd)
     }
 }
 
-fn nonempty(args: OverrideArgs) -> Option<OverrideArgs> {
-    (!args.is_empty()).then_some(args)
-}
+/// Why the shims refuse a call that writes a lock file.
+const LOCK_CHANGES: &str = "swl publish and swl bump change flake.lock";
 
 pub fn run(
     tool: Tool,
@@ -126,12 +127,12 @@ pub fn run(
     let text = args_text(&args);
     let cwd = env::current_dir().context("current directory")?;
     let action = match tool {
-        Tool::Nix => nix_action(&text, &cwd, GraphPolicy::Legacy, &|dirs| {
+        Tool::Nix => nix_action(&text, &cwd, GraphPolicy::Workspace, &|dirs| {
             workspace_overrides(workspace, config_flag, dirs)
         })?,
         Tool::Nh => match nh_lock_flag(&text) {
             Some(flag) => Action::Refuse(format!(
-                "nh {flag} updates flake inputs; in a swl workspace, lock changes are the lander's"
+                "nh {flag} updates flake inputs; in a swl workspace, {LOCK_CHANGES}"
             )),
             None => Action::Pass,
         },
@@ -140,47 +141,15 @@ pub fn run(
     finish(tool.name(), &real, action, &args, &text)
 }
 
-/// The `nix` wrapper of `swl ci env`: the fixed `overrides` for the flake
-/// in `flake_dir` only, with the same classification and refusals as the
-/// workspace shim. The real nix is the first on PATH without a swl marker.
-pub fn run_ci(flake_dir: &Path, overrides: OverrideArgs, args: Vec<OsString>) -> Result<ExitCode> {
-    run_ci_with(flake_dir, CiClient::Nix, GraphPolicy::Legacy, args, |_| {
-        Ok(nonempty(overrides.clone()))
-    })
-}
-
-/// The wrapper of `client` with the fixed `overrides`, for the flake in
-/// `flake_dir` named in any way (`.#x`, `#x`, no flake at all).
-pub fn run_ci_fixed(
+/// The wrapper of `client` that `swl ci env` writes: the fixed `overrides`
+/// for the flake in `flake_dir` only, named in any way (`.#x`, `#x`, no flake
+/// at all), with the classification and refusals of the workspace shim. The
+/// real client is the first on PATH without a swl marker.
+pub fn run_ci(
     flake_dir: &Path,
     client: CiClient,
     overrides: OverrideArgs,
     args: Vec<OsString>,
-) -> Result<ExitCode> {
-    run_ci_with(flake_dir, client, GraphPolicy::Snapshot, args, |_| {
-        Ok(nonempty(overrides.clone()))
-    })
-}
-
-pub fn run_ci_snapshot(
-    flake_dir: &Path,
-    client: CiClient,
-    json: &str,
-    args: Vec<OsString>,
-) -> Result<ExitCode> {
-    run_ci_with(flake_dir, client, GraphPolicy::Snapshot, args, |dir| {
-        let snapshot = Snapshot::parse_for_checkout(json, dir)?;
-        // Even an empty snapshot fixes the graph: use the checkout's lock.
-        Ok(Some(snapshot.overrides()))
-    })
-}
-
-fn run_ci_with(
-    flake_dir: &Path,
-    client: CiClient,
-    policy: GraphPolicy,
-    args: Vec<OsString>,
-    overrides: impl Fn(&Path) -> Result<Option<OverrideArgs>>,
 ) -> Result<ExitCode> {
     let real = find_real_tool(client.name(), None)?;
     let flake_dir = flake_dir
@@ -188,12 +157,8 @@ fn run_ci_with(
         .with_context(|| format!("flake {}", flake_dir.display()))?;
     let text = args_text(&args);
     let cwd = env::current_dir().context("current directory")?;
-    let action = nix_action(&text, &cwd, policy, &|dirs| {
-        if dirs.contains(&flake_dir) {
-            overrides(&flake_dir)
-        } else {
-            Ok(None)
-        }
+    let action = nix_action(&text, &cwd, GraphPolicy::Ci, &|dirs| {
+        Ok(dirs.contains(&flake_dir).then(|| overrides.clone()))
     })?;
     finish(client.name(), &real, action, &args, &text)
 }
@@ -251,11 +216,11 @@ fn workspace_overrides(
 ) -> Result<Option<OverrideArgs>> {
     let ws = Workspace::scan(workspace)?;
     let config = Config::load(config_flag)?;
-    let args = overrides_for_dirs(&ws, &config, dirs)?
+    let args: OverrideArgs = overrides_for_dirs(&ws, &config, dirs)?
         .into_iter()
         .map(|o| (o.input_path.clone(), o.url()))
         .collect();
-    Ok(nonempty(args))
+    Ok((!args.is_empty()).then_some(args))
 }
 
 /// Gives the overrides for the local flake directories an installable names.
@@ -278,10 +243,9 @@ fn nix_action(
             if overrides_for(&[dir])?.is_none() {
                 return Ok(Action::NoOverrides);
             }
-            Ok(Action::Refuse(
-                "it writes flake.lock while swl overrides apply; lock changes are the lander's"
-                    .into(),
-            ))
+            Ok(Action::Refuse(format!(
+                "it writes flake.lock while swl overrides apply; {LOCK_CHANGES}"
+            )))
         }
         NixCall::Installables(call) => installables_action(call, cwd, policy, overrides_for),
     }
@@ -300,7 +264,7 @@ fn installables_action(
         if !call.default_installable {
             return Ok(Action::Pass);
         }
-        let after_separator = if policy == GraphPolicy::Snapshot {
+        let after_separator = if policy == GraphPolicy::Ci {
             call.run_installable_after_separator
         } else {
             None
@@ -326,7 +290,7 @@ fn installables_action(
     let Some(overrides) = overrides_for(&dirs)? else {
         return Ok(Action::NoOverrides);
     };
-    if policy == GraphPolicy::Snapshot {
+    if policy == GraphPolicy::Ci {
         if let Some(flag) = call.snapshot_conflicts.first() {
             return Ok(Action::Refuse(format!(
                 "{flag} cannot be used with a CI input snapshot"
@@ -340,7 +304,7 @@ fn installables_action(
     }
     if let Some(flag) = call.lock_writing_flags.first() {
         return Ok(Action::Refuse(format!(
-            "{flag} writes a lock file while swl overrides apply; lock changes are the lander's"
+            "{flag} writes a lock file while swl overrides apply; {LOCK_CHANGES}"
         )));
     }
     let mut extra = Vec::new();
@@ -516,7 +480,7 @@ mod tests {
             "copy --to ssh://h /nix/store/aaaa-x",
         ] {
             assert_eq!(
-                nix_action(&args(s), cwd, GraphPolicy::Legacy, &no_workspace).unwrap(),
+                nix_action(&args(s), cwd, GraphPolicy::Workspace, &no_workspace).unwrap(),
                 Action::StorePaths,
                 "{s}"
             );
@@ -527,14 +491,20 @@ mod tests {
     fn non_flake_and_remote_calls_pass() {
         let cwd = Path::new("/");
         assert_eq!(
-            nix_action(&args("--version"), cwd, GraphPolicy::Legacy, &no_workspace).unwrap(),
+            nix_action(
+                &args("--version"),
+                cwd,
+                GraphPolicy::Workspace,
+                &no_workspace
+            )
+            .unwrap(),
             Action::Pass
         );
         assert_eq!(
             nix_action(
                 &args("eval --raw --expr builtins.currentSystem"),
                 cwd,
-                GraphPolicy::Legacy,
+                GraphPolicy::Workspace,
                 &no_workspace
             )
             .unwrap(),
@@ -544,14 +514,14 @@ mod tests {
             nix_action(
                 &args("build nixpkgs#hello github:o/r#x"),
                 cwd,
-                GraphPolicy::Legacy,
+                GraphPolicy::Workspace,
                 &no_workspace
             )
             .unwrap(),
             Action::NoOverrides
         );
         assert_eq!(
-            nix_action(&args("repl"), cwd, GraphPolicy::Legacy, &no_workspace).unwrap(),
+            nix_action(&args("repl"), cwd, GraphPolicy::Workspace, &no_workspace).unwrap(),
             Action::Pass
         );
     }

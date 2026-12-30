@@ -50,7 +50,7 @@ pub fn script(shell: Shell) -> String {
         Shell::Bash => "bash",
     };
     format!(
-        "# The swl function for {name}, from `swl hook {name}`: it runs swl from PATH\n# and, after `swl start`, changes to the new workspace's consumer; after\n# `swl cd`, to the workspace or checkout it names; after a\n# `swl land`, `ws remove` or `ws prune` that removed the current directory,\n# to the workspaces directory.\n{FUNCTION}"
+        "# The swl function for {name}, from `swl hook {name}`: it runs swl from PATH\n# and, after `swl start`, changes to the new workspace's consumer; after\n# `swl cd`, to the workspace or checkout it names; after a\n# `ws remove` or `ws prune` that removed the current directory, to the\n# workspaces directory.\n{FUNCTION}"
     )
 }
 

@@ -17,14 +17,14 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::{
-    bump::COMMON_REPO,
+    common_input,
     common_repo::CommonRepo,
     config::Config,
+    consumers::COMMON_REPO,
     forge::{ActionJob, ActionRun, FjWriter, ForgeReader, PrInfo, PrReader, PrState, has_token},
     mr_ref::MrRef,
     status::LANDING_JOB,
     style::{self, Tone},
-    switched,
 };
 
 const CMD: &str = "swl ci rerun-landing";
@@ -106,7 +106,7 @@ impl Rerunner<'_> {
             return Ok(None);
         };
         let lock: Value = serde_json::from_str(&text).context("flake.lock is not JSON")?;
-        Ok(switched::switched(self.config, &lock)
+        Ok(common_input::common(self.config, &lock)
             .map(|c| c.rev)
             .filter(|rev| self.common.contains(&self.master, rev)))
     }

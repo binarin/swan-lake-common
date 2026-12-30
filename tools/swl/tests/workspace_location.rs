@@ -66,24 +66,6 @@ fn selectors_and_enclosing_workspace_work_for_every_workspace_command() {
         );
         stdout(&f.swl(&f.root, &["env", selector]));
         stdout(&f.swl(&f.root, &["env", "--workspace", selector]));
-        for command in ["land", "refresh"] {
-            let positional = f.swl(&f.root, &[command, selector, "--dry-run"]);
-            let flag = f.swl(&f.root, &[command, "--workspace", selector, "--dry-run"]);
-            let local = f.swl(&nested, &[command, "--dry-run"]);
-            assert_eq!(
-                positional.status.code(),
-                flag.status.code(),
-                "{}",
-                text(&positional)
-            );
-            assert_eq!(positional.stdout, flag.stdout);
-            assert_eq!(positional.stdout, local.stdout);
-            assert!(
-                !text(&positional).contains("no workspace"),
-                "{}",
-                text(&positional)
-            );
-        }
     }
     // ws add and publish already have positional checkout/consumer arguments.
     stdout(&f.swl(
@@ -128,8 +110,6 @@ fn ambiguous_ticket_lists_candidates_for_all_commands_and_never_chooses_exact_na
     let commands: &[&[&str]] = &[
         &["status", "sl-88", "--no-fetch"],
         &["env", "sl-88"],
-        &["land", "sl-88", "--dry-run"],
-        &["refresh", "sl-88", "--dry-run"],
         &["publish", "swan-lake", "--workspace", "sl-88"],
         &["ws", "add", "swan-lake", "--workspace", "sl-88", "--no-env"],
     ];
@@ -204,7 +184,7 @@ fn configured_name_precedes_legacy_relative_directory_and_explicit_path_bypasses
     }
 }
 
-/// Started in a directory that was removed (a landed workspace a shell was
+/// Started in a directory that was removed (a removed workspace a shell was
 /// in), swl says so and how to go on, rather than failing in git later; a
 /// command that only prints still runs.
 #[test]
@@ -225,7 +205,7 @@ fn a_removed_current_directory_is_refused_at_once() {
     failed(
         &in_removed("ls --local"),
         2,
-        "swl: the current directory is gone (removed, as a landed workspace is): cd to a \
+        "swl: the current directory is gone (removed, with its workspace perhaps): cd to a \
          directory that exists, such as the workspaces directory, and run swl again",
     );
     let out = in_removed("hook zsh");

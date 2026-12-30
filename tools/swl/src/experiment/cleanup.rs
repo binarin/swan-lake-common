@@ -1,21 +1,23 @@
-//! The cleanup after an experiment, shared by `swl experiment promote`
-//! and `abandon`: which fork branches another experiment still needs.
+//! The cleanup after an abandoned experiment: which fork branches another
+//! experiment still needs.
 
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 
-use super::{
-    START_BRANCH_PREFIX,
-    promote::{Promoter, fork_key},
-};
+use super::{START_BRANCH_PREFIX, abandon::Abandon};
 use crate::{
-    bump::{self, COMMON_REPO, rev_parse},
     check,
     common_next::common_roots,
-    fork::{Candidate, declared_fork_branches},
-    git::{git, short},
+    consumers::{COMMON_REPO, Consumer, locked_branch},
+    fork::{Candidate, Repo, declared_fork_branches},
+    git::{git, rev_parse, short},
 };
+
+/// `owner/repo branch`, lower-cased, to compare fork branches.
+pub(super) fn fork_key((repo, branch): &(Repo, String)) -> String {
+    format!("{repo} {branch}").to_ascii_lowercase()
+}
 
 /// `candidates` of the cleanup after the experiment `branch` (its MR
 /// `number`) without the fork branches that another experiment needs
@@ -25,13 +27,13 @@ use crate::{
 /// own start branch, which goes before the cleanup). When that cannot be
 /// read, no fork branch is a candidate. Each kept one is said.
 pub(super) fn without_kept_forks(
-    p: &Promoter,
-    consumers: &[bump::Consumer],
+    p: &Abandon,
+    consumers: &[Consumer],
     number: u64,
     branch: &str,
     candidates: Vec<Candidate>,
 ) -> Result<Vec<Candidate>> {
-    let report = &p.lander().report;
+    let report = p.report();
     let mut kept: BTreeMap<String, String> = BTreeMap::new();
     let mut keep = |lock: &serde_json::Value, by: &str| -> Result<()> {
         for fb in declared_fork_branches(lock)? {
@@ -48,7 +50,7 @@ pub(super) fn without_kept_forks(
         rev_parse(&p.src, rev)
     };
     let mut unread = Vec::new();
-    match p.reader.open_prs(COMMON_REPO) {
+    match p.mrs.reader.open_prs(COMMON_REPO) {
         Ok(Some(prs)) => {
             for pr in prs.iter().filter(|pr| pr.number != number) {
                 let which = crate::mr_ref::MrRef::new(COMMON_REPO, pr.number).mention();
@@ -65,7 +67,7 @@ pub(super) fn without_kept_forks(
         }
         Ok(None) => unread.push(format!(
             "the open MRs of {COMMON_REPO} ({})",
-            p.reader.not_found()
+            p.mrs.reader.not_found()
         )),
         Err(e) => unread.push(format!("the open MRs of {COMMON_REPO} ({e:#})")),
     }
@@ -75,10 +77,10 @@ pub(super) fn without_kept_forks(
             let Some(lock) = check::lock_at(&c.source, &tip)? else {
                 continue;
             };
-            if bump::locked_branch(p.config(), &lock, &input).as_deref() == Some(branch) {
+            if locked_branch(p.mrs.config, &lock, &input).as_deref() == Some(branch) {
                 continue;
             }
-            for root in common_roots(p.config(), &lock)
+            for root in common_roots(p.mrs.config, &lock)
                 .into_iter()
                 .filter(|r| !r.follows)
             {

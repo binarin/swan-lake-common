@@ -189,18 +189,6 @@ fn is_generated(path: &Path) -> Result<bool> {
 }
 
 pub fn run(ws: &Workspace, config: &Config, swl: &Path, force: bool) -> Result<()> {
-    run_to(ws, config, swl, force, |line| crate::style::out(line))
-}
-
-/// [`run`], with its per-checkout lines (`<checkout>: <overrides>`) given to
-/// `say` instead of printed: `refresh` puts them in its report.
-pub fn run_to(
-    ws: &Workspace,
-    config: &Config,
-    swl: &Path,
-    force: bool,
-    say: impl Fn(&str),
-) -> Result<()> {
     let consumers: Vec<_> = ws.checkouts.iter().filter(|c| c.is_consumer()).collect();
     if consumers.is_empty() {
         bail!(
@@ -248,7 +236,7 @@ pub fn run_to(
         } else {
             overrides_summary(&overrides)
         };
-        say(&format!(
+        style::out(format!(
             "{}: {summary}{}",
             c.name,
             if changed { "" } else { " (unchanged)" }

@@ -1,17 +1,12 @@
-//! GitHub's REST API, for ancestry of GitHub sources without fetching them
-//! (a nixpkgs history fetch is too large): `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
-//! With a token from `SWL_GITHUB_TOKEN`, else from the `github.com` entry of
-//! nix's `access-tokens` (read once, when first needed); anonymous without
-//! either, limited to 60 requests an hour per address. The token goes only
-//! to the API ([`token_allowed`]).
+//! GitHub's REST API, for ancestry of GitHub sources without fetching them (a
+//! nixpkgs history fetch is too large): `GET
+//! /repos/{owner}/{repo}/compare/{base}...{head}`. With a token from
+//! `SWL_GITHUB_TOKEN`, else from the `github.com` entry of nix's
+//! `access-tokens` (read once, when first needed); anonymous without either,
+//! limited to 60 requests an hour per address. The token goes only to the API
+//! ([`token_allowed`]).
 
-use std::{
-    env,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU16, Ordering},
-    },
-};
+use std::{env, sync::OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -47,20 +42,6 @@ fn git_base() -> String {
 /// The git URL of `owner/repo` on GitHub: `https://github.com/{owner}/{repo}.git`.
 pub fn git_url(owner: &str, repo: &str) -> String {
     format!("{}/{owner}/{repo}.git", git_base().trim_end_matches('/'))
-}
-
-/// `(owner, repo)` of a git URL of a repo on GitHub ([`git_url`], with or
-/// without `.git`); `None` for another URL.
-pub fn repo_of_git_url(url: &str) -> Option<(String, String)> {
-    let base = git_base();
-    let path = url
-        .strip_prefix(base.trim_end_matches('/'))?
-        .strip_prefix('/')?;
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, repo) = path.split_once('/')?;
-    (valid_github_name(owner) && valid_github_name(repo))
-        .then(|| (owner.to_string(), repo.to_string()))
 }
 
 /// The token for `host` in nix's `access-tokens` (`host=token`, separated
@@ -131,11 +112,6 @@ enum Token {
 pub struct GitHub {
     base: String,
     token: Token,
-    /// Asks no more once GitHub could not be reached ([`Request::skip_unreachable`]).
-    skip_unreachable: bool,
-    /// The HTTP status (401 or 403) of the first request whose token GitHub
-    /// rejected; 0 before.
-    rejected: AtomicU16,
 }
 
 impl GitHub {
@@ -150,17 +126,7 @@ impl GitHub {
             None => Self {
                 base,
                 token: Token::Nix(OnceLock::new()),
-                skip_unreachable: false,
-                rejected: AtomicU16::new(0),
             },
-        }
-    }
-
-    /// This client, asking no more once GitHub could not be reached.
-    pub fn skipping_unreachable(self) -> Self {
-        Self {
-            skip_unreachable: true,
-            ..self
         }
     }
 
@@ -188,19 +154,10 @@ impl GitHub {
         Self {
             base,
             token: Token::Given(token),
-            skip_unreachable: false,
-            rejected: AtomicU16::new(0),
         }
     }
 
     fn get(&self, path: &str) -> Result<Value, String> {
-        self.get_found(path)?.ok_or_else(|| {
-            format!("GitHub API: GET {path}: not found (an unknown revision or repo)")
-        })
-    }
-
-    /// [`GitHub::get`], `None` for a 404.
-    fn get_found(&self, path: &str) -> Result<Option<Value>, String> {
         let url = format!("{}/{path}", self.base.trim_end_matches('/'));
         let token = self.token();
         let (code, body) = http(&Request {
@@ -210,7 +167,7 @@ impl GitHub {
             accept: "application/vnd.github+json",
             body: None,
             what: "GitHub API",
-            skip_unreachable: self.skip_unreachable,
+            skip_unreachable: false,
         })
         .map_err(|e| format!("{e:#}"))?;
         let message = || {
@@ -219,21 +176,16 @@ impl GitHub {
                 .and_then(|v| v.get("message")?.as_str().map(str::to_string))
                 .unwrap_or_default()
         };
-        if token.is_some() && matches!(code, 401 | 403) {
-            let _ = self
-                .rejected
-                .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
-        }
         match code {
-            200 => serde_json::from_str(&body)
-                .map(Some)
-                .map_err(|e| format!("GET {path}: not JSON: {e}")),
+            200 => serde_json::from_str(&body).map_err(|e| format!("GET {path}: not JSON: {e}")),
             403 | 429 if token.is_none() => Err(format!(
                 "GitHub API: HTTP {code} ({}); anonymous requests are limited to 60 an hour, \
                  set {TOKEN_ENV} for more",
                 message()
             )),
-            404 => Ok(None),
+            404 => Err(format!(
+                "GitHub API: GET {path}: not found (an unknown revision or repo)"
+            )),
             _ => Err(format!(
                 "GitHub API: GET {path}: HTTP {code} ({})",
                 message()
@@ -258,26 +210,6 @@ impl GitHub {
         parse_compare(&v).map_err(|e| format!("{e:#}"))
     }
 
-    /// [`GitHub::compare`], `None` when GitHub does not know `base` or
-    /// `head` (404).
-    pub fn compare_if_known(
-        &self,
-        owner: &str,
-        repo: &str,
-        base: &str,
-        head: &str,
-    ) -> Result<Option<Compare>, String> {
-        let found = self.get_found(&format!(
-            "{}/compare/{}...{}?per_page=1",
-            repo_path(owner, repo)?,
-            encode(base),
-            encode(head)
-        ))?;
-        found
-            .map(|v| parse_compare(&v).map_err(|e| format!("{e:#}")))
-            .transpose()
-    }
-
     /// The default branch of `owner/repo`.
     pub fn default_branch(&self, owner: &str, repo: &str) -> Result<String, String> {
         let v = self.get(&repo_path(owner, repo)?)?;
@@ -294,20 +226,6 @@ impl GitHub {
         Ok(v.pointer("/parent/full_name")
             .and_then(Value::as_str)
             .map(str::to_string))
-    }
-
-    /// Whether reads have a token to go with.
-    pub fn has_token(&self) -> bool {
-        self.token().is_some()
-    }
-
-    /// The HTTP status (401 or 403) with which GitHub rejected the token
-    /// earlier in the run, if it did.
-    pub fn token_rejected(&self) -> Option<u16> {
-        match self.rejected.load(Ordering::SeqCst) {
-            0 => None,
-            code => Some(code),
-        }
     }
 
     /// The token for writes: [`TOKEN_ENV`]'s only, never nix's, which is
@@ -373,7 +291,7 @@ impl GitHub {
             accept: "application/vnd.github+json",
             body: Some(&body),
             what: "GitHub API",
-            skip_unreachable: self.skip_unreachable,
+            skip_unreachable: false,
         })
         .map_err(|e| format!("{e:#}"))?;
         if matches!(code, 200 | 201) {
@@ -622,7 +540,7 @@ pub(crate) mod tests {
              Authorization: token gh-secret"
         );
         let anonymous = GitHub::new(base, None);
-        assert!(!anonymous.has_token());
+        assert!(anonymous.token().is_none());
         assert!(!anonymous.has_write_token());
         assert!(
             anonymous
@@ -647,7 +565,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nix_access_tokens_and_github_git_urls() {
+    fn the_github_token_of_nix_access_tokens() {
         let tokens = " example.org=x github.com=gh-from-nix gitlab.com=y\n";
         assert_eq!(
             access_token_for(tokens, "github.com").as_deref(),
@@ -655,14 +573,5 @@ pub(crate) mod tests {
         );
         assert_eq!(access_token_for("github.com=", "github.com"), None);
         assert_eq!(access_token_for("", "github.com"), None);
-        if env::var_os(GIT_ENV).is_none() {
-            let r = |u: &str| repo_of_git_url(u);
-            let want = Some(("binarin".to_string(), "swan-lake-common".to_string()));
-            assert_eq!(r("https://github.com/binarin/swan-lake-common.git"), want);
-            assert_eq!(r("https://github.com/binarin/swan-lake-common"), want);
-            assert_eq!(r("https://github.com/binarin/a/b"), None);
-            assert_eq!(r("https://github.com.example/binarin/x"), None);
-            assert_eq!(r("https://forgejo.example/binarin/x"), None);
-        }
     }
 }

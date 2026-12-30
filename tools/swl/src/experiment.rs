@@ -1,30 +1,31 @@
 //! The running `common-next…` experiments, derived, with no marker: a
 //! branch of common is one while a consumer's base locks it as a
-//! `common-next…` root input (by its `original` ref), other than the
-//! promotion branch (`swan-lake-current`) and master. Its common MR is
-//! landed by `swl experiment promote`, not by `swl land`, and no consumer's
-//! `swl.toml` names it: the consumers lock the branch itself, so `swl
-//! publish` writes no entry for it, and `swl experiment start` uses none
-//! either. Before start's consumer MR lands, no base locks the branch: so
-//! that `land` does not merge and promote it meanwhile, a branch that a
-//! consumer's start branch ([`START_BRANCH_PREFIX`], not in its base) locks
-//! so counts too, as starting ([`RunningExperiments::add_starting`]).
+//! `common-next…` root input (by its `original` ref), other than master.
+//! Its common MR is a draft that lands once its trial is over. The consumers
+//! lock the branch itself, so `swl publish` leaves it alone. Before start's
+//! consumer MR lands, no base locks the branch: one that a consumer's start
+//! branch ([`START_BRANCH_PREFIX`], not in its base) locks counts too, as
+//! starting ([`RunningExperiments::add_starting`]).
 
 pub(crate) mod abandon;
+mod abandon_mr;
 mod cleanup;
+mod consumer_mr;
+mod machines;
 pub(crate) mod opt;
-pub(crate) mod promote;
 pub(crate) mod start;
+
+pub(crate) use machines::Opt;
 
 use std::{collections::BTreeMap, fmt, path::Path};
 
 use serde_json::Value;
 
 use crate::{
-    bump::{COMMON_REPO, base_branch},
     common_next::{CommonRoot, common_roots},
     config::Config,
-    git::{git_ok, is_rev},
+    consumers::COMMON_REPO,
+    git::{base_branch, git_ok, is_rev},
     pin_policy,
 };
 
@@ -63,29 +64,21 @@ pub(crate) struct RunningExperiments(BTreeMap<String, Vec<ExperimentInput>>);
 
 impl RunningExperiments {
     /// The experiments that the consumers' base locks `bases` (`(consumer,
-    /// lock)`) run, given the branch they declare for common (`promoted`).
+    /// lock)`) run.
     pub(crate) fn of<'a>(
         config: &Config,
         bases: impl IntoIterator<Item = (&'a str, &'a Value)>,
-        promoted: &str,
     ) -> Self {
         let mut out = Self::default();
         for (consumer, lock) in bases {
-            out.add(config, consumer, lock, None, promoted);
+            out.add(config, consumer, lock, None);
         }
         out
     }
 
     /// Adds what `consumer`'s `lock` runs: every `common-next…` input, or
     /// with `only` that one, as starting.
-    fn add(
-        &mut self,
-        config: &Config,
-        consumer: &str,
-        lock: &Value,
-        only: Option<&str>,
-        promoted: &str,
-    ) {
+    fn add(&mut self, config: &Config, consumer: &str, lock: &Value, only: Option<&str>) {
         let master = base_branch(config.base_for(COMMON_REPO));
         for CommonRoot {
             name: input, node, ..
@@ -99,7 +92,7 @@ impl RunningExperiments {
             let Some(branch) = node.pointer("/original/ref").and_then(Value::as_str) else {
                 continue;
             };
-            if branch == promoted || branch == master {
+            if branch == master {
                 continue;
             }
             let inputs = self.0.entry(branch.to_string()).or_default();
@@ -123,20 +116,18 @@ impl RunningExperiments {
         }
     }
 
-    /// Adds the experiment that `consumer`'s start branch for `input`
-    /// starts: `lock`, at the branch's tip (not in the consumer's base),
-    /// locking `input` at a branch of common other than `promoted` and
-    /// master; that input is starting. Nothing when the base runs it
-    /// there already.
+    /// Adds the experiment that `consumer`'s start branch for `input` starts:
+    /// `lock`, at the branch's tip (not in the consumer's base), locking
+    /// `input` at a branch of common other than master; that input is
+    /// starting. Nothing when the base runs it there already.
     pub(crate) fn add_starting(
         &mut self,
         config: &Config,
         consumer: &str,
         input: &str,
         lock: &Value,
-        promoted: &str,
     ) {
-        self.add(config, consumer, lock, Some(input), promoted);
+        self.add(config, consumer, lock, Some(input));
     }
 
     /// The inputs that run the MR of `repo` with the head branch `branch`
@@ -293,14 +284,14 @@ impl UnderExperiment {
 /// experiment's branch holds only what swl writes, and fixes go to master.
 pub(crate) const FIX_ON_MASTER: &str = "an experiment's branch holds only what swl writes: make \
      the fix on master instead, in a workspace off master, conditional where the experiment's \
-     dependencies differ; the next merge train brings it into the experiment";
+     dependencies differ, and merge master into the experiment's branch";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn experiments_are_common_next_branches_other_than_promoted_and_master() {
+    fn experiments_are_common_next_branches_other_than_master() {
         let config = Config::parse("[repos.swan-lake-common]\nsource = \"/src/common\"\n").unwrap();
         let node = |r: &str| {
             serde_json::json!({
@@ -319,12 +310,12 @@ mod tests {
             serde_json::json!({ "root": "root", "version": 7, "nodes": nodes })
         };
         let sl = lock(&[
-            ("common", "current"),
+            ("common", "master"),
             ("common-next", "sl-0108-exp"),
-            ("common-next-x", "current"),
+            ("common-next-x", "master"),
             ("other", "sl-0099-not-next"),
         ]);
-        let nc = lock(&[("common", "current"), ("common-next-y", "master")]);
+        let nc = lock(&[("common", "master"), ("common-next-y", "master")]);
         let both = lock(&[
             ("common-next", "sl-0108-exp"),
             ("common-next-z", "exp/sl-0110/z"),
@@ -332,7 +323,6 @@ mod tests {
         let running = RunningExperiments::of(
             &config,
             [("swan-lake", &sl), ("nixos-config", &nc), ("zw", &both)],
-            "current",
         );
         let got: Vec<String> = running
             .of_mr(COMMON_REPO, "sl-0108-exp")
@@ -351,19 +341,19 @@ mod tests {
         assert!(running.of_mr(COMMON_REPO, "exp/sl-0110").is_empty());
         assert!(running.of_mr(COMMON_REPO, "z").is_empty());
         assert!(running.of_mr("swan-lake", "sl-0108-exp").is_empty());
-        assert!(running.of_mr(COMMON_REPO, "current").is_empty());
+        assert!(running.of_mr(COMMON_REPO, "master").is_empty());
         assert!(running.of_mr(COMMON_REPO, "sl-0099-not-next").is_empty());
 
         // A start branch's lock adds its input alone, as starting; an input
         // the base runs there already stays as it is.
         let mut running = running;
         let start = lock(&[
-            ("common", "current"),
+            ("common", "master"),
             ("common-next", "sl-0147-new"),
             ("common-next-q", "sl-0147-other"),
         ]);
-        running.add_starting(&config, "swan-lake", "common-next", &start, "current");
-        running.add_starting(&config, "zw", "common-next", &both, "current");
+        running.add_starting(&config, "swan-lake", "common-next", &start);
+        running.add_starting(&config, "zw", "common-next", &both);
         let got: Vec<String> = running
             .of_mr(COMMON_REPO, "sl-0147-new")
             .iter()

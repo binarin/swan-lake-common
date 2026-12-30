@@ -146,7 +146,7 @@ thread_local! {
 /// A line of progress on the configured stream, or kept by the innermost
 /// [`captured_stdout`]: the lines of the multi-step commands
 /// ([`crate::report::Report`]) and of the steps they share (`start`, `env`),
-/// which `swl land --follow` shows in its own display.
+/// which `--follow` shows in its own display.
 pub fn out(line: impl Display) {
     let line = line.to_string();
     let line = CAPTURED_STDOUT.with(|c| match c.borrow_mut().as_mut() {
@@ -208,7 +208,7 @@ pub fn tell_at_once(prefix: &str, tone: Tone, msg: impl Display) {
 static AT_ONCE: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 /// `f`'s answer and the lines that [`tell_at_once`] tells meanwhile, on
-/// any thread, kept rather than written: for `swl land --follow`, whose
+/// any thread, kept rather than written: for `--follow`, whose
 /// display redraws over what reaches the terminal otherwise, and which
 /// shows them with the run's lines.
 pub fn captured_at_once<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
@@ -286,13 +286,13 @@ mod tests {
 
     #[test]
     fn painted_text_strips_to_the_plain_text() {
-        let text = line("swl land", Tone::Owner, "waits for the owner: merge x#1");
-        assert_ne!(text, "swl land: waits for the owner: merge x#1");
+        let text = line("swl bump", Tone::Owner, "waits for the owner: merge x#1");
+        assert_ne!(text, "swl bump: waits for the owner: merge x#1");
         let mut plain = anstream::StripStream::new(Vec::new());
         write!(plain, "{text}").unwrap();
         assert_eq!(
             String::from_utf8(plain.into_inner()).unwrap(),
-            "swl land: waits for the owner: merge x#1"
+            "swl bump: waits for the owner: merge x#1"
         );
         assert_eq!(paint(Style::new(), "x"), "x");
         assert_eq!(paint(PREFIX, ""), "");

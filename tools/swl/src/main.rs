@@ -1,6 +1,5 @@
 mod agent_hooks;
 mod ancestry;
-mod behind_promoted;
 mod bump;
 mod cd;
 mod check;
@@ -9,12 +8,13 @@ mod ci_common;
 mod ci_link;
 mod ci_log;
 mod ci_rerun;
+mod common_input;
 mod common_next;
 mod common_repo;
 mod config;
+mod consumers;
 mod env;
 mod experiment;
-mod finalize;
 mod flake_text;
 mod follow;
 mod forge;
@@ -23,14 +23,11 @@ mod git;
 mod github;
 mod hook;
 mod inherited_failure;
-mod land;
-mod lander;
 mod lock;
 mod lock_change;
 mod lock_rules;
 mod logging;
 mod ls;
-mod manifest;
 mod memo;
 mod merge_driver;
 mod mr_ref;
@@ -39,20 +36,17 @@ mod nix_args;
 mod open_mrs;
 mod package;
 mod pin_policy;
-mod promote;
 mod publish;
-mod publish_switched;
-mod refresh;
+mod relock;
 mod remote_hosts;
 mod report;
-mod run_lock;
 mod shim;
 mod stacked;
 mod start;
 mod status;
 mod status_tree;
+mod step;
 mod style;
-mod switched;
 mod tempdir;
 mod version;
 mod views;
@@ -74,13 +68,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::{check::Event, config::Config, forge::AnonApi, shim::Tool, workspace::Workspace};
+use crate::{check::Event, config::Config, shim::Tool, workspace::Workspace};
 
 #[derive(Parser)]
 #[command(
     name = "swl",
     version = version::VERSION.as_str(),
-    about = "Swan Lake cross-repo workspaces: checkouts, overrides, MRs and landing"
+    about = "Swan Lake cross-repo workspaces: checkouts, overrides and MRs"
 )]
 struct Cli {
     #[arg(
@@ -228,7 +222,7 @@ enum Commands {
         interval: u64,
     },
     #[command(
-        about = "All work in progress: workspaces, consumers behind common, MRs in no workspace",
+        about = "All work in progress: workspaces, experiments behind common, MRs in no workspace",
         after_long_help = FOLLOW_AFTER_LONG_HELP
     )]
     Ls {
@@ -288,186 +282,15 @@ enum Commands {
         interval: u64,
     },
     #[command(
-        about = "Land changes: queue them for the lander, or land them in-process",
-        after_long_help = LAND_AFTER_LONG_HELP
-    )]
-    Land {
-        #[arg(
-            value_name = "WORKSPACE|REPO#MR",
-            help = "Changes to land: workspaces or published MRs",
-            long_help = "Changes to land: a workspace name, ticket ID or path; a consumer MR, e.g. swan-lake#12; or common's MR alone, e.g. swan-lake-common#5. An MR of common that another change's swl.toml names lands with that change. With --drop or --log, the lander's entries."
-        )]
-        targets: Vec<PathBuf>,
-        #[arg(
-            long,
-            value_name = "WORKSPACE",
-            help_heading = "Selecting changes",
-            help = "Workspace to land [default: the enclosing one]"
-        )]
-        workspace: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "CONSUMER#MR",
-            help_heading = "Selecting changes",
-            help = "Published consumer MR to land, e.g. swan-lake#12"
-        )]
-        from: Option<String>,
-        #[arg(
-            long,
-            conflicts_with_all = ["targets", "workspace", "from", "foreground", "drop", "log"],
-            help_heading = "Queueing",
-            help = "Queue every change that is ready, after asking",
-            long_help = "Queue every change that waits only on the owner or on CI, WIP: drafts included. Without a terminal it refuses unless --yes."
-        )]
-        all: bool,
-        #[arg(
-            long,
-            requires = "all",
-            conflicts_with = "dry_run",
-            help_heading = "Queueing",
-            help = "With --all: queue without asking"
-        )]
-        yes: bool,
-        #[arg(
-            long,
-            help_heading = "Queueing",
-            help = "Land on its own instead of in a merge train",
-            long_help = "Land on its own instead of in a merge train, pushing each MR's head to its base. Does not wait for an MR's own CI; the consumers' CI still gates the shared MRs. Queued, it goes first in its lane."
-        )]
-        direct: bool,
-        #[arg(
-            long,
-            help_heading = "Queueing",
-            help = "As --direct, and merge even when CI is failing",
-            long_help = "As --direct, and merge even an MR whose CI is failing, skipping the consumers' CI gate too."
-        )]
-        force: bool,
-        #[arg(
-            long,
-            help_heading = "Queueing",
-            help = "Keep the workspace after everything has landed"
-        )]
-        keep: bool,
-        #[arg(
-            long,
-            help_heading = "Queueing",
-            help = "Run swl bump once nothing else is queued",
-            long_help = "Run swl bump once nothing else is in the lander's queue; at the end of a followed --foreground run, even when no consumer is behind. Not with --dry-run."
-        )]
-        bump: bool,
-        #[arg(
-            long,
-            help_heading = "Landing in-process",
-            help = "Land in-process instead of queueing",
-            long_help = "Land in-process instead of queueing; stops where the lander holds the repos."
-        )]
-        foreground: bool,
-        #[arg(
-            long,
-            help_heading = "Landing in-process",
-            help = "Print what would be done; write nothing",
-            long_help = "Print what would be done; write nothing. Runs in-process, as --foreground. With --all, list what is ready and queue nothing."
-        )]
-        dry_run: bool,
-        #[arg(
-            long,
-            short = 'f',
-            conflicts_with_all = ["drop", "log"],
-            help = "Follow until done: the lander's queue, or the --foreground run",
-            long_help = "Follow until done: the lander's queue, or the --foreground run. Ctrl-C ends only the view, not the landings. With --foreground, once everything has landed and a consumer is behind common's promotion branch, it runs swl bump."
-        )]
-        follow: bool,
-        #[arg(
-            long,
-            value_name = "SECONDS",
-            help_heading = "Landing in-process",
-            help = "With --foreground: seconds to wait [default: 300; 3600 with --follow]",
-            long_help = "With --foreground: seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]."
-        )]
-        timeout: Option<u64>,
-        #[arg(
-            long,
-            value_name = "SECONDS",
-            help_heading = "Landing in-process",
-            help = "With --foreground: seconds between checks [default: 10]"
-        )]
-        interval: Option<u64>,
-        #[arg(
-            long,
-            conflicts_with_all = ["foreground", "dry_run", "log", "bump", "direct", "force", "keep"],
-            help_heading = "Lander queue",
-            help = "Remove the given entries from the lander's queue"
-        )]
-        drop: bool,
-        #[arg(
-            long,
-            conflicts_with_all = ["foreground", "dry_run", "bump", "direct", "force", "keep"],
-            help_heading = "Lander queue",
-            help = "Print the lander's newest log, or an entry's lines",
-            long_help = "Print the lander's newest log; with an entry, its lines in every log (kept 30 days)."
-        )]
-        log: bool,
-    },
-    #[command(
-        about = "Rebase the change's open MR branches onto their bases and push them",
-        after_long_help = REFRESH_AFTER_LONG_HELP
-    )]
-    Refresh {
-        #[arg(long, help = "Print what would be done; write nothing")]
-        dry_run: bool,
-        #[arg(
-            value_name = "WORKSPACE",
-            conflicts_with = "workspace",
-            help = "Workspace name, ticket ID or path [default: the enclosing one]"
-        )]
-        workspace_name: Option<PathBuf>,
-        #[arg(long, value_name = "WORKSPACE", help = "As WORKSPACE")]
-        workspace: Option<PathBuf>,
-        #[arg(
-            long,
-            default_value_t = 300,
-            value_name = "SECONDS",
-            help = "Seconds to wait for the forge to show a pushed head"
-        )]
-        timeout: u64,
-        #[arg(
-            long,
-            default_value_t = 10,
-            value_name = "SECONDS",
-            help = "Seconds between checks"
-        )]
-        interval: u64,
-    },
-    #[command(
-        about = "Move common's inputs forward, promote common, then move each consumer to it",
-        after_long_help = BUMP_AFTER_LONG_HELP
+        about = "Open or update common's MR that moves its inputs forward",
+        after_long_help = "\
+Exit status:
+  0  the MR is open, nothing to bump, or a dry run
+  2  error"
     )]
     Bump {
         #[arg(long, help = "Print the plan; write nothing")]
         dry_run: bool,
-        #[arg(long, help = "Run nix flake check --no-build on each relocked tree")]
-        check: bool,
-        #[arg(
-            long,
-            short = 'f',
-            help = "Keep going until everything is bumped or waits for someone",
-            long_help = "Look again every --interval while a step waits for nobody (CI, a mirror, the forge), until everything is bumped, a step waits for the owner or anyone, or --timeout passes. A table on a terminal."
-        )]
-        follow: bool,
-        #[arg(
-            long,
-            value_name = "SECONDS",
-            help = "Seconds to wait [default: 300; 3600 with --follow]",
-            long_help = "Seconds to wait for the mirror and the forge [default: 300]; with --follow, for the whole run [default: 3600]."
-        )]
-        timeout: Option<u64>,
-        #[arg(
-            long,
-            default_value_t = 10,
-            value_name = "SECONDS",
-            help = "Seconds between checks; at least 1 with --follow"
-        )]
-        interval: u64,
     },
     #[command(
         about = "Fast-forward the views, the umbrella's master checkouts, to their bases",
@@ -480,43 +303,17 @@ Exit status:
         #[arg(long, help = "Do not fetch; use the refs already known")]
         no_fetch: bool,
     },
-    #[command(
-        about = "Fast-forward common's promotion branch to a commit of its master",
-        after_long_help = PROMOTE_AFTER_LONG_HELP
-    )]
-    Promote {
-        #[arg(help = "Commit of common's master [default: its origin/master]")]
-        rev: Option<String>,
-        #[arg(long, help = "Print what would be done; write nothing")]
-        dry_run: bool,
-        #[arg(
-            long,
-            default_value_t = 300,
-            value_name = "SECONDS",
-            help = "Seconds to wait for the mirror"
-        )]
-        timeout: u64,
-        #[arg(
-            long,
-            default_value_t = 10,
-            value_name = "SECONDS",
-            help = "Seconds between checks"
-        )]
-        interval: u64,
-    },
     #[command(about = "Move the owner's GitHub fork branches that common's inputs use")]
     Fork {
         #[command(subcommand)]
         command: ForkCommands,
     },
-    #[command(
-        about = "Start, opt machines in or out of, promote or abandon a common-next experiment"
-    )]
+    #[command(about = "Start, opt machines in or out of, or abandon a common-next experiment")]
     Experiment {
         #[command(subcommand)]
         command: ExperimentCommands,
     },
-    #[command(about = "Push the change, open its MRs and record them in the consumer")]
+    #[command(about = "Push the change, open its MRs and lock the common MR in the consumer")]
     Publish {
         #[arg(help = "Consumer checkout, e.g. swan-lake")]
         consumer: String,
@@ -527,28 +324,7 @@ Exit status:
         )]
         workspace: Option<PathBuf>,
     },
-    #[command(about = "Commit the relock of the landed swl.toml entries on the consumer's branch")]
-    Finalize {
-        #[arg(help = "Consumer repo [default: current directory]")]
-        dir: Option<PathBuf>,
-        #[arg(long, help = "Wait until every merged entry is promoted and mirrored")]
-        wait: bool,
-        #[arg(
-            long,
-            default_value_t = 300,
-            value_name = "SECONDS",
-            help = "Seconds to wait with --wait"
-        )]
-        timeout: u64,
-        #[arg(
-            long,
-            default_value_t = 10,
-            value_name = "SECONDS",
-            help = "Seconds between checks with --wait"
-        )]
-        interval: u64,
-    },
-    #[command(about = "CI gate: an MR's flake.lock and swl.toml, or master's pin policy")]
+    #[command(about = "CI gate: an MR's flake.lock, or master's pin policy")]
     Check {
         #[arg(help = "Repo [default: current directory]")]
         dir: Option<PathBuf>,
@@ -563,12 +339,6 @@ Exit status:
             help = "Revision an MR is compared against [default: origin/$GITHUB_BASE_REF, fetched]"
         )]
         base: Option<String>,
-        #[arg(
-            long,
-            value_name = "BRANCH",
-            help = "MR's head branch [default: $GITHUB_HEAD_REF]"
-        )]
-        head_ref: Option<String>,
     },
     #[command(about = "Commands for CI jobs, and reading CI's runs and logs")]
     Ci {
@@ -609,13 +379,6 @@ Exit status:
         #[command(subcommand)]
         command: MergeDriverCommands,
     },
-    /// The lander, which swl land starts; not for running by hand
-    #[command(hide = true)]
-    LanderDaemon {
-        /// The log, which its stdout and stderr go to too [default: a new one]
-        #[arg(long, value_name = "FILE")]
-        log_file: Option<PathBuf>,
-    },
 }
 
 #[derive(Subcommand)]
@@ -649,7 +412,7 @@ Exit status:
 }
 
 const FOLLOW_HELP: &str = "Keep reading and redraw as CI, the mirror and the forge move; read-only";
-const FOLLOW_LONG_HELP: &str = "Keep reading and redraw as CI, the mirror and the forge move, with a log of the changes. Read-only: acts on nothing, takes no lock. On a terminal until Ctrl-C or --timeout; without one, a line per change until settled.";
+const FOLLOW_LONG_HELP: &str = "Keep reading and redraw as CI, the mirror and the forge move, with a log of the changes. Read-only. On a terminal until Ctrl-C or --timeout; without one, a line per change until settled.";
 const UNTIL_SETTLED_HELP: &str = "Stop once nothing can move on its own";
 const UNTIL_SETTLED_LONG_HELP: &str =
     "Stop once nothing can move on its own: no row waits for nobody. Implied without a terminal.";
@@ -665,46 +428,6 @@ Exit status:
   5  the deadline came while a row waited for nobody (CI, a mirror, the forge)
   3 to 5 come from --follow only, when it stops by itself: the most
   actionable of the rows.";
-
-const LAND_AFTER_LONG_HELP: &str = "\
-Examples:
-  swl land swan-lake#12 --follow
-  swl land --all --follow
-  swl land --drop swan-lake#12
-  swl land --log swan-lake#12
-
-Exit status:
-  0  landed, queued, nothing to land, or a dry run
-  2  error, also when another land or bump holds a repo
-  3  the next step waits for the owner
-  4  the next step waits for anyone
-  5  the next step waits for nobody (CI, a mirror, the forge): rerun later
-  3 to 5 come from --follow and --foreground only; with several changes,
-  the most actionable of their stops.";
-
-const REFRESH_AFTER_LONG_HELP: &str = "\
-Exit status:
-  0  every MR branch contains its base or was rebased, or a dry run
-  2  error
-  3  the next step waits for the owner
-  4  the next step waits for anyone
-  5  the next step waits for nobody (the forge): rerun later";
-
-const BUMP_AFTER_LONG_HELP: &str = "\
-Exit status:
-  0  bumped, nothing to bump, or a dry run
-  2  error, also when another land or bump holds a repo
-  3  the next step waits for the owner
-  4  the next step waits for anyone
-  5  the next step waits for nobody (CI, a mirror, the forge): rerun later;
-     with --follow, the deadline came while it did";
-
-const PROMOTE_AFTER_LONG_HELP: &str = "\
-Exit status:
-  0  promoted and mirrored, already promoted, or a dry run
-  2  error
-  3  the next step waits for the owner
-  5  the next step waits for nobody (the mirror): rerun later";
 
 const FORK_AFTER_LONG_HELP: &str = "\
 Exit status:
@@ -919,45 +642,12 @@ enum ExperimentCommands {
         )]
         interval: u64,
     },
-    #[command(
-        about = "Promote a running experiment: land it, end it in the consumers, clean up",
-        after_long_help = EXPERIMENT_END_AFTER_LONG_HELP
-    )]
-    Promote {
-        #[arg(
-            value_name = "EXPERIMENT",
-            help = "swan-lake-common#<MR> or its branch [default: the one running experiment]"
-        )]
-        experiment: Option<String>,
-        #[arg(long, help = "Print the plan and the first write; write nothing")]
-        dry_run: bool,
-        #[arg(
-            long,
-            help = "Land common's MR as swl land --direct does",
-            long_help = "Land common's MR by pushing its head to master, as swl land --direct does. The consumers' MRs still merge when green."
-        )]
-        direct: bool,
-        #[arg(
-            long,
-            default_value_t = 300,
-            value_name = "SECONDS",
-            help = "Seconds to wait for the mirror and the forge"
-        )]
-        timeout: u64,
-        #[arg(
-            long,
-            default_value_t = 10,
-            value_name = "SECONDS",
-            help = "Seconds between checks"
-        )]
-        interval: u64,
-    },
 }
 
 #[derive(Subcommand)]
 enum CiCommands {
     #[command(
-        about = "Print the shared inputs that CI builds this checkout with, as one JSON line"
+        about = "Print the commits of common that CI builds this checkout with, as one JSON line"
     )]
     Snapshot {
         #[arg(help = "Repo CI checked out [default: current directory]")]
@@ -970,7 +660,7 @@ enum CiCommands {
         #[arg(
             long,
             value_name = "FILE|-",
-            help = "Use this CI snapshot, with no MR lookup; - for stdin"
+            help = "Use the output of swl ci snapshot; - for stdin"
         )]
         snapshot: Option<PathBuf>,
     },
@@ -1085,12 +775,10 @@ Exit status:
     Shim {
         #[arg(long, value_name = "DIR")]
         flake: PathBuf,
-        #[arg(long = "override", num_args = 2, value_names = ["INPUT", "URL"], conflicts_with = "snapshot_json")]
+        #[arg(long = "override", num_args = 2, value_names = ["INPUT", "URL"])]
         overrides: Vec<String>,
         #[arg(long, value_enum)]
-        client: Option<shim::CiClient>,
-        #[arg(long, requires = "client")]
-        snapshot_json: Option<String>,
+        client: shim::CiClient,
         /// Arguments for the Nix client
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
@@ -1173,7 +861,7 @@ fn swl_exe() -> Result<PathBuf> {
         .context("locating the swl executable")
 }
 
-/// The positional argument of `start`, `status` and `land`, and their
+/// The positional argument of `start` and `status`, and their
 /// `--from`: a positional that `--from` takes (`<consumer>#<MR>`) is the
 /// consumer MR, as if given with `--from`, and no workspace; anything else
 /// stays the positional. Refuses the MR both ways.
@@ -1195,11 +883,6 @@ fn positional_mr<T: AsRef<OsStr>>(
     }
 }
 
-/// `--timeout` of `land`: for the mirror and the forge.
-const WAIT_TIMEOUT: u64 = 300;
-/// `--timeout` of `land --follow`: for the whole run.
-const FOLLOW_TIMEOUT: u64 = 3600;
-
 fn workspace_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
     match flag {
         Some(dir) => Ok(dir),
@@ -1207,20 +890,11 @@ fn workspace_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
-/// The options of an experiment command other than promote: the
-/// consumers' MRs merge when green.
-fn experiment_options(dry_run: bool, timeout: u64, interval: u64) -> bump::Options {
-    bump::Options {
-        land: land::Options {
-            dry_run,
-            keep: false,
-            direct: false,
-            force: false,
-            follow: false,
-            timeout: Duration::from_secs(timeout),
-            interval: Duration::from_secs(interval),
-        },
-        check: false,
+fn experiment_options(dry_run: bool, timeout: u64, interval: u64) -> step::Options {
+    step::Options {
+        dry_run,
+        timeout: Duration::from_secs(timeout),
+        interval: Duration::from_secs(interval),
     }
 }
 
@@ -1228,7 +902,7 @@ fn experiment_options(dry_run: bool, timeout: u64, interval: u64) -> bump::Optio
 /// then needs no fj login.
 fn experiment_writer(dry_run: bool) -> Result<Box<dyn forge::ForgeWriter>> {
     Ok(match dry_run {
-        true => Box::new(land::DryRunWriter),
+        true => Box::new(step::DryRunWriter),
         false => Box::new(forge::FjWriter::from_env()?),
     })
 }
@@ -1248,18 +922,18 @@ fn experiment_rerun(cmd: &str, consumer: &str, input: &str, machines: &[String])
 /// `swl experiment opt-in` or `opt-out`.
 fn run_opt(
     config_flag: Option<&std::path::Path>,
-    opt: bump::Opt,
+    opt: experiment::Opt,
     consumer: &str,
     machines: &[String],
     input: &str,
-    opts: &bump::Options,
+    opts: &step::Options,
 ) -> Result<ExitCode> {
     let config = Config::load(config_flag)?;
     let cmd = match opt {
-        bump::Opt::In => "swl experiment opt-in",
-        bump::Opt::Out => "swl experiment opt-out",
+        experiment::Opt::In => "swl experiment opt-in",
+        experiment::Opt::Out => "swl experiment opt-out",
     };
-    let writer = experiment_writer(opts.land.dry_run)?;
+    let writer = experiment_writer(opts.dry_run)?;
     let args = experiment::opt::OptArgs {
         consumer,
         input,
@@ -1272,32 +946,12 @@ fn run_opt(
         &args,
         &forge::ForgeReader::from_env(),
         writer.as_ref(),
-        &ancestry::RemoteHistory::from_env(),
         opts,
     )
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let config_flag = cli.config.as_deref();
-    // Any command but the lander's own, CI's and the printing ones starts
-    // the lander when its queue has work and none runs; `swl land` itself
-    // does when it queues.
-    let starts_lander = !matches!(
-        cli.command,
-        Commands::Shim { .. }
-            | Commands::Ci { .. }
-            | Commands::Check { .. }
-            | Commands::Finalize { .. }
-            | Commands::Hook { .. }
-            | Commands::Cd { .. }
-            | Commands::AgentHooks { .. }
-            | Commands::MergeDriver { .. }
-            | Commands::LanderDaemon { .. }
-            | Commands::Land { .. }
-    );
-    if starts_lander && let Ok(config) = Config::load(config_flag) {
-        lander::client::ensure_running(&config);
-    }
     match cli.command {
         Commands::Ws {
             command:
@@ -1388,7 +1042,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(from) = &from {
                 if !checkouts.is_empty() {
                     bail!(
-                        "the checkouts {} cannot be used with the consumer MR {from}: its swl.toml names them",
+                        "the checkouts {} cannot be used with the consumer MR {from}: its flake.lock names common's MR",
                         checkouts.join(" ")
                     );
                 }
@@ -1461,28 +1115,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let workspace = workspace.or(workspace_name);
             if follow {
                 let target = match from {
-                    Some(from) => follow::read_only::StatusTarget::Mr(from),
-                    None => {
-                        follow::read_only::StatusTarget::Workspace(workspace_location::resolve(
-                            &config,
-                            &workspace_location::current_dir()?,
-                            workspace.as_deref(),
-                        )?)
-                    }
+                    Some(from) => follow::StatusTarget::Mr(from),
+                    None => follow::StatusTarget::Workspace(workspace_location::resolve(
+                        &config,
+                        &workspace_location::current_dir()?,
+                        workspace.as_deref(),
+                    )?),
                 };
-                let mut source = follow::read_only::StatusSource::new(&config, target, no_fetch);
-                let flags = follow::read_only::Flags {
+                let mut source = follow::StatusSource::new(&config, target, no_fetch);
+                let flags = follow::Flags {
                     until_settled,
                     timeout,
                     interval,
                 };
                 let what = source.what();
-                return Ok(follow::read_only::run(
-                    "swl status",
-                    &what,
-                    &mut source,
-                    flags,
-                ));
+                return Ok(follow::run("swl status", &what, &mut source, flags));
             }
             let fetcher = ws_add::Fetcher::memoised(!no_fetch);
             let reader = forge::ForgeReader::from_env().memoised();
@@ -1511,355 +1158,38 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let config = Config::load(config_flag)?;
             if follow {
-                let mut source = follow::read_only::LsSource::new(&config, no_fetch, width);
-                let flags = follow::read_only::Flags {
+                let mut source = follow::LsSource::new(&config, no_fetch, width);
+                let flags = follow::Flags {
                     until_settled,
                     timeout,
                     interval,
                 };
-                return Ok(follow::read_only::run(
-                    "swl ls",
-                    "every workspace",
-                    &mut source,
-                    flags,
-                ));
+                return Ok(follow::run("swl ls", "every workspace", &mut source, flags));
             }
             match local {
                 true => ls::run_local(&config)?,
                 false => ls::run(&config, no_fetch, ls::wrap_width(width))?,
             }
         }
-        Commands::Land {
-            mut targets,
-            dry_run,
-            all,
-            yes,
-            keep,
-            direct,
-            force,
-            workspace,
-            from,
-            foreground,
-            follow,
-            bump,
-            timeout,
-            interval,
-            drop,
-            log,
-        } => {
+        Commands::Bump { dry_run } => {
             let config = Config::load(config_flag)?;
-            if all || !(foreground || dry_run) {
-                if let Some(t) = timeout {
-                    bail!(
-                        "--timeout {t} is for --foreground: the lander follows each change until \
-                         it lands or stops"
-                    );
-                }
-                if let Some(i) = interval {
-                    bail!("--interval {i} is for --foreground: the lander looks every 10s");
-                }
-                if follow && dry_run {
-                    bail!("--follow with --all --dry-run: a dry run queues nothing to follow");
-                }
-                if !targets.is_empty() && (workspace.is_some() || from.is_some()) {
-                    bail!(
-                        "--workspace and --from name one change: give the changes as arguments \
-                         instead"
-                    );
-                }
-                let request = lander::client::Request {
-                    targets,
-                    workspace,
-                    from,
-                    flags: follow::Flags {
-                        direct: direct || force,
-                        force,
-                        keep,
-                    },
-                    bump,
-                    drop,
-                    follow,
-                    log,
-                    all,
-                    yes,
-                    dry_run,
-                };
-                return lander::client::run(&config, request);
-            }
-            let interval = interval.unwrap_or(10);
-            let batch = targets.len() > 1;
-            if batch {
-                if let Some(w) = &workspace {
-                    bail!(
-                        "--workspace {} cannot be used with several changes: give each as an argument",
-                        w.display()
-                    );
-                }
-                if let Some(from) = &from {
-                    bail!(
-                        "--from {from} cannot be used with several changes: give each as an argument"
-                    );
-                }
-            }
-            if bump && dry_run {
-                bail!(
-                    "--bump with --dry-run: a dry run of land stops before the bump; swl bump --dry-run shows it"
-                );
-            }
-            if bump && !(follow || batch) {
-                bail!(
-                    "--bump bumps at the end of a followed run: give --follow, or several changes"
-                );
-            }
-            let follow = (follow || batch) && !dry_run;
-            let timeout = timeout.unwrap_or(match follow {
-                true => FOLLOW_TIMEOUT,
-                false => WAIT_TIMEOUT,
-            });
-            let cwd = workspace_location::current_dir()?;
-            let opts = land::Options {
-                dry_run,
-                keep,
-                direct: direct || force,
-                force,
-                follow: false,
-                timeout: Duration::from_secs(timeout),
-                interval: Duration::from_secs(interval),
+            ws_clone::check(&config, [consumers::COMMON_REPO])?;
+            let writer = match dry_run {
+                true => None,
+                false => Some(forge::FjWriter::from_env()?),
             };
-            let follow_opts = follow::Options {
-                timeout: Some(Duration::from_secs(timeout)),
-                interval: Duration::from_secs(interval),
-            };
-            let fetcher = ws_add::Fetcher::new(true);
-            let reader = forge::ForgeReader::from_env();
-            // What the changes land, in their order: for the lock, and to
-            // follow them. Not for one change's dry run, which needs neither.
-            let items = match batch {
-                true => follow::plan::items(&config, &cwd, &targets, &fetcher, &reader)?,
-                false => Vec::new(),
-            };
-            let writer: Box<dyn forge::ForgeWriter> = if dry_run {
-                Box::new(land::DryRunWriter)
-            } else {
-                Box::new(forge::FjWriter::from_env()?)
-            };
-            let writer = writer.as_ref();
-            let history = ancestry::RemoteHistory::from_env();
-            let swl = swl_exe()?;
-            let mut driver = follow::LandDriver::new(
-                &config,
-                &cwd,
-                &reader,
-                writer,
-                &history,
-                &swl,
-                follow::inner_options(&opts),
-            );
-            let code = if batch && dry_run {
-                follow::dry_run(&items, &driver, &opts)
-            } else if batch {
-                driver.lock = Some(run_lock::acquire(
-                    &config,
-                    &follow::repos(&items),
-                    &run_lock::command_line(),
-                )?);
-                let mut items = items;
-                items.push(follow::Item::bump(!bump));
-                follow::run("swl land", items, &mut driver, follow_opts)
-            } else {
-                let (workspace_name, from) = positional_mr(targets.pop(), from)?;
-                if let (Some(name), Some(_)) = (&workspace_name, &workspace) {
-                    bail!(
-                        "the workspace {} cannot be used with --workspace: give it once",
-                        name.display()
-                    );
-                }
-                let workspace = workspace.or(workspace_name);
-                let workspace = if from.is_none() {
-                    Some(workspace_location::resolve(
-                        &config,
-                        &cwd,
-                        workspace.as_deref(),
-                    )?)
-                } else {
-                    workspace
-                };
-                if !dry_run {
-                    let target = match &from {
-                        Some(from) => follow::Target::Mr {
-                            from: from.clone(),
-                            workspace: workspace.clone(),
-                        },
-                        None => follow::Target::Workspace(
-                            workspace
-                                .clone()
-                                .expect("resolved above without a consumer MR"),
-                        ),
-                    };
-                    let item = follow::plan::item(&config, target, &fetcher, &reader)?;
-                    driver.lock = Some(run_lock::acquire(
-                        &config,
-                        &follow::repos(std::slice::from_ref(&item)),
-                        &run_lock::command_line(),
-                    )?);
-                    if follow {
-                        let items = vec![item, follow::Item::bump(!bump)];
-                        let code = follow::run("swl land", items, &mut driver, follow_opts);
-                        if code == ExitCode::SUCCESS {
-                            views::quietly("swl land", &config);
-                        }
-                        return Ok(code);
-                    }
-                }
-                match from {
-                    Some(from) => land::run_from(
-                        &config,
-                        &cwd,
-                        &from,
-                        workspace.as_deref(),
-                        &reader,
-                        writer,
-                        &swl,
-                        &opts,
-                    )?,
-                    None => land::run(
-                        workspace
-                            .as_deref()
-                            .expect("resolved above without a consumer MR"),
-                        &config,
-                        &reader,
-                        writer,
-                        &opts,
-                    )?,
-                }
-            };
-            if code == ExitCode::SUCCESS && !dry_run {
-                views::quietly("swl land", &config);
-            }
-            return Ok(code);
-        }
-        Commands::Refresh {
-            workspace_name,
-            dry_run,
-            workspace,
-            timeout,
-            interval,
-        } => {
-            let config = Config::load(config_flag)?;
-            let workspace = workspace.or(workspace_name);
-            let opts = land::Options {
-                dry_run,
-                keep: false,
-                direct: false,
-                force: false,
-                follow: false,
-                timeout: Duration::from_secs(timeout),
-                interval: Duration::from_secs(interval),
-            };
-            return refresh::run(
-                &workspace_location::resolve(
-                    &config,
-                    &workspace_location::current_dir()?,
-                    workspace.as_deref(),
-                )?,
+            bump::run(
                 &config,
                 &forge::ForgeReader::from_env(),
-                &opts,
-            );
-        }
-        Commands::Bump {
-            dry_run,
-            check,
-            follow,
-            timeout,
-            interval,
-        } => {
-            let follow = follow && !dry_run;
-            let timeout = timeout.unwrap_or(match follow {
-                true => FOLLOW_TIMEOUT,
-                false => WAIT_TIMEOUT,
-            });
-            let config = Config::load(config_flag)?;
-            ws_clone::check_all(&config)?;
-            let lock = match dry_run {
-                true => None,
-                false => Some(run_lock::acquire(
-                    &config,
-                    &config.repos().map(|(name, _)| name.to_string()).collect(),
-                    &run_lock::command_line(),
-                )?),
-            };
-            let opts = bump::Options {
-                land: land::Options {
-                    dry_run,
-                    keep: false,
-                    direct: false,
-                    force: false,
-                    follow: false,
-                    timeout: Duration::from_secs(timeout),
-                    interval: Duration::from_secs(interval),
-                },
-                check,
-            };
-            let writer: Box<dyn forge::ForgeWriter> = if dry_run {
-                Box::new(land::DryRunWriter)
-            } else {
-                Box::new(forge::FjWriter::from_env()?)
-            };
-            let reader = forge::ForgeReader::from_env();
-            let history = ancestry::RemoteHistory::from_env();
-            let code = match follow {
-                true => {
-                    let cwd = workspace_location::current_dir()?;
-                    let swl = swl_exe()?;
-                    let mut driver = follow::LandDriver::new(
-                        &config,
-                        &cwd,
-                        &reader,
-                        writer.as_ref(),
-                        &history,
-                        &swl,
-                        follow::inner_options(&opts.land),
-                    );
-                    driver.check = check;
-                    driver.lock = lock;
-                    let follow_opts = follow::Options {
-                        timeout: Some(Duration::from_secs(timeout)),
-                        interval: Duration::from_secs(interval),
-                    };
-                    let items = vec![follow::Item::bump(false)];
-                    follow::run("swl bump", items, &mut driver, follow_opts)
-                }
-                false => bump::run(&config, &reader, writer.as_ref(), &history, &opts)?,
-            };
-            if code == ExitCode::SUCCESS && !dry_run {
-                views::quietly("swl bump", &config);
-            }
-            return Ok(code);
+                writer.as_ref().map(|w| w as &dyn forge::ForgeWriter),
+                &ancestry::RemoteHistory::from_env(),
+            )?;
         }
         Commands::Views { no_fetch } => {
             return views::run(
                 &Config::load(config_flag)?,
                 &ws_add::Fetcher::new(!no_fetch),
             );
-        }
-        Commands::Promote {
-            rev,
-            dry_run,
-            timeout,
-            interval,
-        } => {
-            let config = Config::load(config_flag)?;
-            let opts = land::Options {
-                dry_run,
-                keep: false,
-                direct: false,
-                force: false,
-                follow: false,
-                timeout: Duration::from_secs(timeout),
-                interval: Duration::from_secs(interval),
-            };
-            return promote::run(&config, rev.as_deref(), &opts);
         }
         Commands::Fork { command } => {
             let config = Config::load(config_flag)?;
@@ -1881,47 +1211,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     dry_run,
                 } => fork::run_cleanup(&config, &branches, &common_branches, dry_run),
             };
-        }
-        Commands::Experiment {
-            command:
-                ExperimentCommands::Promote {
-                    experiment,
-                    dry_run,
-                    direct,
-                    timeout,
-                    interval,
-                },
-        } => {
-            let config = Config::load(config_flag)?;
-            let opts = bump::Options {
-                land: land::Options {
-                    dry_run,
-                    keep: false,
-                    direct,
-                    force: false,
-                    follow: false,
-                    timeout: Duration::from_secs(timeout),
-                    interval: Duration::from_secs(interval),
-                },
-                check: false,
-            };
-            let writer: Box<dyn forge::ForgeWriter> = if dry_run {
-                Box::new(land::DryRunWriter)
-            } else {
-                Box::new(forge::FjWriter::from_env()?)
-            };
-            let code = experiment::promote::run(
-                &config,
-                experiment.as_deref(),
-                &forge::ForgeReader::from_env(),
-                writer.as_ref(),
-                &ancestry::RemoteHistory::from_env(),
-                &opts,
-            )?;
-            if code == ExitCode::SUCCESS && !dry_run {
-                views::quietly("swl experiment promote", &config);
-            }
-            return Ok(code);
         }
         Commands::Experiment {
             command:
@@ -1959,7 +1248,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &args,
                 &forge::ForgeReader::from_env(),
                 writer.as_ref(),
-                &ancestry::RemoteHistory::from_env(),
                 &opts,
             );
         }
@@ -1977,7 +1265,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let opts = experiment_options(dry_run, timeout, interval);
             return run_opt(
                 config_flag,
-                bump::Opt::In,
+                experiment::Opt::In,
                 &consumer,
                 &machines,
                 &input,
@@ -1998,7 +1286,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let opts = experiment_options(dry_run, timeout, interval);
             return run_opt(
                 config_flag,
-                bump::Opt::Out,
+                experiment::Opt::Out,
                 &consumer,
                 &machines,
                 &input,
@@ -2022,7 +1310,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 experiment.as_deref(),
                 &forge::ForgeReader::from_env(),
                 writer.as_ref(),
-                &ancestry::RemoteHistory::from_env(),
                 &opts,
             )?;
             if code == ExitCode::SUCCESS && !dry_run {
@@ -2050,43 +1337,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &forge::ForgeReader::from_env(),
             )?;
         }
-        Commands::Finalize {
-            dir,
-            wait,
-            timeout,
-            interval,
-        } => {
-            let wait = wait.then(|| finalize::Wait {
-                timeout: Duration::from_secs(timeout),
-                interval: Duration::from_secs(interval),
-            });
-            return finalize::run(&workspace_dir(dir)?, wait, &AnonApi::from_env());
-        }
-        Commands::Check {
-            dir,
-            event,
-            base,
-            head_ref,
-        } => {
+        Commands::Check { dir, event, base } => {
             let config = Config::load(config_flag)?;
             return check::run(
                 &workspace_dir(dir)?,
                 event,
                 base.as_deref(),
-                head_ref.as_deref(),
                 &config,
-                &AnonApi::from_env(),
                 &ancestry::RemoteHistory::from_env(),
             );
         }
         Commands::Ci {
             command: CiCommands::Snapshot { dir },
         } => {
-            return ci::run_snapshot(
-                &workspace_dir(dir)?,
-                &Config::load(config_flag)?,
-                &AnonApi::from_env(),
-            );
+            return ci_common::run_snapshot(&workspace_dir(dir)?, &Config::load(config_flag)?);
         }
         Commands::Ci {
             command: CiCommands::LandingCheck { dir, base },
@@ -2122,13 +1386,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Ci {
             command: CiCommands::Env { dir, snapshot },
         } => {
-            let dir = workspace_dir(dir)?;
-            let config = Config::load(config_flag)?;
-            let swl = swl_exe()?;
-            return match snapshot {
-                Some(source) => ci::run_env_snapshot(&dir, &source, &config, &swl),
-                None => ci::run_env(&dir, &config, &AnonApi::from_env(), &swl),
-            };
+            return ci_common::run_env(
+                &workspace_dir(dir)?,
+                snapshot.as_deref(),
+                &Config::load(config_flag)?,
+                &swl_exe()?,
+            );
         }
         Commands::Ci {
             command:
@@ -2158,7 +1421,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     flake,
                     overrides,
                     client,
-                    snapshot_json,
                     args,
                 },
         } => {
@@ -2166,14 +1428,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .chunks(2)
                 .map(|p| (p[0].clone(), p[1].clone()))
                 .collect();
-            return match (client, snapshot_json) {
-                (Some(client), Some(json)) => shim::run_ci_snapshot(&flake, client, &json, args),
-                (Some(client), None) => shim::run_ci_fixed(&flake, client, pairs, args),
-                (None, _) => shim::run_ci(&flake, pairs, args),
-            };
-        }
-        Commands::LanderDaemon { log_file } => {
-            return lander::daemon::run(&Config::load(config_flag)?, log_file.as_deref());
+            return shim::run_ci(&flake, client, pairs, args);
         }
         Commands::MergeDriver {
             command: MergeDriverCommands::Version { base, ours, theirs },
@@ -2260,28 +1515,17 @@ mod tests {
     }
 
     #[test]
-    fn f_is_follow_on_land_bump_status_and_ls() {
+    fn f_is_follow_on_status_and_ls() {
         let follows = |args: &[&str]| {
             let cli = Cli::try_parse_from([&["swl"], args].concat()).unwrap();
             match cli.command {
-                Commands::Land { follow, .. }
-                | Commands::Bump { follow, .. }
-                | Commands::Status { follow, .. }
-                | Commands::Ls { follow, .. } => follow,
+                Commands::Status { follow, .. } | Commands::Ls { follow, .. } => follow,
                 _ => unreachable!(),
             }
         };
-        for args in [
-            &["land", "swan-lake#12", "-f"][..],
-            &["land", "-f"],
-            &["land", "--all", "-f"],
-            &["land", "--foreground", "swan-lake#12", "-f"],
-            &["bump", "-f"],
-            &["status", "-f"],
-            &["ls", "-f"],
-        ] {
+        for args in [&["status", "-f"][..], &["ls", "-f"]] {
             assert!(follows(args), "{args:?}");
         }
-        assert!(!follows(&["land", "swan-lake#12"]));
+        assert!(!follows(&["status"]));
     }
 }

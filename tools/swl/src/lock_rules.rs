@@ -1,72 +1,45 @@
 //! The `flake.lock` changes `swl check` accepts on an MR, against the merge
 //! base. Per root input whose locked graph changed, one of:
 //!
-//! - (i) a landing: the input is the root of a removed `swl.toml` entry (named
-//!   at the merge base or a commit since, and not at HEAD) whose MR is merged;
-//!   each such merge commit is in the rev now locked at its input path; and
-//!   the input moved as in (ii), or is new and names the entry's repo;
-//! - (ii) a forward move: the input's source is unchanged (its `original`,
+//! - (i) a forward move: the input's source is unchanged (its `original`,
 //!   and its `locked` but for the rev and its metadata), and the new rev
 //!   descends from the old one and is in the branch `flake.nix` declares
 //!   (the default branch without a ref).
-//! - (iii) a retarget of an experiment input (`common-next`,
+//! - (ii) a retarget of an experiment input (`common-next`,
 //!   `common-next-<label>`) whose `flake.nix` declaration changed, or that is
 //!   new: the declaration is exactly a URL of swan-lake-common at any branch
-//!   or rev, and the lock node matches it (`pin_policy::check_next_node`),
-//!   at a rev in the declared branch (the default branch without one; not
-//!   asked for a declared rev). An experiment input with a label may also be
-//!   removed, with its declaration; `common-next` stays, as the idle slot.
-//!   An idle one may follow `common` (`follows = "common"`): a move to that
-//!   form, or from it to a URL, is a retarget too.
-//! - (iv) a merge train's relock: on an MR whose head branch is this repo's
-//!   own train leg (`swl-train/<repo>`), an input of swan-lake-common
-//!   (`common`, or an idle `common-next…`: declared at `common`'s branch and
-//!   locked at the merge base as `common` is) moved as in (ii), but to the
-//!   head of common's leg (`swl-train/swan-lake-common`) instead of a rev in
-//!   its declared branch: the closing commit of the train, which lands
-//!   common with it. On the leg, another rev is refused. A running
-//!   experiment's input (`common-next…` declared at another branch of
-//!   common) may move so to the head of that experiment's leg in the train
-//!   (`swl-train-next/<branch>`), which lands on its branch with common;
-//!   another rev of it is judged as in (ii). On common's own leg, its
-//!   input of zwanenzang may move so to the head of zwanenzang's leg
-//!   (`swl-train/zwanenzang`), which lands before common; another rev of
-//!   it is judged as in (ii).
-//! - (v) a fork input onto an experiment's fork branch: the input's
+//!   or rev, and the lock node matches it (`pin_policy::check_next_node`), at
+//!   a rev in the declared branch (the default branch without one; not asked
+//!   for a declared rev). An experiment input with a label may also be
+//!   removed, with its declaration; `common-next` stays, as the idle slot. An
+//!   idle one may follow `common` (`follows = "common"`): a move to that form,
+//!   or from it to a URL, is a retarget too.
+//! - (iii) a fork input onto an experiment's fork branch: the input's
 //!   `original` changed only in its ref, from `swan-lake-current` to
-//!   `swan-lake-next` or from `swan-lake-current/<X>` to
-//!   `swan-lake-next/<X>` (so the same type, owner and repo, and the same
-//!   `<X>`); its `locked` source changed only in that ref, the rev and its
-//!   metadata; its `flake.nix` declaration changed to that `original`; and
-//!   the new rev is in the newly declared branch. It holds on any MR: CI
-//!   cannot tell an experiment's branch from another, so the landing path
-//!   (`swl land`, the lander's train) refuses a head that declares a
-//!   `swan-lake-next…` branch, and `swl check` on master fails on one.
-//!   `swl experiment promote` declares them at `swan-lake-current…` again
-//!   before it merges.
+//!   `swan-lake-next` or from `swan-lake-current/<X>` to `swan-lake-next/<X>`
+//!   (so the same type, owner and repo, and the same `<X>`); its `locked`
+//!   source changed only in that ref, the rev and its metadata; its
+//!   `flake.nix` declaration changed to that `original`; and the new rev is in
+//!   the newly declared branch. It holds on any MR: CI cannot tell an
+//!   experiment's branch from another. `swl check` on master fails on a
+//!   `swan-lake-next…` branch, so an experiment declares them at
+//!   `swan-lake-current…` again (`swl fork promote`) before it merges.
 //!
-//! Besides: no other root input was removed, only a landing or a retarget
-//! adds one, nothing else in the lock changed (`lock_change::verify`), and
+//! Besides: no other root input was removed, only a retarget adds
+//! one, nothing else in the lock changed (`lock_change::verify`), and
 //! the lock below the moved inputs is exactly what nix locks for them at
 //! their new revisions (the caller's `relock`). The pin policy of HEAD's
 //! lock is checked by the caller.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::{
     ancestry::{History, Source, valid_github_name},
-    bump::{COMMON_REPO, ZWANENZANG_REPO},
-    forge::{PrReader, PrState},
     fork,
-    git::{git, git_ok, is_rev, short},
-    lander::train,
-    lock_change,
-    manifest::{Entry, MANIFEST_FILE, Manifest},
-    mr_ref::MrRef,
-    pin_policy,
+    git::{is_rev, short},
+    lock_change, pin_policy,
+    relock::follows_common,
 };
 
 /// What a retarget whose lock node breaks the experiment pin policy fails
@@ -74,69 +47,14 @@ use crate::{
 pub const NOT_A_RETARGET: &str = "not a retarget of the experiment input";
 
 /// The lock changes an MR may make, for messages.
-const ACCEPTED: &str = "a landing, forward moves or experiment retargets";
-const ACCEPTED_ONE: &str = "a landing, a forward move or an experiment retarget";
-
-fn root_of(path: &str) -> &str {
-    path.split('/').next().unwrap_or(path)
-}
+const ACCEPTED: &str = "forward moves or experiment retargets";
+const ACCEPTED_ONE: &str = "a forward move or an experiment retarget";
 
 /// What the rules found: failures and informational lines.
 #[derive(Debug, Default)]
 pub struct Judgement {
     pub errors: Vec<String>,
     pub notes: Vec<String>,
-}
-
-/// The manifest at `rev`, `None` without one.
-fn manifest_at(root: &std::path::Path, rev: &str) -> Result<Option<Manifest>> {
-    let file = format!("{rev}:{MANIFEST_FILE}");
-    if git_ok(root, &["cat-file", "-e", &file]).is_none() {
-        return Ok(None);
-    }
-    Manifest::parse(&git(root, &["show", &file])?)
-        .map(Some)
-        .with_context(|| format!("{MANIFEST_FILE} at {}", short(rev)))
-}
-
-/// The entries named in `swl.toml` at the merge base `mb` or at any commit in
-/// `mb..HEAD`, minus the input paths HEAD's manifest `head` still has. For an
-/// entry named with different MRs over time, the latest. A manifest that does
-/// not parse at some commit is skipped, with a note.
-pub fn removed_entries(
-    root: &std::path::Path,
-    mb: &str,
-    head: &Manifest,
-) -> Result<(BTreeMap<String, Entry>, Vec<String>)> {
-    let range = format!("{mb}..HEAD");
-    let mut commits = vec![mb.to_string()];
-    commits.extend(
-        git(
-            root,
-            &[
-                "rev-list",
-                "--reverse",
-                "--topo-order",
-                "--full-history",
-                &range,
-                "--",
-                MANIFEST_FILE,
-            ],
-        )?
-        .lines()
-        .map(str::to_string),
-    );
-    let mut named = BTreeMap::new();
-    let mut notes = Vec::new();
-    for c in &commits {
-        match manifest_at(root, c) {
-            Ok(Some(m)) => named.extend(m.inputs),
-            Ok(None) => {}
-            Err(e) => notes.push(format!("skipping {e:#}")),
-        }
-    }
-    named.retain(|path, _| !head.inputs.contains_key(path));
-    Ok((named, notes))
 }
 
 /// What `flake.nix` declares for a root input.
@@ -175,18 +93,9 @@ pub type Relock<'a> = &'a dyn Fn(&Value, &[(String, String)]) -> Result<Value, S
 pub struct Rules<'a> {
     pub old: &'a Value,
     pub new: &'a Value,
-    /// The removed entries by input path.
-    pub removed: &'a BTreeMap<String, Entry>,
     pub declared: Declared<'a>,
-    pub api: &'a dyn PrReader,
     pub history: &'a dyn History,
-    /// Whether a lock node's URLs name a repo (`Config::url_names_repo`).
-    pub names_repo: &'a dyn Fn(&Value, &str) -> bool,
     pub relock: Relock<'a>,
-    /// The MR's head branch when it is this repo's own train leg
-    /// (`swl-train/<repo>`, [`crate::check::own_train_leg`]): rule (iv)
-    /// applies on it alone.
-    pub train_leg: Option<&'a str>,
 }
 
 /// The locked source and rev of the node at an input path.
@@ -221,11 +130,6 @@ const MOVING: [&str; 4] = ["rev", "narHash", "lastModified", "revCount"];
 /// Whether the root input `name` is a direct node in `lock`, or not in it.
 fn is_direct(lock: &Value, name: &str) -> bool {
     lock_change::root_inputs(lock).is_ok_and(|i| i.get(name).is_none_or(Value::is_string))
-}
-
-/// Whether the root input `name` of `lock` follows `common`.
-fn follows_common(lock: &Value, name: &str) -> bool {
-    lock_change::root_inputs(lock).is_ok_and(|i| i.get(name).is_some_and(pin_policy::is_idle_edge))
 }
 
 fn without_moving(locked: Option<&Value>) -> Value {
@@ -335,29 +239,22 @@ impl Rules<'_> {
         for name in &changes.removed {
             self.removed_input(name, &mut out);
         }
-        let landed = self.landed_entries(&moved, &changes.removed, &mut out);
-        let landing_roots: BTreeSet<&str> = landed.keys().map(|p| root_of(p)).collect();
         for name in &changes.added {
-            if landing_roots.contains(name.as_str()) {
-                self.added_landing(name, &landed, &mut out);
-            } else if pin_policy::is_next_name(name) {
+            if pin_policy::is_next_name(name) {
                 match (self.declared)(name, true) {
                     Ok(Some(d)) if d.idle => self.idle(name, &mut out),
                     decl => self.retarget(name, decl, &mut out),
                 }
             } else {
                 out.errors.push(format!(
-                    "{name}: the root input was added to flake.lock without a landed {MANIFEST_FILE} \
-                     entry; an MR may only move inputs"
+                    "{name}: the root input was added to flake.lock; an MR may only move inputs or \
+                     add an experiment input common-next-<label>"
                 ));
             }
         }
         for name in &changes.changed {
             let next_decl = pin_policy::is_next_name(name).then(|| (self.declared)(name, false));
             if matches!(&next_decl, Some(Ok(Some(d))) if d.idle) {
-                if landing_roots.contains(name.as_str()) {
-                    self.merged_in(name, &landed, &mut out);
-                }
                 self.idle(name, &mut out);
                 continue;
             }
@@ -376,16 +273,10 @@ impl Rules<'_> {
                 .as_ref()
                 .filter(|d| !matches!(d, Ok(Some(d)) if !d.changed))
             {
-                if landing_roots.contains(name.as_str()) {
-                    self.merged_in(name, &landed, &mut out);
-                }
                 self.retarget(name, decl.clone(), &mut out);
             } else if let Some((from, to)) = self.fork_swap_of(name) {
                 self.fork_swap(name, &from, &to, &mut out);
             } else if self.same_source(name, &mut out) {
-                if landing_roots.contains(name.as_str()) {
-                    self.merged_in(name, &landed, &mut out);
-                }
                 self.forward(name, next_decl, &mut out);
             }
         }
@@ -422,7 +313,7 @@ impl Rules<'_> {
     }
 
     /// A root input gone from the lock: only an experiment input with a
-    /// label (rule (iii)), whose `flake.nix` declaration went with it.
+    /// label (rule (ii)), whose `flake.nix` declaration went with it.
     fn removed_input(&self, name: &str, out: &mut Judgement) {
         if name == "common-next" {
             out.errors.push(
@@ -453,55 +344,6 @@ impl Rules<'_> {
         }
     }
 
-    /// The removed entries whose root moved and whose MR is merged, with
-    /// their merge commits. Others are notes: their root is a forward move,
-    /// a retarget, or `gone` from the lock.
-    fn landed_entries(
-        &self,
-        moved: &[String],
-        gone: &[String],
-        out: &mut Judgement,
-    ) -> BTreeMap<String, String> {
-        let mut landed = BTreeMap::new();
-        for (path, e) in self.removed {
-            let mr = MrRef::new(&e.repo, e.mr).mention();
-            let which = format!("{path}: {mr}");
-            if gone.iter().any(|r| r == root_of(path)) {
-                out.notes.push(format!(
-                    "{path}: the {MANIFEST_FILE} entry {mr} was removed with its input"
-                ));
-                continue;
-            }
-            if !moved.iter().any(|r| r == root_of(path)) {
-                out.notes.push(format!(
-                    "{path}: the {MANIFEST_FILE} entry {mr} was removed; the input is unchanged"
-                ));
-                continue;
-            }
-            let state = match self.api.pr(&e.repo, e.mr) {
-                Err(err) => {
-                    out.errors
-                        .push(format!("{which}: cannot read the MR state: {err:#}"));
-                    continue;
-                }
-                Ok(None) => crate::forge::NOT_FOUND.to_string(),
-                Ok(Some(pr)) => match pr.state {
-                    PrState::Merged { merge_commit } if is_rev(&merge_commit) => {
-                        landed.insert(path.clone(), merge_commit);
-                        continue;
-                    }
-                    state => state.describe(),
-                },
-            };
-            out.notes.push(format!(
-                "{which} was removed from {MANIFEST_FILE} but is {state}: not a landing; {} must \
-                 be a forward move or an experiment retarget",
-                root_of(path)
-            ));
-        }
-        landed
-    }
-
     /// A moved input keeps its source: the same `original` and `flake`, and
     /// the same `locked` but for the rev and its metadata.
     fn same_source(&self, name: &str, out: &mut Judgement) -> bool {
@@ -525,7 +367,7 @@ impl Rules<'_> {
         false
     }
 
-    /// The refs of rule (v) when the input `name` moved so in `original`:
+    /// The refs of rule (iii) when the input `name` moved so in `original`:
     /// from a `swan-lake-current…` ref to the `swan-lake-next…` one with the
     /// same suffix, nothing else changed.
     fn fork_swap_of(&self, name: &str) -> Option<(String, String)> {
@@ -541,7 +383,7 @@ impl Rules<'_> {
         (want == *new).then(|| (from.to_string(), to.to_string()))
     }
 
-    /// Rule (v) for the input `name`, whose `original` moved from the fork
+    /// Rule (iii) for the input `name`, whose `original` moved from the fork
     /// branch `from` to `to` ([`Rules::fork_swap_of`]).
     fn fork_swap(&self, name: &str, from: &str, to: &str, out: &mut Judgement) {
         let (Some(old), Some(new)) = (root_node(self.old, name), root_node(self.new, name)) else {
@@ -632,7 +474,7 @@ impl Rules<'_> {
             ));
             return;
         }
-        let hint = "promote it first";
+        let hint = "lock a commit of that branch";
         self.in_branch(root, decl.branch.as_deref(), rev, source, hint, out);
     }
 
@@ -663,7 +505,7 @@ impl Rules<'_> {
         }
     }
 
-    /// Rule (iii) for the experiment input `name`, declared idle: the lock
+    /// Rule (ii) for the experiment input `name`, declared idle: the lock
     /// has it follow `common`.
     fn idle(&self, name: &str, out: &mut Judgement) {
         if follows_common(self.new, name) {
@@ -676,7 +518,7 @@ impl Rules<'_> {
         }
     }
 
-    /// Rule (iii): the experiment input `name`, whose HEAD declaration is
+    /// Rule (ii): the experiment input `name`, whose HEAD declaration is
     /// `decl`, is declared exactly as a URL of swan-lake-common, its lock
     /// node is that source, and the locked rev is in the declared branch.
     fn retarget(&self, name: &str, decl: Result<Option<Declaration>, String>, out: &mut Judgement) {
@@ -736,71 +578,8 @@ impl Rules<'_> {
         }
     }
 
-    /// Rule (i): each landed entry below `root` is in the rev now locked at
-    /// its input path.
-    fn merged_in(&self, root: &str, landed: &BTreeMap<String, String>, out: &mut Judgement) {
-        for (path, merge_commit) in landed.iter().filter(|(p, _)| root_of(p) == root) {
-            let e = &self.removed[path];
-            let which = format!("{path}: {}", MrRef::new(&e.repo, e.mr).mention());
-            let (source, rev) = match locked_at(self.new, path) {
-                Ok(x) => x,
-                Err(err) => {
-                    out.errors.push(format!("{which}: {err}"));
-                    continue;
-                }
-            };
-            match self.history.contains(&source, merge_commit, &rev) {
-                Ok(true) => out.notes.push(format!(
-                    "{which} lands: merged as {}, in {} now locked",
-                    short(merge_commit),
-                    short(&rev)
-                )),
-                Ok(false) => out.errors.push(format!(
-                    "{which}: its merge commit {} is not in {}, which flake.lock now locks there",
-                    short(merge_commit),
-                    short(&rev)
-                )),
-                Err(err) => out.errors.push(format!(
-                    "{which}: cannot determine whether its merge commit {} is in {}: {err}",
-                    short(merge_commit),
-                    short(&rev)
-                )),
-            }
-        }
-    }
-
-    /// Rule (i) for a new root input: its entry names its repo, and it is in
-    /// its declared branch.
-    fn added_landing(&self, root: &str, landed: &BTreeMap<String, String>, out: &mut Judgement) {
-        let node = root_node(self.new, root);
-        match (landed.contains_key(root), node) {
-            (true, Some(node)) if (self.names_repo)(node, &self.removed[root].repo) => {}
-            (true, _) => {
-                out.errors.push(format!(
-                    "{root}: the new input is not the repo {:?} its {MANIFEST_FILE} entry names",
-                    self.removed[root].repo
-                ));
-                return;
-            }
-            (false, _) => {
-                out.errors.push(format!(
-                    "{root}: the root input was added without a landed {MANIFEST_FILE} entry for \
-                     it"
-                ));
-                return;
-            }
-        }
-        self.merged_in(root, landed, out);
-        match locked_at(self.new, root) {
-            Ok((source, rev)) => {
-                self.declared_branch(root, (self.declared)(root, true), &rev, &source, out)
-            }
-            Err(e) => out.errors.push(format!("{root}: {e}")),
-        }
-    }
-
-    /// Rule (ii) for the root input `root`, and the forward part of (i);
-    /// `decl` is its declaration when already read.
+    /// Rule (i) for the root input `root`; `decl` is its declaration when
+    /// already read.
     fn forward(
         &self,
         root: &str,
@@ -842,134 +621,7 @@ impl Rules<'_> {
             }
         }
         let decl = decl.unwrap_or_else(|| (self.declared)(root, false));
-        if old_rev != new_rev
-            && let Some(leg) = self.train_leg
-            && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
-            && let Ok(Some(d)) = &decl
-            && !d.changed
-            && self.relocks_with_common(root, d)
-        {
-            self.train_relock(root, leg, &new_rev, &source, out);
-            return;
-        }
-        if old_rev != new_rev
-            && let Some(leg) = self.train_leg
-            && leg == train::branch(COMMON_REPO)
-            && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, ZWANENZANG_REPO))
-            && let Ok(Some(d)) = &decl
-            && !d.changed
-            && self.train_provider_relock(root, leg, &new_rev, &source, out)
-        {
-            return;
-        }
-        if old_rev != new_rev
-            && let Some(leg) = self.train_leg
-            && pin_policy::is_next_name(root)
-            && root_node(self.new, root).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
-            && let Ok(Some(d)) = &decl
-            && !d.changed
-            && let Some(experiment) = d.branch.as_deref()
-            && self.train_next_relock(root, leg, experiment, &new_rev, &source, out)
-        {
-            return;
-        }
         self.declared_branch(root, decl, &new_rev, &source, out);
-    }
-
-    /// Rule (iv) for a running experiment's input `root`, declared at
-    /// common's `experiment` branch: whether `rev` is the head of that
-    /// experiment's leg in the train, noted so.
-    fn train_next_relock(
-        &self,
-        root: &str,
-        leg: &str,
-        experiment: &str,
-        rev: &str,
-        source: &Source,
-        out: &mut Judgement,
-    ) -> bool {
-        let on = train::experiment_branch(experiment);
-        let at_head = self
-            .history
-            .branch_head(source, &on)
-            .is_ok_and(|head| head == rev);
-        if at_head {
-            out.notes.push(format!(
-                "{root}: {} is the head of {on} of {source}: the train's relock on {leg}, \
-                 {experiment} level with common",
-                short(rev)
-            ));
-        }
-        at_head
-    }
-
-    /// Rule (iv) on common's own leg `leg` for its input `root` of
-    /// zwanenzang: whether `rev` is the head of zwanenzang's leg in the
-    /// train, noted so.
-    fn train_provider_relock(
-        &self,
-        root: &str,
-        leg: &str,
-        rev: &str,
-        source: &Source,
-        out: &mut Judgement,
-    ) -> bool {
-        let on = train::branch(ZWANENZANG_REPO);
-        let at_head = self
-            .history
-            .branch_head(source, &on)
-            .is_ok_and(|head| head == rev);
-        if at_head {
-            out.notes.push(format!(
-                "{root}: {} is the head of {on} of {source}: the train's relock on {leg}",
-                short(rev)
-            ));
-        }
-        at_head
-    }
-
-    /// Whether the input `root` of common, declared as `decl`, moves with
-    /// `common` in a train's relock: `common` itself, or an idle experiment
-    /// input, declared at the branch a `common` input is declared at and
-    /// locked at the merge base at that input's rev. A running experiment's
-    /// input is not.
-    fn relocks_with_common(&self, root: &str, decl: &Declaration) -> bool {
-        if !pin_policy::is_next_name(root) {
-            return true;
-        }
-        let Ok(inputs) = lock_change::root_inputs(self.old) else {
-            return false;
-        };
-        let rev = |name: &str| locked_at(self.old, name).ok().map(|(_, r)| r);
-        let at = rev(root);
-        inputs.keys().any(|common| {
-            !pin_policy::is_next_name(common)
-                && root_node(self.old, common).is_some_and(|n| (self.names_repo)(n, COMMON_REPO))
-                && at.is_some()
-                && rev(common) == at
-                && matches!((self.declared)(common, false), Ok(Some(c)) if c.branch == decl.branch)
-        })
-    }
-
-    /// Rule (iv): on the train's leg `leg`, the input `root` of common is
-    /// relocked to `rev`, the head of common's leg.
-    fn train_relock(&self, root: &str, leg: &str, rev: &str, source: &Source, out: &mut Judgement) {
-        let common_leg = train::branch(COMMON_REPO);
-        match self.history.branch_head(source, &common_leg) {
-            Ok(head) if head == rev => out.notes.push(format!(
-                "{root}: {} is the head of {common_leg} of {source}: the train's relock on {leg}",
-                short(rev)
-            )),
-            Ok(head) => out.errors.push(format!(
-                "{root}: {} is not the head of {common_leg} of {source} ({}), which a train's \
-                 relock on {leg} moves it to",
-                short(rev),
-                short(&head)
-            )),
-            Err(e) => out.errors.push(format!(
-                "{root}: cannot read the head of {common_leg} of {source}: {e}"
-            )),
-        }
     }
 
     /// The lock below the moved inputs is what nix locks for them at their
@@ -1020,12 +672,14 @@ impl Rules<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, BTreeSet},
+    };
 
     use serde_json::json;
 
     use super::*;
-    use crate::forge::{CiState, PrInfo};
 
     const HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
@@ -1039,7 +693,7 @@ mod tests {
             "root": {"inputs": {"common": "common", "nixpkgs": "nixpkgs", "zw": ["common", "zwanenzang"]}},
             "common": {"locked": {"type": "github", "owner": "binarin", "repo": "swan-lake-common",
                                   "rev": rev('a'), "narHash": HASH},
-                       "original": {"type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "swan-lake-current"},
+                       "original": {"type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "master"},
                        "inputs": {"zwanenzang": "zwanenzang"}},
             "zwanenzang": {"locked": {"type": "git", "url": "https://forgejo.example/binarin/zwanenzang",
                                       "rev": rev('d'), "narHash": HASH},
@@ -1105,52 +759,6 @@ mod tests {
                 .ok_or("rate limited")?;
             self.known(r, tip)
         }
-
-        fn branch_head(&self, source: &Source, branch: &str) -> Result<String, String> {
-            self.asked
-                .borrow_mut()
-                .push(format!("branch_head {source} {branch}"));
-            self.tips
-                .get(&(source.to_string(), branch.to_string()))
-                .cloned()
-                .ok_or_else(|| "rate limited".to_string())
-        }
-    }
-
-    struct Api(BTreeMap<u64, PrState>);
-
-    impl PrReader for Api {
-        fn pr(&self, _: &str, n: u64) -> Result<Option<PrInfo>> {
-            Ok(self.0.get(&n).map(|state| PrInfo {
-                agit: None,
-                number: n,
-                state: state.clone(),
-                head_sha: "h".into(),
-                head_ref: "b".into(),
-                title: String::new(),
-                draft: false,
-                base_ref: None,
-                head_repo: None,
-                merge_base: None,
-            }))
-        }
-
-        fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
-            Ok(None)
-        }
-    }
-
-    fn merged(c: char) -> PrState {
-        PrState::Merged {
-            merge_commit: rev(c),
-        }
-    }
-
-    fn entry(repo: &str, mr: u64) -> Entry {
-        Entry {
-            repo: repo.into(),
-            mr,
-        }
     }
 
     fn history() -> FakeHistory {
@@ -1162,10 +770,7 @@ mod tests {
         }
         h.pairs.push((rev('3'), rev('3')));
         h.tips.insert(
-            (
-                "github:binarin/swan-lake-common".into(),
-                "swan-lake-current".into(),
-            ),
+            ("github:binarin/swan-lake-common".into(), "master".into()),
             rev('b'),
         );
         h.tips.insert(
@@ -1177,7 +782,7 @@ mod tests {
 
     fn declared(name: &str, _new: bool) -> Result<Option<Declaration>, String> {
         let (owner, repo, branch) = match name {
-            "common" | "common-next" => ("binarin", "swan-lake-common", "swan-lake-current"),
+            "common" | "common-next" => ("binarin", "swan-lake-common", "master"),
             "nixpkgs" => ("NixOS", "nixpkgs", "nixos-unstable"),
             _ => return Err(format!("{name} is not declared")),
         };
@@ -1192,20 +797,11 @@ mod tests {
         }))
     }
 
-    /// Like `check`'s: both `original` and `locked` name the repo.
-    fn names_repo(node: &Value, repo: &str) -> bool {
-        ["/original/repo", "/locked/repo"]
-            .iter()
-            .all(|p| node.pointer(p).and_then(Value::as_str) == Some(repo))
-    }
-
     /// The rules with `relocked` as what nix locks (HEAD's lock when
     /// `None`: a faithful lock), and what relock was asked.
     struct Case<'a> {
         old: &'a Value,
         new: &'a Value,
-        removed: Vec<(&'a str, Entry)>,
-        api: Vec<(u64, PrState)>,
         relocked: Option<Value>,
     }
 
@@ -1217,12 +813,6 @@ mod tests {
     }
 
     fn run_declared(c: Case, h: &FakeHistory, declared: Declared) -> (Judgement, Asked) {
-        let removed: BTreeMap<String, Entry> = c
-            .removed
-            .iter()
-            .map(|(p, e)| (p.to_string(), e.clone()))
-            .collect();
-        let api = Api(c.api.into_iter().collect());
         let asked = RefCell::new(Vec::new());
         let relock = |reference: &Value, overrides: &[(String, String)]| {
             asked
@@ -1233,46 +823,21 @@ mod tests {
         let j = Rules {
             old: c.old,
             new: c.new,
-            removed: &removed,
             declared,
-            api: &api,
             history: h,
-            names_repo: &names_repo,
             relock: &relock,
-            train_leg: None,
         }
         .judge()
         .unwrap();
         (j, asked.into_inner())
     }
 
-    fn judge(
-        old: &Value,
-        new: &Value,
-        removed: &[(&str, Entry)],
-        api: &[(u64, PrState)],
-        h: &FakeHistory,
-    ) -> Judgement {
-        run(
-            Case {
-                old,
-                new,
-                removed: removed.to_vec(),
-                api: api.to_vec(),
-                relocked: None,
-            },
-            h,
-        )
-        .0
+    fn judge(old: &Value, new: &Value, h: &FakeHistory) -> Judgement {
+        run(case(old, new), h).0
     }
 
     fn ok(j: &Judgement) {
         assert!(j.errors.is_empty(), "{:?}", j.errors);
-    }
-
-    /// The page of common's MR `n`, which messages give without colour.
-    fn url(n: u64) -> String {
-        crate::forge::pr_url("swan-lake-common", n)
     }
 
     fn fails(j: &Judgement, needle: &str) {
@@ -1284,389 +849,20 @@ mod tests {
     }
 
     #[test]
-    fn a_landing_moves_the_removed_entries_roots() {
-        let old = lock();
-        let mut new = lock();
-        set_rev(&mut new, "common", 'b');
-        let h = history();
-        let removed = [("common", entry("swan-lake-common", 24))];
-        let j = judge(&old, &new, &removed, &[(24, merged('c'))], &h);
-        ok(&j);
-        assert!(
-            j.notes
-                .iter()
-                .any(|n| n.contains(&format!("swan-lake-common#24 ({}) lands", url(24)))),
-            "{:?}",
-            j.notes
-        );
-        // Merged elsewhere, or not promoted.
-        let j = judge(&old, &new, &removed, &[(24, merged('3'))], &h);
-        fails(&j, "its merge commit 333333333333 is not in bbbbbbbbbbbb");
-        let mut unpromoted = lock();
-        set_rev(&mut unpromoted, "common", 'c');
-        let mut h2 = history();
-        h2.tips.insert(
-            (
-                "github:binarin/swan-lake-common".into(),
-                "swan-lake-current".into(),
-            ),
-            rev('a'),
-        );
-        let j = judge(&old, &unpromoted, &removed, &[(24, merged('c'))], &h2);
-        fails(
-            &j,
-            "is not in swan-lake-current of github:binarin/swan-lake-common",
-        );
-    }
-
-    #[test]
-    fn a_landing_must_move_forward() {
-        // The merge base is past the merge commit: going back to it is not a
-        // landing, even with the entry named somewhere in the branch.
-        let mut old = lock();
-        set_rev(&mut old, "common", 'b');
-        let mut new = lock();
-        set_rev(&mut new, "common", 'c');
-        let removed = [("common", entry("swan-lake-common", 24))];
-        let j = judge(&old, &new, &removed, &[(24, merged('c'))], &history());
-        fails(&j, "bbbbbbbbbbbb -> cccccccccccc is not a forward move");
-    }
-
-    #[test]
-    fn an_abandoned_entry_leaves_its_root_to_a_forward_move() {
-        let old = lock();
-        let mut new = lock();
-        set_rev(&mut new, "common", 'b');
-        let h = history();
-        for state in [
-            vec![(24, PrState::Open)],
-            vec![(24, PrState::ClosedUnmerged)],
-            vec![],
-        ] {
-            let removed = [("common", entry("swan-lake-common", 24))];
-            let j = judge(&old, &new, &removed, &state, &h);
-            ok(&j);
-            assert!(
-                j.notes
-                    .iter()
-                    .any(|n| n.contains("not a landing; common must be a forward move")),
-                "{:?}",
-                j.notes
-            );
-        }
-        // Backwards is still refused.
-        let removed = [("common", entry("swan-lake-common", 24))];
-        let j = judge(&new, &old, &removed, &[(24, PrState::Open)], &h);
-        fails(&j, "is not a forward move");
-    }
-
-    #[test]
-    fn a_nested_entry_resolves_through_the_parents_new_lock() {
-        let old = lock();
-        let mut new = lock();
-        set_rev(&mut new, "common", 'b');
-        set_rev(&mut new, "zwanenzang", 'e');
-        let h = history();
-        let removed = [("common/zwanenzang", entry("zwanenzang", 7))];
-        let j = judge(&old, &new, &removed, &[(7, merged('e'))], &h);
-        ok(&j);
-        assert!(
-            h.asked.borrow().contains(&format!(
-                "contains https://forgejo.example/binarin/zwanenzang {} {}",
-                short(&rev('e')),
-                short(&rev('e'))
-            )),
-            "{:?}",
-            h.asked.borrow()
-        );
-        let j = judge(&old, &new, &removed, &[(7, merged('3'))], &h);
-        fails(
-            &j,
-            &format!(
-                "common/zwanenzang: zwanenzang#7 ({}): its merge commit",
-                crate::forge::pr_url("zwanenzang", 7)
-            ),
-        );
-    }
-
-    #[test]
-    fn landing_and_forward_moves_mix_per_root() {
-        let old = lock();
-        let mut new = lock();
-        set_rev(&mut new, "common", 'b');
-        set_rev(&mut new, "nixpkgs", '2');
-        let h = history();
-        let removed = [("common", entry("swan-lake-common", 24))];
-        let j = judge(&old, &new, &removed, &[(24, merged('c'))], &h);
-        ok(&j);
-        assert!(
-            j.notes
-                .iter()
-                .any(|n| n.starts_with("nixpkgs: forward move")),
-            "{:?}",
-            j.notes
-        );
-        // Without the removed entry, common is a forward move too.
-        ok(&judge(&old, &new, &[], &[], &h));
-    }
-
-    /// The rules on an MR whose own train leg is `train_leg`.
-    fn judge_on(old: &Value, new: &Value, train_leg: Option<&str>, h: &FakeHistory) -> Judgement {
-        let api = Api(BTreeMap::new());
-        let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
-        Rules {
-            old,
-            new,
-            removed: &BTreeMap::new(),
-            declared: &declared,
-            api: &api,
-            history: h,
-            names_repo: &names_repo,
-            relock: &relock,
-            train_leg,
-        }
-        .judge()
-        .unwrap()
-    }
-
-    #[test]
-    fn a_train_leg_relocks_common_to_the_head_of_commons_leg_and_nothing_else_does() {
-        // common and the idle common-next at a; common's leg at f, ahead of
-        // a, not in swan-lake-current (b).
-        let mut old = lock();
-        old["nodes"]["root"]["inputs"]["common-next"] = json!("next");
-        old["nodes"]["next"] = old["nodes"]["common"].clone();
-        let mut new = old.clone();
-        set_rev(&mut new, "common", 'f');
-        set_rev(&mut new, "next", 'f');
-        let mut h = history();
-        h.pairs.push((rev('a'), rev('f')));
-        let leg = (
-            "github:binarin/swan-lake-common".to_string(),
-            "swl-train/swan-lake-common".to_string(),
-        );
-        h.tips.insert(leg.clone(), rev('f'));
-        let j = judge_on(&old, &new, Some("swl-train/swan-lake"), &h);
-        ok(&j);
-        assert!(
-            j.notes.iter().any(|n| n
-                == "common: ffffffffffff is the head of swl-train/swan-lake-common of \
-                    github:binarin/swan-lake-common: the train's relock on swl-train/swan-lake"),
-            "{:?}",
-            j.notes
-        );
-        assert!(
-            j.notes
-                .iter()
-                .any(|n| n.starts_with("common-next: ffffffffffff is the head of ")),
-            "{:?}",
-            j.notes
-        );
-        // Not on this repo's own leg (check::own_train_leg): the rev must be
-        // in swan-lake-current.
-        fails(
-            &judge_on(&old, &new, None, &h),
-            "common: ffffffffffff is not in swan-lake-current of github:binarin/swan-lake-common",
-        );
-        // A running experiment (common-next locked elsewhere than common)
-        // keeps its own rule on the leg too.
-        let mut running = old.clone();
-        set_rev(&mut running, "next", 'c');
-        h.pairs.push((rev('c'), rev('f')));
-        let j = judge_on(&running, &new, Some("swl-train/swan-lake"), &h);
-        assert!(
-            j.notes
-                .iter()
-                .any(|n| n.starts_with("common: ffffffffffff is the head of ")),
-            "{:?}",
-            j.notes
-        );
-        fails(
-            &j,
-            "common-next: ffffffffffff is not in swan-lake-current of \
-             github:binarin/swan-lake-common",
-        );
-        // Another rev than the head of common's leg.
-        h.tips.insert(leg, rev('b'));
-        fails(
-            &judge_on(&old, &new, Some("swl-train/swan-lake"), &h),
-            "common: ffffffffffff is not the head of swl-train/swan-lake-common of \
-             github:binarin/swan-lake-common (bbbbbbbbbbbb), which a train's relock on \
-             swl-train/swan-lake moves it to",
-        );
-        // Backwards stays refused; other inputs keep their own rule.
-        let back = judge_on(&new, &old, Some("swl-train/swan-lake"), &h);
-        fails(
-            &back,
-            "common: ffffffffffff -> aaaaaaaaaaaa is not a forward move",
-        );
-        let mut nixpkgs = lock();
-        set_rev(&mut nixpkgs, "nixpkgs", '2');
-        let mut h2 = history();
-        h2.tips.insert(
-            ("github:NixOS/nixpkgs".into(), "nixos-unstable".into()),
-            rev('1'),
-        );
-        fails(
-            &judge_on(&lock(), &nixpkgs, Some("swl-train/swan-lake"), &h2),
-            "is not in nixos-unstable of github:NixOS/nixpkgs",
-        );
-    }
-
-    #[test]
-    fn commons_leg_relocks_zwanenzang_to_the_head_of_its_leg_and_no_other_leg_does() {
-        // Common's own lock: zwanenzang on git at d, its leg at e, ahead of
-        // d and not in its default branch.
-        let old = json!({"version": 7, "root": "root", "nodes": {
-            "root": {"inputs": {"zwanenzang": "zwanenzang"}},
-            "zwanenzang": {"locked": {"type": "github", "owner": "binarin", "repo": "zwanenzang",
-                                      "rev": rev('d'), "narHash": HASH},
-                           "original": {"type": "github", "owner": "binarin", "repo": "zwanenzang"}},
-        }});
-        let mut new = old.clone();
-        set_rev(&mut new, "zwanenzang", 'e');
-        let declared = |name: &str, _new: bool| -> Result<Option<Declaration>, String> {
-            assert_eq!(name, "zwanenzang");
-            let url = json!({"type": "github", "owner": "binarin", "repo": "zwanenzang"});
-            Ok(Some(Declaration {
-                branch: None,
-                changed: false,
-                idle: false,
-                plain_original: Some(url.clone()),
-                url_attrs: Some(url),
-            }))
-        };
-        let mut h = history();
-        h.pairs.push((rev('d'), rev('e')));
-        let source = "github:binarin/zwanenzang".to_string();
-        h.tips.insert(
-            (source.clone(), "swl-train/zwanenzang".to_string()),
-            rev('e'),
-        );
-        let api = Api(BTreeMap::new());
-        let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
-        let judge = |leg: Option<&str>, h: &FakeHistory| {
-            Rules {
-                old: &old,
-                new: &new,
-                removed: &BTreeMap::new(),
-                declared: &declared,
-                api: &api,
-                history: h,
-                names_repo: &names_repo,
-                relock: &relock,
-                train_leg: leg,
-            }
-            .judge()
-            .unwrap()
-        };
-        let j = judge(Some("swl-train/swan-lake-common"), &h);
-        ok(&j);
-        assert!(
-            j.notes.iter().any(|n| n
-                == "zwanenzang: eeeeeeeeeeee is the head of swl-train/zwanenzang of \
-                    github:binarin/zwanenzang: the train's relock on swl-train/swan-lake-common"),
-            "{:?}",
-            j.notes
-        );
-        // Another repo's leg, or no leg: the rev must be in the default
-        // branch, whose head is d.
-        let not_in = "zwanenzang: eeeeeeeeeeee is not in the default branch of \
-                      github:binarin/zwanenzang";
-        h.tips
-            .insert((source.clone(), "HEAD".to_string()), rev('d'));
-        for leg in [Some("swl-train/swan-lake"), None] {
-            fails(&judge(leg, &h), not_in);
-        }
-        // On common's leg, another rev than the head of zwanenzang's leg
-        // keeps rule (ii).
-        h.tips
-            .insert((source, "swl-train/zwanenzang".to_string()), rev('b'));
-        fails(&judge(Some("swl-train/swan-lake-common"), &h), not_in);
-    }
-
-    #[test]
-    fn a_train_leg_relocks_a_running_experiment_to_the_head_of_its_leg() {
-        // common at a; common-next runs the experiment sl-1-exp at c, whose
-        // leg in the train is at e, a merge ahead of c not on sl-1-exp yet.
-        let mut old = lock();
-        old["nodes"]["root"]["inputs"]["common-next"] = json!("next");
-        old["nodes"]["next"] = old["nodes"]["common"].clone();
-        old["nodes"]["next"]["original"]["ref"] = json!("sl-1-exp");
-        set_rev(&mut old, "next", 'c');
-        let mut new = old.clone();
-        set_rev(&mut new, "next", 'e');
-        let mut h = history();
-        h.pairs.push((rev('c'), rev('e')));
-        let common = "github:binarin/swan-lake-common".to_string();
-        h.tips.insert((common.clone(), "sl-1-exp".into()), rev('c'));
-        let leg = (common, "swl-train-next/sl-1-exp".to_string());
-        h.tips.insert(leg.clone(), rev('e'));
-        let declared = |name: &str, new: bool| match name {
-            "common-next" => Ok(Some(Declaration {
-                branch: Some("sl-1-exp".into()),
-                changed: false,
-                idle: false,
-                plain_original: None,
-                url_attrs: None,
-            })),
-            other => declared(other, new),
-        };
-        let judge = |train_leg: Option<&str>, h: &FakeHistory| {
-            let api = Api(BTreeMap::new());
-            let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
-            Rules {
-                old: &old,
-                new: &new,
-                removed: &BTreeMap::new(),
-                declared: &declared,
-                api: &api,
-                history: h,
-                names_repo: &names_repo,
-                relock: &relock,
-                train_leg,
-            }
-            .judge()
-            .unwrap()
-        };
-        let j = judge(Some("swl-train/swan-lake"), &h);
-        ok(&j);
-        assert!(
-            j.notes.iter().any(|n| n
-                == "common-next: eeeeeeeeeeee is the head of swl-train-next/sl-1-exp of \
-                    github:binarin/swan-lake-common: the train's relock on swl-train/swan-lake, \
-                    sl-1-exp level with common"),
-            "{:?}",
-            j.notes
-        );
-        // Off this repo's own leg the rev must be in the experiment's branch.
-        fails(
-            &judge(None, &h),
-            "common-next: eeeeeeeeeeee is not in sl-1-exp of github:binarin/swan-lake-common",
-        );
-        // Another rev than its leg's head: judged as a forward move alone.
-        h.tips.insert(leg, rev('c'));
-        fails(
-            &judge(Some("swl-train/swan-lake"), &h),
-            "common-next: eeeeeeeeeeee is not in sl-1-exp of github:binarin/swan-lake-common",
-        );
-    }
-
-    #[test]
     fn forward_moves_only() {
         let old = lock();
         let h = history();
         // Backwards and diverged are refused.
         let mut back = lock();
         set_rev(&mut back, "common", 'b');
-        let j = judge(&back, &old, &[], &[], &h);
+        let j = judge(&back, &old, &h);
         fails(
             &j,
             "common: bbbbbbbbbbbb -> aaaaaaaaaaaa is not a forward move",
         );
         let mut diverged = lock();
         set_rev(&mut diverged, "nixpkgs", '3');
-        let j = judge(&old, &diverged, &[], &[], &h);
+        let j = judge(&old, &diverged, &h);
         fails(&j, "nixpkgs: 111111111111 -> 333333333333");
         // Forward, but not in the declared branch.
         let mut h2 = history();
@@ -1677,7 +873,7 @@ mod tests {
         let mut fwd = lock();
         set_rev(&mut fwd, "nixpkgs", '2');
         fails(
-            &judge(&old, &fwd, &[], &[], &h2),
+            &judge(&old, &fwd, &h2),
             "is not in nixos-unstable of github:NixOS/nixpkgs",
         );
     }
@@ -1694,40 +890,25 @@ mod tests {
         };
         let mut host = moved();
         host["nodes"]["nixpkgs"]["locked"]["host"] = json!("evil.example");
-        fails(
-            &judge(&old, &host, &[], &[], &h),
-            "nixpkgs: its locked source",
-        );
+        fails(&judge(&old, &host, &h), "nixpkgs: its locked source");
         let mut fork = moved();
         fork["nodes"]["nixpkgs"]["locked"]["owner"] = json!("evil");
-        fails(
-            &judge(&old, &fork, &[], &[], &h),
-            "nixpkgs: its locked source",
-        );
+        fails(&judge(&old, &fork, &h), "nixpkgs: its locked source");
         let mut original = moved();
         original["nodes"]["nixpkgs"]["original"]["ref"] = json!("nixos-24.05");
-        fails(
-            &judge(&old, &original, &[], &[], &h),
-            "nixpkgs: its original changed",
-        );
+        fails(&judge(&old, &original, &h), "nixpkgs: its original changed");
         let mut not_flake = moved();
         not_flake["nodes"]["nixpkgs"]["flake"] = json!(false);
-        fails(
-            &judge(&old, &not_flake, &[], &[], &h),
-            "its flake attribute",
-        );
+        fails(&judge(&old, &not_flake, &h), "its flake attribute");
         // The metadata nix writes for a rev may change.
         let mut meta = moved();
         meta["nodes"]["nixpkgs"]["locked"]["lastModified"] = json!(1);
         meta["nodes"]["nixpkgs"]["locked"]["narHash"] = json!("sha256-B");
-        ok(&judge(&old, &meta, &[], &[], &h));
+        ok(&judge(&old, &meta, &h));
         // A rev that is not a full revision is refused before any fetch.
         let mut short_rev = lock();
         short_rev["nodes"]["nixpkgs"]["locked"]["rev"] = json!("--upload-pack=x");
-        fails(
-            &judge(&old, &short_rev, &[], &[], &h),
-            "is not a full revision",
-        );
+        fails(&judge(&old, &short_rev, &h), "is not a full revision");
     }
 
     /// Review repro: churn below a forward-moved input must not pass.
@@ -1744,8 +925,6 @@ mod tests {
         let case = |new| Case {
             old: &old,
             new,
-            removed: vec![],
-            api: vec![],
             relocked: Some(legit.clone()),
         };
         let (j, asked) = run(case(&tampered), &h);
@@ -1769,7 +948,7 @@ mod tests {
                 format!("github:binarin/swan-lake-common/{}", rev('b'))
             )]
         );
-        // A narHash under common, as in the owner's repro.
+        // A narHash under common.
         let mut hash = legit.clone();
         hash["nodes"]["zwanenzang"]["locked"]["narHash"] = json!("sha256-B");
         fails(&run(case(&hash), &h).0, "differs at common/zwanenzang");
@@ -1787,8 +966,6 @@ mod tests {
             Case {
                 old: &back,
                 new: &old,
-                removed: vec![],
-                api: vec![],
                 relocked: None,
             },
             &h,
@@ -1810,18 +987,13 @@ mod tests {
                 })
             })
         };
-        let api = Api(BTreeMap::new());
         let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
         let j = Rules {
             old: &old,
             new: &new,
-            removed: &BTreeMap::new(),
             declared: &changed,
-            api: &api,
             history: &history(),
-            names_repo: &names_repo,
             relock: &relock,
-            train_leg: None,
         }
         .judge()
         .unwrap();
@@ -1847,20 +1019,13 @@ mod tests {
             asked.borrow_mut().push(format!("{name} {is_new}"));
             declared(name, is_new)
         };
-        let removed: BTreeMap<String, Entry> =
-            [("common-next".to_string(), entry("swan-lake-common", 24))].into();
-        let api = Api([(24, merged('c'))].into());
         let relock = |_: &Value, _: &[(String, String)]| Ok(new.clone());
         let j = Rules {
             old: &old,
             new: &new,
-            removed: &removed,
             declared: &declared,
-            api: &api,
             history: &history(),
-            names_repo: &names_repo,
             relock: &relock,
-            train_leg: None,
         }
         .judge()
         .unwrap();
@@ -1873,7 +1038,7 @@ mod tests {
         let old = lock();
         let mut new = lock();
         set_rev(&mut new, "nixpkgs", '9');
-        let j = judge(&old, &new, &[], &[], &history());
+        let j = judge(&old, &new, &history());
         fails(
             &j,
             "cannot determine whether 111111111111 -> 999999999999 is a forward move: offline",
@@ -1883,7 +1048,7 @@ mod tests {
         let mut h = history();
         h.tips.clear();
         fails(
-            &judge(&old, &new, &[], &[], &h),
+            &judge(&old, &new, &h),
             "cannot determine whether 222222222222 is in nixos-unstable",
         );
     }
@@ -1894,10 +1059,7 @@ mod tests {
         let h = history();
         let mut added = lock();
         added["nodes"]["root"]["inputs"]["extra"] = json!("nixpkgs");
-        fails(
-            &judge(&old, &added, &[], &[], &h),
-            "extra: the root input was added",
-        );
+        fails(&judge(&old, &added, &h), "extra: the root input was added");
         let mut removed = lock();
         removed["nodes"]["root"]["inputs"]
             .as_object_mut()
@@ -1905,69 +1067,36 @@ mod tests {
             .remove("nixpkgs");
         removed["nodes"].as_object_mut().unwrap().remove("nixpkgs");
         fails(
-            &judge(&old, &removed, &[], &[], &h),
+            &judge(&old, &removed, &h),
             "nixpkgs: the root input was removed",
         );
-        // A landing may add the input its entry names, of that repo.
-        let mut landed = lock();
-        landed["nodes"]["root"]["inputs"]["common-next"] = json!("next");
-        landed["nodes"]["next"] = landed["nodes"]["common"].clone();
-        landed["nodes"]["next"]["locked"]["rev"] = json!(rev('b'));
-        let removed = [("common-next", entry("swan-lake-common", 24))];
-        ok(&judge(&old, &landed, &removed, &[(24, merged('c'))], &h));
-        // Locked elsewhere, though its original is the repo.
-        let mut elsewhere = landed.clone();
-        elsewhere["nodes"]["next"]["locked"]["repo"] = json!("evil");
-        fails(
-            &judge(&old, &elsewhere, &removed, &[(24, merged('c'))], &h),
-            "common-next: the new input is not the repo",
-        );
-        let other = [("common-next", entry("zwanenzang", 24))];
-        fails(
-            &judge(&old, &landed, &other, &[(24, merged('c'))], &h),
-            "common-next: the new input is not the repo \"zwanenzang\"",
-        );
-        // Not landed: an experiment input added as a retarget (rule (iii)).
-        ok(&judge(&old, &landed, &removed, &[(24, PrState::Open)], &h));
+        // An experiment input at a branch of common is a retarget.
+        let mut next = lock();
+        next["nodes"]["root"]["inputs"]["common-next"] = json!("next");
+        next["nodes"]["next"] = next["nodes"]["common"].clone();
+        next["nodes"]["next"]["locked"]["rev"] = json!(rev('b'));
+        ok(&judge(&old, &next, &h));
+        // Locked elsewhere, though its original is common.
+        next["nodes"]["next"]["locked"]["repo"] = json!("evil");
+        fails(&judge(&old, &next, &h), NOT_A_RETARGET);
     }
 
     #[test]
     fn other_churn_and_formatting_are_refused() {
         let old = lock();
         let h = history();
-        fails(&judge(&old, &old, &[], &[], &h), "only in its formatting");
+        fails(&judge(&old, &old, &h), "only in its formatting");
         let mut stray = lock();
         stray["nodes"]["stray"] = json!({"locked": {"rev": "s"}});
-        fails(
-            &judge(&old, &stray, &[], &[], &h),
-            "without moving a root input",
-        );
+        fails(&judge(&old, &stray, &h), "without moving a root input");
         // A follows path that changes is neither rule.
         let mut follows = lock();
         follows["nodes"]["root"]["inputs"]["zw"] = json!(["nixpkgs"]);
-        fails(
-            &judge(&old, &follows, &[], &[], &h),
-            "zw: its follows changed",
-        );
+        fails(&judge(&old, &follows, &h), "zw: its follows changed");
         // A shared node moved under common, which keeps its rev.
         let mut shared = lock();
         set_rev(&mut shared, "zwanenzang", 'e');
-        fails(&judge(&old, &shared, &[], &[], &h), "same revision changed");
-    }
-
-    #[test]
-    fn a_removed_entry_with_an_unchanged_input_is_a_note() {
-        let old = lock();
-        let mut new = lock();
-        set_rev(&mut new, "nixpkgs", '2');
-        let removed = [("common", entry("swan-lake-common", 24))];
-        let j = judge(&old, &new, &removed, &[], &history());
-        ok(&j);
-        assert!(
-            j.notes.iter().any(|n| n.contains("the input is unchanged")),
-            "{:?}",
-            j.notes
-        );
+        fails(&judge(&old, &shared, &h), "same revision changed");
     }
 
     const FORGEJO: &str = "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common";
@@ -2020,13 +1149,7 @@ mod tests {
         relocked: Option<Value>,
     ) -> (Judgement, Asked) {
         let declared = retargeted(targets);
-        let case = Case {
-            old,
-            new,
-            removed: vec![],
-            api: vec![],
-            relocked,
-        };
+        let case = Case { old, new, relocked };
         run_declared(case, h, &declared)
     }
 
@@ -2044,14 +1167,8 @@ mod tests {
     #[test]
     fn an_experiment_starts_by_retargeting_the_idle_slot() {
         let h = experiment_history();
-        // The idle slot: swan-lake-current at common's rev.
-        let old = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        // The idle slot: master at common's rev.
+        let old = with_next(lock(), "common-next", &common_at("master"), 'a', '4');
         let forgejo = json!({"type": "git", "url": FORGEJO, "ref": "sl-0106-x"});
         let github_git = json!({"type": "git", "url": "https://github.com/binarin/swan-lake-common",
                                 "ref": "sl-0106-x"});
@@ -2099,22 +1216,16 @@ mod tests {
     fn an_experiment_ends_back_in_the_idle_slot_with_common_moved_forward() {
         let h = experiment_history();
         let old = with_next(lock(), "common-next", &common_at("sl-0106-x"), 'f', '5');
-        // common moves a -> b, the promoted rev; common-next back to
-        // swan-lake-current at b.
-        let mut new = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'b',
-            '4',
-        );
+        // common moves a -> b, the experiment's merged rev; common-next back to
+        // master at b.
+        let mut new = with_next(lock(), "common-next", &common_at("master"), 'b', '4');
         set_rev(&mut new, "common", 'b');
-        let targets = [("common-next", common_at("swan-lake-current"))];
+        let targets = [("common-next", common_at("master"))];
         let (j, asked) = judge_retarget(&old, &new, &targets, &h, None);
         ok(&j);
         for note in [
             "common: forward move",
-            "common-next: retargeted to swan-lake-current of github:binarin/swan-lake-common",
+            "common-next: retargeted to master of github:binarin/swan-lake-common",
         ] {
             assert!(
                 j.notes.iter().any(|n| n.starts_with(note)),
@@ -2135,13 +1246,7 @@ mod tests {
     #[test]
     fn a_retarget_must_stay_in_swan_lake_common() {
         let h = experiment_history();
-        let old = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        let old = with_next(lock(), "common-next", &common_at("master"), 'a', '4');
         let elsewhere = json!({"type": "github", "owner": "binarin", "repo": "swan-lake",
                                "ref": "sl-0106-x"});
         let new = with_next(lock(), "common-next", &elsewhere, 'f', '5');
@@ -2180,8 +1285,6 @@ mod tests {
         let case = Case {
             old: &old,
             new: &new,
-            removed: vec![],
-            api: vec![],
             relocked: None,
         };
         fails(
@@ -2201,17 +1304,11 @@ mod tests {
         let (j, _) = judge_retarget(&lock(), &new, &[("common", target.clone())], &h, None);
         fails(&j, "common: its original changed in flake.lock");
         // A name that is not common-next or common-next-<label>.
-        let old = with_next(
-            lock(),
-            "common-nextish",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        let old = with_next(lock(), "common-nextish", &common_at("master"), 'a', '4');
         let new = with_next(lock(), "common-nextish", &target, 'f', '5');
         let (j, _) = judge_retarget(&old, &new, &[("common-nextish", target.clone())], &h, None);
         fails(&j, "common-nextish: its original changed in flake.lock");
-        // Added: only through a landing.
+        // Added.
         let new = with_next(lock(), "common-nextish", &target, 'f', '5');
         let (j, _) = judge_retarget(&lock(), &new, &[("common-nextish", target)], &h, None);
         fails(&j, "common-nextish: the root input was added");
@@ -2220,13 +1317,7 @@ mod tests {
     #[test]
     fn a_retarget_moves_nothing_else() {
         let h = experiment_history();
-        let old = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        let old = with_next(lock(), "common-next", &common_at("master"), 'a', '4');
         let target = common_at("sl-0106-x");
         let targets = [("common-next", target.clone())];
         let legit = with_next(lock(), "common-next", &target, 'f', '5');
@@ -2272,7 +1363,7 @@ mod tests {
         for name in ["common-next", "common-next-x"] {
             let idle = with_follows(name, &["common"]);
             let running = with_next(lock(), name, &branch, 'f', '5');
-            let current = with_next(lock(), name, &common_at("swan-lake-current"), 'a', '4');
+            let current = with_next(lock(), name, &common_at("master"), 'a', '4');
             // Into the idle form: from an experiment, from the other idle
             // form at common's own rev, and as a new input.
             for old in [&running, &current, &lock()] {
@@ -2306,13 +1397,7 @@ mod tests {
                 "common-next: flake.nix has it follow common, but flake.lock does not",
             );
         }
-        let current = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        let current = with_next(lock(), "common-next", &common_at("master"), 'a', '4');
         fails(
             &judge_retarget(&running, &current, &follows, &h, None).0,
             "common-next: flake.nix has it follow common, but flake.lock does not",
@@ -2350,8 +1435,6 @@ mod tests {
         Case {
             old,
             new,
-            removed: vec![],
-            api: vec![],
             relocked: None,
         }
     }
@@ -2365,20 +1448,14 @@ mod tests {
         }
     }
 
-    /// Review: a lock-only change to an experiment input, its declaration
+    /// A lock-only change to an experiment input, its declaration
     /// kept, is not a retarget.
     #[test]
     fn an_experiment_input_is_retargeted_only_with_its_declaration() {
         let h = experiment_history();
-        let old = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        let old = with_next(lock(), "common-next", &common_at("master"), 'a', '4');
         let new = with_next(lock(), "common-next", &common_at("sl-0106-x"), 'f', '5');
-        // The fixture declares common-next at swan-lake-current, unchanged.
+        // The fixture declares common-next at master, unchanged.
         fails(
             &judge_retarget(&old, &new, &[], &h, None).0,
             "common-next: its original changed in flake.lock",
@@ -2419,55 +1496,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_landing_under_a_retargeted_input_is_in_its_new_rev() {
-        let h = experiment_history();
-        let old = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
-        let target = common_at("sl-0106-x");
-        let new = with_next(lock(), "common-next", &target, 'f', '5');
-        let targets = [("common-next", target)];
-        let declared = retargeted(&targets);
-        let landing = |merge_commit: char| Case {
-            removed: vec![("common-next", entry("swan-lake-common", 24))],
-            api: vec![(24, merged(merge_commit))],
-            ..case(&old, &new)
-        };
-        let (j, _) = run_declared(landing('a'), &h, &declared);
-        ok(&j);
-        assert!(
-            j.notes
-                .iter()
-                .any(|n| n.contains(&format!("swan-lake-common#24 ({}) lands", url(24)))),
-            "{:?}",
-            j.notes
-        );
-        fails(
-            &run_declared(landing('3'), &h, &declared).0,
-            &format!(
-                "common-next: swan-lake-common#24 ({}): its merge commit 333333333333 is not in \
-                 ffffffffffff",
-                url(24)
-            ),
-        );
-    }
-
     /// The experiment branch deleted, or GitHub not answering.
     #[test]
     fn a_retarget_whose_branch_cannot_be_asked_fails() {
         let h = experiment_history();
-        let old = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        let old = with_next(lock(), "common-next", &common_at("master"), 'a', '4');
         let target = common_at("gone");
         let new = with_next(lock(), "common-next", &target, 'f', '5');
         fails(
@@ -2491,24 +1524,6 @@ mod tests {
         );
         // Nothing moved: nothing to relock.
         assert!(asked.is_empty());
-        // A swl.toml entry under it goes with it.
-        let without = lock();
-        let entry_gone = Case {
-            removed: vec![("common-next-x", entry("swan-lake-common", 24))],
-            ..case(&old, &without)
-        };
-        let (j, _) = run_declared(entry_gone, &h, &undeclared_next);
-        ok(&j);
-        assert!(
-            j.notes.iter().any(|n| *n
-                == format!(
-                    "common-next-x: the swl.toml entry swan-lake-common#24 ({}) was removed with \
-                     its input",
-                    url(24)
-                )),
-            "{:?}",
-            j.notes
-        );
         // Together with common's forward move, which alone is relocked.
         let mut moved = lock();
         set_rev(&mut moved, "common", 'b');
@@ -2544,13 +1559,7 @@ mod tests {
             "same revision changed",
         );
         // The idle slot stays.
-        let idle = with_next(
-            lock(),
-            "common-next",
-            &common_at("swan-lake-current"),
-            'a',
-            '4',
-        );
+        let idle = with_next(lock(), "common-next", &common_at("master"), 'a', '4');
         fails(
             &run_declared(case(&idle, &lock()), &h, &undeclared_next).0,
             "common-next: the root input was removed from flake.lock; it stays as the idle slot",
@@ -2637,8 +1646,6 @@ mod tests {
         let c = Case {
             old,
             new,
-            removed: vec![],
-            api: vec![],
             relocked: None,
         };
         run_declared(c, &fork_history(), declared)

@@ -3,7 +3,7 @@ let
   commonSelf = self;
   mkApp = package: {
     type = "app";
-    meta.description = "Swan Lake cross-repo workspaces, manifests and CI checks";
+    meta.description = "Swan Lake cross-repo workspaces, MRs and CI checks";
     program = "${package}/bin/swl";
   };
 in
@@ -36,7 +36,7 @@ in
           timestamp = v.changeTimestamp;
         };
       meta = {
-        description = "Swan Lake cross-repo workspaces: checkouts, input overrides, nix/nh/deploy shims, manifests and CI checks";
+        description = "Swan Lake cross-repo workspaces: checkouts, input overrides, nix/nh/deploy shims, MRs and CI checks";
         mainProgram = "swl";
         platforms = lib.platforms.linux;
       };
@@ -62,7 +62,7 @@ in
         # the workspace's GC root of this store path; and direnv, optional,
         # for `swl start` to allow the consumers' .envrc. swl never runs fj:
         # the commands that need the forge's login (`status`, `start`,
-        # `publish`, `land`, `bump`) read it from fj's keys.json.
+        # `publish`, `bump`) read it from fj's keys.json.
         env.SWL_GIT = lib.getExe pkgs.git;
         env.SWL_CURL = lib.getExe pkgs.curl;
         # It writes and checks the consumers' lock entries of common.

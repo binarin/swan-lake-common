@@ -2,7 +2,7 @@
 //! as one made by hand onto another MR's branch. swl supports no stacks:
 //! `publish` opens no second MR for such a branch and stops, `status` names
 //! the branch it merges into, and the person who made the stack retargets
-//! it by hand once its parent landed. Found by the head branch, or an AGit
+//! it by hand once its parent merged. Found by the head branch, or an AGit
 //! MR's topic, whatever the base.
 
 use anyhow::Result;
@@ -22,7 +22,7 @@ pub struct Stacked {
     pub onto: String,
     /// The repo's base branch, e.g. `master`.
     pub base: String,
-    /// The open MR whose head branch is `onto`: the one to land first.
+    /// The open MR whose head branch is `onto`: the one to merge first.
     pub parent: Option<u64>,
 }
 
@@ -53,11 +53,11 @@ impl Stacked {
         )
     }
 
-    /// The step that unstacks it, by hand: land the parent, then retarget.
+    /// The step that unstacks it, by hand: merge the parent, then retarget.
     pub fn next(&self) -> String {
         let retarget = format!("retarget {} to {}", self.mr().link(), self.base);
         match self.parent_mr() {
-            Some(p) => format!("land {} first, then {retarget}", p.link()),
+            Some(p) => format!("merge {} first, then {retarget}", p.link()),
             None => retarget,
         }
     }
@@ -65,7 +65,7 @@ impl Stacked {
 
 /// Whether `pr`'s head is `branch` of `repo` itself, not of a fork; a head
 /// of an unnamed repo counts as `repo`'s.
-fn own_head(pr: &PrInfo, repo: &str, branch: &str) -> bool {
+pub fn own_head(pr: &PrInfo, repo: &str, branch: &str) -> bool {
     pr.head_ref == branch
         && pr
             .head_repo
@@ -166,7 +166,7 @@ mod tests {
         );
         assert_eq!(
             s.next(),
-            "land swan-lake-common#1 first, then retarget swan-lake-common#2 to master"
+            "merge swan-lake-common#1 first, then retarget swan-lake-common#2 to master"
         );
         assert_eq!(of("swan-lake-common", "master", &a, &open), None);
     }

@@ -10,12 +10,12 @@ use serde_json::Value;
 
 use super::{Repo, follow::by_name};
 use crate::{
-    bump::{self, BaseLock, COMMON_REPO, base_branch, rev_parse},
     check,
     common_next::{CommonRoot, common_roots},
     config::Config,
+    consumers::{BaseLock, COMMON_REPO, consumer_base_locks},
     experiment::RunningExperiments,
-    git::{is_rev, short},
+    git::{base_branch, is_rev, rev_parse, short},
     lock_change,
     report::Report,
     ws_add::{Fetcher, base_remote},
@@ -52,8 +52,6 @@ pub(crate) struct CommonState {
     pub(super) master: String,
     master_head: String,
     master_lock: Value,
-    /// The branch the consumers declare for common (`swan-lake-current`).
-    pub(super) promoted: String,
     consumers: Vec<BaseLock>,
     /// The repos of the config whose base could not be read, with why.
     unread: Vec<String>,
@@ -61,7 +59,7 @@ pub(crate) struct CommonState {
 
 impl CommonState {
     /// Fetches common's source and the consumers' and reads them.
-    pub(crate) fn read(config: &Config, cmd: &str) -> Result<Self> {
+    pub(crate) fn read(config: &Config) -> Result<Self> {
         let rc = config.repo(COMMON_REPO)?;
         let src = rc.source.clone();
         let base = rc.base();
@@ -78,14 +76,13 @@ impl CommonState {
             .ok_or_else(|| anyhow!("{COMMON_REPO}: {base} is not known in {}", src.display()))?;
         let master_lock = check::lock_at(&src, &master_head)?
             .ok_or_else(|| anyhow!("{COMMON_REPO} has no flake.lock at {}", short(&master_head)))?;
-        let consumers = bump::consumer_base_locks(config, &fetcher, cmd)?;
+        let consumers = consumer_base_locks(config, &fetcher)?;
         Ok(Self {
             src,
             remote,
             master,
             master_head,
             master_lock,
-            promoted: consumers.promoted,
             consumers: consumers.locks,
             unread: consumers.unread,
         })
@@ -95,7 +92,7 @@ impl CommonState {
     /// locks it (`swan-lake's common-next`).
     pub(crate) fn experiments(&self, config: &Config) -> BTreeMap<String, Vec<String>> {
         let bases = self.consumers.iter().map(|b| (b.repo.as_str(), &b.lock));
-        RunningExperiments::of(config, bases, &self.promoted)
+        RunningExperiments::of(config, bases)
             .iter()
             .map(|(branch, inputs)| {
                 let by = inputs
@@ -169,9 +166,9 @@ impl CommonState {
                 ));
             }
         }
-        // A running experiment's head may declare a fork branch that the
-        // rev its consumers lock does not yet (it was levelled or moved on
-        // since): its lock counts too.
+        // A running experiment's head may declare a fork branch that the rev
+        // its consumers lock does not yet (it moved on since): its lock counts
+        // too.
         for branch in self.experiments(config).into_keys() {
             let Some((head, lock)) = self.branch_lock(&branch)? else {
                 continue;

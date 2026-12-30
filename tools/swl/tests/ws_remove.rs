@@ -659,13 +659,13 @@ fn ws_remove_keeps_a_branch_whose_base_is_not_known_here() {
     let source = t.f.source("swan-lake-common");
     t.f.git(&source, &["fetch", "-q", "--prune", "origin"]);
     t.f.git(&source, &["update-ref", "-d", "refs/remotes/origin/master"]);
-    let c2 = t.f.git(&t.common, &["rev-parse", "--short", "HEAD"]);
+    let commits = t.f.git(&t.common, &["log", "--format=│  %h %s", "HEAD"]);
     let out = t.f.swl(&t.f.root, &["ws", "remove", "sl-5", "--no-fetch"]);
     failed(
         &out,
         2,
         &format!(
-            "├─ keeping swan-lake-common@lib: commits on no remote branch:\n│  {c2} c2\n│  its \
+            "├─ keeping swan-lake-common@lib: commits on no remote branch:\n{commits}\n│  its \
              base origin/master is not known here\n"
         ),
     );

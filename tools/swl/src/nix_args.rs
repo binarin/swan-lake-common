@@ -21,7 +21,7 @@ pub struct InstallablesCall {
     /// `default_installable` is false.
     pub installables: Vec<String>,
     /// `nix run -- INSTALLABLE`: the first positional word after `--` when
-    /// none was given before it. Used by the snapshot policy; legacy uses `.`.
+    /// none was given before it. Used by CI's wrapper; the workspace's uses `.`.
     pub run_installable_after_separator: Option<String>,
     pub default_installable: bool,
     /// `--expr` or `--file`: installables are not flakes.

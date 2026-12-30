@@ -1,8 +1,7 @@
-//! Edits of a `flake.nix` as text: an input's URL replaced where it stands,
-//! or its `url` swapped for a `follows` and back, for `swl experiment
-//! start`, the end of an experiment in a consumer and promote's flip. The
-//! callers evaluate the declarations again afterwards, and stop for a hand
-//! edit when any other declaration changed.
+//! Edits of a `flake.nix` as text: an input's URL replaced where it stands, or
+//! its `url` swapped for a `follows` and back, for `swl experiment start` and
+//! `abandon`. The callers evaluate the declarations again afterwards, and stop
+//! for a hand edit when any other declaration changed.
 
 /// Whether `name` stands in `line` as a whole name (an attribute such as
 /// `common-next` in `common-next.url = …`, not `common-next-x`).

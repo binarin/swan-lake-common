@@ -1,19 +1,19 @@
 //! `swl publish <consumer>`: push the workspace's changed shared checkouts
-//! fast-forward only, find or open their MRs as drafts, record them in the
-//! consumer's `swl.toml`, then push the consumer branch and find or open its
-//! MR. Rerunnable: what is already current is left alone. The forge is
-//! asked and written through its REST API with fj's login, never through
-//! `fj` itself.
+//! fast-forward only, find or open their MRs, lock the commit of common's MR
+//! in the consumer, then push the consumer branch and find or open its MR,
+//! which depends on common's. Rerunnable: what is already current is left
+//! alone. The forge is asked and written through its REST API with fj's
+//! login, never through `fj` itself.
 //!
-//! A checkout of common on a running experiment's branch, or on a branch
-//! made from one ([`crate::experiment`]), is not published: an
-//! experiment's branch holds only what swl writes, and fixes land on
-//! master. One with commits the experiment's branch on origin lacks is
-//! refused; one without is left alone, with no MR and no `swl.toml`
-//! entry, since the consumers lock the branch itself.
+//! An MR of zwanenzang changes no lock: `swl bump` moves common to it once
+//! it has merged.
 //!
-//! A consumer that declares common at its master gets no `swl.toml`: the
-//! commit of common's MR goes into its `flake.lock` ([`publish_switched`]).
+//! A checkout of common on a running experiment's branch, or on a branch made
+//! from one ([`crate::experiment`]), is not published: an experiment's branch
+//! holds only its input declarations, its `flake.lock` and merges of master;
+//! fixes go to master. One with commits the experiment's branch on origin
+//! lacks is refused; one without is left alone, since the consumers lock the
+//! branch itself.
 //!
 //! A user who may not push branches (a bot's read-only account) publishes
 //! through Forgejo's AGit flow: when the forge refuses the push of a
@@ -26,18 +26,20 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
-    bump::{COMMON_REPO, running_experiments},
+    check::{lock_at, merge_base, swl_toml_refusal},
+    ci_link::{Holder, common_mr, depend},
+    common_input::{self, Common},
+    common_repo::lock_entry,
     config::Config,
+    consumers::{COMMON_REPO, running_experiments},
     experiment::{FIX_ON_MASTER, RunningExperiments, UnderExperiment},
     forge::{
         ForgeWriter, PrExists, PrInfo, PrReader, PrState, agit_head_branch, agit_mr_of, agit_ref,
         is_agit_of, pull_ref, push_not_allowed,
     },
-    git::{git, git_ok, record_push, short},
+    git::{base_branch, git, git_ok, is_ancestor, record_push, rev_parse, short},
     lock::Lock,
-    manifest::{Entry, MANIFEST_FILE, Manifest},
     mr_ref::MrRef,
-    publish_switched,
     report::Report,
     style::Tone,
     workspace::{Checkout, Workspace},
@@ -62,11 +64,6 @@ pub(crate) struct Branch {
     agit: Option<PrInfo>,
 }
 
-/// The base branch name for MRs from a base revision such as `origin/master`.
-fn base_branch(base: &str) -> &str {
-    base.strip_prefix("origin/").unwrap_or(base)
-}
-
 /// Brings the remote-tracking ref of an `origin/<branch>` base up to date, so
 /// that the "already in the base" checks see merged work.
 pub(crate) fn fetch_base(c: &Checkout, base: &str) -> Result<()> {
@@ -81,8 +78,8 @@ pub(crate) fn fetch_base(c: &Checkout, base: &str) -> Result<()> {
 }
 
 /// The checkout's branch, refused when its state cannot be published as is:
-/// a detached HEAD, the base branch itself, tracked changes, or a branch on
-/// origin that HEAD does not contain (publish never force-pushes).
+/// a detached HEAD, the base branch itself, tracked changes, or as
+/// [`branch_at`] (publish never force-pushes).
 pub(crate) fn publishable(c: &Checkout, base: &str) -> Result<Branch> {
     let dir = &c.dir;
     let Some(name) = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
@@ -105,6 +102,13 @@ pub(crate) fn publishable(c: &Checkout, base: &str) -> Result<Branch> {
             c.name
         );
     }
+    branch_at(c, name, base)
+}
+
+/// The checkout's HEAD as the branch `name`, refused when origin has a
+/// commit there that HEAD does not contain.
+fn branch_at(c: &Checkout, name: String, base: &str) -> Result<Branch> {
+    let dir = &c.dir;
     let head = git(dir, &["rev-parse", "HEAD"])?;
     let remote = git(dir, &["ls-remote", "origin", &format!("refs/heads/{name}")])?;
     let remote = remote.split_whitespace().next().map(str::to_string);
@@ -300,8 +304,8 @@ pub(crate) fn refuse_merged(
 }
 
 /// Refuses a branch whose open MR merges into another branch than the base
-/// ([`crate::stacked`]): swl lands only MRs into the base, and a second MR
-/// into the base would carry the parent's commits too.
+/// ([`crate::stacked`]): a second MR into the base would carry the parent's
+/// commits too.
 fn refuse_stacked(
     c: &Checkout,
     repo: &str,
@@ -322,8 +326,8 @@ fn refuse_stacked(
     };
     bail!(
         "{}: {}, the MR of {}, merges into {}, not {}: it is stacked onto {parent}, and swl \
-         neither publishes nor lands stacked MRs, nor opens a second MR for {}; {}, then rerun \
-         swl publish",
+         publish neither pushes stacked MRs nor opens a second MR for {}; {}, then rerun swl \
+         publish",
         c.name,
         mr.mention(),
         b.name,
@@ -341,13 +345,12 @@ fn running<'a>(
     c: &Checkout,
 ) -> Result<&'a RunningExperiments> {
     if read.is_none() {
-        let running = running_experiments(config, &Fetcher::new(true), "swl publish")
-            .with_context(|| {
-                format!(
-                    "{}: cannot tell whether HEAD is on a running experiment's branch",
-                    c.name
-                )
-            })?;
+        let running = running_experiments(config, &Fetcher::new(true)).with_context(|| {
+            format!(
+                "{}: cannot tell whether HEAD is on a running experiment's branch",
+                c.name
+            )
+        })?;
         *read = Some(running);
     }
     Ok(read.as_ref().expect("read above"))
@@ -396,7 +399,6 @@ fn publish_branch(
     repo: &str,
     c: &Checkout,
     b: &Branch,
-    draft: bool,
     extra: &str,
     last: bool,
 ) -> Result<u64> {
@@ -406,14 +408,14 @@ fn publish_branch(
         return Ok(info.number);
     }
     match push(report, c, b) {
-        Ok(()) => find_or_open(report, writer, reader, repo, c, b, draft, extra, last),
+        Ok(()) => find_or_open(report, writer, reader, repo, c, b, extra, last),
         Err(e) if push_not_allowed(&format!("{e:#}")) => {
             report.step(format!(
                 "{}: origin refuses a push of {} (no write access): opening its MR through \
                  AGit",
                 c.name, b.name
             ));
-            open_agit(report, writer, reader, repo, c, b, draft, extra, last)
+            open_agit(report, writer, reader, repo, c, b, extra, last)
         }
         Err(e) => Err(e),
     }
@@ -475,16 +477,10 @@ fn open_agit(
     repo: &str,
     c: &Checkout,
     b: &Branch,
-    draft: bool,
     extra: &str,
     last: bool,
 ) -> Result<u64> {
-    let (title, body) = title_and_body(c, b, extra, "swl publish")?;
-    let title = if draft {
-        format!("WIP: {title}")
-    } else {
-        title
-    };
+    let (title, body) = title_and_body(c, b, extra)?;
     let refspec = format!("{}:{}", b.head, agit_ref(&b.base_branch, &b.name));
     let title_option = format!("title={title}");
     let description = format!("description={{base64}}{}", base64(&body));
@@ -556,7 +552,7 @@ fn push(report: &Report, c: &Checkout, b: &Branch) -> Result<()> {
         report.step(format!("{}: {} is pushed", c.name, b.name));
         return Ok(());
     }
-    let refspec = format!("refs/heads/{0}:refs/heads/{0}", b.name);
+    let refspec = format!("{}:refs/heads/{}", b.head, b.name);
     git(&c.dir, &["push", "--quiet", "origin", &refspec])?;
     record_push(&c.dir, &b.name, &b.head)?;
     report.outcome(
@@ -567,17 +563,12 @@ fn push(report: &Report, c: &Checkout, b: &Branch) -> Result<()> {
 }
 
 /// The MR title and body from the branch's commits since its base, the
-/// body ending with `extra` and the command that opened it, `opener`.
-pub(crate) fn title_and_body(
-    c: &Checkout,
-    b: &Branch,
-    extra: &str,
-    opener: &str,
-) -> Result<(String, String)> {
+/// body ending with `extra`.
+pub(crate) fn title_and_body(c: &Checkout, b: &Branch, extra: &str) -> Result<(String, String)> {
     let range = format!("{}..HEAD", b.base_ref);
     let subjects = git(&c.dir, &["log", "--reverse", "--format=%s", &range])?;
     let subjects: Vec<&str> = subjects.lines().collect();
-    Ok(compose_title_and_body(&b.name, &subjects, extra, opener))
+    Ok(compose_title_and_body(&b.name, &subjects, extra))
 }
 
 /// The MR title and body for `branch` with commit `subjects`, oldest
@@ -585,17 +576,10 @@ pub(crate) fn title_and_body(
 /// `SL-349`, prefixes the title unless the subject names it already
 /// ([`names_ticket`]), and is a `Ticket:` line before the subjects in the
 /// body.
-fn compose_title_and_body(
-    branch: &str,
-    subjects: &[&str],
-    extra: &str,
-    opener: &str,
-) -> (String, String) {
+fn compose_title_and_body(branch: &str, subjects: &[&str], extra: &str) -> (String, String) {
     let ticket = ticket_in(branch);
     let subject = subjects
-        .iter()
-        .find(|s| !s.starts_with("swl: manifest for "))
-        .or(subjects.first())
+        .first()
         .map(|s| s.to_string())
         .unwrap_or_else(|| branch.to_string());
     let mut body = String::new();
@@ -615,7 +599,7 @@ fn compose_title_and_body(
         body.push_str(&format!("- {s}\n"));
     }
     body.push_str(extra);
-    body.push_str(&format!("\nOpened by `{opener}`.\n"));
+    body.push_str("\nOpened by swl.\n");
     (title, body)
 }
 
@@ -652,9 +636,9 @@ fn names_ticket(text: &str, ticket: &str) -> bool {
 }
 
 /// The open MR from the branch into its base, found in the forge's list of
-/// open MRs, or opened (a `WIP: ` title makes it a draft on Forgejo). When
-/// the forge refuses to open it because it has one already, that one is
-/// looked up again. Said as the end of `c`'s section when it is `last`.
+/// open MRs, or opened. When the forge refuses to open it because it has one
+/// already, that one is looked up again. Said as the end of `c`'s section when
+/// it is `last`.
 #[allow(clippy::too_many_arguments)]
 fn find_or_open(
     report: &Report,
@@ -663,7 +647,6 @@ fn find_or_open(
     repo: &str,
     c: &Checkout,
     b: &Branch,
-    draft: bool,
     extra: &str,
     last: bool,
 ) -> Result<u64> {
@@ -676,12 +659,7 @@ fn find_or_open(
     if let Some(info) = lookup()? {
         return Ok(found(info));
     }
-    let (title, body) = title_and_body(c, b, extra, "swl publish")?;
-    let title = if draft {
-        format!("WIP: {title}")
-    } else {
-        title
-    };
+    let (title, body) = title_and_body(c, b, extra)?;
     match writer.create_pr(repo, &b.base_branch, &b.name, &title, &body) {
         Ok(info) => {
             let msg = format!(
@@ -707,61 +685,172 @@ fn find_or_open(
     }
 }
 
-/// Writes the entries `own` (paths of the checkout's own inputs) into the
-/// `swl.toml` of the shared checkout `c` and commits it alone on its
-/// branch `b`, as for a consumer; the branch as it stands then, or `None`
-/// when the file was current.
-fn own_manifest(
-    report: &Report,
-    c: &Checkout,
-    b: &Branch,
-    own: &[(String, Entry)],
-) -> Result<Option<Branch>> {
-    let mut m = Manifest::read(&c.dir)?.unwrap_or_default();
-    for (path, e) in own {
-        m.inputs.insert(path.clone(), e.clone());
+/// Refuses what `swl check` would, before anything is pushed.
+fn refuse_swl_toml(c: &Checkout) -> Result<()> {
+    match swl_toml_refusal(&c.dir) {
+        Some(e) => bail!("{}: {e}", c.name),
+        None => Ok(()),
     }
-    report.section(&c.name);
-    if !m.write(&c.dir)? {
-        report.step(format!("{}: {MANIFEST_FILE} is current", c.name));
+}
+
+/// The input of common that a publish of `target` locks, when it has one;
+/// refuses one that is not declared at common's master.
+fn common_of(target: &Checkout, config: &Config) -> Result<Option<Common>> {
+    refuse_swl_toml(target)?;
+    let Some(lock) = lock_at(&target.dir, "HEAD")? else {
         return Ok(None);
+    };
+    let common = common_input::common(config, &lock);
+    if common.is_none() && common_input::direct(config, &lock).is_some() {
+        bail!(
+            "{}: it does not declare {COMMON_REPO} at its {}: rebase it onto {}, which does",
+            target.name,
+            base_branch(config.base_for(COMMON_REPO)),
+            config.base_for(&target.name)
+        );
     }
-    let names: Vec<String> = m
-        .inputs
-        .values()
-        .map(|e| format!("{}#{}", e.repo, e.mr))
-        .collect();
-    git(&c.dir, &["add", "--", MANIFEST_FILE])?;
+    Ok(common)
+}
+
+/// Refuses what the consumer's lock cannot name, or what its CI would refuse
+/// once common has merged: inputs other than `common`, and a commit without
+/// the one that the consumer's `base` locks.
+fn check_shared(
+    target: &Checkout,
+    base: &str,
+    common: &Common,
+    config: &Config,
+    shared: &Checkout,
+    paths: &[String],
+    head: &str,
+) -> Result<()> {
+    if let Some(p) = paths
+        .iter()
+        .find(|p| !p.contains('/') && **p != common.input)
+    {
+        bail!(
+            "{}: swl publish locks only its {} at an open MR, not {p}",
+            target.name,
+            common.input
+        );
+    }
+    if !paths.contains(&common.input) {
+        return Ok(());
+    }
+    let before = lock_at(&target.dir, &merge_base(&target.dir, base)?)?
+        .and_then(|l| common_input::direct(config, &l));
+    if let Some(old) = before {
+        ensure_commit(shared, &old.rev)?;
+        if !is_ancestor(&shared.dir, &old.rev, head) {
+            bail!(
+                "{}: HEAD does not contain {}, which {} locks at {base}: rebase it onto {}",
+                shared.name,
+                short(&old.rev),
+                target.name,
+                config.base_for(COMMON_REPO)
+            );
+        }
+    }
+    // lock-entry reads the commit that the entry has now.
+    ensure_commit(shared, &common.rev)
+}
+
+fn ensure_commit(shared: &Checkout, rev: &str) -> Result<()> {
+    if rev_parse(&shared.dir, rev).is_none() {
+        git(
+            &shared.dir,
+            &["fetch", "--quiet", "--no-tags", "origin", rev],
+        )?;
+    }
+    Ok(())
+}
+
+/// Commits the consumer's lock with `common` at `head`, a commit that `shared`
+/// has.
+fn lock_common(
+    report: &Report,
+    target: &Checkout,
+    common: &Common,
+    shared: &Checkout,
+    head: &str,
+) -> Result<()> {
+    let input = common.input.as_str();
+    lock_entry(
+        &["write", "--input", input, "--rev", head],
+        &target.dir.join("flake.lock"),
+        &shared.dir,
+    )
+    .with_context(|| format!("{}: locking {input} at {}", target.name, short(head)))?;
+    let subject = format!("flake.lock: {input} at {}", short(head));
     git(
-        &c.dir,
-        &[
-            "commit",
-            "--quiet",
-            "-m",
-            &format!("swl: manifest for {}", names.join(", ")),
-            "--",
-            MANIFEST_FILE,
-        ],
+        &target.dir,
+        &["commit", "--quiet", "-m", &subject, "--", "flake.lock"],
     )?;
-    let mentions: Vec<String> = m
-        .inputs
-        .values()
-        .map(|e| MrRef::new(&e.repo, e.mr).mention())
-        .collect();
-    report.outcome(
-        Tone::Good,
-        format!(
-            "{}: committed {MANIFEST_FILE}: {}",
-            c.name,
-            mentions.join(", ")
+    report.section(&target.name);
+    report.outcome(Tone::Good, format!("{}: committed {subject}", target.name));
+    Ok(())
+}
+
+/// Makes the consumer's MR `mr` depend on the common MR `known`, else on the
+/// open one that has the commit it locks. A login that may not is no
+/// failure: CI's `swl ci link` does it.
+fn link(
+    report: &Report,
+    reader: &dyn PrReader,
+    writer: &dyn ForgeWriter,
+    mr: &MrRef,
+    rev: &str,
+    known: Option<u64>,
+) {
+    let on = || -> Result<Option<MrRef>> {
+        let at_head = || -> Result<Option<u64>> {
+            let open = reader.open_prs(COMMON_REPO)?.unwrap_or_default();
+            Ok(open.iter().find(|p| p.head_sha == rev).map(|p| p.number))
+        };
+        let number = match known.map_or_else(at_head, |n| Ok(Some(n)))? {
+            Some(n) => n,
+            None => match common_mr(reader, rev)? {
+                Holder::Mr(p) => p.number,
+                Holder::Master | Holder::Nothing => return Ok(None),
+            },
+        };
+        let on = MrRef::new(COMMON_REPO, number);
+        depend(reader, writer, mr, &on)?;
+        Ok(Some(on))
+    };
+    match on() {
+        Ok(Some(on)) => report.end(
+            Tone::Good,
+            format!("{}: depends on {}", mr.link(), on.mention()),
         ),
-    );
-    let mut fresh = publishable(c, &b.base_ref)?;
-    if let Some(info) = &b.agit {
-        fresh.pushed = info.head_sha == fresh.head;
-        fresh.agit = Some(info.clone());
+        Ok(None) => {}
+        Err(e) => report.end(
+            Tone::Plain,
+            format!(
+                "{}: its dependency on the common MR is not set here ({e:#}); CI's swl ci link \
+                 sets it",
+                mr.link()
+            ),
+        ),
     }
-    Ok(Some(fresh))
+}
+
+/// Publishes HEAD of `c`, a checkout of `repo` that is on no branch, as the
+/// branch `name`; the number of its MR, whose description ends with `extra`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_head(
+    report: &Report,
+    writer: &dyn ForgeWriter,
+    reader: &dyn PrReader,
+    repo: &str,
+    c: &Checkout,
+    name: &str,
+    base: &str,
+    extra: &str,
+) -> Result<u64> {
+    let mut branch = branch_at(c, name.to_string(), base)?;
+    agit_of_branch(c, repo, &mut branch, reader, writer)?;
+    publish_branch(report, writer, reader, repo, c, &branch, extra, true)
 }
 
 pub fn run(
@@ -777,7 +866,7 @@ pub fn run(
         .find(|c| c.name == consumer && c.is_consumer())
         .ok_or_else(|| anyhow!("no consumer checkout {consumer:?} in {}", ws.root.display()))?;
     let report = &Report::new("swl publish");
-    let switched = publish_switched::common_of(target, config)?;
+    let common = common_of(target, config)?;
     let lock = Lock::read(&target.dir)?;
     // input paths per shared checkout whose HEAD differs from the consumer's lock.
     let mut changed: BTreeMap<&str, (&Checkout, Vec<String>)> = BTreeMap::new();
@@ -816,13 +905,13 @@ pub fn run(
         fetch_base(checkout, base)?;
         let head = git(&checkout.dir, &["rev-parse", "HEAD"])?;
         if git_ok(&checkout.dir, &["merge-base", "--is-ancestor", &head, base]).is_some() {
-            let how = match &switched {
+            let how = match &common {
                 Some(common) if paths.contains(&common.input) => format!(
                     " (lock-entry write --input {} --repo {} --rev {head})",
                     common.input,
                     checkout.dir.display()
                 ),
-                _ => String::new(),
+                _ => ", which swl bump makes".to_string(),
             };
             report.section(&checkout.name);
             report.end(
@@ -834,6 +923,7 @@ pub fn run(
             );
             continue;
         }
+        refuse_swl_toml(checkout)?;
         if repo == COMMON_REPO {
             let running = running(&mut experiments, config, checkout)?;
             if let Some(under) = under_experiment(checkout, base, running)? {
@@ -846,8 +936,7 @@ pub fn run(
                     Tone::Plain,
                     format!(
                         "{}: HEAD is in {}, the running experiment {}, which {lock} the branch \
-                         itself, not a {MANIFEST_FILE} entry: none is written for {consumer}'s \
-                         {}; swl experiment promote lands its MR",
+                         itself: nothing to publish for {consumer}'s {}",
                         checkout.name,
                         under.remote_branch,
                         under.inputs_text(),
@@ -875,8 +964,7 @@ pub fn run(
             report.end(
                 Tone::Plain,
                 format!(
-                    "{consumer}: HEAD is in {}, the running experiment {}: nothing to publish; \
-                     swl experiment promote lands its MR",
+                    "{consumer}: HEAD is in {}, the running experiment {}: nothing to publish",
                     under.remote_branch,
                     under.inputs_text()
                 ),
@@ -889,142 +977,48 @@ pub fn run(
     refuse_merged(target, consumer, &consumer_branch, reader, writer)?;
     refuse_stacked(target, consumer, &consumer_branch, reader, writer)?;
     let consumer_agit = consumer_branch.agit.take();
-    match &switched {
-        Some(common) => {
-            for (checkout, _, paths, branch) in &shared {
-                publish_switched::check_shared(
-                    target,
-                    config.base_for(consumer),
-                    common,
-                    config,
-                    checkout,
-                    paths,
-                    &branch.head,
-                )?;
-            }
-        }
-        None => {
-            if let Some(e) = crate::check::lock_change(&target.dir, config.base_for(consumer))? {
-                bail!("{consumer}: {e}");
-            }
+    if let Some(common) = &common {
+        for (checkout, _, paths, branch) in &shared {
+            check_shared(
+                target,
+                config.base_for(consumer),
+                common,
+                config,
+                checkout,
+                paths,
+                &branch.head,
+            )?;
         }
     }
 
-    // A nested path (`common/zwanenzang`) is named in the swl.toml of the
-    // checkout published for its parent (common's), so that common's MR
-    // names the zwanenzang MR; those are published first.
-    let parent_of = |path: &str| -> Option<usize> {
-        let (parent, _) = path.rsplit_once('/')?;
-        shared
-            .iter()
-            .position(|(_, _, paths, _)| paths.iter().any(|p| p == parent))
-    };
-    let parents: Vec<Vec<Option<usize>>> = shared
-        .iter()
-        .map(|(_, _, paths, _)| paths.iter().map(|p| parent_of(p)).collect())
-        .collect();
-    let depth = |paths: &[String]| paths.iter().map(|p| p.matches('/').count()).max();
-    let mut order: Vec<usize> = (0..shared.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(depth(&shared[i].2)));
-    let mut nested: BTreeMap<usize, Vec<(String, Entry)>> = BTreeMap::new();
-
-    let mut manifest = Manifest::read(&target.dir)?.unwrap_or_default();
     let mut depends = String::new();
-    let mut entries = false;
     let mut common_mr = None;
-    for i in order {
-        let (checkout, repo, paths, branch) = &shared[i];
-        let own = nested.remove(&i).unwrap_or_default();
-        let fresh = match own.is_empty() {
-            true => None,
-            false => own_manifest(report, checkout, branch, &own)?,
-        };
-        let branch = fresh.as_ref().unwrap_or(branch);
+    for (checkout, repo, paths, branch) in &shared {
         let extra = format!("\nUsed by {consumer} as {}.\n", paths.join(", "));
-        // The consumer's MR waits for a common MR that merges on its own.
-        let locks = switched.as_ref().filter(|c| paths.contains(&c.input));
-        let draft = locks.is_none();
         let mr = publish_branch(
-            report, writer, reader, repo, checkout, branch, draft, &extra, false,
+            report, writer, reader, repo, checkout, branch, &extra, false,
         )?;
-        if let Some(common) = locks {
-            publish_switched::lock_common(report, target, common, checkout, &branch.head)?;
-            common_mr = Some(mr);
-        }
-        for (p, parent) in paths.iter().zip(&parents[i]) {
-            depends.push_str(&format!("- {repo}#{mr} ({p})\n"));
-            let entry = Entry {
-                repo: repo.to_string(),
-                mr,
-            };
-            if !p.contains('/') {
-                if locks.is_some() {
-                    continue;
-                }
-                entries = true;
-                manifest.inputs.insert(p.clone(), entry);
-                continue;
+        match common.as_ref().filter(|c| paths.contains(&c.input)) {
+            Some(common) => {
+                lock_common(report, target, common, checkout, &branch.head)?;
+                common_mr = Some(mr);
             }
-            let (parent_path, rest) = p.rsplit_once('/').expect("a nested path");
-            match parent {
-                Some(j) => nested.entry(*j).or_default().push((rest.to_string(), entry)),
-                None => report.warn(format!(
-                    "warning: {}: no {MANIFEST_FILE} entry is written for {p}: a consumer names                      only the MR of {parent_path}, whose checkout has nothing to publish here;                      land {repo}#{mr} with swl land {repo}#{mr}",
-                    checkout.name
-                )),
-            }
-        }
-    }
-    // Only published entries are written; an existing file is otherwise left
-    // as it is.
-    if entries && manifest.write(&target.dir)? {
-        let names: Vec<String> = manifest
-            .inputs
-            .values()
-            .map(|e| format!("{}#{}", e.repo, e.mr))
-            .collect();
-        git(&target.dir, &["add", "--", MANIFEST_FILE])?;
-        git(
-            &target.dir,
-            &[
-                "commit",
-                "--quiet",
-                "-m",
-                &format!("swl: manifest for {}", names.join(", ")),
-                "--",
-                MANIFEST_FILE,
-            ],
-        )?;
-        let mut seen = Vec::new();
-        let mentions: Vec<String> = manifest
-            .inputs
-            .values()
-            .map(|e| {
-                let mr = MrRef::new(&e.repo, e.mr);
-                match seen.contains(&mr) {
-                    true => mr.link(),
-                    false => {
-                        let mention = mr.mention();
-                        seen.push(mr);
-                        mention
-                    }
-                }
-            })
-            .collect();
-        report.section(consumer);
-        report.outcome(
-            Tone::Good,
-            format!(
-                "{consumer}: committed {MANIFEST_FILE}: {}",
-                mentions.join(", ")
+            None => report.end(
+                Tone::Plain,
+                format!(
+                    "{}: {COMMON_REPO}'s flake.lock is unchanged: once {} has merged, swl bump \
+                     moves it",
+                    checkout.name,
+                    MrRef::new(*repo, mr).link()
+                ),
             ),
-        );
-    } else if !manifest.is_empty() {
-        report.section(consumer);
-        report.step(format!("{consumer}: {MANIFEST_FILE} is current"));
+        }
+        for p in paths {
+            depends.push_str(&format!("- {repo}#{mr} ({p})\n"));
+        }
     }
 
-    // Again, now that the manifest commit may be on top.
+    // Again, now that the lock's commit may be on top.
     let mut consumer_branch = publishable(target, config.base_for(consumer))?;
     if let Some(info) = consumer_agit {
         consumer_branch.pushed = info.head_sha == consumer_branch.head;
@@ -1053,10 +1047,8 @@ pub fn run(
     }
     let extra = if depends.is_empty() {
         String::new()
-    } else if switched.is_some() {
-        format!("\nDepends on:\n{depends}")
     } else {
-        format!("\nDepends on (see {MANIFEST_FILE}):\n{depends}")
+        format!("\nDepends on:\n{depends}")
     };
     let mr = publish_branch(
         report,
@@ -1065,13 +1057,12 @@ pub fn run(
         consumer,
         target,
         &consumer_branch,
-        false,
         &extra,
-        switched.is_none(),
+        common.is_none(),
     )?;
-    if let Some(common) = publish_switched::common_of(target, config)? {
+    if let Some(common) = common_of(target, config)? {
         let mr = MrRef::new(consumer, mr);
-        publish_switched::link(report, reader, writer, &mr, &common.rev, common_mr);
+        link(report, reader, writer, &mr, &common.rev, common_mr);
     }
     Ok(())
 }
@@ -1096,20 +1087,19 @@ mod tests {
 
     #[test]
     fn title_and_body_name_the_branch_ticket_without_zero_padding() {
-        let (title, body) =
-            compose_title_and_body("sl-0349-foo", &["swl: a", "swl: b"], "", "swl publish");
+        let (title, body) = compose_title_and_body("sl-0349-foo", &["swl: a", "swl: b"], "");
         assert_eq!(title, "SL-349: swl: a");
         assert_eq!(
             body,
-            "Ticket: SL-349\n\n- swl: a\n- swl: b\n\nOpened by `swl publish`.\n"
+            "Ticket: SL-349\n\n- swl: a\n- swl: b\n\nOpened by swl.\n"
         );
     }
 
     #[test]
     fn title_and_body_are_the_commits_alone_without_a_ticket() {
-        let (title, body) = compose_title_and_body("feature", &["swl: a"], "", "swl publish");
+        let (title, body) = compose_title_and_body("feature", &["swl: a"], "");
         assert_eq!(title, "swl: a");
-        assert_eq!(body, "- swl: a\n\nOpened by `swl publish`.\n");
+        assert_eq!(body, "- swl: a\n\nOpened by swl.\n");
     }
 
     #[test]
@@ -1124,7 +1114,7 @@ mod tests {
             "foo: bar (sl-00349)",
             "x (SL-3490, SL-349)",
         ] {
-            let (title, body) = compose_title_and_body("sl-0349-foo", &[subject], "", "o");
+            let (title, body) = compose_title_and_body("sl-0349-foo", &[subject], "");
             assert_eq!(title, subject);
             assert!(body.starts_with("Ticket: SL-349\n"), "{body}");
         }
@@ -1137,17 +1127,14 @@ mod tests {
             "xSL-349",
             "x SL-349a",
         ] {
-            let (title, _) = compose_title_and_body("sl-0349-foo", &[subject], "", "o");
+            let (title, _) = compose_title_and_body("sl-0349-foo", &[subject], "");
             assert_eq!(title, format!("SL-349: {subject}"));
         }
     }
 
     #[test]
-    fn title_skips_the_manifest_commit_and_falls_back_to_the_branch() {
-        let subjects = ["swl: manifest for swan-lake-common#1", "consumer: x"];
-        let (title, _) = compose_title_and_body("feature/SL-7-x", &subjects, "", "o");
-        assert_eq!(title, "SL-7: consumer: x");
-        let (title, _) = compose_title_and_body("sl-0007-x", &[], "", "o");
+    fn title_falls_back_to_the_branch() {
+        let (title, _) = compose_title_and_body("sl-0007-x", &[], "");
         assert_eq!(title, "sl-0007-x");
     }
 }

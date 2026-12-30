@@ -10,7 +10,7 @@
 pub mod github;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -38,10 +38,9 @@ pub const ZW_FLAKE: &str = r#"{
 }
 "#;
 
-/// The consumer pins common's promotion branch `current`, like
-/// `swan-lake-current`, as `lib`.
+/// The consumer declares common at its master, as `lib`.
 pub const CONSUMER_FLAKE: &str = r#"{
-  inputs.lib.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  inputs.lib.url = "github:binarin/swan-lake-common/master";
   outputs = { self, lib, ... }: {
     value = builtins.readFile ./value.txt + "+" + lib.value;
   };
@@ -51,8 +50,8 @@ pub const CONSUMER_FLAKE: &str = r#"{
 /// The consumer with an experiment input of common, `common-next`, at
 /// common's branch `next`, besides `lib`.
 pub const NEXT_FLAKE: &str = r#"{
-  inputs.lib.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
-  inputs.common-next.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=next";
+  inputs.lib.url = "github:binarin/swan-lake-common/master";
+  inputs.common-next.url = "github:binarin/swan-lake-common/next";
   outputs = { self, lib, ... }: {
     value = builtins.readFile ./value.txt + "+" + lib.value;
   };
@@ -88,48 +87,13 @@ pub struct Seen {
     pub body: String,
 }
 
-/// What the fake answers to the next merge request of an MR. Without one
-/// programmed it answers as Forgejo 17 does: a request with
-/// `merge_when_checks_succeed` is scheduled ([`MergeReply::Schedule`]), also
-/// when the checks are green already; one without merges now, as Forgejo's
-/// merge does, which deletes a pending schedule.
-#[derive(Clone, Debug)]
-pub enum MergeReply {
-    /// Merges now, as Forgejo's fast-forward-only merge does: the base
-    /// branch moves to the head, the head branch is deleted (unless the
-    /// request keeps it, `delete_branch_after_merge: false`), the MR is
-    /// merged. 409 when the head is not the asked `head_commit_id`; 500
-    /// with an empty message, as Forgejo 17 answers, when it is not a
-    /// fast-forward of master.
-    MergeNow,
-    /// 201: scheduled to merge when checks succeed (409 "already scheduled"
-    /// when it is). As on Forgejo, only a later status event
-    /// ([`FakeApi::set_status`] with `success`) merges it; checks green
-    /// already leave it scheduled.
-    Schedule,
-    /// Scheduled as [`MergeReply::Schedule`], while the head's checks turn
-    /// green without a status event that would merge it: the race of CI
-    /// finishing as the merge is scheduled.
-    ScheduleAsChecksTurnGreen,
-    /// Master gets a new commit, then the merge is answered as
-    /// [`MergeReply::MergeNow`]: the race of the base moving as the merge is
-    /// requested.
-    BaseMovesFirst,
-    /// Any other answer.
-    Status(u16, String),
-}
-
 /// GET responses by path; anything else is 404. Paths under a private repo
 /// answer only with `Authorization: token TOKEN`, as Forgejo does; any other
 /// token is a 401. Writes (`PATCH .../pulls/N` for the title, the body and
-/// the state, `POST
-/// .../pulls` to open an MR, `POST .../pulls/N/merge`, `DELETE
-/// .../pulls/N/merge` to cancel a scheduled merge) need the token, and
-/// merges answer as programmed with [`FakeApi::on_merge`]; marking an MR
-/// merged by hand (`manually-merged`) answers as Forgejo does. Actions runs
-/// ([`FakeApi::add_run`]) are listed (`GET .../actions/runs`) and cancelled
-/// (`POST .../actions/runs/{id}/cancel`) as Forgejo 17 does. Jobs
-/// ([`FakeApi::set_job`]) can be read and rerun too.
+/// the state, `POST .../pulls` to open an MR) need the token; the merge
+/// call is a 404. Actions runs ([`FakeApi::add_run`]) are listed (`GET
+/// .../actions/runs`), and jobs ([`FakeApi::set_job`]) read and rerun, as
+/// Forgejo 17 does.
 #[derive(Clone, Default)]
 pub struct FakeApi {
     pub port: u16,
@@ -137,44 +101,23 @@ pub struct FakeApi {
     pub private: Arc<Mutex<BTreeSet<String>>>,
     pub seen_auth: SeenAuth,
     pub requests: Arc<Mutex<Vec<Seen>>>,
-    pub merge_replies: Arc<Mutex<BTreeMap<String, VecDeque<MergeReply>>>>,
-    /// The MRs (API paths) whose merge is scheduled for when checks succeed.
-    pub scheduled: Arc<Mutex<BTreeSet<String>>>,
-    /// The MRs (API paths) whose merge, now or scheduled, keeps their head
-    /// branch: requested with `delete_branch_after_merge: false`.
-    pub keep_branch: Arc<Mutex<BTreeSet<String>>>,
     /// The forge's bare repos, `<forge>/binarin/<repo>`, for merges and,
     /// with `follow_pull_refs`, the heads of open MRs.
     pub forge: Arc<Mutex<Option<PathBuf>>>,
     pub follow_pull_refs: Arc<Mutex<bool>>,
     /// Repos whose reads answer this HTTP status, with [`FakeApi::fail_reads`].
     pub failing: Arc<Mutex<BTreeMap<String, u16>>>,
-    /// The paths whose next reads answer 500, and how many of them, with
-    /// [`FakeApi::fail_next_reads`].
-    pub failing_next: Arc<Mutex<BTreeMap<String, usize>>>,
     /// The MRs (API paths) that the list of open MRs leaves out, with
     /// [`FakeApi::unlist_until_open`].
     pub unlisted: Arc<Mutex<BTreeSet<String>>>,
     /// The MRs (API paths) that the user may not close, with
     /// [`FakeApi::refuse_close`].
     pub unclosable: Arc<Mutex<BTreeSet<String>>>,
-    /// The MRs (API paths) whose reopening answers 500, with
-    /// [`FakeApi::fail_reopen`].
-    pub unreopenable: Arc<Mutex<BTreeSet<String>>>,
-    /// The repos whose settings do not allow marking an MR merged by hand,
-    /// with [`FakeApi::refuse_manual_merge`].
-    pub no_manual_merge: Arc<Mutex<BTreeSet<String>>>,
-    /// The MRs (API paths) whose next markings answer 409, and how many of
-    /// them, with [`FakeApi::lag_manual_merge`].
-    pub lagging_manual_merge: Arc<Mutex<BTreeMap<String, usize>>>,
     /// The Actions runs of each repo, as the API lists them.
     pub runs: Arc<Mutex<BTreeMap<String, Vec<serde_json::Value>>>>,
-    /// The repos whose runs the user may not cancel, with
-    /// [`FakeApi::refuse_cancel`].
-    pub uncancellable: Arc<Mutex<BTreeSet<String>>>,
-    /// Repos whose list of runs answers this HTTP status, with
-    /// [`FakeApi::fail_run_lists`].
-    pub failing_run_lists: Arc<Mutex<BTreeMap<String, u16>>>,
+    /// The repos whose jobs the user may not rerun, with
+    /// [`FakeApi::refuse_rerun`].
+    pub unrerunnable: Arc<Mutex<BTreeSet<String>>>,
     /// How long the answer to a GET of a path takes, with
     /// [`FakeApi::delay`].
     pub delays: Arc<Mutex<BTreeMap<String, std::time::Duration>>>,
@@ -269,15 +212,6 @@ pub fn mr_run(id: u64, workflow: &str, status: &str, n: u64, sha: &str) -> serde
         "prettyref": format!("#{n}"),
         "commit_sha": sha,
     })
-}
-
-/// [`mr_run`] started by a push to the MR's branch (`synchronize`):
-/// listed as a `pull_request` run, but, as on Forgejo 17, not matched by
-/// the list's `event=pull_request` filter.
-pub fn mr_sync_run(id: u64, workflow: &str, status: &str, n: u64, sha: &str) -> serde_json::Value {
-    let mut run = mr_run(id, workflow, status, n, sha);
-    run["trigger_event"] = "pull_request_sync".into();
-    run
 }
 
 /// A URL path segment percent-decoded, as Forgejo routes it.
@@ -497,12 +431,6 @@ impl FakeApi {
         if let Some(code) = self.failing.lock().unwrap().get(&repo) {
             return (format!("{code} Failing"), r#"{"message":"failing"}"#.into());
         }
-        if let Some(left) = self.failing_next.lock().unwrap().get_mut(path)
-            && *left > 0
-        {
-            *left -= 1;
-            return ("500 Failing".into(), r#"{"message":"failing"}"#.into());
-        }
         let allowed = !self.private.lock().unwrap().contains(&repo) || good;
         // Like Forgejo, a commit without statuses has an empty
         // combined status, not a 404.
@@ -519,9 +447,6 @@ impl FakeApi {
             .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/actions/runs?"))
             .filter(|_| allowed)
         {
-            if let Some(code) = self.failing_run_lists.lock().unwrap().get(&repo) {
-                return (format!("{code} Failing"), r#"{"message":"failing"}"#.into());
-            }
             return ("200 OK".into(), self.list_runs(&repo, query));
         }
         if let Some((base, head)) = path
@@ -733,7 +658,8 @@ impl FakeApi {
         serde_json::Value::Array(page).to_string()
     }
 
-    /// `GET .../actions/runs?event=E&head_sha=S&workflow_id=W&status=T&run_number=N&limit=L&page=P`:
+    /// `GET
+    /// .../actions/runs?event=E&head_sha=S&workflow_id=W&status=T&run_number=N&limit=L&page=P`:
     /// the runs that match the filters given, newest first, paged.
     fn list_runs(&self, repo: &str, query: &str) -> String {
         let param = |k: &str| {
@@ -781,33 +707,6 @@ impl FakeApi {
             .take(limit)
             .collect();
         serde_json::json!({ "total_count": total, "workflow_runs": page }).to_string()
-    }
-
-    /// `POST .../actions/runs/{id}/cancel`: 204, also for a finished run,
-    /// which stays as it is; 404 without such a run; 403 in a repo of
-    /// [`FakeApi::refuse_cancel`].
-    fn cancel_run(&self, repo: &str, id: &str) -> (String, String) {
-        if self.uncancellable.lock().unwrap().contains(repo) {
-            return (
-                "403 Forbidden".into(),
-                r#"{"message":"user does not have permission to cancel the run"}"#.into(),
-            );
-        }
-        let id: u64 = id.parse().unwrap_or(0);
-        let mut runs = self.runs.lock().unwrap();
-        let run = runs
-            .get_mut(repo)
-            .and_then(|runs| runs.iter_mut().find(|r| r["id"] == id));
-        let Some(run) = run else {
-            return ("404 Not Found".into(), r#"{"message":"not found"}"#.into());
-        };
-        if !matches!(
-            run["status"].as_str(),
-            Some("success" | "failure" | "cancelled" | "skipped")
-        ) {
-            run["status"] = "cancelled".into();
-        }
-        ("204 No Content".into(), String::new())
     }
 
     /// `GET .../pulls/{base}/{head}`: an MR from the branch `head` (its
@@ -891,12 +790,6 @@ impl FakeApi {
                         r#"{"message":"user should have permission to edit pull request"}"#.into(),
                     );
                 }
-                if state == "open" && self.unreopenable.lock().unwrap().contains(path) {
-                    return (
-                        "500 Internal Server Error".into(),
-                        r#"{"message":"internal error"}"#.into(),
-                    );
-                }
                 v["state"] = state.into();
             }
             if let Some(title) = req["title"].as_str() {
@@ -913,117 +806,16 @@ impl FakeApi {
             return self.open_pr(repo, &req);
         }
         if let Some(id) = path
-            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/actions/runs/"))
-            .and_then(|r| r.strip_suffix("/cancel"))
-            .filter(|_| method == "POST")
-        {
-            return self.cancel_run(repo, id);
-        }
-        if let Some(id) = path
             .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/actions/jobs/"))
             .and_then(|r| r.strip_suffix("/rerun"))
             .filter(|_| method == "POST")
         {
             return self.rerun_job(repo, id);
         }
-        if path
-            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/issues/"))
-            .and_then(|r| r.strip_suffix("/comments"))
-            .is_some_and(|n| n.parse::<u64>().is_ok())
-            && method == "POST"
-        {
-            return (
-                "201 Created".into(),
-                serde_json::json!({ "id": 1, "body": req["body"] }).to_string(),
-            );
-        }
         if let Some(n) = dependencies_of(path, repo).filter(|_| method == "POST") {
             return self.add_dependency(repo, n, &req);
         }
-        let Some(pr_path) = path.strip_suffix("/merge") else {
-            return not_found();
-        };
-        let message = |code: u16, text: &str, msg: &str| {
-            (
-                format!("{code} {text}"),
-                serde_json::json!({ "message": msg }).to_string(),
-            )
-        };
-        if method == "DELETE" {
-            return match self.scheduled.lock().unwrap().remove(pr_path) {
-                true => ("204 No Content".into(), String::new()),
-                false => not_found(),
-            };
-        }
-        if method != "POST" {
-            return not_found();
-        }
-        if req["Do"] == "manually-merged" {
-            return self.mark_merged(pr_path, repo, req["MergeCommitID"].as_str().unwrap_or(""));
-        }
-        if req["delete_branch_after_merge"] == false {
-            self.keep_branch.lock().unwrap().insert(pr_path.to_string());
-        }
-        let reply = self
-            .merge_replies
-            .lock()
-            .unwrap()
-            .get_mut(pr_path)
-            .and_then(VecDeque::pop_front)
-            .unwrap_or(if req["merge_when_checks_succeed"] == true {
-                MergeReply::Schedule
-            } else {
-                MergeReply::MergeNow
-            });
-        match reply {
-            MergeReply::Schedule => {
-                if self.scheduled.lock().unwrap().insert(pr_path.to_string()) {
-                    ("201 Created".into(), String::new())
-                } else {
-                    message(
-                        409,
-                        "Conflict",
-                        "pull request is already scheduled to auto merge when checks succeed",
-                    )
-                }
-            }
-            MergeReply::ScheduleAsChecksTurnGreen => {
-                self.scheduled.lock().unwrap().insert(pr_path.to_string());
-                if let Some(head) = self.head(pr_path, repo) {
-                    self.set_status_without_event(repo, &head, "success");
-                }
-                ("201 Created".into(), String::new())
-            }
-            MergeReply::BaseMovesFirst => {
-                let forge = self
-                    .forge
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .expect("the forge is set");
-                let dir = forge.join("binarin").join(repo);
-                let moved = git_in(
-                    &dir,
-                    &[
-                        "-c",
-                        "user.name=fake forge",
-                        "-c",
-                        "user.email=forge@example.org",
-                        "commit-tree",
-                        "master^{tree}",
-                        "-p",
-                        "master",
-                        "-m",
-                        "moved",
-                    ],
-                )
-                .unwrap();
-                git_in(&dir, &["update-ref", "refs/heads/master", &moved]).unwrap();
-                self.merge_pr(pr_path, repo, req["head_commit_id"].as_str())
-            }
-            MergeReply::Status(code, msg) => message(code, "Status", &msg),
-            MergeReply::MergeNow => self.merge_pr(pr_path, repo, req["head_commit_id"].as_str()),
-        }
+        not_found()
     }
 
     /// Opens an MR as Forgejo's `POST /repos/{owner}/{repo}/pulls` does: the
@@ -1097,30 +889,13 @@ impl FakeApi {
         ("201 Created".into(), body)
     }
 
-    /// The head of the MR at the API path `pr_path`, as the forge has it.
-    fn head(&self, pr_path: &str, repo: &str) -> Option<String> {
-        let pr = self.responses.lock().unwrap().get(pr_path).cloned()?;
-        let v: serde_json::Value = serde_json::from_str(&self.live(pr_path, repo, pr)).ok()?;
-        v["head"]["sha"].as_str().map(str::to_string)
-    }
-
-    /// Merges the MR at the API path `pr_path` by fast-forward, as Forgejo
-    /// does; with `expected`, only at that head.
-    fn merge_pr(&self, pr_path: &str, repo: &str, expected: Option<&str>) -> (String, String) {
-        let message = |code: u16, text: &str, msg: &str| {
-            (
-                format!("{code} {text}"),
-                serde_json::json!({ "message": msg }).to_string(),
-            )
-        };
-        let Some(pr) = self.responses.lock().unwrap().get(pr_path).cloned() else {
-            return message(404, "Not Found", "not found");
-        };
-        let mut v: serde_json::Value = serde_json::from_str(&self.live(pr_path, repo, pr)).unwrap();
-        let head = v["head"]["sha"].as_str().unwrap_or("").to_string();
-        if expected.is_some_and(|e| e != head) {
-            return message(409, "Conflict", "head out of date");
-        }
+    /// The owner merges `repo#n` with the forge's merge button, as a
+    /// fast-forward, and its branch goes.
+    pub fn merge(&self, repo: &str, n: u64) {
+        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
+        let pr = self.responses.lock().unwrap()[&path].clone();
+        let mut v: serde_json::Value = serde_json::from_str(&self.live(&path, repo, pr)).unwrap();
+        let head = v["head"]["sha"].as_str().unwrap().to_string();
         let forge = self
             .forge
             .lock()
@@ -1128,89 +903,16 @@ impl FakeApi {
             .clone()
             .expect("the forge is set");
         let dir = forge.join("binarin").join(repo);
-        if git_in(&dir, &["merge-base", "--is-ancestor", "master", &head]).is_none() {
-            // Forgejo 17's answer to a fast-forward-only merge it cannot do.
-            return message(500, "Internal Server Error", "");
-        }
+        git_in(&dir, &["merge-base", "--is-ancestor", "master", &head]).expect("a fast-forward");
         git_in(&dir, &["update-ref", "refs/heads/master", &head]).unwrap();
-        let n = v["number"].clone();
-        if !self.keep_branch.lock().unwrap().contains(pr_path) {
-            if let Some(branch) = v["head"]["ref"].as_str() {
-                git_in(&dir, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
-            }
-            v["head"]["ref"] = format!("refs/pull/{n}/head").into();
+        if let Some(branch) = v["head"]["ref"].as_str() {
+            git_in(&dir, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
         }
+        v["head"]["ref"] = format!("refs/pull/{n}/head").into();
         v["state"] = "closed".into();
         v["merged"] = true.into();
         v["merge_commit_sha"] = head.into();
-        self.responses
-            .lock()
-            .unwrap()
-            .insert(pr_path.to_string(), v.to_string());
-        self.scheduled.lock().unwrap().remove(pr_path);
-        ("200 OK".into(), String::new())
-    }
-
-    /// Marks the MR at the API path `pr_path` merged by hand at `commit`, as
-    /// Forgejo's `manually-merged` does: 405 for a merged MR, or in a repo
-    /// whose settings do not allow it; 404 for a closed one; 409 (with `{}`)
-    /// when master does not have the commit. The schedule goes, the branch
-    /// stays.
-    fn mark_merged(&self, pr_path: &str, repo: &str, commit: &str) -> (String, String) {
-        let message = |code: &str, msg: &str| {
-            (
-                code.to_string(),
-                serde_json::json!({ "message": msg }).to_string(),
-            )
-        };
-        let Some(pr) = self.responses.lock().unwrap().get(pr_path).cloned() else {
-            return message("404 Not Found", "not found");
-        };
-        let mut v: serde_json::Value = serde_json::from_str(&self.live(pr_path, repo, pr)).unwrap();
-        if v["merged"] == true {
-            return message("405 Method Not Allowed", "PR already merged");
-        }
-        if v["state"] != "open" {
-            return message("404 Not Found", "not found");
-        }
-        if self.no_manual_merge.lock().unwrap().contains(repo) {
-            return message(
-                "405 Method Not Allowed",
-                "manually-merged is not allowed an allowed merge style for this repository",
-            );
-        }
-        let forge = self
-            .forge
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the forge is set");
-        let dir = forge.join("binarin").join(repo);
-        let lagging = {
-            let mut lagging = self.lagging_manual_merge.lock().unwrap();
-            match lagging.get_mut(pr_path) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    true
-                }
-                _ => false,
-            }
-        };
-        if lagging
-            || commit.len() != 40
-            || git_in(&dir, &["merge-base", "--is-ancestor", commit, "master"]).is_none()
-        {
-            return ("409 Conflict".into(), "{}".into());
-        }
-        v["state"] = "closed".into();
-        v["merged"] = true.into();
-        v["merge_commit_sha"] = commit.into();
-        self.responses
-            .lock()
-            .unwrap()
-            .insert(pr_path.to_string(), v.to_string());
-        self.scheduled.lock().unwrap().remove(pr_path);
-        ("200 OK".into(), String::new())
+        self.responses.lock().unwrap().insert(path, v.to_string());
     }
 
     fn list_dependencies(&self, of: &str) -> String {
@@ -1248,26 +950,6 @@ impl FakeApi {
         ("201 Created".into(), "{}".into())
     }
 
-    /// The next `times` markings of `repo`'s MR `n` merged by hand answer
-    /// 409, as Forgejo does while it does not find the commit in master yet.
-    pub fn lag_manual_merge(&self, repo: &str, n: u64, times: usize) {
-        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
-        self.lagging_manual_merge
-            .lock()
-            .unwrap()
-            .insert(path, times);
-    }
-
-    /// Marking an MR of `repo` merged by hand is refused (405), as with
-    /// "Allow manual merge" off in its settings.
-    pub fn refuse_manual_merge(&self, repo: &str, refused: bool) {
-        let mut repos = self.no_manual_merge.lock().unwrap();
-        match refused {
-            true => repos.insert(repo.to_string()),
-            false => repos.remove(repo),
-        };
-    }
-
     pub fn base(&self) -> String {
         format!("http://127.0.0.1:{}/api/v1", self.port)
     }
@@ -1283,30 +965,6 @@ impl FakeApi {
     /// Every read (GET) of `repo` answers `code`, as a broken forge does.
     pub fn fail_reads(&self, repo: &str, code: u16) {
         self.failing.lock().unwrap().insert(repo.to_string(), code);
-    }
-
-    /// The next `count` reads (GET) of `path` (below `/api/v1/`) answer 500,
-    /// as a forge that fails now and then does.
-    pub fn fail_next_reads(&self, path: &str, count: usize) {
-        self.failing_next
-            .lock()
-            .unwrap()
-            .insert(format!("/api/v1/{path}"), count);
-    }
-
-    /// The branch protection of `repo`'s `branch` requires the status
-    /// contexts `contexts` (globs), as `GET .../branches/{branch}` says.
-    pub fn protect_branch(&self, repo: &str, branch: &str, contexts: &[&str]) {
-        let body = serde_json::json!({
-            "name": branch,
-            "protected": true,
-            "enable_status_check": true,
-            "status_check_contexts": contexts,
-        });
-        self.responses.lock().unwrap().insert(
-            format!("/api/v1/repos/binarin/{repo}/branches/{branch}"),
-            body.to_string(),
-        );
     }
 
     /// The list of open MRs leaves `repo#n` out until the next request to
@@ -1326,14 +984,6 @@ impl FakeApi {
             true => unclosable.insert(path),
             false => unclosable.remove(&path),
         };
-    }
-
-    /// Reopening `repo#n` fails (500), as a broken forge answers.
-    pub fn fail_reopen(&self, repo: &str, n: u64) {
-        self.unreopenable
-            .lock()
-            .unwrap()
-            .insert(format!("/api/v1/repos/binarin/{repo}/pulls/{n}"));
     }
 
     /// Adds an Actions run of `repo` ([`mr_run`]).
@@ -1377,9 +1027,9 @@ impl FakeApi {
 
     /// `POST .../actions/jobs/{id}/rerun`: 204, and the job waits for a
     /// runner; 400 for one that has not finished; 403 in a repo of
-    /// [`FakeApi::refuse_cancel`].
+    /// [`FakeApi::refuse_rerun`].
     fn rerun_job(&self, repo: &str, id: &str) -> (String, String) {
-        if self.uncancellable.lock().unwrap().contains(repo) {
+        if self.unrerunnable.lock().unwrap().contains(repo) {
             return ("403 Forbidden".into(), r#"{"message":"forbidden"}"#.into());
         }
         let path = format!("/api/v1/repos/binarin/{repo}/actions/jobs/{id}");
@@ -1404,64 +1054,17 @@ impl FakeApi {
         ("204 No Content".into(), String::new())
     }
 
-    /// The status of `repo`'s run `id`.
-    pub fn run_status(&self, repo: &str, id: u64) -> String {
-        self.runs.lock().unwrap()[repo]
-            .iter()
-            .find(|r| r["id"] == id)
-            .and_then(|r| r["status"].as_str())
-            .unwrap_or_else(|| panic!("no run {id} in {repo}"))
-            .to_string()
-    }
-
-    /// Every list of `repo`'s runs answers `code`; its other reads do not.
-    pub fn fail_run_lists(&self, repo: &str, code: u16) {
-        self.failing_run_lists
-            .lock()
-            .unwrap()
-            .insert(repo.to_string(), code);
-    }
-
-    /// Cancelling the runs of `repo` and rerunning their jobs is refused (403).
-    pub fn refuse_cancel(&self, repo: &str, refused: bool) {
-        let mut repos = self.uncancellable.lock().unwrap();
+    /// Rerunning the jobs of `repo`'s runs is refused (403).
+    pub fn refuse_rerun(&self, repo: &str, refused: bool) {
+        let mut repos = self.unrerunnable.lock().unwrap();
         match refused {
             true => repos.insert(repo.to_string()),
             false => repos.remove(repo),
         };
     }
 
-    /// The requests about Actions runs: `METHOD path`.
-    pub fn run_requests(&self) -> Vec<String> {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.path.contains("/actions/runs"))
-            .map(|r| format!("{} {}", r.method, r.path))
-            .collect()
-    }
-
     pub fn make_private(&self, repo: &str) {
         self.private.lock().unwrap().insert(repo.to_string());
-    }
-
-    /// The answers to the next merge requests of `repo#n`, in order.
-    pub fn on_merge(&self, repo: &str, n: u64, replies: &[MergeReply]) {
-        self.merge_replies
-            .lock()
-            .unwrap()
-            .entry(format!("/api/v1/repos/binarin/{repo}/pulls/{n}"))
-            .or_default()
-            .extend(replies.iter().cloned());
-    }
-
-    /// Whether `repo#n`'s merge is scheduled.
-    pub fn is_scheduled(&self, repo: &str, n: u64) -> bool {
-        self.scheduled
-            .lock()
-            .unwrap()
-            .contains(&format!("/api/v1/repos/binarin/{repo}/pulls/{n}"))
     }
 
     /// The requests other than GET: `METHOD path body`.
@@ -1514,17 +1117,6 @@ impl FakeApi {
             .insert(path, body.to_string());
     }
 
-    /// The state of MR `n` as the API says it: `open`, `merged` or `closed`.
-    pub fn pr_state(&self, repo: &str, n: u64) -> String {
-        let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
-        let v: serde_json::Value =
-            serde_json::from_str(&self.responses.lock().unwrap()[&path]).unwrap();
-        match (v["merged"] == true, v["state"].as_str()) {
-            (true, _) => "merged".into(),
-            (false, state) => state.unwrap_or("").to_string(),
-        }
-    }
-
     /// The title of MR `n`, set with [`FakeApi::set_pr`] before.
     pub fn set_pr_title(&self, repo: &str, n: u64, title: &str) {
         let path = format!("/api/v1/repos/binarin/{repo}/pulls/{n}");
@@ -1546,52 +1138,19 @@ impl FakeApi {
         *pr = v.to_string();
     }
 
-    /// A new commit status of `sha`, which becomes its combined status:
-    /// `pending`, `success`, `failure`. As on Forgejo, the status event of a
-    /// `success` merges the MRs at that head whose merge is scheduled.
+    /// The combined commit status of `sha`: `pending`, `success`, `failure`.
     pub fn set_status(&self, repo: &str, sha: &str, state: &str) {
-        self.set_status_without_event(repo, sha, state);
-        if state != "success" {
-            return;
-        }
-        let prefix = format!("/api/v1/repos/binarin/{repo}/pulls/");
-        let due: Vec<String> = self
-            .scheduled
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|p| p.starts_with(&prefix))
-            .cloned()
-            .collect();
-        for pr_path in due {
-            if self.head(&pr_path, repo).as_deref() == Some(sha) {
-                self.merge_pr(&pr_path, repo, Some(sha));
-            }
-        }
-    }
-
-    /// The combined commit status of `sha`, without the status event that
-    /// would start a scheduled merge.
-    pub fn set_status_without_event(&self, repo: &str, sha: &str, state: &str) {
-        let body = serde_json::json!({
-            "state": state,
-            "sha": sha,
-            "total_count": 1,
-            "statuses": [{ "status": state, "context": "ci" }],
-        });
-        self.responses.lock().unwrap().insert(
-            format!("/api/v1/repos/binarin/{repo}/commits/{sha}/status"),
-            body.to_string(),
-        );
+        self.set_statuses(repo, sha, &[("ci", state)]);
     }
 
     /// The commit statuses of `sha`, `(context, state)` each, the combined
-    /// one `failure` if any fails, else `success`.
+    /// one `failure` if any fails, `pending` if any is, else `success`.
     pub fn set_statuses(&self, repo: &str, sha: &str, statuses: &[(&str, &str)]) {
-        let combined = match statuses.iter().all(|(_, s)| *s == "success") {
-            true => "success",
-            false => "failure",
-        };
+        let any = |state: &str| statuses.iter().any(|(_, s)| *s == state);
+        let combined = ["failure", "pending"]
+            .into_iter()
+            .find(|s| any(s))
+            .unwrap_or("success");
         let body = serde_json::json!({
             "state": combined,
             "sha": sha,
@@ -1743,14 +1302,9 @@ done
 /// A fake `direnv` that logs its calls.
 const FAKE_DIRENV: &str = "#!/bin/sh\necho \"$*\" >> \"$DIRENV_LOG\"\n";
 
-/// A fake `notify-send` that logs its calls, a line each, without the
-/// `--app-name` option.
-const FAKE_NOTIFY_SEND: &str =
-    "#!/bin/sh\nshift\nprintf '%s | %s\\n' \"$1\" \"$2\" >> \"$NOTIFY_LOG\"\n";
-
 impl Forge {
-    /// Zwanenzang, swan-lake-common (master = current) and a locked
-    /// consumer swan-lake on the forge, each with its source.
+    /// Zwanenzang, swan-lake-common and a locked consumer swan-lake on the
+    /// forge, each with its source.
     pub fn new(name: &str) -> Self {
         let root = env::temp_dir().join(format!("swl-ws-{name}-{}", std::process::id()));
         if root.exists() {
@@ -1788,15 +1342,8 @@ impl Forge {
         fs::create_dir_all(&fakebin).unwrap();
         fs::write(fakebin.join("direnv"), FAKE_DIRENV).unwrap();
         fs::set_permissions(fakebin.join("direnv"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(fakebin.join("notify-send"), FAKE_NOTIFY_SEND).unwrap();
-        fs::set_permissions(
-            fakebin.join("notify-send"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-        fs::create_dir_all(f.root.join("run")).unwrap();
         let mut config = format!(
-            "workspaces = \"{}\"\nurl_patterns = [\"git+file://{}/binarin/{{repo}}\"]\n",
+            "workspaces = \"{}\"\nurl_patterns = [\"github:binarin/{{repo}}\", \"git+file://{}/binarin/{{repo}}\"]\n",
             f.root.join("work").display(),
             f.forge.display()
         );
@@ -1817,7 +1364,6 @@ impl Forge {
         stdout(&f.nix(&common_seed, &["flake", "lock"]));
         f.git(&common_seed, &["add", "flake.lock"]);
         f.git(&common_seed, &["commit", "-qm", "lock"]);
-        f.git(&common_seed, &["branch", "current"]);
         f.bare("swan-lake-common", &common_seed);
         let consumer_seed = seed.join("swan-lake");
         f.seed(&consumer_seed, CONSUMER_FLAKE, "consumer-1");
@@ -1826,7 +1372,7 @@ impl Forge {
             "source_env_if_exists .envrc.local\nuse flake \"${use_flake_args[@]}\"\n",
         )
         .unwrap();
-        stdout(&f.nix(&consumer_seed, &["flake", "lock"]));
+        f.lock(&consumer_seed);
         f.git(&consumer_seed, &["add", "flake.lock", ".envrc"]);
         f.git(&consumer_seed, &["commit", "-qm", "lock"]);
         f.bare("swan-lake", &consumer_seed);
@@ -1850,20 +1396,26 @@ impl Forge {
         f
     }
 
-    /// Another consumer like swan-lake, locked to common's `current`, on the
+    /// Another consumer like swan-lake, locked to common's master, on the
     /// forge, with its source and its `[repos.<repo>]` in the config.
     pub fn add_consumer(&self, repo: &str) {
         self.add_consumer_with(repo, CONSUMER_FLAKE);
     }
 
-    /// Another consumer with its own `flake.nix` (`@FORGE@` for the forge).
-    pub fn add_consumer_with(&self, repo: &str, flake: &str) {
+    /// The locked repo `repo` on the forge alone, with its `flake.nix`
+    /// (`@FORGE@` for the forge).
+    pub fn add_repo(&self, repo: &str, flake: &str) {
         let seed = self.root.join("seed").join(repo);
         self.seed(&seed, flake, &format!("{repo}-1"));
-        stdout(&self.nix(&seed, &["flake", "lock"]));
+        self.lock(&seed);
         self.git(&seed, &["add", "flake.lock"]);
         self.git(&seed, &["commit", "-qm", "lock"]);
         self.bare(repo, &seed);
+    }
+
+    /// Another consumer with its own `flake.nix` ([`Forge::add_repo`]).
+    pub fn add_consumer_with(&self, repo: &str, flake: &str) {
+        self.add_repo(repo, flake);
         let source = self.source(repo);
         self.git(
             &self.root,
@@ -1888,122 +1440,81 @@ impl Forge {
         fs::write(config, text).unwrap();
     }
 
-    /// Common gives any commit by its ID, as the real forge does; the env of
-    /// swl that reaches it.
-    pub fn commits_by_id(&self) -> (&'static str, String) {
-        for repo in ["swan-lake-common", "zwanenzang"] {
-            self.git(
-                &self.forge_repo(repo),
-                &["config", "uploadpack.allowAnySHA1InWant", "true"],
-            );
-        }
-        ("SWL_FORGE_GIT", format!("file://{}", self.forge.display()))
-    }
-
-    /// Swan-lake's master declares common from GitHub at `branch`, as its
-    /// input `common`, locked at common's master.
-    pub fn declare_common(&self, branch: &str) {
-        let config = self.root.join("repos.toml");
-        let text = fs::read_to_string(&config).unwrap();
-        if !text.contains("github:") {
-            let text = text.replacen(
-                "url_patterns = [",
-                "url_patterns = [\"github:binarin/{repo}\", ",
-                1,
-            );
-            fs::write(&config, text).unwrap();
-        }
-        let dir = self.clone_elsewhere("swan-lake", "declare-common");
-        let flake = |url: &str| {
-            format!(
-                "{{\n  inputs.common.url = \"{url}\";\n  outputs = {{ self, common, ... }}: {{\n    \
-                 value = builtins.readFile ./value.txt + \"+\" + common.value + \"+\" + common.zw;\n  }};\n}}\n"
-            )
-        };
-        let common = self.forge_repo("swan-lake-common");
-        fs::write(
-            dir.join("flake.nix"),
-            flake(&format!("git+file://{}?ref=master", common.display())),
-        )
-        .unwrap();
-        stdout(&self.nix(&dir, &["flake", "lock"]));
+    /// Locks the inputs of common that `dir`'s `flake.nix` declares from
+    /// GitHub at the forge's heads of the declared branches, and any other
+    /// input as `nix flake lock` does.
+    pub fn lock(&self, dir: &Path) {
+        const GITHUB: &str = "github:binarin/swan-lake-common/";
+        let common = self.forge_repo("swan-lake-common").display().to_string();
+        let on_forge = format!("git+file://{common}?ref=");
+        let flake = fs::read_to_string(dir.join("flake.nix")).unwrap();
+        fs::write(dir.join("flake.nix"), flake.replace(GITHUB, &on_forge)).unwrap();
+        stdout(&self.nix(dir, &["flake", "lock"]));
+        fs::write(dir.join("flake.nix"), flake).unwrap();
         let path = dir.join("flake.lock");
         let mut lock: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        let node = &mut lock["nodes"]["common"];
-        let source = serde_json::json!({
-            "type": "github", "owner": "binarin", "repo": "swan-lake-common",
-        });
-        let mut locked = source.clone();
-        for k in ["rev", "narHash", "lastModified"] {
-            locked[k] = node["locked"][k].clone();
+        for node in lock["nodes"].as_object_mut().unwrap().values_mut() {
+            if node["original"]["url"] != format!("file://{common}") {
+                continue;
+            }
+            for (of, keys) in [
+                ("original", &["ref"][..]),
+                ("locked", &["lastModified", "narHash", "rev"]),
+            ] {
+                let mut source = serde_json::json!({
+                    "type": "github", "owner": "binarin", "repo": "swan-lake-common",
+                });
+                for k in keys {
+                    source[k] = node[of][k].clone();
+                }
+                node[of] = source;
+            }
         }
-        node["locked"] = locked;
-        node["original"] = source;
-        node["original"]["ref"] = branch.into();
         fs::write(&path, serde_json::to_string_pretty(&lock).unwrap() + "\n").unwrap();
-        fs::write(
-            dir.join("flake.nix"),
-            flake(&format!("github:binarin/swan-lake-common/{branch}")),
-        )
-        .unwrap();
+    }
+
+    /// `dir`'s lock with its input `lib` at `rev`, committed: a consumer that
+    /// waits for the common MR of that head.
+    pub fn lock_lib_at(&self, dir: &Path, rev: &str) {
+        let path = dir.join("flake.lock");
+        let mut lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        lock["nodes"]["lib"]["locked"]["rev"] = rev.into();
+        fs::write(&path, serde_json::to_string_pretty(&lock).unwrap() + "\n").unwrap();
+        self.git(dir, &["commit", "-qam", "flake.lock: lib"]);
+    }
+
+    /// The MR `repo#n` depends on common's MR `on`, as `swl ci link` makes
+    /// it.
+    pub fn depend_on_common(&self, repo: &str, n: u64, on: u64) {
+        self.api
+            .dependencies
+            .lock()
+            .unwrap()
+            .entry(format!("{repo}#{n}"))
+            .or_default()
+            .push(("binarin/swan-lake-common".into(), on));
+    }
+
+    /// Swan-lake's master declares common as its input `common`, at common's
+    /// `branch`.
+    pub fn declare_common(&self, branch: &str) {
+        let dir = self.clone_elsewhere("swan-lake", "declare-common");
+        let flake = format!(
+            "{{\n  inputs.common.url = \"github:binarin/swan-lake-common/{branch}\";\n  \
+             outputs = {{ self, common, ... }}: {{\n    \
+             value = builtins.readFile ./value.txt + \"+\" + common.value + \"+\" + common.zw;\n  \
+             }};\n}}\n"
+        );
+        fs::write(dir.join("flake.nix"), flake).unwrap();
+        self.lock(&dir);
         self.git(
             &dir,
             &["commit", "-qam", &format!("common at its {branch}")],
         );
         self.git(&dir, &["push", "-q", "origin", "HEAD:master"]);
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A mirror of common's forge repo, as GitHub's, which has what the
-    /// forge has only after [`Forge::sync_mirror`]: a url pattern of the
-    /// config, and what swan-lake's master declares lib from.
-    pub fn mirror_common(&self) -> PathBuf {
-        let mirror = self.root.join("mirror/binarin/swan-lake-common");
-        self.git(
-            &self.root,
-            &[
-                "clone",
-                "-q",
-                "--bare",
-                &self.forge_repo("swan-lake-common").display().to_string(),
-                &mirror.display().to_string(),
-            ],
-        );
-        let config = self.root.join("repos.toml");
-        let text = fs::read_to_string(&config).unwrap().replacen(
-            "url_patterns = [",
-            &format!(
-                "url_patterns = [\"git+file://{}/mirror/binarin/{{repo}}\", ",
-                self.root.display()
-            ),
-            1,
-        );
-        fs::write(&config, text).unwrap();
-        let seed = self.clone_elsewhere("swan-lake", "mirror-seed");
-        let flake = fs::read_to_string(seed.join("flake.nix")).unwrap();
-        fs::write(
-            seed.join("flake.nix"),
-            flake.replace(
-                &format!("{}/binarin/swan-lake-common", self.forge.display()),
-                &mirror.display().to_string(),
-            ),
-        )
-        .unwrap();
-        stdout(&self.nix(&seed, &["flake", "lock"]));
-        self.git(&seed, &["commit", "-qam", "lib from the mirror"]);
-        self.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
-        fs::remove_dir_all(&seed).unwrap();
-        mirror
-    }
-
-    /// The mirror of [`Forge::mirror_common`] gets the forge's branches.
-    pub fn sync_mirror(&self, mirror: &Path) {
-        let forge = self.forge_repo("swan-lake-common").display().to_string();
-        self.git(
-            mirror,
-            &["fetch", "-q", &forge, "+refs/heads/*:refs/heads/*"],
-        );
     }
 
     /// A view of `repo`, as the umbrella's checkouts: a worktree of its
@@ -2044,18 +1555,6 @@ impl Forge {
         fs::write(config, lines.join("\n") + "\n").unwrap();
     }
 
-    /// Sets `cancel_after_merge` of `repo` in the config, after its
-    /// `source`.
-    pub fn set_cancel_after_merge(&self, repo: &str, workflows: &[&str]) {
-        let config = self.root.join("repos.toml");
-        let source = format!("source = \"{}\"", self.source(repo).display());
-        let text = fs::read_to_string(&config).unwrap();
-        let line = format!("cancel_after_merge = {workflows:?}");
-        let text = text.replacen(&source, &format!("{source}\n{line}"), 1);
-        assert!(text.contains(&line), "no {source:?} in the config");
-        fs::write(config, text).unwrap();
-    }
-
     pub fn source(&self, repo: &str) -> PathBuf {
         self.sources.join(format!("{repo}.git"))
     }
@@ -2077,6 +1576,8 @@ impl Forge {
         self.git(dir, &["commit", "-qm", "init"]);
     }
 
+    /// The forge repo of `repo`, which gives any commit by its ID, as the real
+    /// forge does.
     fn bare(&self, repo: &str, seed: &Path) {
         let dest = self.forge_repo(repo);
         self.git(
@@ -2089,6 +1590,7 @@ impl Forge {
                 &dest.display().to_string(),
             ],
         );
+        self.git(&dest, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
     }
 
     /// A clone of the forge repo, for commits made "elsewhere".
@@ -2131,7 +1633,6 @@ impl Forge {
             Some(branch) => {
                 let mut node = lock["nodes"]["lib"].clone();
                 node["original"]["ref"] = branch.into();
-                node["locked"]["ref"] = branch.into();
                 if let Some(rev) = rev {
                     node["locked"]["rev"] = rev.into();
                 }
@@ -2175,7 +1676,7 @@ impl Forge {
             flake.replace("@FORGE@", &self.forge.display().to_string()),
         )
         .unwrap();
-        stdout(&self.nix(&seed, &["flake", "lock"]));
+        self.lock(&seed);
         self.git(&seed, &["add", "flake.nix", "flake.lock"]);
         self.git(&seed, &["commit", "-qm", "common-next"]);
         self.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
@@ -2183,7 +1684,7 @@ impl Forge {
         e1
     }
 
-    /// Common's master and `current` move on by a commit per value, and
+    /// Common's master moves on by a commit per value, and
     /// swan-lake's master relocks `lib` to it, as a bump does. Returns the
     /// new head.
     pub fn bump_common(&self, values: &[&str]) -> String {
@@ -2191,10 +1692,8 @@ impl Forge {
         for v in values {
             head = self.commit_on_forge("swan-lake-common", "master", v);
         }
-        let forge_common = self.forge_repo("swan-lake-common");
-        self.git(&forge_common, &["update-ref", "refs/heads/current", &head]);
         let seed = self.clone_elsewhere("swan-lake", "bump-seed");
-        stdout(&self.nix(&seed, &["flake", "update", "lib"]));
+        self.lock(&seed);
         self.git(&seed, &["commit", "-qam", "bump lib"]);
         self.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
         fs::remove_dir_all(&seed).unwrap();
@@ -2325,6 +1824,9 @@ impl Forge {
     pub fn env(&self, c: &mut Command, path: &str) {
         let home = self.root.join("home");
         for var in [
+            "GITHUB_EVENT_NAME",
+            "GITHUB_REF",
+            "GITHUB_BASE_REF",
             "SWL_FORGE_API",
             "SWL_FORGE_GIT",
             "SWL_FJ_KEYS",
@@ -2357,75 +1859,7 @@ impl Forge {
             .env("DIRENV_LOG", &self.direnv_log)
             .env("SWL_FORGE_API", self.api.base())
             // No GitHub source here: nothing may ask the real API.
-            .env("SWL_GITHUB_API", "http://127.0.0.1:9")
-            // The lander's socket, and its notifications.
-            .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("NOTIFY_LOG", self.root.join("notify.log"))
-            .env("SWL_LANDER_INTERVAL", "1")
-            .env("SWL_LANDER_IDLE", "5");
-    }
-
-    /// The pid of the lander of this umbrella, as its lock names it, while
-    /// one holds it.
-    pub fn lander_pid(&self) -> Option<u32> {
-        let lock = self.root.join(".swl-lander/daemon.lock");
-        let file = fs::File::open(&lock).ok()?;
-        if file.try_lock().is_ok() {
-            let _ = file.unlock();
-            return None;
-        }
-        let text = fs::read_to_string(lock).ok()?;
-        text.trim().strip_prefix("pid ")?.parse().ok()
-    }
-
-    /// swl `exe` (another build of it) with the fake direnv first on PATH.
-    pub fn swl_exe_env(
-        &self,
-        exe: &Path,
-        dir: &Path,
-        args: &[&str],
-        extra_env: &[(&str, &str)],
-    ) -> Output {
-        let path = format!("{}:{}", self.root.join("fakebin").display(), self.base_path);
-        let mut c = Command::new(exe);
-        self.env(&mut c, &path);
-        for (k, v) in extra_env {
-            c.env(k, v);
-        }
-        c.current_dir(dir).args(args);
-        // An `exe` just copied is busy while a child that another test's
-        // thread forked during the copy holds it open, until that child
-        // execs.
-        let mut tries = 0;
-        loop {
-            match c.output() {
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                out => return out.unwrap(),
-            }
-        }
-    }
-
-    /// Kills the lander, if one runs, and waits until it is gone.
-    pub fn kill_lander(&self) {
-        let Some(pid) = self.lander_pid() else {
-            return;
-        };
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while Path::new(&format!("/proc/{pid}/stat")).exists()
-            && !fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
-    /// What the fake `notify-send` was called with, a line per call.
-    pub fn notifications(&self) -> String {
-        fs::read_to_string(self.root.join("notify.log")).unwrap_or_default()
+            .env("SWL_GITHUB_API", "http://127.0.0.1:9");
     }
 
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
@@ -2521,7 +1955,6 @@ impl Forge {
 
 impl Drop for Forge {
     fn drop(&mut self) {
-        self.kill_lander();
         let _ = fs::remove_dir_all(&self.root);
     }
 }

@@ -33,17 +33,17 @@ SL-0123-short-name/
 
 ## Selecting a workspace
 
-`status`, `publish`, `env`, `refresh`, `ws add` and `ws remove` act on the
-enclosing workspace when run anywhere inside it, a checkout included.
-From elsewhere, pass `--workspace <name|ticket|path>`; `status`, `env`,
-`refresh` and `ws remove` also take it as their argument. A name is looked
-up below `workspaces/`, ignoring case and leading zeros: `sl-123` finds
-`SL-0123-short-name`. Several matches are an error listing them. For
-`status` and `land` (and `start`), an argument `<consumer>#<MR>`, e.g.
-`swan-lake#12`, is a published consumer MR, as with `--from`, never a
-workspace. A script that starts or joins a workspace should capture its
-actual root with `swl start --print-workspace`, not construct it from
-one of these selectors (`swl agent-hooks show-document start`).
+`status`, `publish`, `env`, `ws add` and `ws remove` act on the enclosing
+workspace when run anywhere inside it, a checkout included. From elsewhere,
+pass `--workspace <name|ticket|path>`; `status`, `env` and `ws remove` also
+take it as their argument. A name is looked up below `workspaces/`,
+ignoring case and leading zeros: `sl-123` finds `SL-0123-short-name`.
+Several matches are an error listing them. For `status` and `start`, an
+argument `<consumer>#<MR>`, e.g. `swan-lake#12`, is a published consumer
+MR, as with `--from`, never a workspace. A script that starts or joins a
+workspace should capture its actual root with `swl start
+--print-workspace`, not construct it from one of these selectors (`swl
+agent-hooks show-document start`).
 
 ## Commands
 
@@ -72,9 +72,8 @@ one of these selectors (`swl agent-hooks show-document start`).
   all workspaces, not only yours.
 - `swl ws clone [<repo>...]` makes missing sources and views from
   `repos.toml`, and repairs a source's fetch refspec, git config and
-  `master`'s upstream (for `git pull` in a view).
-  `start`, `ws add` and `bump` refuse a source set up wrong, naming it as
-  the fix.
+  `master`'s upstream (for `git pull` in a view). `start`, `ws add` and
+  `bump` refuse a source set up wrong, naming it as the fix.
 
 ## What `ws remove` does and says
 

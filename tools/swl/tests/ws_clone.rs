@@ -246,8 +246,6 @@ fn a_source_without_the_fetch_refspec_or_git_config_stops_commands_until_ws_clon
     let start = ["start", "SL-0001-x", "swan-lake"];
     failed(&f.swl(&work, &start), 2, &no_refspec);
     assert!(!work.join("SL-0001-x").exists());
-    let bump = ["bump", "--dry-run", "--timeout", "0", "--interval", "1"];
-    failed(&f.swl(&f.root, &bump), 2, &no_refspec);
     let config = f.git(&source, &["config", "--local", "--list"]);
     assert!(!config.contains("remote.origin.fetch"), "{config}");
 
@@ -298,17 +296,17 @@ fn a_source_without_the_fetch_refspec_or_git_config_stops_commands_until_ws_clon
     );
     let common = f.source("swan-lake-common");
     f.git(&common, &["config", "--unset-all", "remote.origin.fetch"]);
-    failed(
-        &f.swl(
-            &work.join("SL-0001-x"),
-            &["ws", "add", "swan-lake-common@lib"],
-        ),
-        2,
-        &format!(
-            "swan-lake-common: its source {} does not fetch origin's branches into \
-             remote-tracking branches",
-            common.display()
-        ),
+    let no_refspec = format!(
+        "swan-lake-common: its source {} does not fetch origin's branches into \
+         remote-tracking branches",
+        common.display()
     );
+    let workspace = work.join("SL-0001-x");
+    for args in [
+        &["ws", "add", "swan-lake-common@lib"][..],
+        &["bump", "--dry-run"],
+    ] {
+        failed(&f.swl(&workspace, args), 2, &no_refspec);
+    }
     assert!(!work.join("SL-0001-x/swan-lake-common@lib").exists());
 }

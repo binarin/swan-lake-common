@@ -1,7 +1,7 @@
 //! The forge (Forgejo): MR state and commit status through the REST API,
 //! anonymously or with the login of the `fj` CLI (its `keys.json`), and the
-//! writes (opening, retitling and merging MRs, cancelling CI runs) with that
-//! login. swl never runs `fj`, and has no token configuration of its own.
+//! writes (opening and closing MRs, their dependencies, rerunning CI jobs) with
+//! that login. swl never runs `fj`, and has no token configuration of its own.
 
 use std::{
     env,
@@ -52,16 +52,6 @@ pub fn git_base() -> String {
 /// `owner/repo` on the forge.
 pub fn slug(repo: &str) -> String {
     format!("{FORGE_OWNER}/{repo}")
-}
-
-/// The flake URL CI overrides an input with: the MR's head ref, pinned to
-/// the head commit so that the whole job builds one revision.
-pub fn pull_head_url(repo: &str, number: u64, head_sha: &str) -> String {
-    format!(
-        "git+{}/{}?ref=refs/pull/{number}/head&rev={head_sha}",
-        git_base().trim_end_matches('/'),
-        slug(repo)
-    )
 }
 
 /// The token of a CI job that writes to the forge.
@@ -318,22 +308,6 @@ impl StatusCheck {
     }
 }
 
-/// Whether the status context `context` matches the pattern `pattern` of
-/// a branch protection's required checks, as Forgejo matches them: a glob
-/// whose `*` stands for any run of characters and `?` for one.
-pub fn context_matches(pattern: &str, context: &str) -> bool {
-    fn matches(p: &[char], c: &[char]) -> bool {
-        match p.split_first() {
-            None => c.is_empty(),
-            Some(('*', rest)) => (0..=c.len()).any(|i| matches(rest, &c[i..])),
-            Some(('?', rest)) => !c.is_empty() && matches(rest, &c[1..]),
-            Some((ch, rest)) => c.first() == Some(ch) && matches(rest, &c[1..]),
-        }
-    }
-    let (p, c): (Vec<char>, Vec<char>) = (pattern.chars().collect(), context.chars().collect());
-    matches(&p, &c)
-}
-
 /// A run of a Forgejo Actions workflow, as `GET
 /// /repos/{owner}/{repo}/actions/runs` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,25 +349,8 @@ impl ActionRun {
         })
     }
 
-    /// Whether the run has finished: Forgejo's `success`, `failure`,
-    /// `cancelled` and `skipped`; `waiting`, `running`, `blocked` and the
-    /// others have not.
-    pub fn finished(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "success" | "failure" | "cancelled" | "skipped"
-        )
-    }
-
-    /// Whether this is a run of `workflow` for the MR `number` at `head`:
-    /// a `pull_request` event on that commit, its `prettyref` `#N` when the
-    /// forge gives one.
-    pub fn of_mr(&self, number: u64, head: &str, workflow: &str) -> bool {
-        self.workflow == workflow && self.for_mr(number, head)
-    }
-
-    /// Whether this is a run of any workflow for the MR `number` at `head`,
-    /// as [`ActionRun::of_mr`] tells.
+    /// Whether this is a pull request run of the MR `number` at `head`; a run
+    /// that names no MR is judged by the commit.
     pub fn for_mr(&self, number: u64, head: &str) -> bool {
         self.event == "pull_request"
             && self.commit_sha == head
@@ -461,18 +418,6 @@ pub trait PrReader {
         let _ = repo;
         bail!("this reader does not list MRs")
     }
-    /// The runs of the workflow file `workflow` for the MR `repo#number` at
-    /// `head` ([`ActionRun::of_mr`]), finished or not.
-    fn mr_runs(
-        &self,
-        repo: &str,
-        number: u64,
-        head: &str,
-        workflow: &str,
-    ) -> Result<Vec<ActionRun>> {
-        let _ = (repo, number, head, workflow);
-        bail!("this reader does not list CI runs")
-    }
     /// Every run of `repo` at the commit `head`, of any workflow and event,
     /// finished or not.
     fn head_runs(&self, repo: &str, head: &str) -> Result<Vec<ActionRun>> {
@@ -483,14 +428,6 @@ pub trait PrReader {
     fn status_checks(&self, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
         let _ = (repo, sha);
         bail!("this reader does not read commit statuses")
-    }
-    /// The status contexts (glob patterns, [`context_matches`]) that the
-    /// branch protection of `repo`'s `branch` requires before a merge, from
-    /// the forge's branch; `Ok(None)` when it requires none, or does not
-    /// say (a 404).
-    fn required_checks(&self, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
-        let _ = (repo, branch);
-        bail!("this reader does not read branch protections")
     }
     /// The MRs and issues that the MR depends on, each `owner/name` and
     /// number, without those the login cannot read.
@@ -724,38 +661,6 @@ fn read_status_checks(get: Get, repo: &str, sha: &str) -> Result<Option<Vec<Stat
     }
 }
 
-/// The required status contexts of `repo`'s `branch`, from `GET
-/// /repos/{owner}/{repo}/branches/{branch}` (its `enable_status_check` and
-/// `status_check_contexts`, which any reader of the repo sees).
-fn read_required_checks(get: Get, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
-    let path = format!(
-        "repos/{}/branches/{}",
-        slug(repo),
-        encode_path(branch, true)
-    );
-    let answer = get(&path)?;
-    match answer.code {
-        200 => {
-            let v: Value = serde_json::from_str(&answer.body)
-                .with_context(|| format!("GET {path}: not JSON"))?;
-            if v.get("enable_status_check").and_then(Value::as_bool) != Some(true) {
-                return Ok(None);
-            }
-            let contexts: Vec<String> = match v.get("status_check_contexts") {
-                Some(Value::Array(c)) => c
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect(),
-                _ => Vec::new(),
-            };
-            Ok((!contexts.is_empty()).then_some(contexts))
-        }
-        404 => Ok(None),
-        _ => Err(http_error(&path, &answer)),
-    }
-}
-
 /// Pages of `GET /repos/{owner}/{repo}/pulls?state=open` hold this many MRs.
 const OPEN_PAGE_LIMIT: usize = 50;
 
@@ -856,24 +761,6 @@ fn read_open_prs(get: Get, repo: &str) -> Result<Option<Vec<PrInfo>>> {
 /// Pages of `GET /repos/{owner}/{repo}/actions/runs` hold this many runs,
 /// the most Forgejo gives.
 const RUNS_PAGE_LIMIT: usize = 50;
-
-/// The runs of `workflow` for the MR `repo#number` at `head`, from `GET
-/// /repos/{owner}/{repo}/actions/runs` filtered by head sha and workflow,
-/// page by page (up to 20 pages), and matched here ([`ActionRun::of_mr`]).
-/// Not by `event=pull_request`: Forgejo 17's filter leaves out the runs
-/// of a push to the MR's branch (`synchronize`), though it lists them as
-/// `pull_request` runs.
-fn read_mr_runs(
-    get: Get,
-    repo: &str,
-    number: u64,
-    head: &str,
-    workflow: &str,
-) -> Result<Vec<ActionRun>> {
-    let mut runs = read_head_runs(get, repo, head, Some(workflow))?;
-    runs.retain(|r| r.of_mr(number, head, workflow));
-    Ok(runs)
-}
 
 /// The runs of `repo` at the commit `head` (of `workflow` only, when
 /// given), from `GET /repos/{owner}/{repo}/actions/runs` filtered by head
@@ -1130,50 +1017,7 @@ fn read_pr_of_branch(get: Get, repo: &str, base: &str, branch: &str) -> Result<O
     }
 }
 
-/// The anonymous Forgejo API, through curl. The manifest repos must be
-/// public for this to work.
-pub struct AnonApi {
-    pub base: String,
-}
-
-impl AnonApi {
-    pub fn from_env() -> Self {
-        Self { base: api_base() }
-    }
-
-    fn get(&self, path: &str) -> Result<Answer> {
-        let (code, body) = api_get(&self.base, path, None, false)?;
-        Ok(Answer {
-            code,
-            body,
-            authed: false,
-        })
-    }
-}
-
 const ANON_HINT: &str = "the repo must be public; see `swl agent-hooks show-document forge`";
-
-impl PrReader for AnonApi {
-    fn pr(&self, repo: &str, number: u64) -> Result<Option<PrInfo>> {
-        read_pr(&|p| self.get(p), repo, number)
-    }
-
-    fn commit_status(&self, repo: &str, sha: &str) -> Result<Option<CiState>> {
-        read_commit_status(&|p| self.get(p), repo, sha)
-    }
-
-    fn open_pr_from(&self, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
-        read_open_pr_from(&|p| self.get(p), repo, base, branch)
-    }
-
-    fn pr_of_branch(&self, repo: &str, base: &str, branch: &str) -> Result<Option<PrInfo>> {
-        read_pr_of_branch(&|p| self.get(p), repo, base, branch)
-    }
-
-    fn open_prs(&self, repo: &str) -> Result<Option<Vec<PrInfo>>> {
-        read_open_prs(&|p| self.get(p), repo)
-    }
-}
 
 /// Overrides the path of fj's `keys.json`, e.g. for tests.
 pub const FJ_KEYS_ENV: &str = "SWL_FJ_KEYS";
@@ -1293,7 +1137,7 @@ pub fn token_allowed(base: &str) -> bool {
     (https && host == FORGE_HOST) || matches!(host, "127.0.0.1" | "localhost")
 }
 
-/// The reader for `status`, `ls`, `start`, `land` and `bump`: with fj's
+/// The reader for `status`, `ls`, `start` and `bump`: with fj's
 /// login when there is one, which reads private repos (the consumers) and
 /// public ones alike; anonymously without one. When the forge rejects the
 /// token (401 or 403), one warning, and the rest of the run reads
@@ -1463,26 +1307,6 @@ impl PrReader for ForgeReader {
         self.found(read_open_prs(&|p| self.get(p), repo))
     }
 
-    /// With fj's login, as the cancels that follow are asked; anonymously
-    /// without one (a dry run). Once the forge rejected the token, an
-    /// anonymous 404 is [`LOGIN_REJECTED`]: the repo may be private.
-    fn mr_runs(
-        &self,
-        repo: &str,
-        number: u64,
-        head: &str,
-        workflow: &str,
-    ) -> Result<Vec<ActionRun>> {
-        let get = |p: &str| {
-            let answer = self.get(p)?;
-            if answer.code == 404 && !answer.authed && self.rejected.load(Ordering::SeqCst) {
-                bail!(LOGIN_REJECTED);
-            }
-            Ok(answer)
-        };
-        read_mr_runs(&get, repo, number, head, workflow)
-    }
-
     fn head_runs(&self, repo: &str, head: &str) -> Result<Vec<ActionRun>> {
         let get = |p: &str| {
             let answer = self.get(p)?;
@@ -1501,10 +1325,6 @@ impl PrReader for ForgeReader {
 
     fn status_checks(&self, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
         self.found(read_status_checks(&|p| self.get(p), repo, sha))
-    }
-
-    fn required_checks(&self, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
-        read_required_checks(&|p| self.get(p), repo, branch)
     }
 
     fn not_found(&self) -> &'static str {
@@ -1579,144 +1399,8 @@ impl ForgeReader {
     }
 }
 
-/// What the forge said to a merge request (`POST .../pulls/{n}/merge`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergeOutcome {
-    /// Merged now.
-    Merged,
-    /// Scheduled: it merges when its checks succeed (also when it was
-    /// scheduled before).
-    Scheduled,
-    /// A 405 with an empty message: Forgejo's answer for an MR merged
-    /// already. Only a re-read of the MR confirms it.
-    AlreadyMerged,
-    /// The user may not merge it (permissions, the merge whitelist, a merge
-    /// style the repo does not allow): for the owner.
-    Refused(String),
-    /// Branch protection: a required status check has not passed (yet).
-    ChecksPending(String),
-    /// Branch protection: approvals are missing, changes are requested, or
-    /// official reviews are requested.
-    NeedsApproval(String),
-    /// Not mergeable by fast-forward: the base moved, rebase the branch.
-    NotFastForward(String),
-    /// The MR head is not the commit asked for: it moved.
-    HeadMoved(String),
-    /// The forge is not ready (still checking mergeability); try again.
-    TryLater(String),
-    /// HTTP 500: what Forgejo (17) answers to a fast-forward-only merge of
-    /// a head that does not contain the base, with an empty message. The
-    /// caller tells it by git ancestry ([`crate::land::Lander`]).
-    ServerError(String),
-}
-
-/// The outcome of a merge request from Forgejo's answer: 200 merged, 201
-/// scheduled for when checks succeed, 403 and 405 refusals, 409 conflicts.
-/// A 405 of branch protection (`not allowed to merge [reason: …]`) is told
-/// by its reason, as Forgejo's source words it (not verified against a
-/// running Forgejo): required status checks, a head behind the base,
-/// approvals and reviews; one with an empty message is
-/// [`MergeOutcome::AlreadyMerged`]; anything else is a refusal. A 500 is
-/// [`MergeOutcome::ServerError`].
-pub fn merge_outcome(code: u16, body: &str) -> Result<MergeOutcome> {
-    let message = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("message")?.as_str().map(|m| m.trim().to_string()))
-        .unwrap_or_else(|| body.trim().to_string());
-    let lower = message.to_ascii_lowercase();
-    let why = if message.is_empty() {
-        format!("HTTP {code}")
-    } else {
-        format!("HTTP {code}: {message}")
-    };
-    Ok(match code {
-        200 | 204 => MergeOutcome::Merged,
-        201 | 202 => MergeOutcome::Scheduled,
-        409 if lower.contains("already scheduled") => MergeOutcome::Scheduled,
-        409 if lower.contains("head out of date") || lower.contains("does not match") => {
-            MergeOutcome::HeadMoved(why)
-        }
-        409 => MergeOutcome::NotFastForward(why),
-        405 if message.is_empty() => MergeOutcome::AlreadyMerged,
-        405 if lower.contains("try again later") => MergeOutcome::TryLater(why),
-        405 if lower.contains("status check") => MergeOutcome::ChecksPending(why),
-        405 if ["behind", "not up to date", "rebase"]
-            .iter()
-            .any(|m| lower.contains(m)) =>
-        {
-            MergeOutcome::NotFastForward(why)
-        }
-        405 if [
-            "approval",
-            "requested changes",
-            "changes requested",
-            "review",
-        ]
-        .iter()
-        .any(|m| lower.contains(m)) =>
-        {
-            MergeOutcome::NeedsApproval(why)
-        }
-        401 => bail!(LOGIN_REJECTED),
-        403 | 405 => MergeOutcome::Refused(why),
-        500 => MergeOutcome::ServerError(why),
-        _ => bail!("merge request: {why}"),
-    })
-}
-
-/// What the forge said to cancelling a scheduled merge (`DELETE
-/// .../pulls/{n}/merge`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CancelOutcome {
-    /// 204: the scheduled merge is cancelled.
-    Cancelled,
-    /// 404: none was scheduled.
-    NoneScheduled,
-    /// 403: the user may not cancel another user's schedule.
-    Refused(String),
-}
-
-/// The outcome of a cancel request from Forgejo's answer.
-pub fn cancel_outcome(code: u16, body: &str) -> Result<CancelOutcome> {
-    Ok(match code {
-        200 | 204 => CancelOutcome::Cancelled,
-        404 => CancelOutcome::NoneScheduled,
-        401 => bail!(LOGIN_REJECTED),
-        403 => CancelOutcome::Refused(api_why(code, body)),
-        _ => bail!("cancelling a scheduled merge: {}", api_why(code, body)),
-    })
-}
-
-/// What the forge said to marking an MR merged by hand (`POST
-/// .../pulls/{n}/merge` with `manually-merged`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkOutcome {
-    /// 200: the MR is merged, at the commit given.
-    Marked,
-    /// 403, 404 (a closed MR) or 405: manual merges are not allowed in the
-    /// repo's settings, or the user may not merge.
-    Refused(String),
-    /// A 405 with an empty message: Forgejo's answer for an MR merged
-    /// already. Only a re-read of the MR confirms it.
-    AlreadyMerged,
-    /// 409: the forge does not find the commit in the base branch.
-    Conflict(String),
-}
-
-/// The outcome of marking an MR merged from Forgejo's answer.
-pub fn mark_outcome(code: u16, body: &str) -> Result<MarkOutcome> {
-    Ok(match code {
-        200 | 204 => MarkOutcome::Marked,
-        401 => bail!(LOGIN_REJECTED),
-        405 if api_message(body).is_empty() => MarkOutcome::AlreadyMerged,
-        403..=405 => MarkOutcome::Refused(api_why(code, body)),
-        409 => MarkOutcome::Conflict(api_why(code, body)),
-        _ => bail!("marking merged: {}", api_why(code, body)),
-    })
-}
-
-/// `HTTP <code>: <the message of the API's answer>`; JSON without a message
-/// (Forgejo's 409 to a wrong merge commit is `{}`) is none.
+/// `HTTP <code>: <the message of the API's answer>`; JSON without a message is
+/// none.
 fn api_why(code: u16, body: &str) -> String {
     let message = api_message(body);
     match message.is_empty() {
@@ -1733,17 +1417,6 @@ fn api_message(body: &str) -> String {
     }
 }
 
-/// When a requested merge happens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeWhen {
-    /// Now: the checks are green already.
-    Now,
-    /// When the checks succeed (Forgejo's `merge_when_checks_succeed`). Forgejo
-    /// merges a scheduled MR on a later commit status event only, so this is
-    /// for checks that have not finished.
-    ChecksSucceed,
-}
-
 /// What the forge said to closing an MR (`PATCH .../pulls/{n}` with
 /// `state: closed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1753,10 +1426,8 @@ pub enum CloseOutcome {
     Refused(String),
 }
 
-/// The forge writes of `swl land`, `swl bump` and `swl publish`: marking an
-/// MR ready, opening one, requesting its merge, commenting on one and
-/// closing one; for `swl land --direct`, cancelling a scheduled merge and
-/// marking an MR merged; cancelling a landed MR's CI runs.
+/// The forge writes of `swl publish`, `swl bump`, `swl experiment` and
+/// `swl ci link`.
 pub trait ForgeWriter {
     /// Makes the MR `repo#number` depend on `on`: it merges only after it.
     /// Forgejo answers an existing dependency with HTTP 500: ask
@@ -1768,16 +1439,6 @@ pub trait ForgeWriter {
     fn set_title(&self, repo: &str, number: u64, title: &str) -> Result<()>;
     /// Sets the MR's description.
     fn set_body(&self, repo: &str, number: u64, body: &str) -> Result<()>;
-    /// Requests a fast-forward merge of `head`, now or when checks succeed,
-    /// deleting the branch after the merge unless `keep_branch`.
-    fn request_merge(
-        &self,
-        repo: &str,
-        number: u64,
-        head: &str,
-        when: MergeWhen,
-        keep_branch: bool,
-    ) -> Result<MergeOutcome>;
     /// Opens an MR of the branch `head` into `base`; the MR as the forge
     /// has it. A [`PrExists`] error when the forge has one already.
     fn create_pr(
@@ -1788,19 +1449,8 @@ pub trait ForgeWriter {
         title: &str,
         body: &str,
     ) -> Result<PrInfo>;
-    /// Adds a comment to the MR.
-    fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()>;
     /// Closes the MR without merging it.
     fn close_pr(&self, repo: &str, number: u64) -> Result<CloseOutcome>;
-    /// Reopens the closed MR: its CI runs again (the workflows' `reopened`
-    /// event). `Some(why)` when the forge refused it (HTTP 403).
-    fn reopen_pr(&self, repo: &str, number: u64) -> Result<Option<String>>;
-    /// Cancels the MR's scheduled merge, if any.
-    fn cancel_scheduled_merge(&self, repo: &str, number: u64) -> Result<CancelOutcome>;
-    /// Marks the MR merged by hand at `commit`, which its base branch has.
-    fn mark_merged(&self, repo: &str, number: u64, commit: &str) -> Result<MarkOutcome>;
-    /// Cancels the Actions run `run` (also a finished one: nothing to do).
-    fn cancel_run(&self, repo: &str, run: u64) -> Result<()>;
     /// The login of the user it writes as; `None` when not known.
     fn login(&self) -> Result<Option<String>> {
         Ok(None)
@@ -1814,24 +1464,6 @@ pub fn pr_url(repo: &str, number: u64) -> String {
         git_base().trim_end_matches('/'),
         slug(repo)
     )
-}
-
-/// The title without a draft prefix (Forgejo's `WIP:` and `[WIP]`).
-pub fn ready_title(title: &str) -> String {
-    let t = title.trim_start();
-    for prefix in ["WIP:", "[WIP]"] {
-        if t.len() >= prefix.len() && t[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return t[prefix.len()..].trim_start().to_string();
-        }
-    }
-    t.to_string()
-}
-
-/// Whether the draft `info` has a `WIP:` (or `[WIP]`) title, which it
-/// loses as it boards the lander's train ([`ready_title`]); a draft without
-/// one is for anyone to mark ready.
-pub fn has_wip_title(info: &PrInfo) -> bool {
-    ready_title(&info.title) != info.title.trim_start()
 }
 
 /// The REST API with fj's login, for writes. The token goes to curl on
@@ -1906,49 +1538,6 @@ impl FjWriter {
     }
 }
 
-/// The body of a merge request: fast-forward only, at `head`, deleting the
-/// branch unless `keep_branch`; with `merge_when_checks_succeed` for
-/// [`MergeWhen::ChecksSucceed`].
-pub fn merge_request_body(head: &str, when: MergeWhen, keep_branch: bool) -> Value {
-    let mut body = serde_json::json!({
-        "Do": "fast-forward-only",
-        "delete_branch_after_merge": !keep_branch,
-        "head_commit_id": head,
-    });
-    if when == MergeWhen::ChecksSucceed {
-        body["merge_when_checks_succeed"] = true.into();
-    }
-    body
-}
-
-/// The body of marking an MR merged by hand at `commit` (Forgejo's
-/// `MergePullRequestOption`, whose `MergeCommitID` has no JSON name of its
-/// own).
-pub fn mark_merged_body(commit: &str) -> Value {
-    serde_json::json!({ "Do": "manually-merged", "MergeCommitID": commit })
-}
-
-impl FjWriter {
-    /// Sets the MR's state, `open` or `closed`; `Some(why)` when the forge
-    /// refused it (HTTP 403).
-    fn set_pr_state(&self, repo: &str, number: u64, state: &str) -> Result<Option<String>> {
-        let path = format!("repos/{}/pulls/{number}", slug(repo));
-        let fields = serde_json::json!({ "state": state });
-        match self.send("PATCH", &path, Some(&fields))? {
-            (200 | 201, _) => Ok(None),
-            (401, _) => bail!(LOGIN_REJECTED),
-            (403, text) => Ok(Some(format!(
-                "HTTP 403: {}",
-                serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("message")?.as_str().map(str::to_string))
-                    .unwrap_or_else(|| text.trim().to_string())
-            ))),
-            (code, text) => bail!("PATCH {path}: HTTP {code}: {}", text.trim()),
-        }
-    }
-}
-
 impl ForgeWriter for FjWriter {
     fn add_dependency(&self, repo: &str, number: u64, on: &MrRef) -> Result<()> {
         let path = format!("repos/{}/issues/{number}/dependencies", slug(repo));
@@ -1972,20 +1561,6 @@ impl ForgeWriter for FjWriter {
 
     fn set_body(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         self.edit_pr(repo, number, serde_json::json!({ "body": body }))
-    }
-
-    fn request_merge(
-        &self,
-        repo: &str,
-        number: u64,
-        head: &str,
-        when: MergeWhen,
-        keep_branch: bool,
-    ) -> Result<MergeOutcome> {
-        let path = format!("repos/{}/pulls/{number}/merge", slug(repo));
-        let body = merge_request_body(head, when, keep_branch);
-        let (code, text) = self.send("POST", &path, Some(&body))?;
-        merge_outcome(code, &text).with_context(|| format!("POST {path}"))
     }
 
     fn create_pr(
@@ -2013,44 +1588,14 @@ impl ForgeWriter for FjWriter {
         }
     }
 
-    fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
-        let path = format!("repos/{}/issues/{number}/comments", slug(repo));
-        match self.send("POST", &path, Some(&serde_json::json!({ "body": body })))? {
-            (200 | 201, _) => Ok(()),
-            (401, _) => bail!(LOGIN_REJECTED),
-            (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
-        }
-    }
-
     fn close_pr(&self, repo: &str, number: u64) -> Result<CloseOutcome> {
-        Ok(match self.set_pr_state(repo, number, "closed")? {
-            None => CloseOutcome::Closed,
-            Some(why) => CloseOutcome::Refused(why),
-        })
-    }
-
-    fn reopen_pr(&self, repo: &str, number: u64) -> Result<Option<String>> {
-        self.set_pr_state(repo, number, "open")
-    }
-
-    fn cancel_scheduled_merge(&self, repo: &str, number: u64) -> Result<CancelOutcome> {
-        let path = format!("repos/{}/pulls/{number}/merge", slug(repo));
-        let (code, text) = self.send("DELETE", &path, None)?;
-        cancel_outcome(code, &text).with_context(|| format!("DELETE {path}"))
-    }
-
-    fn mark_merged(&self, repo: &str, number: u64, commit: &str) -> Result<MarkOutcome> {
-        let path = format!("repos/{}/pulls/{number}/merge", slug(repo));
-        let (code, text) = self.send("POST", &path, Some(&mark_merged_body(commit)))?;
-        mark_outcome(code, &text).with_context(|| format!("POST {path}"))
-    }
-
-    fn cancel_run(&self, repo: &str, run: u64) -> Result<()> {
-        let path = format!("repos/{}/actions/runs/{run}/cancel", slug(repo));
-        match self.send("POST", &path, None)? {
-            (200 | 204, _) => Ok(()),
+        let path = format!("repos/{}/pulls/{number}", slug(repo));
+        let fields = serde_json::json!({ "state": "closed" });
+        match self.send("PATCH", &path, Some(&fields))? {
+            (200 | 201, _) => Ok(CloseOutcome::Closed),
             (401, _) => bail!(LOGIN_REJECTED),
-            (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
+            (code @ 403, text) => Ok(CloseOutcome::Refused(api_why(code, &text))),
+            (code, text) => bail!("PATCH {path}: HTTP {code}: {}", text.trim()),
         }
     }
 
@@ -2114,7 +1659,7 @@ mod tests {
             answers: None,
         };
         let head = "a".repeat(40);
-        let e = reader.mr_runs("swan-lake", 2, &head, "ci.yml").unwrap_err();
+        let e = reader.head_runs("swan-lake", &head).unwrap_err();
         assert_eq!(format!("{e:#}"), LOGIN_REJECTED);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");
@@ -2186,8 +1731,7 @@ mod tests {
         })
     }
 
-    /// An open MR that swl cannot read (as fj could not read swan-lake#53):
-    /// no head sha, and null lists.
+    /// An open MR that swl cannot read: no head sha, and null lists.
     fn malformed(n: u64, head: &str, base: &str) -> Value {
         serde_json::json!({
             "number": n, "state": "open", "merged": false, "title": "t",
@@ -2274,7 +1818,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commits_status_checks_and_a_branchs_required_ones() {
+    fn the_status_checks_of_a_commit() {
         let get = one_answer(
             "repos/binarin/c/commits/abc/status",
             200,
@@ -2291,39 +1835,6 @@ mod tests {
             [("ci", false), ("build / nix (pull_request)", true)]
         );
         assert_eq!(read_status_checks(&get, "c", "def").unwrap(), None);
-
-        let branch = |json: &str| {
-            let get = one_answer("repos/binarin/c/branches/master", 200, json);
-            read_required_checks(&get, "c", "master").unwrap()
-        };
-        assert_eq!(
-            branch(
-                r#"{"name":"master","enable_status_check":true,"status_check_contexts":["ci","check / *"]}"#
-            ),
-            Some(vec!["ci".to_string(), "check / *".to_string()])
-        );
-        assert_eq!(
-            branch(
-                r#"{"name":"master","enable_status_check":false,"status_check_contexts":["ci"]}"#
-            ),
-            None
-        );
-        assert_eq!(
-            branch(r#"{"name":"master","enable_status_check":true,"status_check_contexts":[]}"#),
-            None
-        );
-        let get = one_answer("repos/binarin/c/branches/master", 200, "{}");
-        assert_eq!(read_required_checks(&get, "c", "release").unwrap(), None);
-    }
-
-    #[test]
-    fn required_contexts_are_globs() {
-        assert!(context_matches("ci", "ci"));
-        assert!(!context_matches("ci", "ci2"));
-        assert!(context_matches("check / *", "check / nix (pull_request)"));
-        assert!(!context_matches("check / *", "pr / nix (pull_request)"));
-        assert!(context_matches("*/nix?", "a/nix1"));
-        assert!(!context_matches("*/nix?", "a/nix"));
     }
 
     #[test]
@@ -2392,150 +1903,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_answers() {
-        let o = |code, body| merge_outcome(code, body).unwrap();
-        assert_eq!(o(200, ""), MergeOutcome::Merged);
-        assert_eq!(o(201, ""), MergeOutcome::Scheduled);
-        assert_eq!(
-            o(
-                409,
-                r#"{"message":"pull request is already scheduled to auto merge when checks succeed"}"#
-            ),
-            MergeOutcome::Scheduled
-        );
-        assert_eq!(
-            o(405, r#"{"message":"User not allowed to merge PR"}"#),
-            MergeOutcome::Refused("HTTP 405: User not allowed to merge PR".into())
-        );
-        assert!(matches!(o(403, "{}"), MergeOutcome::Refused(_)));
-        // Forgejo's answer to a merge of an MR merged already.
-        let merged = r#"{"message":"","url":"https://forge.example/api/swagger"}"#;
-        assert_eq!(o(405, merged), MergeOutcome::AlreadyMerged);
-        assert!(matches!(o(403, merged), MergeOutcome::Refused(_)));
-        assert!(matches!(
-            o(409, r#"{"message":"head out of date"}"#),
-            MergeOutcome::HeadMoved(_)
-        ));
-        assert!(matches!(
-            o(409, r#"{"message":"Not fast-forward"}"#),
-            MergeOutcome::NotFastForward(_)
-        ));
-        assert!(matches!(
-            o(405, r#"{"message":"Please try again later"}"#),
-            MergeOutcome::TryLater(_)
-        ));
-        let protected = |reason: &str| {
-            let body = serde_json::json!({
-                "message": format!("not allowed to merge [reason: {reason}]")
-            });
-            merge_outcome(405, &body.to_string()).unwrap()
-        };
-        assert!(matches!(
-            protected("Not all required status checks successful"),
-            MergeOutcome::ChecksPending(_)
-        ));
-        assert!(matches!(
-            protected("The head branch is behind the base branch"),
-            MergeOutcome::NotFastForward(_)
-        ));
-        for reason in [
-            "Does not have enough approvals",
-            "There are requested changes",
-            "There are official review requests",
-        ] {
-            assert!(
-                matches!(protected(reason), MergeOutcome::NeedsApproval(_)),
-                "{reason}"
-            );
-        }
-        assert!(matches!(
-            protected("Changed protected files"),
-            MergeOutcome::Refused(_)
-        ));
-        assert_eq!(
-            merge_outcome(401, "").unwrap_err().to_string(),
-            LOGIN_REJECTED
-        );
-        assert_eq!(
-            o(500, r#"{"message":""}"#),
-            MergeOutcome::ServerError("HTTP 500".into())
-        );
-        assert!(merge_outcome(502, "boom").is_err());
-    }
-
-    #[test]
-    fn merge_request_bodies() {
-        assert_eq!(
-            merge_request_body("abc", MergeWhen::Now, false),
-            serde_json::json!({"Do": "fast-forward-only", "delete_branch_after_merge": true,
-                               "head_commit_id": "abc"})
-        );
-        assert_eq!(
-            merge_request_body("abc", MergeWhen::ChecksSucceed, false),
-            serde_json::json!({"Do": "fast-forward-only", "delete_branch_after_merge": true,
-                               "head_commit_id": "abc", "merge_when_checks_succeed": true})
-        );
-        // An experiment's branch stays when its MR merges.
-        assert_eq!(
-            merge_request_body("abc", MergeWhen::Now, true),
-            serde_json::json!({"Do": "fast-forward-only", "delete_branch_after_merge": false,
-                               "head_commit_id": "abc"})
-        );
-    }
-
-    #[test]
-    fn cancel_and_mark_outcomes() {
-        assert_eq!(cancel_outcome(204, "").unwrap(), CancelOutcome::Cancelled);
-        assert_eq!(
-            cancel_outcome(404, r#"{"message":"not found"}"#).unwrap(),
-            CancelOutcome::NoneScheduled
-        );
-        assert_eq!(
-            cancel_outcome(403, r#"{"message":"no permission"}"#).unwrap(),
-            CancelOutcome::Refused("HTTP 403: no permission".into())
-        );
-        assert!(cancel_outcome(401, "").is_err());
-        assert!(cancel_outcome(500, "").is_err());
-        assert_eq!(mark_outcome(200, "").unwrap(), MarkOutcome::Marked);
-        let merged = r#"{"message":"","url":"https://forge.example/api/swagger"}"#;
-        assert_eq!(
-            mark_outcome(405, merged).unwrap(),
-            MarkOutcome::AlreadyMerged
-        );
-        assert_eq!(
-            mark_outcome(404, merged).unwrap(),
-            MarkOutcome::Refused("HTTP 404".into())
-        );
-        assert_eq!(
-            mark_outcome(
-                405,
-                r#"{"message":"manually-merged is not allowed an allowed merge style for this repository"}"#
-            )
-            .unwrap(),
-            MarkOutcome::Refused(
-                "HTTP 405: manually-merged is not allowed an allowed merge style for this \
-                 repository"
-                    .into()
-            )
-        );
-        assert_eq!(
-            mark_outcome(409, r#"{"message":"Wrong commit ID"}"#).unwrap(),
-            MarkOutcome::Conflict("HTTP 409: Wrong commit ID".into())
-        );
-        assert_eq!(
-            mark_outcome(409, "{}").unwrap(),
-            MarkOutcome::Conflict("HTTP 409".into())
-        );
-        assert!(mark_outcome(401, "").is_err());
-        assert!(mark_outcome(500, "").is_err());
-        assert_eq!(
-            mark_merged_body("abc"),
-            serde_json::json!({"Do": "manually-merged", "MergeCommitID": "abc"})
-        );
-    }
-
-    #[test]
-    fn the_runs_of_an_mr_are_its_pull_request_runs_of_the_workflow_at_its_head() {
+    fn the_runs_of_an_mr_are_its_pull_request_runs_at_its_head() {
         // As Forgejo 17 lists them (nixos-config#395's run 9923).
         let run = |id: u64, workflow: &str, event: &str, status: &str, r: Option<&str>| {
             let mut v = serde_json::json!({
@@ -2555,43 +1923,16 @@ mod tests {
             Some("#395"),
         );
         assert_eq!(fork_pr.id, 9923);
-        assert!(fork_pr.of_mr(395, "6e97ce2b10", "fork-pr.yaml"));
-        assert!(fork_pr.finished());
-        assert!(!fork_pr.of_mr(396, "6e97ce2b10", "fork-pr.yaml"));
-        assert!(!fork_pr.of_mr(395, "0000000000", "fork-pr.yaml"));
-        assert!(!fork_pr.of_mr(395, "6e97ce2b10", "check.yaml"));
+        assert!(fork_pr.for_mr(395, "6e97ce2b10"));
+        assert!(!fork_pr.for_mr(396, "6e97ce2b10"));
+        assert!(!fork_pr.for_mr(395, "0000000000"));
         let push = run(1, "fork-pr.yaml", "push", "running", Some("master"));
-        assert!(!push.of_mr(395, "6e97ce2b10", "fork-pr.yaml"));
+        assert!(!push.for_mr(395, "6e97ce2b10"));
         let unnamed = run(2, "fork-pr.yaml", "pull_request", "waiting", None);
-        assert!(unnamed.of_mr(395, "6e97ce2b10", "fork-pr.yaml"));
-        for status in ["waiting", "running", "blocked", "unknown"] {
-            assert!(!run(3, "w", "e", status, None).finished(), "{status}");
-        }
-        for status in ["success", "failure", "skipped"] {
-            assert!(run(3, "w", "e", status, None).finished(), "{status}");
-        }
+        assert!(unnamed.for_mr(395, "6e97ce2b10"));
         assert_eq!(
             ActionRun::from_api(&serde_json::json!({ "status": "running" })),
             None
         );
-    }
-
-    #[test]
-    fn ready_titles() {
-        assert_eq!(ready_title("WIP: swl: x"), "swl: x");
-        assert_eq!(ready_title("wip:swl: x"), "swl: x");
-        assert_eq!(ready_title("[WIP] swl: x"), "swl: x");
-        assert_eq!(ready_title("swl: x"), "swl: x");
-    }
-
-    #[test]
-    fn pull_head_urls() {
-        // The default applies only without SWL_FORGE_GIT.
-        if env::var_os(GIT_ENV).is_none() {
-            assert_eq!(
-                pull_head_url("swan-lake-common", 24, "72f1eec"),
-                "git+https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common?ref=refs/pull/24/head&rev=72f1eec"
-            );
-        }
     }
 }

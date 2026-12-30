@@ -1,6 +1,6 @@
 //! The text of `swl status`: the change as a tree. Each consumer is a root;
 //! under it, by input path, the rows of the shared checkouts that override
-//! its inputs and of its `swl.toml` entries, a nested path
+//! its inputs and of the common MR it waits for, a nested path
 //! (`common/zwanenzang`) under its parent's row when there is one. A row
 //! under several consumers is shown in full under the first; under the
 //! others its line refers there. Rows under no consumer follow as roots of
@@ -304,8 +304,6 @@ mod tests {
                 stage,
                 next: next.into(),
                 waits,
-                landable: false,
-                base_lock_moved: false,
             },
             details: vec![format!("{name} detail")],
             facts: RowFacts::None,
@@ -333,8 +331,8 @@ mod tests {
             row(
                 "swan-lake-common@common",
                 &[("swan-lake", "common"), ("nixos-config", "common")],
-                Stage::Merged,
-                "promote swan-lake-current",
+                Stage::Ci(crate::forge::CiState::Green),
+                "merge swan-lake-common#24",
                 Waits::Owner,
             ),
             row(
@@ -348,7 +346,7 @@ mod tests {
                 "swan-lake",
                 &[],
                 Stage::Ci(crate::forge::CiState::Green),
-                "wait for swan-lake-common#24 (promote swan-lake-current)",
+                "wait for swan-lake-common#24 (merge swan-lake-common#24)",
                 Waits::Owner,
             ),
             row(
@@ -360,9 +358,9 @@ mod tests {
             ),
         ];
         let want = "\
-swan-lake                                     CI green                    waits: owner   next: wait for swan-lake-common#24 (promote swan-lake-current)
+swan-lake                                     CI green                    waits: owner   next: wait for swan-lake-common#24 (merge swan-lake-common#24)
 │  swan-lake detail
-├─ common: swan-lake-common@common            merged                      waits: owner   next: promote swan-lake-current
+├─ common: swan-lake-common@common            CI green                    waits: owner   next: merge swan-lake-common#24
 │  │  swan-lake-common@common detail
 │  └─ common/zwanenzang: zwanenzang@zwanenzang  landed                      waits: nobody  next: -
 │        zwanenzang@zwanenzang detail
@@ -371,7 +369,7 @@ swan-lake                                     CI green                    waits:
 
 nixos-config                                  no change (HEAD is in origin/master)  waits: nobody  next: -
 │  nixos-config detail
-└─ common: swan-lake-common@common            merged                      waits: owner   next: promote swan-lake-current
+└─ common: swan-lake-common@common            CI green                    waits: owner   next: merge swan-lake-common#24
       details under swan-lake: common
 ";
         assert_eq!(plain(&lines(&rows)), want);

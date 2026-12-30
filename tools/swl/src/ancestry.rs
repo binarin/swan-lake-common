@@ -5,10 +5,6 @@
 use std::{
     io::Read,
     process::Stdio,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,8 +13,7 @@ use serde_json::Value;
 
 use crate::{
     git::{GIT, is_rev, valid_branch},
-    memo::Memo,
-    remote_hosts,
+    github,
     tempdir::TempDir,
 };
 
@@ -28,11 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub fn git_url(locked: &Value) -> Option<String> {
     let s = |k: &str| locked.get(k).and_then(Value::as_str);
     match s("type")? {
-        "github" => Some(format!(
-            "https://github.com/{}/{}.git",
-            s("owner")?,
-            s("repo")?
-        )),
+        "github" => Some(github::git_url(s("owner")?, s("repo")?)),
         "git" => s("url").map(str::to_string),
         _ => None,
     }
@@ -133,28 +124,12 @@ pub trait History {
     /// Whether `rev` is in the history of `branch` (the default branch for
     /// `None`).
     fn in_branch(&self, source: &Source, rev: &str, branch: Option<&str>) -> Result<bool, String>;
-    /// The head of `branch`.
-    fn branch_head(&self, source: &Source, branch: &str) -> Result<String, String>;
 }
 
 /// The real sources: a history-only fetch for git, the compare API for
 /// GitHub.
 pub struct RemoteHistory {
     pub github: crate::github::GitHub,
-    /// The scratch repository of [`RemoteHistory::branch_has`].
-    scratch: OnceLock<Result<TempDir, String>>,
-    /// The ref in the scratch repository of each `(url, branch)` fetched.
-    fetched: Memo<(String, String), Result<String, String>>,
-    /// One fetch into the scratch repository at a time.
-    fetching: Mutex<()>,
-    /// [`RemoteHistory::branch_has`]'s answers, by `(url, branch, rev)`.
-    answers: Memo<(String, String, String), Result<bool, String>>,
-    /// Asks no more of a host that could not be reached
-    /// ([`remote_hosts`]).
-    skip_unreachable: bool,
-    /// Set when [`RemoteHistory::branch_has`] warned that GitHub rejected
-    /// the token.
-    told_rejected: AtomicBool,
 }
 
 impl RemoteHistory {
@@ -163,124 +138,7 @@ impl RemoteHistory {
     }
 
     pub fn new(github: crate::github::GitHub) -> Self {
-        Self {
-            github,
-            scratch: OnceLock::new(),
-            fetched: Memo::default(),
-            fetching: Mutex::new(()),
-            answers: Memo::default(),
-            skip_unreachable: false,
-            told_rejected: AtomicBool::new(false),
-        }
-    }
-
-    /// This history, asking no more of a host that could not be reached.
-    pub fn skipping_unreachable(self) -> Self {
-        Self {
-            github: self.github.skipping_unreachable(),
-            skip_unreachable: true,
-            ..self
-        }
-    }
-
-    /// Whether `rev` is in the history of `branch` of the repository at
-    /// `url`, once per run: through GitHub's compare API for a repo on
-    /// GitHub when there is a GitHub token that GitHub does not reject;
-    /// otherwise one history-only fetch of the branch per `(url, branch)`
-    /// into the run's scratch repository, then asked there. A rejected
-    /// token is one warning. A revision GitHub does not know, or outside
-    /// the branch's history, is not in it.
-    pub fn branch_has(&self, url: &str, branch: &str, rev: &str) -> Result<bool, String> {
-        check_rev(rev)?;
-        if !valid_branch(branch) {
-            return Err(format!("{branch:?} is not a branch name"));
-        }
-        let key = (url.to_string(), branch.to_string(), rev.to_string());
-        self.answers.get_or(key, || {
-            if let Some((owner, repo)) = crate::github::repo_of_git_url(url)
-                && self.github.has_token()
-                && self.github.token_rejected().is_none()
-            {
-                let compared = self.github.compare_if_known(&owner, &repo, rev, branch);
-                match (compared, self.github.token_rejected()) {
-                    (Err(why), Some(code)) => {
-                        tracing::debug!(target: "swl::github", %why, "token rejected");
-                        if !self.told_rejected.swap(true, Ordering::SeqCst) {
-                            crate::style::tell_at_once(
-                                "swl",
-                                crate::style::Tone::Warn,
-                                format!(
-                                    "warning: GitHub rejected the token (HTTP {code}); \
-                                     asking git instead for the rest of the run"
-                                ),
-                            );
-                        }
-                    }
-                    (compared, _) => {
-                        return compared.map(|c| c.is_some_and(|c| c.contains_base()));
-                    }
-                }
-            }
-            let (dir, tip) = self.fetched_branch(url, branch)?;
-            if git(&["-C", &dir, "cat-file", "-e", &format!("{rev}^{{commit}}")]).is_err() {
-                return Ok(false);
-            }
-            match run(&["-C", &dir, "merge-base", "--is-ancestor", rev, &tip])? {
-                (0, _) => Ok(true),
-                (1, _) => Ok(false),
-                (_, err) => Err(last_line(&err, "git merge-base failed")),
-            }
-        })
-    }
-
-    /// The scratch repository and the ref there of `branch` of `url`,
-    /// fetched (commit history only) the first time.
-    fn fetched_branch(&self, url: &str, branch: &str) -> Result<(String, String), String> {
-        let dir = self
-            .scratch
-            .get_or_init(|| {
-                let tmp = TempDir::new("swl-ancestry").map_err(|e| format!("{e:#}"))?;
-                git(&["init", "-q", "--bare", &tmp.path().to_string_lossy()])?;
-                Ok(tmp)
-            })
-            .as_ref()
-            .map_err(Clone::clone)?
-            .path()
-            .to_string_lossy()
-            .into_owned();
-        let key = (url.to_string(), branch.to_string());
-        let refname = self.fetched.get_or(key, || {
-            static FETCHES: AtomicU32 = AtomicU32::new(0);
-            let refname = format!("refs/swl/{}", FETCHES.fetch_add(1, Ordering::Relaxed));
-            let turn = match self.skip_unreachable {
-                true => remote_hosts::reach(url)?,
-                false => None,
-            };
-            let _one = self.fetching.lock().unwrap_or_else(|e| e.into_inner());
-            let refspec = format!("+refs/heads/{branch}:{refname}");
-            let mut args: Vec<&str> = Vec::new();
-            if self.skip_unreachable {
-                args.extend(remote_hosts::GIT_STALL_CONFIG);
-            }
-            args.extend([
-                "-C",
-                &dir,
-                "fetch",
-                "-q",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--filter=tree:0",
-                "--end-of-options",
-                url,
-                &refspec,
-            ]);
-            git(&args)?;
-            if let Some(turn) = &turn {
-                turn.answered();
-            }
-            Ok(refname)
-        })?;
-        Ok((dir, refname))
+        Self { github }
     }
 }
 
@@ -363,18 +221,6 @@ impl History for RemoteHistory {
                 is_ancestor(url, rev, &tip, false)
             }
         }
-    }
-
-    /// By `ls-remote`, of GitHub's git URL for a GitHub source.
-    fn branch_head(&self, source: &Source, branch: &str) -> Result<String, String> {
-        if !valid_branch(branch) {
-            return Err(format!("{branch:?} is not a branch name"));
-        }
-        let url = match source {
-            Source::GitHub { owner, repo } => crate::github::git_url(owner, repo),
-            Source::Git { url } => url.clone(),
-        };
-        remote_head(&url, &format!("refs/heads/{branch}"))
     }
 }
 
@@ -529,7 +375,6 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// Ported from test_workflow.py's `Ancestry.test_report`.
     #[test]
     fn ancestry_of_local_commits() {
         let tmp = TempDir::new("swl-ancestry-test").unwrap();

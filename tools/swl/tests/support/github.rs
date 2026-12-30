@@ -1,4 +1,4 @@
-//! A fake GitHub for the tests of `swl fork` and `swl experiment promote`.
+//! A fake GitHub for the tests of `swl fork` and `swl bump`.
 
 use std::{
     collections::BTreeMap,

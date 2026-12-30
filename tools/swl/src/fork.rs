@@ -43,16 +43,16 @@ use self::{
 };
 use crate::{
     ancestry::{self, Source, valid_github_name},
-    bump::{COMMON_REPO, rev_parse},
     check,
     config::Config,
+    consumers::COMMON_REPO,
     forge::{ForgeReader, PrReader, slug},
-    git::{git_no_prompt, is_rev, short, valid_branch},
+    git::{git_no_prompt, is_rev, rev_parse, short, valid_branch},
     github::{self, Compare, GitHub, RefWrite, TOKEN_ENV},
-    land::{self, Rejection, push_rejection},
     lock_change,
     report::Report,
     status::Waits,
+    step::{self, Rejection, push_rejection},
     style::{self, Tone},
     ws_add::{Fetcher, base_remote},
 };
@@ -104,8 +104,8 @@ pub(crate) fn next_forks_refusal(what: &str, lock: &Value) -> Option<String> {
     let listed: Vec<String> = inputs.iter().map(|(n, r)| format!("{n} at {r}")).collect();
     Some(format!(
         "{what} declares {} in flake.lock: {NEXT} fork branches are an experiment's, and master \
-         never locks them; an experiment lands through swl experiment promote, which declares \
-         them at {CURRENT} first",
+         never locks them; swl fork promote moves them to {CURRENT}, which flake.nix then \
+         declares",
         listed.join(", ")
     ))
 }
@@ -204,8 +204,8 @@ pub(crate) enum ForksOutcome {
     Done,
 }
 
-/// The fork steps of one run of `cmd`, which SL-146's `swl experiment
-/// promote` shares: what they find and do goes to `report`.
+/// The fork steps of one run of `cmd`; what they find and do goes to
+/// `report`.
 pub(crate) struct Forks<'a> {
     cmd: &'static str,
     config: &'a Config,
@@ -237,7 +237,7 @@ impl<'a> Forks<'a> {
 
     /// The current section ends waiting for `waits`.
     fn stop(&self, waits: Waits, msg: impl Into<String>) {
-        land::say_waits(&self.report, waits, &msg.into());
+        step::say_waits(&self.report, waits, &msg.into());
         self.tally.borrow_mut().stops.push(waits);
     }
 
@@ -432,10 +432,9 @@ impl<'a> Forks<'a> {
     /// the head read) unless a base branch's lock references it
     /// ([`CommonState::reference_locks`]: common's master, each consumer's
     /// base, common's lock at each rev they lock it at and at each running
-    /// experiment's head); a referenced
-    /// one is reported and left for a later run. A branch of common that is
-    /// the head of an open MR is refused. The locks are read once, at the
-    /// start.
+    /// experiment's head); a referenced one is reported and left for a later
+    /// run. A branch of common that is the head of an open MR is refused. The
+    /// locks are read once, at the start.
     ///
     /// A fork branch just set for an experiment (`swl fork set
     /// swan-lake-next/<X>` before the experiment's start MR lands) is
@@ -491,10 +490,7 @@ impl<'a> Forks<'a> {
                 }
                 Candidate::Common(branch) => {
                     self.report.section(format!("{COMMON_REPO} {branch}"));
-                    if *branch == common.master
-                        || *branch == common.promoted
-                        || !valid_branch(branch)
-                    {
+                    if *branch == common.master || branch == CURRENT || !valid_branch(branch) {
                         self.fail(format!(
                             "{branch}: swl deletes only experiment branches of {COMMON_REPO}"
                         ));
@@ -796,7 +792,7 @@ impl<'a> Forks<'a> {
         if !tally.errors.is_empty() {
             return ForksOutcome::Failed(tally.errors.clone());
         }
-        let urgent = tally.stops.iter().min_by_key(|w| land::waits_code(**w));
+        let urgent = tally.stops.iter().min_by_key(|w| step::waits_code(**w));
         match (urgent, tally.planned) {
             (Some(w), _) => ForksOutcome::Stopped(*w),
             (None, true) => ForksOutcome::Planned,
@@ -824,7 +820,7 @@ impl<'a> Forks<'a> {
             self.report.say(Tone::Plain, "dry run, nothing was written");
             return ExitCode::SUCCESS;
         }
-        if let Some(code) = tally.stops.iter().map(|w| land::waits_code(*w)).min() {
+        if let Some(code) = tally.stops.iter().map(|w| step::waits_code(*w)).min() {
             return ExitCode::from(code);
         }
         let msg = match tally.wrote {
@@ -884,7 +880,7 @@ pub fn run_set(config: &Config, args: &[String], dry_run: bool) -> Result<ExitCo
     let fork = if fork.contains('/') {
         Repo::parse(fork)?
     } else {
-        let common = CommonState::read(config, SET)?;
+        let common = CommonState::read(config)?;
         find_fork(&declared_by_common(config, &common, &forks.report)?, fork)?
     };
     forks.set(&fork, branch, upstream_ref, rev);
@@ -901,7 +897,7 @@ pub fn run_set_auto(
 ) -> Result<ExitCode> {
     let dry_run = dry_run || (only.is_empty() && !apply);
     let forks = Forks::new(SET, config, GitHub::from_env(), dry_run);
-    let common = CommonState::read(config, SET)?;
+    let common = CommonState::read(config)?;
     let mut declared = declared_by_common(config, &common, &forks.report)?;
     if !only.is_empty() {
         let wanted = only
@@ -963,7 +959,7 @@ pub fn run_cleanup(
         );
     }
     let forks = Forks::new(CLEANUP, config, GitHub::from_env(), dry_run);
-    let common = CommonState::read(config, CLEANUP)?;
+    let common = CommonState::read(config)?;
     forks.cleanup(&common, &ForgeReader::from_env(), &candidates)?;
     Ok(forks.finish())
 }
@@ -1037,7 +1033,7 @@ mod tests {
             ),
             "{why}"
         );
-        assert!(why.contains("swl experiment promote"), "{why}");
+        assert!(why.contains("swl fork promote"), "{why}");
         let mut flipped = lock.clone();
         for key in ["nixpkgs", "hm"] {
             flipped["nodes"][key]["original"]["ref"] = "swan-lake-current".into();

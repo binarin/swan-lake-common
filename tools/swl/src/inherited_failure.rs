@@ -1,8 +1,8 @@
 //! Whether an open MR's failing CI failed in builds that the MR did not
 //! change: each failing job is a CI matrix entry whose derivation at the
 //! MR head is the one at its merge base with the base branch. Such a
-//! failure is the base's (fixed, or being fixed, there), and `swl refresh`
-//! is the step, not a fix in the MR.
+//! failure is the base's (fixed, or being fixed, there), and merging
+//! the base is the step, not a fix in the MR.
 //!
 //! The consumers' MR workflows title each matrix job by the entry's label,
 //! and Forgejo puts the job's matrix values after it in the status
@@ -14,21 +14,16 @@
 //!
 //! Each derivation is evaluated by its own nix process: an entry may be a
 //! whole system, and nix keeps every configuration it evaluates until it
-//! exits. The MR head is evaluated with the inputs that CI overrides by its
-//! `swl.toml` (the MRs' heads), its merge base without overrides: the base
-//! branch never has a `swl.toml`.
+//! exits.
 
 use std::{path::Path, sync::OnceLock};
 
 use crate::{
-    ci::manifest_overrides,
     forge::PrReader,
-    git::{git, git_ok, short},
-    manifest::{MANIFEST_FILE, Manifest},
+    git::{git_ok, short},
     memo::Memo,
     mr_ref::MrRef,
     nix::Nix,
-    shim::OverrideArgs,
     style::{self, Tone},
 };
 
@@ -62,44 +57,20 @@ fn failing(state: &str) -> bool {
     !matches!(state, "success" | "pending" | "")
 }
 
-/// `ciMatrix.<system>.<entry>.drvPath` of the flake in `dir` at `rev`,
-/// with `overrides`; kept for the run, as several rows of one change may
-/// ask for the same MR.
-fn drv_path(
-    nix: &Nix,
-    dir: &Path,
-    rev: &str,
-    overrides: &OverrideArgs,
-    entry: &str,
-) -> Result<String, String> {
-    type Key = (String, OverrideArgs, String);
+/// `ciMatrix.<system>.<entry>.drvPath` of the flake in `dir` at `rev`;
+/// kept for the run, as several rows of one change may ask for the same MR.
+fn drv_path(nix: &Nix, dir: &Path, rev: &str, entry: &str) -> Result<String, String> {
+    type Key = (String, String);
     static DRVS: OnceLock<Memo<Key, Result<String, String>>> = OnceLock::new();
     let flake = format!("git+file://{}?rev={rev}", dir.display());
-    DRVS.get_or_init(Memo::default).get_or(
-        (flake.clone(), overrides.clone(), entry.to_string()),
-        || {
+    DRVS.get_or_init(Memo::default)
+        .get_or((flake.clone(), entry.to_string()), || {
             let attr = format!("{flake}#ciMatrix.{CI_SYSTEM}.{entry}.drvPath");
-            let mut args = vec!["eval", "--raw", "--no-write-lock-file", &attr];
-            for (input, url) in overrides {
-                args.extend(["--override-input", input, url]);
-            }
+            let args = ["eval", "--raw", "--no-write-lock-file", &attr];
             nix.run(&args)
                 .map(|out| out.trim().to_string())
                 .map_err(|e| format!("{e:#}"))
-        },
-    )
-}
-
-/// The `--override-input` arguments CI builds `rev` with: its `swl.toml`
-/// entries' MR heads; none without a `swl.toml`.
-fn overrides_at(dir: &Path, rev: &str, reader: &dyn PrReader) -> Result<OverrideArgs, String> {
-    let file = format!("{rev}:{MANIFEST_FILE}");
-    if git_ok(dir, &["cat-file", "-e", &file]).is_none() {
-        return Ok(Vec::new());
-    }
-    let text = git(dir, &["show", &file]).map_err(|e| format!("{e:#}"))?;
-    let manifest = Manifest::parse(&text).map_err(|e| format!("{e:#}"))?;
-    manifest_overrides(&manifest, reader).map_err(|errors| errors.join("; "))
+        })
 }
 
 /// The failing CI matrix entries of the open MR `mr` at `head`, when every
@@ -126,7 +97,6 @@ pub fn inherited(
     entries.dedup();
     git_ok(dir, &["cat-file", "-e", &format!("{head}^{{commit}}")])?;
     let merge_base = git_ok(dir, &["merge-base", head, base])?;
-    let overrides = overrides_at(dir, head, reader).ok()?;
     for entry in &entries {
         style::tell(
             "swl status",
@@ -138,8 +108,8 @@ pub fn inherited(
                 short(&merge_base)
             ),
         );
-        let at_head = drv_path(nix, dir, head, &overrides, entry).ok()?;
-        let at_base = drv_path(nix, dir, &merge_base, &Vec::new(), entry).ok()?;
+        let at_head = drv_path(nix, dir, head, entry).ok()?;
+        let at_base = drv_path(nix, dir, &merge_base, entry).ok()?;
         if at_head != at_base {
             return None;
         }

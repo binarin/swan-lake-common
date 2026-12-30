@@ -9,10 +9,10 @@
 # both sides needs no hand: swl's merge driver (`.gitattributes`, `swl
 # merge-driver version`; interim until SL-493) takes the larger
 # changeNumber plus one and the later changeTimestamp. `swl views` sets it
-# in the repos' git config; swl's own merges and rebases pass it. Without
-# it, resolve it by hand the same way. Keep the two settings one per line,
-# as the driver parses them.
+# in the repos' git config; swl's own merges pass it. Without it,
+# resolve it by hand the same way. Keep the two settings one per line, as
+# the driver parses them.
 {
-  changeNumber = 55;
-  changeTimestamp = "2026-12-30T15:09:10Z";
+  changeNumber = 56;
+  changeTimestamp = "2026-12-30T18:36:06Z";
 }

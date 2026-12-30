@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::{
-    bump::COMMON_REPO,
+    consumers::COMMON_REPO,
     forge::{git_base, slug},
     git::{command, git, git_ok},
     merge_driver::git_args_with_attr_source,
@@ -81,7 +81,7 @@ impl CommonRepo {
 
     /// Whether `tip` contains `commit`; false when either is not fetched.
     pub fn contains(&self, tip: &str, commit: &str) -> bool {
-        crate::bump::is_ancestor(&self.dir, commit, tip)
+        crate::git::is_ancestor(&self.dir, commit, tip)
     }
 
     pub fn lock_at(&self, rev: &str) -> Result<Value> {

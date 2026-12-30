@@ -1,14 +1,11 @@
 //! `swl ls`: all work in progress. One line per workspace below the repos
-//! config's `workspaces` directory, with where its change stands (from
-//! `swl status`'s rows) and whether `swl ws prune` would remove it, and
-//! below it the workspace's open MRs, those that wait for the owner marked;
-//! then the
-//! consumers whose base locks an experiment of common (`common-next…`)
-//! behind their locked common; then those whose base locks common behind
-//! its promotion branch (`swan-lake-current`), which `swl bump` moves
-//! ([`behind_promoted`]); then the forge's open MRs that no workspace
-//! holds, grouped by change, each group with the `swl start --from` that
-//! joins it; common's MR of a running experiment is marked so.
+//! config's `workspaces` directory, with where its change stands (from `swl
+//! status`'s rows) and whether `swl ws prune` would remove it, and below it
+//! the workspace's open MRs, those that wait for the owner marked; then the
+//! consumers whose base locks an experiment of common (`common-next…`) behind
+//! their locked common; then the forge's open MRs that no workspace holds,
+//! grouped by change, each group with the `swl start --from` that joins it;
+//! common's MR of a running experiment is marked so.
 //!
 //! The workspaces are read on up to [`WORKERS`] threads, beside the
 //! consumers' base locks and the forge's open MRs, with one memoised forge
@@ -25,19 +22,17 @@ use std::{
 use anyhow::{Result, bail};
 
 use crate::{
-    behind_promoted,
-    bump::{BaseLock, base_locks_by_repo, consumer_names, running_experiments},
     common_next::{self, CommonLocks},
     config::Config,
+    consumers::{BaseLock, base_locks_by_repo, consumer_names, running_experiments},
     follow::display,
     forge::{self, CiState, ForgeReader, PrInfo, PrReader},
     git::{checkout_record, git, git_ok},
-    manifest::Manifest,
     memo::parallel_map,
     mr_ref::{self, MrRef},
     open_mrs::{self, Held, Listing, MrLine, OpenMr},
     remote_hosts,
-    status::{self, MrRead, Row, RowFacts, Stage, Verdict, WAIT_FOR_ENTRY, Waits},
+    status::{self, MrRead, Row, RowFacts, Stage, Verdict, WAIT_FOR, Waits},
     status_tree::verdict_style,
     style::{self, BOLD, DIM, OWNER, Tone, pad, paint, width},
     workspace::Workspace,
@@ -97,8 +92,6 @@ fn unknown(e: &anyhow::Error) -> Verdict {
         stage: Stage::Unknown(format!("{e:#}")),
         next: "rerun swl status".to_string(),
         waits: Waits::Nobody,
-        landable: false,
-        base_lock_moved: false,
     }
 }
 
@@ -116,31 +109,26 @@ fn rank(stage: &Stage) -> u8 {
         | Stage::Stacked(_) => 4,
         Stage::Ci(_) => 5,
         Stage::Merged => 6,
-        Stage::Promoted => 7,
-        Stage::LandingPushed { .. } => 8,
-        Stage::Landed => 9,
-        Stage::NoMrNeeded(_) => 10,
-        Stage::NoChange(_) => 11,
-        Stage::NotAChange(_) => 12,
+        Stage::Landed => 7,
+        Stage::NoMrNeeded(_) => 8,
+        Stage::NoChange(_) => 9,
+        Stage::NotAChange(_) => 10,
     }
 }
 
 /// The workspace's one line from its rows: of the roots of `status`'s tree
 /// (the consumers, and rows under no consumer), whose verdicts already wait
-/// for the rows below them, and the rows of a running experiment (a
-/// consumer at its base does not wait for its checkout on the experiment's
-/// branch), an unknown one first, else the least advanced that has a next
-/// step, else the least advanced. Its next step ends with
-/// the other roots that have a next step at another stage, `(+ <row>:
-/// <stage>, …)`.
+/// for the rows below them, and the rows of a running experiment (a consumer
+/// at its base does not wait for its checkout on the experiment's branch), an
+/// unknown one first, else the least advanced that has a next step, else the
+/// least advanced. Its next step ends with the other roots that have a next
+/// step at another stage, `(+ <row>: <stage>, …)`.
 fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
     if ws.checkouts.is_empty() {
         return Verdict {
             stage: Stage::NoChange("no checkouts".to_string()),
             next: "-".to_string(),
             waits: Waits::Nobody,
-            landable: false,
-            base_lock_moved: false,
         };
     }
     let roots: Vec<&Row> = rows
@@ -175,8 +163,8 @@ fn summary(ws: &Workspace, rows: &[Row]) -> Verdict {
 }
 
 /// What the workspace holds of the forge's MRs: its checkouts' branches,
-/// the workspace's branch ([`Workspace::branch`]) in its consumers' repos, also with the checkout detached or on
-/// another branch, and its consumers' `swl.toml` entries.
+/// and the workspace's branch ([`Workspace::branch`]) in its consumers'
+/// repos, also with the checkout detached or on another branch.
 pub(crate) fn hold(ws: &Workspace, config: &Config, held: &mut Held) {
     let ws_branch = ws.branch(config);
     for c in &ws.checkouts {
@@ -188,23 +176,8 @@ pub(crate) fn hold(ws: &Workspace, config: &Config, held: &mut Held) {
         if let Some(b) = git_ok(&c.dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
             branches.push(b);
         }
-        if !c.is_consumer() {
-            continue;
-        }
-        branches.extend(ws_branch.clone());
-        match Manifest::read(&c.dir) {
-            Ok(Some(m)) => held
-                .entries
-                .extend(m.inputs.values().map(|e| format!("{}#{}", e.repo, e.mr))),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::debug!(
-                    target: "swl::ls",
-                    checkout = %c.name,
-                    error = %format!("{e:#}"),
-                    "its entries hold nothing"
-                );
-            }
+        if c.is_consumer() {
+            branches.extend(ws_branch.clone());
         }
     }
 }
@@ -212,9 +185,8 @@ pub(crate) fn hold(ws: &Workspace, config: &Config, held: &mut Held) {
 /// The open MRs that `rows` follow or are (a consumer's own, and the
 /// workspace branch's of a consumer at its base on another branch), by repo
 /// and number, each with whether its row waits for the owner (as `status`
-/// colours it), on the MR itself: not a consumer's that waits for an
-/// entry whose MR is listed too, marked on its own line; but one that waits
-/// for an entry no longer open (merged, to be promoted) is marked.
+/// colours it), on the MR itself: not a consumer's that waits for an MR
+/// listed too, marked on its own line.
 fn open_mrs(rows: &[Row]) -> Vec<(OpenMr, bool)> {
     let mut found: Vec<(OpenMr, &Row)> = Vec::new();
     for row in rows {
@@ -252,9 +224,9 @@ fn open_mrs(rows: &[Row]) -> Vec<(OpenMr, bool)> {
     found
         .iter()
         .map(|(mr, row)| {
-            let waits_for_listed = row.verdict.next.starts_with(WAIT_FOR_ENTRY)
+            let waits_for_listed = row.verdict.next.starts_with(WAIT_FOR)
                 && matches!(&row.facts, RowFacts::Consumer(f)
-                    if f.waited_entry().is_some_and(|(e, _)| listed(e)));
+                    if f.waits_for.first().is_some_and(|(mr, _)| listed(mr)));
             (
                 mr.clone(),
                 verdict_style(&row.verdict).1 && !waits_for_listed,
@@ -426,35 +398,6 @@ fn next_behind_lines(
     out
 }
 
-/// The consumers whose base locks common behind its promotion branch
-/// ([`behind_promoted`]): the heading and a line per input behind; then
-/// the line of common's master ahead of the branch, if it is
-/// ([`behind_promoted::PromotedTip::unpromoted`]). `None` when the branch
-/// or its tip cannot be read (no consumer, not fetched yet), which the
-/// other sections say.
-fn promoted_behind_lines(
-    config: &Config,
-    fetcher: &Fetcher,
-    bases: &[(String, Result<Option<BaseLock>>)],
-) -> Option<(String, Vec<String>, Option<String>)> {
-    let tip = match behind_promoted::promoted_tip(config, fetcher, "swl ls") {
-        Ok(tip) => tip,
-        Err(e) => {
-            tracing::debug!(
-                target: "swl::ls",
-                error = %format!("{e:#}"),
-                "no consumer is shown behind the promoted common"
-            );
-            return None;
-        }
-    };
-    Some((
-        behind_promoted::heading(&tip),
-        behind_promoted::base_lines(config, bases, &tip),
-        tip.unpromoted().map(|u| u.line),
-    ))
-}
-
 /// Joins a thread of [`thread::scope`], passing on its panic.
 fn joined<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
     handle
@@ -520,13 +463,12 @@ pub(crate) fn look(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -
         None => &Offline,
     };
     let dirs = directories(&root)?;
-    let (read, bases_told, (behind, behind_told), promoted, listing) = thread::scope(|s| {
+    let (read, bases_told, (behind, behind_told), listing) = thread::scope(|s| {
         let fetcher = &fetcher;
         let bases = s.spawn(move || {
             let (bases, told) = style::captured(|| base_locks_by_repo(config, fetcher));
             let behind = style::captured(|| next_behind_lines(config, fetcher, &bases));
-            let promoted = promoted_behind_lines(config, fetcher, &bases);
-            (told, behind, promoted)
+            (told, behind)
         });
         let listing = forge
             .as_ref()
@@ -538,8 +480,8 @@ pub(crate) fn look(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -
                 (line, held)
             })
         });
-        let (bases_told, behind, promoted) = joined(bases);
-        (read, bases_told, behind, promoted, listing.map(joined))
+        let (bases_told, behind) = joined(bases);
+        (read, bases_told, behind, listing.map(joined))
     });
     let mut printed = Vec::new();
     let out = |printed: &mut Vec<Printed>, line: String| printed.push(Printed::Out(line));
@@ -550,7 +492,6 @@ pub(crate) fn look(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -
         for (repo, branches) in h.branches {
             held.branches.entry(repo).or_default().extend(branches);
         }
-        held.entries.extend(h.entries);
         lines.push(line);
     }
     printed.push(Printed::Told(bases_told));
@@ -559,13 +500,6 @@ pub(crate) fn look(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -
     } else {
         out(&mut printed, format!("workspaces in {}:", root.display()));
         for l in local_lines(&lines, style::stdout_colored(), mr_ref::links(), wrap_width) {
-            out(&mut printed, l);
-        }
-    }
-    let lander = crate::lander::ls_lines(config, style::stdout_colored());
-    if !lander.is_empty() {
-        out(&mut printed, String::new());
-        for l in lander {
             out(&mut printed, l);
         }
     }
@@ -578,19 +512,6 @@ pub(crate) fn look(config: &Config, no_fetch: bool, wrap_width: Option<usize>) -
         );
         for l in behind {
             out(&mut printed, l);
-        }
-    }
-    if let Some((heading, lines, unpromoted)) = promoted {
-        if !lines.is_empty() {
-            out(&mut printed, String::new());
-            out(&mut printed, heading);
-            for l in lines {
-                out(&mut printed, l);
-            }
-        }
-        if let Some(line) = unpromoted {
-            out(&mut printed, String::new());
-            out(&mut printed, line);
         }
     }
     match listing {
@@ -647,7 +568,7 @@ fn forge_lines(
         };
         let experiments = match groups.is_empty() {
             true => Default::default(),
-            false => running_experiments(config, fetcher, "swl ls").unwrap_or_else(|e| {
+            false => running_experiments(config, fetcher).unwrap_or_else(|e| {
                 tracing::debug!(
                     target: "swl::ls",
                     error = %format!("{e:#}"),
@@ -792,13 +713,6 @@ pub fn run_local(config: &Config) -> Result<()> {
             let _ = writeln!(stdout, "{l}");
         }
     }
-    let lander = crate::lander::ls_lines(config, style::stdout_colored());
-    if !lander.is_empty() {
-        let _ = writeln!(stdout);
-        for l in lander {
-            let _ = writeln!(stdout, "{l}");
-        }
-    }
     Ok(())
 }
 
@@ -821,8 +735,6 @@ mod tests {
                 stage,
                 next: next.into(),
                 waits: Waits::Anyone,
-                landable: false,
-                base_lock_moved: false,
             },
             details: Vec::new(),
             facts: RowFacts::None,
@@ -854,9 +766,9 @@ mod tests {
             "swl publish c (+ b: MR open)"
         );
         let merged = row("n", &[], Stage::Merged, "remove the workspace");
-        let ci = |name| row(name, &[], Stage::Ci(CiState::Green), "swl land");
-        assert_eq!(pick(&[ci("s"), merged]), "swl land (+ n: merged)");
-        assert_eq!(pick(&[ci("s"), ci("t")]), "swl land");
+        let ci = |name| row(name, &[], Stage::Ci(CiState::Green), "merge it");
+        assert_eq!(pick(&[ci("s"), merged]), "merge it (+ n: merged)");
+        assert_eq!(pick(&[ci("s"), ci("t")]), "merge it");
         // Rows below a consumer count through the consumer's verdict only.
         let child = row("x@lib", &[("a", "lib")], Stage::Local, "swl publish a");
         assert_eq!(pick(&[child, landed(), open()]), "wait for CI");
@@ -889,10 +801,8 @@ mod tests {
             root: PathBuf::from("/w").join(name),
             verdict: Verdict {
                 stage,
-                next: "swl land".into(),
+                next: "merge it".into(),
                 waits: Waits::Owner,
-                landable: false,
-                base_lock_moved: false,
             },
             verdicts: Vec::new(),
             removable,
@@ -911,8 +821,8 @@ mod tests {
         assert_eq!(
             visible,
             [
-                "  SL-1-a [tab]               removable  merged  waits: owner  next: swl land",
-                "  SL-0002-longer name [tab]             local   waits: owner  next: swl land",
+                "  SL-1-a [tab]               removable  merged  waits: owner  next: merge it",
+                "  SL-0002-longer name [tab]             local   waits: owner  next: merge it",
             ]
         );
         // Without links the same columns, without `[tab]`.
@@ -924,8 +834,8 @@ mod tests {
         assert_eq!(
             plain,
             [
-                "  SL-1-a               removable  merged  waits: owner  next: swl land",
-                "  SL-0002-longer name             local   waits: owner  next: swl land",
+                "  SL-1-a               removable  merged  waits: owner  next: merge it",
+                "  SL-0002-longer name             local   waits: owner  next: merge it",
             ]
         );
         let link = |name: &str| workspace_link::render(true, &PathBuf::from("/w").join(name), name);
@@ -966,8 +876,6 @@ mod tests {
                 stage: Stage::Local,
                 next: "swl publish".into(),
                 waits: Waits::Anyone,
-                landable: false,
-                base_lock_moved: false,
             },
             verdicts: Vec::new(),
             removable: false,

@@ -5,18 +5,16 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
-    ancestry::RemoteHistory,
     config::Config,
     env::{self, shell_quote},
     git::{
-        behind, branch_record, force_pushed, force_pushed_message, git, git_ok,
-        gone_worktree_record, record, record_branch, short, unpushed, valid_branch,
+        behind, branch_record, force_pushed, force_pushed_message, git, git_ok, record_branch,
+        short, unpushed, valid_branch,
     },
     lock::Lock,
     memo::Memo,
@@ -46,8 +44,6 @@ pub struct Fetcher {
     /// The output of each `ls-remote`, by `(git common dir, remote,
     /// pattern)`, in a memoised fetcher.
     listed: Memo<(PathBuf, String, String), Result<String, String>>,
-    /// The declared sources' history, for the run.
-    history: OnceLock<RemoteHistory>,
 }
 
 impl Fetcher {
@@ -57,7 +53,6 @@ impl Fetcher {
             memoised: false,
             fetched: Memo::default(),
             listed: Memo::default(),
-            history: OnceLock::new(),
         }
     }
 
@@ -74,20 +69,11 @@ impl Fetcher {
         self.enabled
     }
 
-    /// The history of declared sources ([`RemoteHistory::branch_has`]),
-    /// one for the run.
-    pub fn history(&self) -> &RemoteHistory {
-        self.history.get_or_init(|| match self.memoised {
-            true => RemoteHistory::from_env().skipping_unreachable(),
-            false => RemoteHistory::from_env(),
-        })
-    }
-
     /// `git fetch --prune <remote>` in the repository at `dir`, unless
-    /// fetching is off or that repository and remote were fetched already
-    /// (one that failed fails again, with its error).
-    /// Pruned, so that a branch gone on the remote is gone here too, as
-    /// status reads it, whatever the git config's `fetch.prune`.
+    /// fetching is off or that repository and remote were fetched already (one
+    /// that failed fails again, with its error). Pruned, so that a branch gone
+    /// on the remote is gone here too, as status reads it, whatever the git
+    /// config's `fetch.prune`.
     pub fn fetch(&self, dir: &Path, remote: &str) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -167,8 +153,6 @@ pub enum Start<'a> {
     /// On this branch: the local one, else one created from the remote's,
     /// else one created at the base.
     Branch(&'a str),
-    /// Detached at this revision.
-    Detached(&'a str),
     /// On this branch, the local one, else one created at this revision,
     /// with no upstream: an AGit MR's topic at its head, which no remote
     /// branch has.
@@ -367,8 +351,7 @@ fn against_remote(source: &Path, branch: &str, remote: &str) -> String {
 
 /// What dropping the registration of the worktree `w` of `source`, whose
 /// directory is gone, keeps: for a detached one, its commits pushed
-/// nowhere ([`unpushed`], against the base `remote` and the remote commit
-/// recorded in the worktree's git directory), on the new branch
+/// nowhere ([`unpushed`], against the base `remote`), on the new branch
 /// `swl-kept/<workspace>-<checkout>`, with those commits. An error when
 /// that branch name is invalid or taken.
 fn stale_kept(
@@ -379,8 +362,7 @@ fn stale_kept(
     let (None, Some(head)) = (&w.branch, &w.head) else {
         return Ok(None);
     };
-    let recorded = gone_worktree_record(source, &w.path);
-    let commits = unpushed(source, head, remote, None, recorded.as_deref())?;
+    let commits = unpushed(source, head, remote, None, None)?;
     if commits.is_empty() {
         return Ok(None);
     }
@@ -613,8 +595,8 @@ fn existing_branch(
 /// Adds the checkout `name` (`<repo>` or `<repo>@<input>`) to the workspace
 /// `root` from the repo's configured source, after fetching the remote of its
 /// base. A checkout put on a remote commit (a branch created from the
-/// remote's, an existing one at or moved to it, detached at a revision)
-/// gets that commit recorded ([`record`]). Returns the checkout's directory.
+/// remote's, an existing one at or moved to it) gets that commit recorded
+/// ([`record_branch`]). Returns the checkout's directory.
 pub fn add(
     config: &Config,
     root: &Path,
@@ -654,14 +636,6 @@ pub fn add(
             )?;
             format!("detached at {base}")
         }
-        Start::Detached(at) => {
-            git(
-                source,
-                &["worktree", "add", "--quiet", "--detach", &dest_str, at],
-            )?;
-            record(&dest, &git(&dest, &["rev-parse", "HEAD"])?)?;
-            format!("detached at {}", crate::git::short(at))
-        }
         Start::Branch(b) | Start::BranchAt(b, _)
             if rev(source, &format!("refs/heads/{b}")).is_some() =>
         {
@@ -683,7 +657,7 @@ pub fn add(
                     at,
                 ],
             )?;
-            record(&dest, &git(&dest, &["rev-parse", "HEAD"])?)?;
+            record_branch(&dest, b, &git(&dest, &["rev-parse", "HEAD"])?)?;
             format!("new branch {b} at {}", crate::git::short(at))
         }
         Start::Branch(b)
@@ -698,7 +672,7 @@ pub fn add(
                     "worktree", "add", "--quiet", "--track", "-b", b, &dest_str, &tracking,
                 ],
             )?;
-            record(&dest, &git(&dest, &["rev-parse", "HEAD"])?)?;
+            record_branch(&dest, b, &git(&dest, &["rev-parse", "HEAD"])?)?;
             format!("new branch {b} tracking {tracking}")
         }
         Start::Branch(b) => {
@@ -735,7 +709,6 @@ pub fn add(
 fn start_rev(source: &Path, base: &str, remote: Option<&str>, start: Start) -> String {
     let Start::Branch(b) = start else {
         return match start {
-            Start::Detached(at) => at.to_string(),
             Start::BranchAt(b, at) => {
                 rev(source, &format!("refs/heads/{b}")).unwrap_or_else(|| at.to_string())
             }
@@ -778,34 +751,11 @@ fn lock_at_start(
     }
 }
 
-/// A refusal that running the command again does not clear: the layout
-/// of a workspace, or which workspace is used, has to change first, which
-/// its message says how. `swl land --follow` fails an item on it at once
-/// instead of trying again.
-#[derive(Debug)]
-pub struct LastingRefusal(pub String);
-
-impl std::fmt::Display for LastingRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for LastingRefusal {}
-
-impl LastingRefusal {
-    /// Whether `e`, or an error it was made from, is one.
-    pub fn is_in(e: &anyhow::Error) -> bool {
-        e.chain().any(|c| c.is::<Self>())
-    }
-}
-
 /// Refuses the layout of the workspace `root` once the checkouts `adding`
 /// are added (each with where it starts) when a checkout in it would
 /// override nothing it is meant to ([`Workspace::misnamed`]): the checkouts
 /// present with their locks, the added ones with their locks where they
-/// start. With `only`, only what involves that checkout is refused. The
-/// refusal is a [`LastingRefusal`].
+/// start. With `only`, only what involves that checkout is refused.
 pub fn check_layout(
     config: &Config,
     root: &Path,
@@ -846,7 +796,7 @@ pub fn check_layout(
         .map(|m| m.refusal(&ws, present.iter().any(|p| p == m.checkout())))
         .collect();
     if !refused.is_empty() {
-        return Err(LastingRefusal(refused.join("\n")).into());
+        bail!("{}", refused.join("\n"));
     }
     Ok(())
 }
@@ -857,7 +807,7 @@ pub fn check_layout(
 pub fn behind_warning(branch: &str, dir: &Path, base: &str) -> Option<String> {
     let b = behind(dir, "HEAD", base)?;
     Some(format!(
-        "{branch} is {}; rebase it onto {base} (swl refresh does, once its MR is open)",
+        "{branch} is {}; rebase it onto {base}, or merge it",
         b.describe(base)
     ))
 }

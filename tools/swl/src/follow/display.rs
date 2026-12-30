@@ -1,14 +1,12 @@
 //! What a follow run shows. On a terminal (stdout one, `TERM` not `dumb`):
-//! a table with a row per item (its stage, what it waits on, how long it
-//! has taken), under a line with a spinner and what the run does now
-//! (`landing swan-lake#12: fetching swan-lake`, `next look in 7s`), with
-//! the last lines of the runs under it, in the terminal's alternate screen,
-//! redrawn from its top each time, so that the table stays where it is
-//! and the lines scroll under it, and what the terminal showed before is
-//! still there after it; plain ANSI cursor moves (no terminal library).
-//! Elsewhere: the lines of the runs as they come. At the end, both: every
-//! line, then the table as the summary, which stays (live: back on the
-//! normal screen).
+//! the picture followed, under a line with a spinner and what the run does
+//! now (`reading: git fetch`, `next look in 7s`), with the last lines of its
+//! log under it, in the terminal's alternate screen, redrawn from its top
+//! each time, so that the picture stays where it is, and what the terminal
+//! showed before is still there after it; plain ANSI cursor moves (no
+//! terminal library). Elsewhere: the lines of the log as they come. At the
+//! end, both: every line, then the last picture, which stays (live: back on
+//! the normal screen).
 
 use std::{
     io::Write,
@@ -17,43 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::style::{self, BOLD, DIM, Tone, pad, paint, width};
-
-/// One row of the table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TableRow {
-    pub(crate) name: String,
-    /// Its lanes: the consumer repos whose MRs it merges.
-    pub(crate) lane: String,
-    /// `queued`, `running`, `waits: nobody`, `landed`, …
-    pub(crate) stage: String,
-    pub(crate) tone: Tone,
-    /// What it waits on, or why it stopped.
-    pub(crate) message: String,
-    /// Since its first run, until it settled; `None` before.
-    pub(crate) elapsed: Option<Duration>,
-    /// A change that lands, which the counts count (the bump is none).
-    pub(crate) change: bool,
-    /// A sub-row under another (a bump part): counted in no heading, named
-    /// by none.
-    pub(crate) sub: bool,
-}
-
-/// How many of the changes of `rows` have landed, of how many; one with
-/// nothing to land is neither.
-fn landed(rows: &[TableRow]) -> (usize, usize) {
-    let changes = rows
-        .iter()
-        .filter(|r| r.change && r.stage != NOTHING_TO_LAND);
-    let landed = changes.clone().filter(|r| r.stage == LANDED).count();
-    (landed, changes.count())
-}
-
-/// The stage of a row whose item has landed.
-pub(crate) const LANDED: &str = "landed";
-
-/// The stage of a row whose item's run found nothing to land.
-pub(crate) const NOTHING_TO_LAND: &str = "nothing to land";
+use crate::style::{self, DIM, Tone, paint, width};
 
 /// How often the live display is redrawn while the run is busy or waits,
 /// turning its spinner.
@@ -62,17 +24,9 @@ pub(crate) const TICK: Duration = Duration::from_millis(125);
 /// The spinner's frames, one per [`TICK`].
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// Where the lines of a display without a terminal go instead of stdout:
-/// the lander's log ([`crate::lander`]).
-pub(crate) trait LineSink: Send {
-    /// A line, about the item named `item` when it is about one.
-    fn line(&mut self, item: Option<&str>, line: &str);
-}
-
 #[derive(Debug)]
 enum Out {
     Stdout,
-    Sink(Sink),
     /// Shared, so that a test can read the frames while another thread
     /// draws them.
     #[cfg(test)]
@@ -87,23 +41,14 @@ enum Out {
 #[cfg(test)]
 pub(crate) type Captured = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// A [`LineSink`], as [`Out`] holds it.
-struct Sink(Box<dyn LineSink>);
-
-impl std::fmt::Debug for Sink {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Sink")
-    }
-}
-
 /// The display of one follow run of `cmd`.
 #[derive(Debug)]
 pub(crate) struct Display {
     cmd: &'static str,
-    /// The table redrawn in place.
+    /// The picture redrawn in place.
     live: bool,
     out: Out,
-    /// Every line of the runs so far.
+    /// Every line of the log so far.
     log: Vec<String>,
     /// Whether the frames are drawn in the alternate screen, entered at the
     /// first one.
@@ -135,28 +80,8 @@ impl Display {
         }
     }
 
-    /// A plain display that sends its lines to `sink`, and nothing else:
-    /// no table, no summary, and it keeps no lines.
-    pub(crate) fn sink(cmd: &'static str, sink: Box<dyn LineSink>) -> Self {
-        Self {
-            cmd,
-            live: false,
-            out: Out::Sink(Sink(sink)),
-            log: Vec::new(),
-            alternate: false,
-            measure: terminal_size,
-            begun: true,
-            made: Instant::now(),
-        }
-    }
-
-    /// A plain display that keeps its lines, without styles, for tests.
-    #[cfg(test)]
-    pub(crate) fn captured() -> Self {
-        Self::captured_for("swl land")
-    }
-
-    /// [`Display::captured`], of `cmd`.
+    /// A plain display of `cmd` that keeps its lines, without styles, for
+    /// tests.
     #[cfg(test)]
     pub(crate) fn captured_for(cmd: &'static str) -> Self {
         Self {
@@ -171,14 +96,7 @@ impl Display {
         }
     }
 
-    /// A live display that keeps the lines of its frames, without styles,
-    /// for tests.
-    #[cfg(test)]
-    pub(crate) fn captured_live() -> Self {
-        Self::captured_live_for("swl land")
-    }
-
-    /// [`Display::captured_live`], of `cmd`.
+    /// [`Display::captured_for`], live: it keeps the lines of its frames.
     #[cfg(test)]
     pub(crate) fn captured_live_for(cmd: &'static str) -> Self {
         let mut display = Self::captured_for(cmd);
@@ -190,7 +108,7 @@ impl Display {
     /// size `measure` says, for tests.
     #[cfg(test)]
     fn on_terminal(measure: fn() -> Option<(usize, usize)>) -> Self {
-        let mut display = Self::captured_live();
+        let mut display = Self::captured_live_for("swl ls");
         display.out = Out::Terminal(Default::default());
         display.measure = measure;
         display
@@ -219,31 +137,16 @@ impl Display {
     pub(crate) fn lines(&self) -> Vec<String> {
         match &self.out {
             Out::Captured(lines) => lines.lock().unwrap().clone(),
-            Out::Stdout | Out::Sink(_) | Out::Terminal(_) => Vec::new(),
-        }
-    }
-
-    /// The lines of a captured display, read as they come, for tests.
-    #[cfg(test)]
-    pub(crate) fn lines_as_they_come(&self) -> Captured {
-        match &self.out {
-            Out::Captured(lines) => lines.clone(),
-            Out::Stdout | Out::Sink(_) | Out::Terminal(_) => panic!("not captured"),
+            Out::Stdout | Out::Terminal(_) => Vec::new(),
         }
     }
 
     /// A line, styled, where the run's own lines go.
     fn emit(&mut self, line: &str) {
-        self.emit_of(None, line);
-    }
-
-    /// [`Display::emit`] of a line about the item named `item`, if any.
-    fn emit_of(&mut self, item: Option<&str>, line: &str) {
         match &mut self.out {
             Out::Stdout => {
                 let _ = writeln!(anstream::stdout(), "{line}");
             }
-            Out::Sink(sink) => sink.0.line(item, line),
             #[cfg(test)]
             Out::Captured(lines) => lines
                 .lock()
@@ -258,13 +161,13 @@ impl Display {
         }
     }
 
-    /// A line of the run about item `name`: `<cmd>: <name>: <text>`, the
+    /// A line of the run about the row `name`: `<cmd>: <name>: <text>`, the
     /// text in `tone`.
     pub(crate) fn note_line(&self, name: &str, tone: Tone, text: &str) -> String {
         style::line(&format!("{}: {name}", self.cmd), tone, text)
     }
 
-    /// A line of the run about all its items: `<cmd>: <text>`, the text in
+    /// A line of the run about all its rows: `<cmd>: <text>`, the text in
     /// `tone`.
     pub(crate) fn line(&self, tone: Tone, text: &str) -> String {
         style::line(self.cmd, tone, text)
@@ -275,66 +178,12 @@ impl Display {
         self.live
     }
 
-    /// The lines of a run; plain, at once.
+    /// Lines for the log; plain, written at once.
     pub(crate) fn log(&mut self, lines: &[String]) {
-        self.log_about(None, lines);
-    }
-
-    /// [`Display::log`] of lines about the item named `item`.
-    pub(crate) fn log_of(&mut self, item: &str, lines: &[String]) {
-        self.log_about(Some(item), lines);
-    }
-
-    fn log_about(&mut self, item: Option<&str>, lines: &[String]) {
-        if !matches!(self.out, Out::Sink(_)) {
-            self.log.extend(lines.iter().cloned());
-        }
+        self.log.extend(lines.iter().cloned());
         if !self.live {
-            lines.iter().for_each(|l| self.emit_of(item, l));
+            lines.iter().for_each(|l| self.emit(l));
         }
-    }
-
-    /// The table, `left` before the deadline, looking every `interval`,
-    /// the run `doing` that now: live, redrawn with the last lines under
-    /// it; plain, once, what it follows.
-    pub(crate) fn table(
-        &mut self,
-        rows: &[TableRow],
-        left: Duration,
-        interval: Duration,
-        doing: &str,
-    ) {
-        if !self.live {
-            if !self.begun {
-                let changes: Vec<&str> = rows
-                    .iter()
-                    .filter(|r| r.change)
-                    .map(|r| r.name.as_str())
-                    .collect();
-                let then: Vec<&str> = rows
-                    .iter()
-                    .filter(|r| !r.change && !r.sub)
-                    .map(|r| r.name.as_str())
-                    .collect();
-                let names = match (changes.is_empty(), then.is_empty()) {
-                    (_, true) => changes.join(", "),
-                    (true, false) => then.join(", "),
-                    (false, false) => {
-                        format!("{}, then {},", changes.join(", "), then.join(", "))
-                    }
-                };
-                self.begin(&format!(
-                    "following {names} for up to {}, looking every {}",
-                    duration_text(left),
-                    duration_text(interval)
-                ));
-            }
-            return;
-        }
-        let size = self.terminal_size();
-        let status = self.status_line(doing);
-        let frame = self.frame(rows, left, interval, &status, size, style::stdout_colored());
-        self.draw(&frame);
     }
 
     /// Plain: `<cmd>: <text>`, what the run follows, said once. Live:
@@ -349,8 +198,7 @@ impl Display {
     }
 
     /// Live: `header`, the line of what the run is `doing` now, and `body`
-    /// under it, redrawn as [`Display::table`] draws the table. Plain:
-    /// nothing.
+    /// under it, redrawn. Plain: nothing.
     pub(crate) fn screen(&mut self, header: &str, body: &[String], doing: &str) {
         if !self.live {
             return;
@@ -367,34 +215,9 @@ impl Display {
         format!("{} {doing}", SPINNER[turn % SPINNER.len()])
     }
 
-    /// The live frame of the table ([`Display::screen_frame`]), under a
-    /// header with the changes landed, the deadline and the interval.
-    fn frame(
-        &self,
-        rows: &[TableRow],
-        left: Duration,
-        interval: Duration,
-        status: &str,
-        size: (usize, usize),
-        colour: bool,
-    ) -> Vec<String> {
-        let header = format!(
-            "{}: {}deadline in {}, looking every {}",
-            self.cmd,
-            match landed(rows) {
-                (_, 0) => String::new(),
-                (landed, changes) => format!("{landed} of {changes} landed; "),
-            },
-            duration_text(left),
-            duration_text(interval)
-        );
-        let table = table_lines(rows, Some(size.1), colour);
-        self.screen_frame(&header, status, &table, size, colour)
-    }
-
     /// The live frame for a terminal of `rows_n` rows and `cols` columns:
-    /// the `header`, the `status` line, the `body` (a table), then the last
-    /// lines of the runs that fit; each line shorter than the terminal (cut,
+    /// the `header`, the `status` line, the `body`, then the last lines of the
+    /// log that fit; each line shorter than the terminal (cut,
     /// its links kept, else unstyled, when it is not), so that drawing it
     /// from the top does not scroll. A body taller than that is cut, saying
     /// how many lines are not shown.
@@ -407,7 +230,7 @@ impl Display {
         colour: bool,
     ) -> Vec<String> {
         let mut frame = vec![fit(header, cols), fit(status, cols)];
-        let mut table: Vec<String> = body
+        let mut body: Vec<String> = body
             .iter()
             .map(|l| match colour && width(l) < cols {
                 true => l.clone(),
@@ -415,15 +238,15 @@ impl Display {
             })
             .collect();
         let fits = rows_n.saturating_sub(3);
-        if table.len() > fits {
+        if body.len() > fits {
             let shown = fits.saturating_sub(1);
-            let more = format!("  … {} more", table.len() - shown);
-            table.truncate(shown);
+            let more = format!("  … {} more", body.len() - shown);
+            body.truncate(shown);
             if fits > 0 {
-                table.push(fit(&more, cols));
+                body.push(fit(&more, cols));
             }
         }
-        frame.extend(table);
+        frame.extend(body);
         let room = rows_n.saturating_sub(frame.len() + 2);
         let tail = &self.log[self.log.len().saturating_sub(room)..];
         if !tail.is_empty() {
@@ -444,7 +267,7 @@ impl Display {
     /// Draws `frame` at the top of the screen, over the one drawn last,
     /// and clears what is below it; the first time, in the alternate
     /// screen, which the terminal clears as it enters it. From the top
-    /// rather than back over the last frame, so that the table stays put
+    /// rather than back over the last frame, so that the picture stays put
     /// also after something else wrote to the terminal. Without the
     /// terminal's line wrap while drawing, so that a line wider than [`fit`]
     /// reckons (wide characters) is cut there rather than taking two lines.
@@ -499,7 +322,6 @@ impl Display {
                 let _ = stdout.write_all(text.as_bytes());
                 let _ = stdout.flush();
             }
-            Out::Sink(_) => {}
             #[cfg(test)]
             Out::Captured(_) => {}
             #[cfg(test)]
@@ -507,18 +329,7 @@ impl Display {
         }
     }
 
-    /// The end, `took` after the start: live, back on the normal screen,
-    /// every line of the runs; then the table as the summary.
-    pub(crate) fn finish(&mut self, rows: &[TableRow], took: Duration) {
-        let counts = match landed(rows) {
-            (_, 0) => String::new(),
-            (landed, changes) => format!(", {landed} of {changes} landed"),
-        };
-        let header = format!("after {}{counts}:", duration_text(took));
-        self.finish_with(&header, &table_lines(rows, None, true));
-    }
-
-    /// The end: live, back on the normal screen, every line of the runs;
+    /// The end: live, back on the normal screen, every line of the log;
     /// then `<cmd>: <header>` and `body`, the summary.
     pub(crate) fn finish_with(&mut self, header: &str, body: &[String]) {
         if self.live {
@@ -725,98 +536,9 @@ pub(crate) fn duration_text(d: Duration) -> String {
     }
 }
 
-/// The table's lines: `  <name>  <lane>  <stage>  <elapsed>  <message>`,
-/// the lane only with several changes, the columns aligned; each cut to
-/// `cols` columns when given (the message shortened), the name bold and
-/// the stage in its tone with `colour`.
-pub(crate) fn table_lines(rows: &[TableRow], cols: Option<usize>, colour: bool) -> Vec<String> {
-    let names: Vec<String> = rows.iter().map(|r| links_only(&r.name, None)).collect();
-    let times: Vec<String> = rows
-        .iter()
-        .map(|r| r.elapsed.map(duration_text).unwrap_or_default())
-        .collect();
-    let name_w = names.iter().map(|n| width(n)).max().unwrap_or(0);
-    let lanes: Vec<String> = match rows.iter().filter(|r| r.change).count() {
-        0 | 1 => rows.iter().map(|_| String::new()).collect(),
-        _ => rows.iter().map(|r| format!("{}  ", r.lane)).collect(),
-    };
-    let lane_w = lanes.iter().map(|l| width(l)).max().unwrap_or(0);
-    let stage_w = rows.iter().map(|r| r.stage.len()).max().unwrap_or(0);
-    let time_w = times.iter().map(String::len).max().unwrap_or(0);
-    let paint_if = |style, text: &str| match colour {
-        true => paint(style, text),
-        false => text.to_string(),
-    };
-    rows.iter()
-        .zip(names.iter().zip(&times).zip(&lanes))
-        .map(|(r, ((name, time), lane))| {
-            let lead_w = 2 + name_w + 2 + lane_w + stage_w + 2 + time_w;
-            let message = links_only(&r.message, None);
-            let mut message = message.split_whitespace().collect::<Vec<_>>().join(" ");
-            if let Some(cols) = cols {
-                let room = cols.saturating_sub(1 + lead_w + 2);
-                if width(&message) > room {
-                    message = fit(&message, room);
-                    if !message.is_empty() {
-                        message.push('…');
-                    }
-                }
-            }
-            let stage_style = match r.tone {
-                Tone::Plain => DIM,
-                t => t.style(),
-            };
-            let line = format!(
-                "  {}{}  {lane}{}{}{}  {}{time}  {message}",
-                paint_if(BOLD, name),
-                pad(name_w, width(name)),
-                pad(lane_w, width(lane)),
-                paint_if(stage_style, &r.stage),
-                pad(stage_w, r.stage.len()),
-                pad(time_w, time.len()),
-            );
-            let line = line.trim_end().to_string();
-            match cols {
-                // Narrower than the columns before the message: cut, its
-                // links kept, no other style.
-                Some(cols) if width(&line) >= cols => fit(&line, cols),
-                _ => line,
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn row(name: &str, stage: &str, message: &str, secs: Option<u64>) -> TableRow {
-        TableRow {
-            name: name.into(),
-            lane: name.split_once('#').map_or(name, |(r, _)| r).into(),
-            stage: stage.into(),
-            tone: Tone::Plain,
-            message: message.into(),
-            elapsed: secs.map(Duration::from_secs),
-            change: true,
-            sub: false,
-        }
-    }
-
-    /// A sub-row of the bump's ([`sub_rows`] in `follow.rs`): indented
-    /// under it, no lane, not a change.
-    fn sub(name: &str, stage: &str, tone: Tone, message: &str, secs: Option<u64>) -> TableRow {
-        TableRow {
-            name: format!("  {name}"),
-            lane: String::new(),
-            stage: stage.into(),
-            tone,
-            message: message.into(),
-            elapsed: secs.map(Duration::from_secs),
-            change: false,
-            sub: true,
-        }
-    }
 
     #[test]
     fn durations_read_as_seconds_minutes_or_hours() {
@@ -826,54 +548,17 @@ mod tests {
     }
 
     #[test]
-    fn the_table_aligns_its_columns_and_cuts_to_the_terminal() {
-        let rows = [
-            row("swan-lake-common#5", "landed", "", Some(192)),
-            row(
-                "swan-lake#10",
-                "waits: nobody",
-                "swan-lake#10 waits for CI",
-                Some(62),
-            ),
-            row("SL-0123-x", "queued", "", None),
-        ];
-        assert_eq!(
-            table_lines(&rows, None, false),
-            [
-                "  swan-lake-common#5  swan-lake-common  landed         3m12s",
-                "  swan-lake#10        swan-lake         waits: nobody  1m02s  swan-lake#10 waits for CI",
-                "  SL-0123-x           SL-0123-x         queued",
-            ]
-        );
-        let cut = table_lines(&rows, Some(80), true);
-        assert_eq!(
-            anstream::adapter::strip_str(&cut[1]).to_string(),
-            "  swan-lake#10        swan-lake         waits: nobody  1m02s  swan-lake#10 wai…"
-        );
-        assert!(cut.iter().all(|l| width(l) < 80), "{cut:?}");
-        // Narrower than the columns: each line cut, plain.
-        let narrow = table_lines(&rows, Some(40), true);
-        assert_eq!(narrow[0], "  swan-lake-common#5  swan-lake-common ");
-        assert!(narrow.iter().all(|l| width(l) < 40), "{narrow:?}");
-        // One row: no lane column.
-        assert_eq!(
-            table_lines(&rows[1..2], None, false),
-            ["  swan-lake#10  waits: nobody  1m02s  swan-lake#10 waits for CI"]
-        );
-    }
-
-    #[test]
     fn links_stay_whole_and_closed_however_a_line_is_cut() {
         let link = |text: &str| style::hyperlink("https://f/pulls/12", text);
         let line = format!(
             "{} {} waits",
-            paint(BOLD, "swl land:"),
+            paint(crate::style::BOLD, "swl bump:"),
             link("swan-lake#12")
         );
         // Uncut: the link as it was, the other styles gone.
         assert_eq!(
             links_only(&line, None),
-            format!("swl land: {} waits", link("swan-lake#12"))
+            format!("swl bump: {} waits", link("swan-lake#12"))
         );
         // Every cut: never inside an escape, the link closed, the text the
         // plain text's start.
@@ -900,7 +585,7 @@ mod tests {
         }
         assert_eq!(
             links_only(&line, Some(13)),
-            format!("swl land: {}", link("swa"))
+            format!("swl bump: {}", link("swa"))
         );
         // A BEL-ended link, and an escape that does not end, are pieces.
         assert_eq!(
@@ -914,120 +599,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_table_keeps_the_links_of_names_and_messages() {
-        let link = style::hyperlink("https://f/pulls/10", "swan-lake#10");
-        let mut r = row(
-            "x",
-            "waits: nobody",
-            &format!("{link} waits for CI"),
-            Some(3),
-        );
-        r.name = link.clone();
-        let lines = table_lines(std::slice::from_ref(&r), Some(30), true);
-        assert!(lines[0].contains(&link), "{lines:?}");
-        assert_eq!(
-            anstream::adapter::strip_str(&lines[0]).to_string(),
-            "  swan-lake#10  waits: nobody"
-        );
-        let lines = table_lines(std::slice::from_ref(&r), None, true);
-        assert_eq!(lines[0].matches(&link).count(), 2, "{lines:?}");
-    }
-
-    #[test]
-    fn coloured_rows_strip_to_the_plain_ones() {
-        let mut r = row("a#1", "waits: owner", "approve a#1", Some(3));
-        r.tone = Tone::Owner;
-        let coloured = table_lines(std::slice::from_ref(&r), None, true);
-        assert_ne!(coloured, table_lines(std::slice::from_ref(&r), None, false));
-        assert_eq!(
-            anstream::adapter::strip_str(&coloured[0]).to_string(),
-            "  a#1  waits: owner  3s  approve a#1"
-        );
-    }
-
-    #[test]
-    fn the_bump_expands_into_aligned_sub_rows_of_every_stage() {
-        let mut bump = row("bump", "waits: nobody", "", Some(192));
-        bump.lane = "every repo".into();
-        bump.tone = Tone::Nobody;
-        bump.message = "1/3 consumers merged; beaking-cove#24 waits for CI".into();
-        bump.change = false;
-        let rows = vec![
-            row("swan-lake#10", "landed", "", Some(62)),
-            row("nixos-config#20", "waits: owner", "approve it", None),
-            bump,
-            sub("common relock", "queued", Tone::Plain, "", None),
-            sub("common relock", "running", Tone::Plain, "", Some(45)),
-            sub("common promotion", "opened", Tone::Plain, "", Some(45)),
-            sub(
-                "common promotion",
-                "CI pending",
-                Tone::Plain,
-                "waiting for the mirror",
-                Some(45),
-            ),
-            sub("swl-next-x", "merge scheduled", Tone::Plain, "", Some(45)),
-            sub("beaking-cove#24", "merged", Tone::Good, "", Some(67)),
-            sub("beaking-cove#25", "done", Tone::Good, "", None),
-            sub(
-                "beaking-cove#26",
-                "failed",
-                Tone::Error,
-                "the forge refused: no",
-                Some(67),
-            ),
-        ];
-        assert_eq!(
-            table_lines(&rows, None, false),
-            [
-                "  swan-lake#10        swan-lake     landed           1m02s",
-                "  nixos-config#20     nixos-config  waits: owner            approve it",
-                "  bump                every repo    waits: nobody    3m12s  1/3 consumers merged; \
-                 beaking-cove#24 waits for CI",
-                "    common relock                   queued",
-                "    common relock                   running            45s",
-                "    common promotion                opened             45s",
-                "    common promotion                CI pending         45s  waiting for the mirror",
-                "    swl-next-x                      merge scheduled    45s",
-                "    beaking-cove#24                 merged           1m07s",
-                "    beaking-cove#25                 done",
-                "    beaking-cove#26                 failed           1m07s  the forge refused: no",
-            ]
-        );
+    fn rows(n: usize) -> Vec<String> {
+        (1..=n).map(|n| format!("  a#{n}  queued")).collect()
     }
 
     #[test]
     fn the_live_frame_stays_shorter_than_the_terminal() {
-        let mut d = Display::captured();
-        let rows: Vec<TableRow> = (1..=10)
-            .map(|n| row(&format!("a#{n}"), "queued", "", None))
-            .collect();
-        d.log(&["swl land: a#1".into(), "└─ waits for nobody: CI".into()]);
-        let (left, every) = (Duration::from_secs(60), Duration::from_secs(10));
-        let frame = d.frame(&rows, left, every, "⠋ landing a#1", (7, 80), false);
+        let mut d = Display::captured_for("swl ls");
+        d.log(&["swl ls: a#1".into(), "└─ waits for nobody: CI".into()]);
+        let frame = d.screen_frame("swl ls: header", "⠋ reading", &rows(10), (7, 80), false);
         assert_eq!(
             frame,
             [
-                "swl land: 0 of 10 landed; deadline in 1m00s, looking every 10s",
-                "⠋ landing a#1",
-                "  a#1   a  queued",
-                "  a#2   a  queued",
-                "  a#3   a  queued",
+                "swl ls: header",
+                "⠋ reading",
+                "  a#1  queued",
+                "  a#2  queued",
+                "  a#3  queued",
                 "  … 7 more",
             ]
         );
-        // Room left: the last lines of the runs under the table.
-        let frame = d.frame(&rows[..2], left, every, "⠙ next look in 7s", (7, 80), false);
+        // Room left: the last lines of the log under the body.
+        let frame = d.screen_frame("h", "⠙ next look in 7s", &rows(2), (7, 80), false);
         assert_eq!(frame.len(), 6, "{frame:?}");
         assert_eq!(frame[1], "⠙ next look in 7s");
         assert_eq!(frame[5], "└─ waits for nobody: CI");
-        assert_eq!(d.frame(&rows, left, every, "⠋", (2, 80), false).len(), 1);
+        assert_eq!(d.screen_frame("h", "⠋", &rows(10), (2, 80), false).len(), 1);
     }
 
     #[test]
     fn each_frame_is_drawn_from_the_top_of_the_alternate_screen_entered_once() {
-        let mut d = Display::captured();
+        let mut d = Display::captured_for("swl ls");
         let frame = ["header".to_string(), "  a#1  queued".to_string()];
         assert_eq!(
             d.drawing(&frame),
@@ -1042,18 +644,16 @@ mod tests {
     #[test]
     fn the_summary_comes_on_the_normal_screen_after_the_frames() {
         let mut d = Display::on_terminal(|| Some((12, 80)));
-        let rows = [row("a#1", "queued", "", None)];
-        let (left, every) = (Duration::from_secs(60), Duration::from_secs(10));
-        d.log(&["swl land: a#1".into()]);
-        d.table(&rows, left, every, "landing a#1");
+        d.log(&["swl ls: a#1".into()]);
+        d.screen("header", &rows(1), "reading");
         assert!(d.written().starts_with(ENTER_ALTERNATE));
-        d.finish(&[row("a#1", "landed", "", Some(70))], left);
+        d.finish_with("after 1m00s:", &rows(1));
         let written = d.written();
         let summary = written
             .strip_prefix(LEAVE_ALTERNATE)
             .unwrap_or_else(|| panic!("{written:?}"));
         assert!(!summary.contains("\x1b[?1049"), "{summary:?}");
-        assert!(summary.starts_with("swl land: a#1\n"), "{summary:?}");
+        assert!(summary.starts_with("swl ls: a#1\n"), "{summary:?}");
         let terminal = d.terminal();
         drop(d);
         assert_eq!(*terminal.lock().unwrap(), "", "left once");
@@ -1076,34 +676,21 @@ mod tests {
 
     #[test]
     fn a_plain_display_says_what_it_follows_then_the_lines_then_the_summary() {
-        let mut d = Display::captured();
-        let rows = [row("a#1", "queued", "", None)];
-        d.table(
-            &rows,
-            Duration::from_secs(3600),
-            Duration::from_secs(10),
-            "starting",
-        );
-        d.table(
-            &rows,
-            Duration::from_secs(3590),
-            Duration::from_secs(10),
-            "landing a#1",
-        );
-        d.log(&["swl land: a#1".into(), "└─ waits for nobody: CI".into()]);
-        d.finish(
-            &[row("a#1", "landed", "", Some(70))],
-            Duration::from_secs(80),
-        );
+        let mut d = Display::captured_for("swl ls");
+        d.begin("following a#1");
+        d.screen("header", &rows(1), "reading");
+        d.begin("following a#1");
+        d.log(&["swl ls: a#1".into(), "└─ waits for nobody: CI".into()]);
+        d.finish_with("after 1m20s:", &["  a#1  landed".into()]);
         assert_eq!(
             d.lines(),
             [
-                "swl land: following a#1 for up to 1h00m, looking every 10s",
-                "swl land: a#1",
+                "swl ls: following a#1",
+                "swl ls: a#1",
                 "└─ waits for nobody: CI",
                 "",
-                "swl land: after 1m20s, 1 of 1 landed:",
-                "  a#1  landed  1m10s",
+                "swl ls: after 1m20s:",
+                "  a#1  landed",
             ]
         );
     }
@@ -1193,20 +780,16 @@ mod tests {
             static SIZE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((12, 120)) };
         }
         let mut d = Display::on_terminal(|| Some(SIZE.get()));
-        let rows: Vec<TableRow> = (1..=4)
+        let rows: Vec<String> = (1..=4)
             .map(|n| {
-                row(
-                    &format!("swan-lake#{n}"),
-                    "waits: nobody",
-                    &"waiting for CI against the heads of the shared MRs ".repeat(3),
-                    Some(60),
-                )
+                let wait = "waiting for CI against the locked common MR ".repeat(3);
+                format!("  swan-lake#{n}  waits: nobody  {wait}")
             })
             .collect();
-        d.log(&["swl land: a run's line, long enough to wrap at forty columns".into()]);
-        let (left, every) = (Duration::from_secs(3357), Duration::from_secs(10));
+        let header = "swl ls: every workspace, looking every 10s; no deadline";
+        d.log(&["swl ls: a run's line, long enough to wrap at forty columns".into()]);
         let mut screen = Screen::new(SIZE.get());
-        d.table(&rows, left, every, "next look in 7s");
+        d.screen(header, &rows, "next look in 7s");
         screen.write(&d.written());
         assert!(screen.history.is_empty(), "{:?}", screen.history);
         assert!(
@@ -1221,7 +804,7 @@ mod tests {
         SIZE.set((8, 40));
         screen.resize(SIZE.get());
         for _ in 0..3 {
-            d.table(&rows, left, every, "next look in 6s");
+            d.screen(header, &rows, "next look in 6s");
             let drawn = d.written();
             screen.write(&drawn);
             let shown = screen.shown();
@@ -1229,20 +812,17 @@ mod tests {
             assert_eq!(shown.len(), drawn.matches("\x1b[K\n").count(), "{shown:?}");
             assert!(shown.len() < 8, "{shown:?}");
             assert!(shown.iter().all(|l| l.chars().count() < 40), "{shown:?}");
-            assert_eq!(shown[0], "swl land: 0 of 4 landed; deadline in 55");
-            let headers = shown.iter().filter(|l| l.starts_with("swl land: 0 of 4"));
+            assert_eq!(shown[0], header[..39]);
+            let headers = shown.iter().filter(|l| l.starts_with("swl ls: every"));
             assert_eq!(headers.count(), 1, "{shown:?}");
         }
 
         // Wider again: the frame takes the room back.
         SIZE.set((12, 120));
         screen.resize(SIZE.get());
-        d.table(&rows, left, every, "next look in 5s");
+        d.screen(header, &rows, "next look in 5s");
         screen.write(&d.written());
         assert!(screen.history.is_empty(), "{:?}", screen.history);
-        assert_eq!(
-            screen.shown()[0],
-            "swl land: 0 of 4 landed; deadline in 55m57s, looking every 10s"
-        );
+        assert_eq!(screen.shown()[0], header);
     }
 }

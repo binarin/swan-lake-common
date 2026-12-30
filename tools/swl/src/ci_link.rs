@@ -1,8 +1,7 @@
-//! `swl ci link`: makes an MR of a consumer that declares common at its
-//! master wait for the MRs it builds on: the open common MR that has the
-//! commit it locks, and the MR whose branch it targets. For a
-//! `pull_request_target` job: it asks the forge for all it reads of the MR,
-//! and takes it as data.
+//! `swl ci link`: makes an MR of a consumer wait for the MRs it builds on: the
+//! open common MR that has the commit it locks, and the MR whose branch it
+//! targets. For a `pull_request_target` job: it asks the forge for all it
+//! reads of the MR, and takes it as data.
 
 use std::{env, fs, process::ExitCode};
 
@@ -10,15 +9,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::{
-    bump::COMMON_REPO,
+    common_input::{self, Common},
     common_repo::CommonRepo,
     config::Config,
+    consumers::COMMON_REPO,
     forge::{FjWriter, ForgeReader, ForgeWriter, PrInfo, PrReader, PrState, slug},
     git::short,
     mr_ref::MrRef,
     start::parse_from,
     style::{self, Tone},
-    switched::{self, Common},
 };
 
 const CMD: &str = "swl ci link";
@@ -175,5 +174,5 @@ fn locked(
     let Ok(lock) = serde_json::from_str::<Value>(&text) else {
         bail!("{}: flake.lock is not JSON", mr.mention());
     };
-    Ok(switched::switched(config, &lock))
+    Ok(common_input::common(config, &lock))
 }

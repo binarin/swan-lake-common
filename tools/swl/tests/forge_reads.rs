@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 use support::{Forge, Seen, TOKEN, stdout, text};
 
 /// The workspace `SL-0050-x`: the private consumer swan-lake with its MR
-/// swan-lake#2, whose `swl.toml` names common's MR swan-lake-common#1 of
-/// the checkout of common as `lib`; both pushed and open, CI green. And
+/// swan-lake#2, which locks the head of common's MR swan-lake-common#1, the
+/// checkout of common as `lib`; both pushed and open, CI green. And
 /// `SL-0051-merged`, whose consumer's MR merged rebased.
 fn published(f: &Forge) -> PathBuf {
     f.api.make_private("swan-lake");
@@ -28,15 +28,11 @@ fn published(f: &Forge) -> PathBuf {
     ] {
         let dir = ws.join(checkout);
         fs::write(dir.join("value.txt"), format!("{repo}-2")).unwrap();
-        if repo == "swan-lake" {
-            fs::write(
-                dir.join("swl.toml"),
-                "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
-            )
-            .unwrap();
-            f.git(&dir, &["add", "swl.toml"]);
-        }
         f.git(&dir, &["commit", "-qam", "change"]);
+        if repo == "swan-lake" {
+            let common = f.git(&ws.join("swan-lake-common@lib"), &["rev-parse", "HEAD"]);
+            f.lock_lib_at(&dir, &common);
+        }
         f.git(&dir, &["push", "-q", "origin", "sl-0050-x"]);
         let head = f.git(&dir, &["rev-parse", "HEAD"]);
         f.git(

@@ -2,7 +2,7 @@
 //! which common's `.gitattributes` names for `tools/swl/version.nix`, so
 //! that two changes that each bump swl's version merge and rebase without a
 //! conflict. `swl views` sets it in each repo's shared git config
-//! ([`ensure_config`]); swl's own merges and rebases pass it with `-c`
+//! ([`ensure_config`]); swl's own merges pass it with `-c`
 //! ([`git_args`], [`git_args_with_attr_source`]), so that they do not
 //! depend on that.
 //!
@@ -14,7 +14,7 @@
 //! the same values give them (two identical bumps are one); two different
 //! bumps give the larger `changeNumber` plus one and the later
 //! `changeTimestamp`, never the current time, so that a merge made twice
-//! (rerere, a train built again) gives the same file. The rest of the file
+//! (rerere, a rebase) gives the same file. The rest of the file
 //! is taken from the side that changed it; both changing it, or a file
 //! that does not parse, is a conflict: the driver leaves git's conflict
 //! markers and exits non-zero.
@@ -41,7 +41,7 @@ fn key(setting: &str) -> String {
 }
 
 /// `-c merge.swl-version.driver=<this swl> merge-driver version %O %A %B`,
-/// for a merge or rebase that swl makes in a work tree, which has
+/// for a merge that swl makes in a work tree, which has
 /// `.gitattributes`.
 pub fn git_args() -> Result<Vec<String>> {
     let swl = crate::swl_exe()?;

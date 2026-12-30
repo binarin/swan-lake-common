@@ -38,37 +38,30 @@ yourself.
 
 ## Writing
 
-`publish` (and the owner's `land`, `bump` and writing experiment runs)
-needs fj's login to open MRs; without a usable one it refuses before
-anything is pushed. Dry runs need none. A login without write access to a
-repo (a bot's) publishes there through Forgejo's AGit flow (`swl
-agent-hooks show-document publish`); `GET /user` names its login when it
-must tell its own AGit MR from another user's.
+`publish` (and `bump` and writing experiment runs) needs fj's login to open
+MRs; without a usable one it refuses before anything is pushed. Dry runs
+need none. A login without write access to a repo (a bot's) publishes there
+through Forgejo's AGit flow (`swl agent-hooks show-document publish`); `GET
+/user` names its login when it must tell its own AGit MR from another
+user's.
 
 ## "the repo must be public"
 
-`swl check`, `swl ci env` and `swl finalize` run in CI and read MR state
-anonymously only, even with an fj login; CI also fetches each MR's
-`refs/pull/<n>/head` anonymously. So every repo that a `swl.toml` names
-(swan-lake-common, zwanenzang) must be public. An error such as
-`GET repos/binarin/<repo>/pulls/<n>: HTTP 403 (the repo must be public;
-...)` means the forge refused that anonymous read: check that the
-`swl.toml` entry names the right repo, and report a repo that is not
-public. A 5xx is the forge failing: rerun later. Should a shared repo
-become private, CI needs a dedicated read-only token, set up by the
-owner.
+`swl ci env`, `snapshot`, `landing-check` and `lock-check` run in CI and
+read common anonymously only, even with an fj login; so swan-lake-common
+and zwanenzang must be public. An error such as `GET
+repos/binarin/<repo>/...: HTTP 403 (the repo must be public; ...)` means
+the forge refused that anonymous read: report a repo that is not public. A
+5xx is the forge failing: rerun later.
 
 ## GitHub (forks)
 
 `swl fork` reads the owner's GitHub forks through GitHub's API with a
 token when there is one: `SWL_GITHUB_TOKEN`, else the `github.com` entry
 of nix's `access-tokens`. Without one it reads anonymously; anonymous reads
-are limited to 60 an hour, and a dry run of `swl fork set --auto` takes
-about 26. Writing fork branches needs `SWL_GITHUB_TOKEN`, and is the owner's
-(`swl agent-hooks show-document experiment`). `status` and `ls` ask GitHub's
-API whether common's mirror has a merged change only with a token; without
-one, or after one warning when GitHub rejects it, they fetch the mirror's
-branch history once per run.
+are limited to 60 an hour, which a few dry runs of `swl fork set
+--auto` use up. Writing fork branches needs `SWL_GITHUB_TOKEN`, and is the owner's
+(`swl agent-hooks show-document experiment`).
 
 ## Tests
 

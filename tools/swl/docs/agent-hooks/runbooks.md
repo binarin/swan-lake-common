@@ -12,27 +12,22 @@ hosts, preconditions, commands and checks in it, not a pointer to this hook.
   `#+PROPERTY: WHERE /rpc:host:/absolute/directory`); prefer `/rpc:` over
   `/ssh:` or the `host:dir` shorthand. Name the real host and directory.
 - The author's workspace is not necessarily on the execution host. For
-  pre-landing work there, join the MR there and capture the actual workspace
-  root with `swl start --print-workspace`. Do not guess its spelling or path
-  from the branch, ticket, or the author's checkout. The umbrella's views
-  (checkouts on master) are in `$HOME/personal-workspace/swan-lake-umbrella/`
-  on the owner's host.
-- Landing is the owner's. A step that needs a merged MR holds
-  `swl land --follow <consumer>#<MR>`, which the owner runs from the
-  runbook (never you): it queues the MR for the lander and follows until
-  the queue has no work, exit 0 once it landed. Then check that
-  master has the commit by its subject: a landing may rebase it, or merge
-  it in a merge train.
+  pre-landing work there, join the MR there and capture the actual
+  workspace root with `swl start --print-workspace`. Do not guess its
+  spelling or path from the branch, ticket, or the author's checkout. The
+  umbrella's views (checkouts on master) are in
+  `$HOME/personal-workspace/swan-lake-umbrella/` on the owner's host.
+- Landing is the owner's. A step that needs a merged MR links to the MR's
+  page and says to merge it there (common's MR before the consumer's); its
+  block then checks that master has the commit, by its subject.
 - A key, token or certificate the owner makes goes into a change the
   runbook starts from master (`swl start`), never an open MR's branch:
   that lands first.
 - Views come to master with `swl views`, never a hand `git merge` or
-  `git pull`; then check the commit is in the view, against `HEAD`. The
-  lander runs `swl views` after each landing, so after a landing step
-  the views are usually there already; a views step after it stays (it
-  catches a view the lander skipped, with a warning in its log).
-- After landing, build and deploy from the view, not the workspace:
-  `swl land` removes the workspace, and master is what was landed.
+  `git pull`: a step after each landing; then check the commit is in the
+  view, against `HEAD`.
+- After landing, build and deploy from the view, not the workspace: master
+  is what was landed.
 - `direnv allow` in a view before its first `direnv exec .`: an `.envrc`
   that changed is blocked until allowed.
 - Host deploys use `deploy -s` in the view's dev shell (CI ran the
@@ -81,10 +76,8 @@ cd "$workspace/swan-lake" && direnv exec . nix flake check
 :PROPERTIES:
 :ID: land-203
 :END:
-The demo plans master's commit, so swan-lake#203 must be on master first.
-#+begin_src bash
-swl land --follow swan-lake#203
-#+end_src
+The demo plans master's commit, so merge
+https://forgejo.lynx-lizard.ts.net/binarin/swan-lake/pulls/203 first.
 #+begin_src bash :expect lines ">=1"
 cd "$HOME/personal-workspace/swan-lake-umbrella/swan-lake" && git fetch -q && git log -1 --format='%h %s' -F --grep='tofu/cloudflare: fix its comment' origin/master
 #+end_src

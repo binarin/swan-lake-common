@@ -13,9 +13,9 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::{
-    bump::COMMON_REPO,
     check::node_names_repo,
     config::Config,
+    consumers::COMMON_REPO,
     git::{git, git_ok, is_rev},
     lock_change::{resolve, root_inputs},
     pin_policy::is_next_name,

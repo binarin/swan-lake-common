@@ -816,7 +816,7 @@ fn promote_and_cleanup() {
             "cleanup",
             "binarin/nixpkgs:master",
             "--common-branch",
-            "current",
+            "swan-lake-current",
         ],
         false,
     );
@@ -828,7 +828,7 @@ fn promote_and_cleanup() {
     failed(
         &out,
         2,
-        "current: swl deletes only experiment branches of swan-lake-common",
+        "swan-lake-current: swl deletes only experiment branches of swan-lake-common",
     );
 
     // A configured repo whose base cannot be read might be a consumer:

@@ -1,5 +1,5 @@
-//! CI of a consumer that declares common at its master ([`switched`]): the
-//! common that its jobs build with, and the checks of a move of `common`.
+//! CI of a consumer: the common that its jobs build with, and the checks of
+//! a move of `common`.
 //!
 //! An MR that moves `common` is built with a test merge of the locked commit
 //! into common's current master, as both will be once merged. The commits
@@ -7,25 +7,30 @@
 //! them again ([`install`]); it is never pushed. The inputs of running
 //! experiments are built as they are locked.
 
-use std::{env, path::Path, process::ExitCode};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    bump::{COMMON_REPO, ZWANENZANG_REPO},
     check::{Event, event_from_env, fetch_base, lock_at, merge_base},
     ci::{checkout_head, checkout_root, full_sha, install_overrides, wrapper_dir},
+    common_input::{self, Common},
     common_repo::{CommonRepo, forge_flake, lock_entry},
     config::Config,
+    consumers::{COMMON_REPO, ZWANENZANG_REPO},
     git::short,
     shim::OverrideArgs,
     style::{self, Tone},
-    switched::{self, Common},
 };
 
-/// The version of [`Snapshot`], beside `ci`'s own.
+/// The version of [`Snapshot`].
 pub const VERSION: u32 = 2;
 
 /// The variable that names the flake of the common a job builds with.
@@ -68,11 +73,6 @@ impl Snapshot {
     }
 }
 
-/// The checkout's input of common, when it is declared at common's master.
-pub fn switched_checkout(root: &Path, config: &Config) -> Result<Option<Common>> {
-    Ok(lock_at(root, "HEAD")?.and_then(|l| switched::switched(config, &l)))
-}
-
 fn var(k: &str) -> Option<String> {
     env::var(k).ok()
 }
@@ -87,7 +87,7 @@ fn common_before(root: &Path, config: &Config, base: Option<&str>) -> Result<Opt
     };
     let lock = lock_at(root, &merge_base(root, &base)?)?;
     Ok(lock
-        .and_then(|l| switched::common(config, &l))
+        .and_then(|l| common_input::direct(config, &l))
         .map(|c| c.rev))
 }
 
@@ -139,9 +139,9 @@ pub fn resolve(root: &Path, config: &Config, common: &Common) -> Result<Snapshot
     let (tested, master, lock, note) = choose(common, moved)?;
     style::tell("swl ci", Tone::Plain, format!("building with {note}"));
     let zwanenzang = match lock {
-        Some(l) => switched::zwanenzang(config, &l)?,
+        Some(l) => common_input::zwanenzang(config, &l)?,
         None => lock_at(root, "HEAD")?
-            .and_then(|l| switched::nested_zwanenzang(config, &l, &common.input)),
+            .and_then(|l| common_input::nested_zwanenzang(config, &l, &common.input)),
     };
     Ok(Snapshot {
         version: VERSION,
@@ -197,7 +197,7 @@ pub fn install(
     let mut args: OverrideArgs = vec![(common.input.clone(), flake.clone())];
     // An input that the consumer makes follow one of its own stays so.
     let lock = lock_at(root, "HEAD")?.context("no flake.lock")?;
-    let nested = switched::nested_zwanenzang(config, &lock, &common.input);
+    let nested = common_input::nested_zwanenzang(config, &lock, &common.input);
     if let (Some((name, _)), Some(rev)) = (nested, &snapshot.zwanenzang) {
         args.push((
             format!("{}/{name}", common.input),
@@ -205,9 +205,9 @@ pub fn install(
         ));
     }
     // The snapshot leaves these out: every job reads the same from the lock.
-    for (input, rev) in switched::running(config, &lock) {
+    for (input, rev) in common_input::running(config, &lock) {
         args.push((input.clone(), forge_flake(COMMON_REPO, &rev)));
-        if let Some((name, rev)) = switched::nested_zwanenzang(config, &lock, &input) {
+        if let Some((name, rev)) = common_input::nested_zwanenzang(config, &lock, &input) {
             args.push((
                 format!("{input}/{name}"),
                 forge_flake(ZWANENZANG_REPO, &rev),
@@ -218,14 +218,33 @@ pub fn install(
     install_overrides(&bin, swl, root, &args)
 }
 
-/// `swl ci env` without a snapshot: both steps in one job.
-pub fn run_env(root: &Path, config: &Config, common: &Common, swl: &Path) -> Result<ExitCode> {
-    let snapshot = resolve(root, config, common)?;
-    install(root, config, common, &snapshot, swl)
+/// `swl ci snapshot`: prints what [`run_env`] of the run's jobs takes.
+pub fn run_snapshot(dir: &Path, config: &Config) -> Result<ExitCode> {
+    let root = checkout_root(dir)?;
+    let snapshot = resolve(&root, config, &locked_common(&root, config)?)?;
+    writeln!(io::stdout().lock(), "{}", serde_json::to_string(&snapshot)?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `swl ci env`, with the snapshot in the file `source` (`-` for stdin),
+/// else one resolved here.
+pub fn run_env(dir: &Path, source: Option<&Path>, config: &Config, swl: &Path) -> Result<ExitCode> {
+    let root = checkout_root(dir)?;
+    let common = locked_common(&root, config)?;
+    let snapshot = match source {
+        None => resolve(&root, config, &common)?,
+        Some(source) => Snapshot::parse(&match source.as_os_str() == "-" {
+            true => {
+                io::read_to_string(io::stdin().lock()).context("reading CI snapshot from stdin")?
+            }
+            false => fs::read_to_string(source)
+                .with_context(|| format!("reading CI snapshot {}", source.display()))?,
+        })?,
+    };
+    install(&root, config, &common, &snapshot, swl)
 }
 
 fn append_env(name: &str, value: &str) -> Result<()> {
-    use std::io::Write;
     let Some(file) = env::var_os("GITHUB_ENV").filter(|p| !p.is_empty()) else {
         style::say("swl ci env", Tone::Plain, format!("{name}={value}"));
         return Ok(());
@@ -253,8 +272,8 @@ fn locked_common(root: &Path, config: &Config) -> Result<Common> {
     let Some(lock) = lock_at(root, "HEAD")? else {
         bail!("no flake.lock");
     };
-    switched::common(config, &lock)
-        .with_context(|| format!("flake.lock has no direct input of {COMMON_REPO}"))
+    common_input::common(config, &lock)
+        .with_context(|| format!("flake.lock has no direct input of {COMMON_REPO} at its master"))
 }
 
 /// `swl ci landing-check`: a move of `common` goes to a commit that common's

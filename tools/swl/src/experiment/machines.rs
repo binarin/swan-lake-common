@@ -1,14 +1,14 @@
 //! The consumer MRs that opt machines in to an experiment, or out of it,
 //! for `swl experiment start` and `swl experiment opt-in`/`opt-out`; each
-//! one commit from a swl-owned branch ([`Bumper::owned_mr`]).
+//! one commit from a swl-owned branch ([`ConsumerMrs::owned_mr`]).
 //!
-//! - Start ([`Bumper::start_experiment`]), from
+//! - Start ([`ConsumerMrs::start_experiment`]), from
 //!   `swl-experiment-start-<input>`: the idle slot `<input>` declared at the
-//!   experiment's branch (its URL from the idle one's, or from `common`'s
-//!   when it follows that: the same source, the ref replaced), locked at the
+//!   experiment's branch (its URL from the idle one's, or from `common`'s when
+//!   it follows that: the same source, the ref replaced), locked at the
 //!   branch's head as `swl check` relocks, and the named machines'
 //!   `common-sets.toml` lines set to `<input>`.
-//! - Opt-in and opt-out ([`Bumper::opt_machines`]), from
+//! - Opt-in and opt-out ([`ConsumerMrs::opt_machines`]), from
 //!   `swl-experiment-opt-in-<input>` or `swl-experiment-opt-out-<input>`:
 //!   the machines' lines alone, to `<input>` or back to `common`.
 
@@ -18,21 +18,21 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::{
-    Bumper, Consumer, SETS_FILE, Scratch, base_branch,
-    end::{COMMON_SET, declared_url},
-    locked_branch, locked_rev,
-    owned::OwnedMr,
-    relock,
+    START_BRANCH_PREFIX,
+    abandon_mr::{COMMON_SET, SETS_FILE, declared_url, machines_on},
+    consumer_mr::{ConsumerMrs, OwnedMr},
 };
 use crate::{
     check,
-    experiment::START_BRANCH_PREFIX,
+    consumers::{Consumer, locked_branch},
     flake_text,
-    git::{git, git_ok, short},
-    land::{Step, stop},
+    git::{Scratch, git, git_ok, short},
     pin_policy,
+    relock::{locked_rev, relock},
     status::Waits,
+    step::{Step, stop},
     style::Tone,
+    ws_add::Fetcher,
 };
 
 /// The subject (and MR title) of a start commit starts so.
@@ -196,22 +196,20 @@ fn sets_at(c: &Consumer, rev: &str) -> Result<Option<String>> {
     }
 }
 
-impl Bumper<'_> {
+impl ConsumerMrs<'_> {
     /// `swl experiment start`'s MR in `first`: its idle slot `input`
-    /// (declared at common's `promoted` branch) retargeted to the
-    /// experiment `branch` at `head`, and `machines` on it; started over
-    /// when its base moves before a write.
+    /// retargeted to the experiment `branch` at `head`, and `machines` on it;
+    /// started over when its base moves before a write.
     pub(crate) fn start_experiment(
         &self,
         first: &Consumer,
         input: &str,
         branch: &str,
         head: &str,
-        promoted: &str,
         machines: &[String],
     ) -> Result<Step> {
         self.restarting(first, &|c| {
-            self.start_pass(c, input, branch, head, promoted, machines)
+            self.start_pass(c, input, branch, head, machines)
         })
     }
 
@@ -222,11 +220,10 @@ impl Bumper<'_> {
         &self,
         first: &Consumer,
         input: &str,
-        promoted: &str,
         machines: &[String],
         opt: Opt,
     ) -> Result<Step> {
-        self.restarting(first, &|c| self.opt_pass(c, input, promoted, machines, opt))
+        self.restarting(first, &|c| self.opt_pass(c, input, machines, opt))
     }
 
     /// The start branch of `c`'s `input` (not in its base) when it starts
@@ -236,15 +233,14 @@ impl Bumper<'_> {
         c: &Consumer,
         input: &str,
         branch: &str,
-        promoted: &str,
     ) -> Result<Option<(String, String)>> {
-        for (i, tip) in c.start_branches(&crate::ws_add::Fetcher::new(true))? {
+        for (i, tip) in c.start_branches(&Fetcher::new(true))? {
             if i != input {
                 continue;
             }
             let other = check::lock_at(&c.source, &tip)?
                 .and_then(|l| locked_branch(self.config, &l, input))
-                .filter(|b| b != branch && b != promoted);
+                .filter(|b| b != branch);
             if let Some(other) = other {
                 return Ok(Some((tip, other)));
             }
@@ -252,28 +248,27 @@ impl Bumper<'_> {
         Ok(None)
     }
 
-    /// One pass of [`Bumper::start_experiment`] on the base as read in `c`.
+    /// One pass of [`ConsumerMrs::start_experiment`] on the base as read in `c`.
     fn start_pass(
         &self,
         c: &Consumer,
         input: &str,
         branch: &str,
         head: &str,
-        promoted: &str,
         machines: &[String],
     ) -> Result<Step> {
         let _span = tracing::debug_span!("start", name = %c.name).entered();
         let name = &c.name;
-        let cmd = self.lander.rerun();
+        let cmd = self.steps.rerun();
         match c.next_branch(input) {
-            _ if c.idle(self.config, input, promoted) => {}
+            _ if c.idle(self.config, input) => {}
             Some(b) if b == branch && machines.is_empty() => {
                 self.report()
                     .end(Tone::Good, format!("{name}: {input} runs {branch} already"));
                 return Ok(Step::Done);
             }
             Some(b) if b == branch => {
-                return self.opt_pass(c, input, promoted, machines, Opt::In);
+                return self.opt_pass(c, input, machines, Opt::In);
             }
             Some(b) => {
                 return stop(
@@ -287,7 +282,7 @@ impl Bumper<'_> {
             None => bail!("{name}: its base declares no {input} at a branch of common"),
         }
         let start_branch = format!("{START_BRANCH_PREFIX}{input}");
-        if let Some((tip, other)) = self.other_start(c, input, branch, promoted)? {
+        if let Some((tip, other)) = self.other_start(c, input, branch)? {
             return stop(
                 Waits::Anyone,
                 format!(
@@ -309,7 +304,7 @@ impl Bumper<'_> {
             None => bail!("{name} has no {SETS_FILE}, which the machines' opt-ins are in"),
         };
         let on: Vec<String> = match &new_sets {
-            Some(text) => super::machines_on(text, input)?,
+            Some(text) => machines_on(text, input)?,
             None => Vec::new(),
         };
         let mut title = format!("{START_SUBJECT}{branch}: {input} at {}", short(head));
@@ -332,7 +327,7 @@ impl Bumper<'_> {
                 true => String::new(),
                 false => format!(", and sets {} on it in {SETS_FILE}", on.join(", ")),
             },
-            self.lander.cmd
+            self.steps.cmd
         );
         let current = |tip: &str| -> Result<bool> {
             let Some(lock) = check::lock_at(&c.source, tip)? else {
@@ -354,7 +349,6 @@ impl Bumper<'_> {
             title: title.clone(),
             body,
             push,
-            merged: format!("{name}: {input} runs {branch} at {}", short(head)),
             current: &current,
             build: &build,
         };
@@ -362,12 +356,12 @@ impl Bumper<'_> {
     }
 
     /// The start commit in the scratch worktree of `c`'s base: `flake.nix`
-    /// declaring `input` at `branch` (its URL string replaced where it
-    /// stands, the declarations evaluated again to check that nothing else
-    /// changed), `flake.lock` relocked with it at `head` and held to the
-    /// pin policy, `machines` on it in `common-sets.toml` (when there is
-    /// one); the new HEAD. A `flake.nix`
-    /// that this text edit cannot change so waits for anyone.
+    /// declaring `input` at `branch` (its URL string replaced where it stands,
+    /// the declarations evaluated again to check that nothing else changed),
+    /// `flake.lock` relocked with it at `head` and held to the pin policy,
+    /// `machines` on it in `common-sets.toml` (when there is one); the new
+    /// HEAD. A `flake.nix` that this text edit cannot change so waits for
+    /// anyone.
     #[allow(clippy::too_many_arguments)]
     fn build_start(
         &self,
@@ -388,7 +382,7 @@ impl Bumper<'_> {
                 format!(
                     "{name}: {why}; declare {input} at {branch} there by hand (an MR), then rerun \
                      {}",
-                    self.lander.rerun()
+                    self.steps.rerun()
                 ),
             )
             .map(Err)
@@ -480,7 +474,7 @@ impl Bumper<'_> {
         let mut files = vec!["flake.nix", "flake.lock"];
         if let Some(sets) = edit_sets(dir, machines, Opt::In, input)? {
             files.push(SETS_FILE);
-            let on = super::machines_on(&sets, input)?;
+            let on = machines_on(&sets, input)?;
             if !on.is_empty() {
                 body.push(format!("{SETS_FILE}: {} on {input}", on.join(", ")));
             }
@@ -488,22 +482,11 @@ impl Bumper<'_> {
         commit(dir, subject, &body.join("\n"), &files).map(Ok)
     }
 
-    /// One pass of [`Bumper::opt_machines`] on the base as read in `c`.
-    fn opt_pass(
-        &self,
-        c: &Consumer,
-        input: &str,
-        promoted: &str,
-        machines: &[String],
-        opt: Opt,
-    ) -> Result<Step> {
+    /// One pass of [`ConsumerMrs::opt_machines`] on the base as read in `c`.
+    fn opt_pass(&self, c: &Consumer, input: &str, machines: &[String], opt: Opt) -> Result<Step> {
         let _span = tracing::debug_span!("opt", name = %c.name).entered();
         let name = &c.name;
-        let master = base_branch(self.config.base_for(super::COMMON_REPO));
-        let Some(branch) = c
-            .next_branch(input)
-            .filter(|b| *b != promoted && *b != master)
-        else {
+        let Some(branch) = c.next_branch(input).filter(|_| !c.idle(self.config, input)) else {
             bail!(
                 "{name}: {input} is not a running experiment (its base does not lock it at an \
                  experiment's branch of common)"
@@ -544,7 +527,7 @@ impl Bumper<'_> {
              updates `{opt_branch}` (with a lease on the head it read) while it has nothing but \
              its own commit.",
             moved.join(", "),
-            self.lander.cmd
+            self.steps.cmd
         );
         let current =
             |tip: &str| -> Result<bool> { Ok(same_text(sets_at(c, tip)?.as_deref(), Some(&new))) };
@@ -570,7 +553,6 @@ impl Bumper<'_> {
                 "push {name}'s {verb} ({SETS_FILE}: {} on {to})",
                 moved.join(", ")
             ),
-            merged: format!("{name}: {} on {to}", moved.join(", ")),
             current: &current,
             build: &build,
         };
@@ -616,15 +598,11 @@ mod tests {
     fn an_idle_slot_url_moves_to_the_branch() {
         let at = |u: &str, b: &str| retarget_url(u, b);
         assert_eq!(
-            at(
-                "github:binarin/swan-lake-common/swan-lake-current",
-                "sl-0147-x"
-            )
-            .as_deref(),
+            at("github:binarin/swan-lake-common/master", "sl-0147-x").as_deref(),
             Some("github:binarin/swan-lake-common/sl-0147-x")
         );
         assert_eq!(
-            at("github:binarin/swan-lake-common/swan-lake-current", "exp/x").as_deref(),
+            at("github:binarin/swan-lake-common/master", "exp/x").as_deref(),
             Some("github:binarin/swan-lake-common?ref=exp/x")
         );
         assert_eq!(

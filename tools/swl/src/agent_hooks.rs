@@ -46,7 +46,7 @@ pub fn bootstrap() -> String {
         "Before changing swan-lake, swan-lake-common or nixos-config, run\n\
          `{SHOW} overview` and follow it; planning and\n\
          ticket-only work does not need it. Never make worktrees by hand, edit\n\
-         `flake.lock`, push master or `swan-lake-current`, or land, merge or promote.\n"
+         `flake.lock`, push to a master branch, or merge.\n"
     )
 }
 
@@ -73,8 +73,7 @@ mod tests {
             "swan-lake, swan-lake-common or nixos-config",
             "`swl agent-hooks show-document overview` and follow it",
             "planning and\nticket-only work does not need it",
-            "Never make worktrees by hand, edit\n`flake.lock`, push master or \
-             `swan-lake-current`, or land, merge or promote.",
+            "Never make worktrees by hand, edit\n`flake.lock`, push to a master branch, or merge.",
         ] {
             assert!(b.contains(needle), "{needle:?} missing in\n{b}");
         }

@@ -40,35 +40,29 @@ swl start SL-0124-x nixos-config swan-lake-common@common zwanenzang@zwanenzang
 swl start swan-lake#12
 ```
 
-- An argument `<consumer>#<MR>` is a consumer MR, never a workspace
-  name; `--from swan-lake#12` is the explicit form, and giving both is an
-  error. It takes no checkouts and no `--branch`: the MR's `swl.toml`
-  names them. A consumer that is not configured is an error. `#` is
-  reserved for this: a new workspace's name or `--branch` with one is
-  refused.
-- Reads the consumer MR's head branch and its `swl.toml`. Without
-  `--workspace`, it reuses a workspace whose full directory name matches
-  that branch, ignoring case and ticket zero-padding; several matches are
-  an error. It does not match by ticket alone. If none matches, it makes
-  `workspaces/<consumer branch>`.
-- The consumer tracks its MR branch; each `swl.toml` entry gets its
-  `<repo>@<input>` checkout on the entry's MR branch when open, detached
-  at its merge commit when merged. A closed or unknown MR is an error
-  before anything is added. For a consumer that declares common at
-  `master`, common's MR is the one that its MR depends on.
-- For a nested entry (`common/zwanenzang`) without a parent entry, it adds
-  the parent's checkout too, detached at the rev the consumer locks, as CI
-  builds it.
+- An argument `<consumer>#<MR>` is a consumer MR, never a workspace name;
+  `--from swan-lake#12` is the explicit form, and giving both is an error.
+  It takes no checkouts and no `--branch`: the MR names them. A consumer
+  that is not configured is an error. `#` is reserved for this: a new
+  workspace's name or `--branch` with one is refused.
+- Reads the consumer MR's head branch. Without `--workspace`, it reuses a
+  workspace whose full directory name matches that branch, ignoring case
+  and ticket zero-padding; several matches are an error. It does not match
+  by ticket alone. If none matches, it makes `workspaces/<consumer
+  branch>`.
+- The consumer tracks its MR branch. `swan-lake-common@common` goes on the
+  branch of the open common MR that the consumer's MR depends on, else of
+  the open one with the same branch name. Without one (it merged, say) the
+  consumer is joined alone: add common with `swl ws add` when you need it.
 - Rerunning moves a clean checkout without commits of its own to the MR's
   current head: a fast-forward, or a reset when the MR was force-pushed.
   A checkout that is dirty or has commits of its own stops the run,
   nothing changed, naming the commits and how to keep (rebase, then
   `swl publish`) or drop them.
-- An AGit MR's checkout (the consumer's or an entry's) goes on a local
+- An AGit MR's checkout (the consumer's or common's) goes on a local
   branch named after its topic, at the MR head, without an upstream:
   `swl publish` pushes to the MR again.
-- It refuses an MR whose branch is gone (merged and deleted) or ambiguous
-  (`swl-train*` branches do not count).
+- It refuses an MR whose branch is gone (merged and deleted) or ambiguous.
 
 ## Joining a running experiment
 

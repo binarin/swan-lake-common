@@ -70,6 +70,29 @@ fn forge_lines(out: &str) -> Vec<String> {
 
 const SHA: &str = "1111111111111111111111111111111111111111";
 
+/// The workspace SL-0010-x: swan-lake at its base, and common on the branch
+/// `other-x` with the open MR swan-lake-common#11.
+fn workspace_with_a_common_mr(f: &Forge) {
+    let work = f.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    stdout(&f.swl(
+        &work,
+        &["start", "SL-0010-x", "swan-lake", "swan-lake-common@lib"],
+    ));
+    let common = work.join("SL-0010-x/swan-lake-common@lib");
+    f.git(&common, &["switch", "-qc", "other-x"]);
+    fs::write(common.join("value.txt"), "c2").unwrap();
+    f.git(&common, &["commit", "-qam", "c2"]);
+    f.git(&common, &["push", "-q", "origin", "other-x"]);
+    let head = f.git(&common, &["rev-parse", "HEAD"]);
+    f.git(
+        &f.forge_repo("swan-lake-common"),
+        &["update-ref", "refs/pull/11/head", &head],
+    );
+    f.api
+        .set_pr("swan-lake-common", 11, "open", "other-x", &head, None);
+}
+
 #[test]
 fn ls_lists_each_workspace_with_its_stage_and_whether_it_is_removable() {
     let f = Forge::new("ls-local");
@@ -187,22 +210,11 @@ fn raw_ws_mr_lines<'a>(out: &'a str, name: &str) -> Vec<&'a str> {
 #[test]
 fn ls_width_wraps_the_mr_titles_under_their_column() {
     let f = Forge::new("ls-width");
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    stdout(&f.swl(&work, &["start", "SL-0010-x", "swan-lake"]));
-    fs::write(
-        work.join("SL-0010-x/swan-lake/swl.toml"),
-        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 11\n",
-    )
-    .unwrap();
+    workspace_with_a_common_mr(&f);
+    f.api.set_pr("zwanenzang", 3, "open", "zw-only", SHA, None);
     let title = "Wrap long MR titles under their title column";
-    for (repo, n, branch) in [
-        ("swan-lake-common", 11, "other-x"),
-        ("zwanenzang", 3, "zw-only"),
-    ] {
-        f.api.set_pr(repo, n, "open", branch, SHA, None);
-        f.api.set_pr_title(repo, n, title);
-    }
+    f.api.set_pr_title("swan-lake-common", 11, title);
+    f.api.set_pr_title("zwanenzang", 3, title);
 
     // Piped, without --width: one line per MR, as before.
     let out = stdout(&f.swl(&f.root, &["ls"]));
@@ -260,41 +272,27 @@ fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
     let f = Forge::new("ls-forge");
     f.api.make_private("swan-lake");
     let keys = f.login().display().to_string();
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    stdout(&f.swl(&work, &["start", "SL-0010-x", "swan-lake"]));
-    // Held: its checkout is on swan-lake#4's branch, and its swl.toml names
+    // Held: its checkouts are on the branches of swan-lake#4 and
     // swan-lake-common#11.
-    fs::write(
-        work.join("SL-0010-x/swan-lake/swl.toml"),
-        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 11\n",
-    )
-    .unwrap();
+    workspace_with_a_common_mr(&f);
     let pr = |repo: &str, n: u64, state: &str, branch: &str| {
         let merged = (state == "merged").then_some(SHA);
         f.api.set_pr(repo, n, state, branch, SHA, merged);
     };
     pr("swan-lake", 4, "open", "sl-0010-x");
-    pr("swan-lake-common", 11, "open", "other-x");
     pr("swan-lake", 5, "draft", "sl-0042-a");
     pr("swan-lake-common", 7, "open", "SL-42-b");
     pr("swan-lake", 6, "open", "feature-x");
     pr("zwanenzang", 2, "open", "feature-x");
-    pr("swan-lake", 8, "open", "swl-bump-common");
     pr("zwanenzang", 3, "open", "zw-only");
     pr("swan-lake-common", 9, "open", "common-only");
     pr("swan-lake", 12, "merged", "sl-0050-done");
     pr("swan-lake", 13, "closed", "sl-0051-dropped");
-    // The lander's train MRs, each of its repo's own leg; one of another
-    // repo's leg is not.
-    pr("swan-lake", 14, "draft", "swl-train/swan-lake");
-    pr("swan-lake-common", 15, "open", "swl-train/swan-lake-common");
-    pr("swan-lake-common", 16, "open", "swl-train/swan-lake");
 
     let ls = f.swl_env(&f.root, &["ls"], &[("SWL_FJ_KEYS", &keys)]);
     assert!(!support::text(&ls).contains(support::TOKEN));
     let out = stdout(&ls);
-    // The workspace's own: its entry's MR.
+    // The workspace's own: common's MR.
     assert_eq!(
         ws_mr_lines(&out, "SL-0010-x"),
         [mr_line("swan-lake-common", 11, "open  other-x  t")],
@@ -316,31 +314,9 @@ fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
             mr_line("swan-lake", 6, "open  feature-x  t"),
             mr_line("zwanenzang", 2, "open  feature-x  t"),
             "swl start --from swan-lake#6".to_string(),
-            "swl-bump-common".to_string(),
-            format!(
-                "swan-lake#8 (bump)  open  swl-bump-common  t  {}",
-                mr_url("swan-lake", 8)
-            ),
-            "swl start --from swan-lake#8".to_string(),
-            "swl-train/swan-lake".to_string(),
-            mr_line("swan-lake-common", 16, "open  swl-train/swan-lake  t"),
-            "swl start --from swan-lake-common#16 (only shared-repo MRs: common alone, as the \
-             consumer)"
-                .to_string(),
             "zw-only".to_string(),
             mr_line("zwanenzang", 3, "open  zw-only  t"),
             "only shared-repo MRs: no consumer MR to swl start --from".to_string(),
-            // Train MRs: their own lines, and no step.
-            "swl-train".to_string(),
-            format!(
-                "swan-lake#14 (train)  open (draft)  swl-train/swan-lake  WIP: t  {}",
-                mr_url("swan-lake", 14)
-            ),
-            format!(
-                "swan-lake-common#15 (train)  open  swl-train/swan-lake-common  t  {}",
-                mr_url("swan-lake-common", 15)
-            ),
-            "the lander's merge train: no step, it marks them merged as it lands".to_string(),
         ],
         "{out}"
     );
@@ -383,7 +359,7 @@ fn ls_groups_the_open_mrs_no_workspace_holds_by_ticket_or_branch() {
     let out = stdout(&f.swl_env(&f.root, &["ls", "--no-fetch"], &[("SWL_FJ_KEYS", &keys)]));
     assert_eq!(
         ws_line(&out, "SL-0010-x"),
-        "SL-0010-x  no change (HEAD is in origin/master)  waits: nobody  next: -",
+        "SL-0010-x  local  waits: anyone  next: swl publish swan-lake",
         "{out}"
     );
     assert!(
@@ -514,7 +490,7 @@ fn ls_lines_of_published_workspaces_online_and_offline() {
     assert_eq!(
         ws_line(&out, "SL-0023-held"),
         "SL-0023-held  removable  not a change (detached at origin/master)  waits: anyone  next: \
-         git -C swan-lake switch sl-0023-held, then swl land",
+         git -C swan-lake switch sl-0023-held",
         "{out}"
     );
     // The workspace's branch MR is listed under it, not in the forge's
@@ -606,24 +582,16 @@ fn ls_no_fetch_follow_settles_on_rows_unknown_as_the_forge_is_not_read() {
         &work,
         &["start", "SL-0030-x", "swan-lake", "swan-lake-common@lib"],
     ));
-    // Both pushed, the consumer's swl.toml naming common's MR #5.
+    // Both pushed.
     let ws = work.join("SL-0030-x");
     for checkout in ["swan-lake-common@lib", "swan-lake"] {
         let dir = ws.join(checkout);
         fs::write(dir.join("value.txt"), "x2").unwrap();
-        if checkout == "swan-lake" {
-            fs::write(
-                dir.join("swl.toml"),
-                "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 5\n",
-            )
-            .unwrap();
-            f.git(&dir, &["add", "swl.toml"]);
-        }
         f.git(&dir, &["commit", "-qam", "change"]);
         f.git(&dir, &["push", "-q", "origin", "sl-0030-x"]);
     }
-    // `ls --no-fetch` does not read swan-lake-common#5: no later look
-    // does, so its row waits for anyone, and the run settles at once.
+    // `ls --no-fetch` does not look up common's MR: no later look does, so
+    // its row waits for anyone, and the run settles at once.
     let out = f.swl(
         &f.root,
         &[
@@ -671,8 +639,8 @@ fn ls_shows_a_running_experiments_common_mr_as_an_experiment() {
     let out = stdout(&f.swl_env(&f.root, &["ls"], &[("SWL_FJ_KEYS", &keys)]));
     assert_eq!(
         ws_line(&out, "SL-0108-exp"),
-        "SL-0108-exp  experiment (common-next of swan-lake)  waits: owner  next: swl experiment \
-         promote",
+        "SL-0108-exp  experiment (common-next of swan-lake)  waits: owner  next: mark it ready \
+         and merge it, or swl experiment abandon",
         "{out}"
     );
     // Its MR waits for the owner: marked so without colour.
@@ -807,7 +775,7 @@ fn ls_says_when_a_consumer_base_locks_common_next_behind_common() {
     );
     f.git(&next, &["push", "-q", "origin", "next"]);
     let seed = f.clone_elsewhere("swan-lake", "relock-next");
-    stdout(&f.nix(&seed, &["flake", "update", "common-next"]));
+    f.lock(&seed);
     f.git(&seed, &["commit", "-qam", "relock common-next"]);
     f.git(&seed, &["push", "-q", "origin", "HEAD:master"]);
     let out = stdout(&f.swl(&f.root, &["ls"]));
@@ -821,7 +789,7 @@ fn ls_says_when_a_locked_rev_is_not_in_common_s_source() {
     // The forge forgets the experiment before the source fetched it.
     let forge_common = f.forge_repo("swan-lake-common");
     f.git(&forge_common, &["update-ref", "-d", "refs/heads/next"]);
-    let lib = f.git(&forge_common, &["rev-parse", "current"]);
+    let lib = f.git(&forge_common, &["rev-parse", "master"]);
     let out = stdout(&f.swl(&f.root, &["ls"]));
     let short = |r: &str| r[..7].to_string();
     let line = format!(
@@ -842,7 +810,7 @@ fn ls_says_when_a_locked_rev_is_not_in_common_s_source() {
 /// The consumer with an experiment input of common by a label,
 /// `common-next-disko`, and `common-next-x` that follows it, besides `lib`.
 const LABEL_FLAKE: &str = r#"{
-  inputs.lib.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=current";
+  inputs.lib.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=master";
   inputs.common-next-disko.url = "git+file://@FORGE@/binarin/swan-lake-common?ref=next";
   inputs.common-next-x.follows = "common-next-disko";
   outputs = { self, lib, ... }: {
@@ -1088,36 +1056,4 @@ fn ls_local_lists_the_checkouts_from_local_git_only() {
     fs::remove_dir_all(f.root.join("work")).unwrap();
     let out = stdout(&f.swl(&f.root, &["ls", "--local"]));
     assert_eq!(out, format!("no workspaces in {}", work.display()));
-}
-
-#[test]
-fn ls_says_when_a_consumer_base_locks_common_behind_its_promotion_branch() {
-    let f = Forge::new("ls-promoted");
-    let out = stdout(&f.swl(&f.root, &["ls"]));
-    assert!(!out.contains("consumers behind"), "{out}");
-    // Common lands c2 and promotes it to `current`; swan-lake still locks
-    // the old common until a bump.
-    let forge_common = f.forge_repo("swan-lake-common");
-    let lib = f.git(&forge_common, &["rev-parse", "current"]);
-    let c2 = f.commit_on_forge("swan-lake-common", "master", "c2");
-    f.git(&forge_common, &["update-ref", "refs/heads/current", &c2]);
-    let short = |r: &str| r[..7].to_string();
-    let section = format!(
-        "\n\nconsumers behind current at {}, at their bases (swl bump moves them):\n  swan-lake \
-         origin/master: lib locked {} is behind current at {} by 1\n",
-        short(&c2),
-        short(&lib),
-        short(&c2)
-    );
-    // Not fetched yet: --no-fetch reads the refs already known.
-    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
-    assert!(!out.contains("consumers behind"), "{out}");
-    let out = stdout(&f.swl(&f.root, &["ls"]));
-    assert!(out.contains(&section), "{out}");
-    let out = stdout(&f.swl(&f.root, &["ls", "--no-fetch"]));
-    assert!(out.contains(&section), "{out}");
-    // Bumped: nobody behind.
-    f.bump_common(&["c3"]);
-    let out = stdout(&f.swl(&f.root, &["ls"]));
-    assert!(!out.contains("consumers behind"), "{out}");
 }

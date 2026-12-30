@@ -1,16 +1,16 @@
-//! Consumers that declare common at its `master`. Their common changes land
-//! by plain merges: the consumer's MR locks the commit of common's open MR,
-//! and merges after it.
+//! A consumer's input of common, declared at common's `master`: the
+//! consumer's MR locks the commit of common's open MR, and merges after it.
 
 use anyhow::Result;
 use serde_json::Value;
 
 use crate::{
-    bump::{COMMON_REPO, ZWANENZANG_REPO, base_branch},
     check::node_names_repo,
-    common_next::common_roots,
+    common_next::{CommonRoot, common_roots},
     config::Config,
+    consumers::{COMMON_REPO, ZWANENZANG_REPO},
     forge::{PrInfo, PrReader, slug},
+    git::base_branch,
     lock_change::{resolve_path, root_inputs},
     mr_ref::MrRef,
     pin_policy::{self, is_next_name},
@@ -22,33 +22,35 @@ pub struct Common {
     /// The input's name (`common`).
     pub input: String,
     pub rev: String,
-    pub at_master: bool,
 }
 
-/// The input of common that `lock` locks; `None` for a lock without one.
-pub fn common(config: &Config, lock: &Value) -> Option<Common> {
-    let master = base_branch(config.base_for(COMMON_REPO));
+/// The input of common that `lock` locks, wherever it is declared; `None`
+/// for a lock without one.
+pub fn direct(config: &Config, lock: &Value) -> Option<Common> {
+    direct_root(config, lock).map(|r| Common {
+        rev: r.rev().unwrap_or_default().to_string(),
+        input: r.name,
+    })
+}
+
+fn direct_root<'l>(config: &Config, lock: &'l Value) -> Option<CommonRoot<'l>> {
     common_roots(config, lock)
         .into_iter()
         .find(|r| !r.follows && !is_next_name(&r.name) && r.rev().is_some())
-        .map(|r| {
-            let original = &r.node["original"];
-            Common {
-                rev: r.rev().unwrap_or_default().to_string(),
-                at_master: (original["type"] == "github"
-                    || pin_policy::file_common(original, pin_policy::file_urls_allowed()))
-                    && original.get("rev").is_none()
-                    && original
-                        .get("ref")
-                        .is_none_or(|b| b.as_str() == Some(master)),
-                input: r.name,
-            }
-        })
 }
 
-/// [`common`] of a consumer that declares it at common's master.
-pub fn switched(config: &Config, lock: &Value) -> Option<Common> {
-    common(config, lock).filter(|c| c.at_master)
+/// [`direct`] of a consumer that declares it at common's master, by name or
+/// as the default branch.
+pub fn common(config: &Config, lock: &Value) -> Option<Common> {
+    let master = base_branch(config.base_for(COMMON_REPO));
+    let original = &direct_root(config, lock)?.node["original"];
+    let at_master = (original["type"] == "github"
+        || pin_policy::file_common(original, pin_policy::file_urls_allowed()))
+        && original.get("rev").is_none()
+        && original
+            .get("ref")
+            .is_none_or(|b| b.as_str() == Some(master));
+    at_master.then(|| direct(config, lock)).flatten()
 }
 
 /// The inputs of running experiments in the `lock` of a consumer, each with
@@ -156,22 +158,18 @@ mod tests {
     }
 
     #[test]
-    fn a_consumer_is_switched_when_it_declares_master_or_no_ref() {
-        let is = |more: Value| switched(&Config::default(), &lock(declared(more))).is_some();
+    fn common_is_declared_at_master_or_without_a_ref() {
+        let is = |more: Value| common(&Config::default(), &lock(declared(more))).is_some();
         assert!(is(json!({})));
         assert!(is(json!({ "ref": "master" })));
         assert!(!is(json!({ "ref": "swan-lake-current" })));
         assert!(!is(json!({ "rev": REV })));
         assert!(!is(json!({ "type": "git" })));
         assert_eq!(
-            common(
-                &Config::default(),
-                &lock(declared(json!({ "ref": "swan-lake-current" })))
-            ),
+            common(&Config::default(), &lock(declared(json!({})))),
             Some(Common {
                 input: "common".into(),
                 rev: REV.into(),
-                at_master: false,
             })
         );
     }

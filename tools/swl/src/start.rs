@@ -4,7 +4,6 @@
 //! existing checkouts are kept, missing ones are added.
 
 use std::{
-    collections::BTreeMap,
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -13,22 +12,19 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
-    bump::{self, COMMON_REPO},
-    check,
+    check, common_input,
     config::Config,
+    consumers::{COMMON_REPO, running_experiments},
     experiment::{ExperimentInput, RunningExperiments},
-    forge::{PrReader, PrState, pull_ref},
+    forge::{PrInfo, PrReader, PrState, pull_ref},
     git::{
-        checkout_record, force_pushed, force_pushed_message, git, git_ok, record, refresh_record,
-        short, unpushed,
+        base_branch, checkout_record, force_pushed, force_pushed_message, git, git_ok,
+        record_branch, refresh_record, rev_parse, short, unpushed,
     },
-    lock::{InputRef, Lock, Node},
-    manifest::{Entry, MANIFEST_FILE, Manifest},
     mr_ref::MrRef,
     report::{self, Report},
     shim::find_real_tool,
     style::{self, BOLD, Tone, pad, paint, width},
-    switched,
     workspace::parse_shared_name,
     workspace_link,
     ws_add::{self, Fetcher, Start},
@@ -47,28 +43,6 @@ pub enum Target {
         head: String,
         number: u64,
     },
-    /// Detached at a merged MR's merge commit.
-    Detached(String),
-    /// Detached at the rev the consumer's lock pins for an input that a
-    /// nested entry's override passes through ([`through_items`]).
-    Locked(String),
-}
-
-impl Target {
-    /// Where the checkout should be, as said to the user: `on branch <b>`,
-    /// `detached at <rev>` (`…, the rev the consumer locks`).
-    fn describe(&self) -> String {
-        match self {
-            Target::Branch(b) => format!("on branch {b}"),
-            Target::Pull { branch, head, .. } => {
-                format!("on branch {branch} at the MR head {}", short(head))
-            }
-            Target::Detached(rev) => format!("detached at {}", short(rev)),
-            Target::Locked(rev) => {
-                format!("detached at {}, the rev the consumer locks", short(rev))
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,13 +50,7 @@ pub struct Item {
     /// The checkout directory name.
     pub name: String,
     pub target: Target,
-    /// Printed when the checkout is added, e.g. why it is detached.
-    pub note: Option<String>,
 }
-
-/// What the merge train's branches start with: `swl-train/<repo>` and
-/// `swl-train-next/<experiment>`.
-const TRAIN_BRANCH_PREFIX: &str = "swl-train";
 
 /// `<consumer>#<MR>`.
 pub fn parse_from(from: &str) -> Result<(String, u64)> {
@@ -106,8 +74,7 @@ pub fn parse_ls_remote(text: &str) -> Vec<(String, String)> {
 
 /// The head of `refs/pull/<n>/head` and the one branch at that head, from
 /// `ls-remote` lines. The base branch is not a candidate: an MR whose head
-/// it is was merged. Nor are the merge train's branches (`swl-train*`),
-/// whose legs often sit at a branch's head after a train.
+/// it is was merged.
 pub fn mr_branch(
     refs: &[(String, String)],
     repo: &str,
@@ -124,21 +91,16 @@ pub fn mr_branch(
         .filter(|(sha, _)| sha == head)
         .filter_map(|(_, r)| r.strip_prefix("refs/heads/"))
         .collect();
-    let (trains, topics): (Vec<&str>, Vec<&str>) = branches
+    let topics: Vec<&str> = branches
         .iter()
         .copied()
         .filter(|b| *b != base_branch)
-        .partition(|b| b.starts_with(TRAIN_BRANCH_PREFIX));
+        .collect();
     match topics.as_slice() {
         [b] => Ok((head.clone(), b.to_string())),
         [] if branches.contains(&base_branch) => bail!(
             "{which}: its head {} is the head of {base_branch}: the MR is merged; nothing to join",
             short(head)
-        ),
-        [] if !trains.is_empty() => bail!(
-            "{which}: its head {} is the head of the merge train's {} alone; nothing to join",
-            short(head),
-            trains.join(", ")
         ),
         [] => bail!(
             "{which}: its head {} is not the head of any branch: the MR was merged and its \
@@ -169,13 +131,6 @@ fn agit_branch(
     (info.head_sha == *head).then(|| (head.clone(), topic))
 }
 
-/// The checkout name of a manifest entry: `<repo>@<last segment of the input
-/// path>`, e.g. `zwanenzang@zwanenzang` for `common/zwanenzang`.
-pub fn entry_checkout(repo: &str, input_path: &str) -> String {
-    let last = input_path.rsplit('/').next().unwrap_or(input_path);
-    format!("{repo}@{last}")
-}
-
 /// The remote of the repo's source to read MRs and branches from: the one
 /// its base names, else `origin`.
 pub fn source_remote(config: &Config, repo: &str) -> Result<(PathBuf, String)> {
@@ -191,8 +146,8 @@ pub fn source_remote(config: &Config, repo: &str) -> Result<(PathBuf, String)> {
     Ok((rc.source.clone(), remote))
 }
 
-/// A published consumer MR: its branch, head, and manifest and lock at
-/// that head.
+/// A published consumer MR: its branch, its head, and the open common MR it
+/// waits for.
 pub struct ConsumerMr {
     /// Its head branch; an AGit MR's topic.
     pub branch: String,
@@ -200,13 +155,13 @@ pub struct ConsumerMr {
     pub agit: bool,
     pub number: u64,
     pub head: String,
-    pub manifest: Manifest,
-    pub lock: Option<Lock>,
+    /// The input of common, and the MR.
+    pub common: Option<(String, PrInfo)>,
 }
 
 /// Reads `consumer#n` with git (consumer repos are private, the anonymous
 /// API cannot see them): `ls-remote` for the MR head and its branch, then the
-/// head fetched into the source for its `swl.toml`. A head that no branch
+/// head fetched into the source for its `flake.lock`. A head that no branch
 /// has is an AGit MR's when the forge says so: its topic is the branch.
 pub fn read_consumer_mr(
     config: &Config,
@@ -242,30 +197,24 @@ pub fn read_consumer_mr(
             source.display()
         );
     }
-    let file = format!("{head}:{MANIFEST_FILE}");
-    let manifest = if git_ok(&source, &["cat-file", "-e", &file]).is_some() {
-        Manifest::parse(&git(&source, &["show", &file])?)
-            .with_context(|| format!("{which}: parsing {MANIFEST_FILE}"))?
-    } else {
-        Manifest::default()
-    };
-    let lock = git_ok(&source, &["show", &format!("{head}:flake.lock")])
-        .map(|text| Lock::parse(&text).with_context(|| format!("{which}: parsing flake.lock")))
-        .transpose()?;
+    let common =
+        match check::lock_at(&source, &head)?.and_then(|l| common_input::common(config, &l)) {
+            Some(c) => common_input::open_common_mr(reader, &MrRef::new(consumer, n), &branch)?
+                .map(|pr| (c.input, pr)),
+            None => None,
+        };
     Ok(ConsumerMr {
         branch,
         agit,
         number: n,
         head,
-        manifest,
-        lock,
+        common,
     })
 }
 
-/// The checkouts for a consumer MR: the consumer on its branch, and each
-/// manifest entry's repo on its open MR's branch, or detached at the merge
-/// commit of a merged one.
-pub fn from_items(consumer: &str, mr: &ConsumerMr, reader: &dyn PrReader) -> Result<Vec<Item>> {
+/// The checkouts for a consumer MR: the consumer on its branch, and common
+/// on that of the open MR it waits for.
+fn from_items(consumer: &str, mr: &ConsumerMr) -> Result<Vec<Item>> {
     let target = match mr.agit {
         true => Target::Pull {
             branch: mr.branch.clone(),
@@ -277,38 +226,26 @@ pub fn from_items(consumer: &str, mr: &ConsumerMr, reader: &dyn PrReader) -> Res
     let mut items = vec![Item {
         name: consumer.to_string(),
         target,
-        note: None,
     }];
-    for (path, entry) in &mr.manifest.inputs {
-        let which = format!("{path}: {}", MrRef::new(&entry.repo, entry.mr).mention());
-        let pr = reader
-            .pr(&entry.repo, entry.mr)
-            .with_context(|| format!("{which}: reading the MR"))?
-            .ok_or_else(|| anyhow!("{which}: {}", reader.not_found()))?;
-        let (target, note) = match pr.state {
-            PrState::Open if let Some(a) = &pr.agit => (
-                Target::Pull {
-                    branch: a.topic.clone(),
-                    head: pr.head_sha.clone(),
-                    number: pr.number,
-                },
-                None,
+    if let Some((input, pr)) = &mr.common {
+        let target = match &pr.agit {
+            Some(a) => Target::Pull {
+                branch: a.topic.clone(),
+                head: pr.head_sha.clone(),
+                number: pr.number,
+            },
+            None if !pr.head_ref.is_empty() && !pr.head_ref.starts_with("refs/") => {
+                Target::Branch(pr.head_ref.clone())
+            }
+            None => bail!(
+                "{input}: {}: the MR is open but names no head branch",
+                MrRef::new(COMMON_REPO, pr.number).mention()
             ),
-            PrState::Open if !pr.head_ref.is_empty() && !pr.head_ref.starts_with("refs/") => {
-                (Target::Branch(pr.head_ref.clone()), None)
-            }
-            PrState::Open => bail!("{which}: the MR is open but names no head branch"),
-            PrState::Merged { merge_commit } => {
-                let note = format!(
-                    "{which} is merged; detached at its merge commit {}",
-                    short(&merge_commit)
-                );
-                (Target::Detached(merge_commit), Some(note))
-            }
-            PrState::ClosedUnmerged => bail!("{which}: the MR was closed without merging"),
         };
-        let name = entry_checkout(&entry.repo, path);
-        push_item(&mut items, Item { name, target, note }, &which)?;
+        items.push(Item {
+            name: format!("{COMMON_REPO}@{input}"),
+            target,
+        });
     }
     Ok(items)
 }
@@ -346,119 +283,14 @@ fn experiment_items(
             items.push(Item {
                 name: i.consumer.clone(),
                 target: Target::Branch(ws_branch.to_string()),
-                note: None,
             });
         }
     }
     items.push(Item {
         name: format!("{COMMON_REPO}@{input}"),
         target: Target::Branch(branch.to_string()),
-        note: None,
     });
     Ok(items)
-}
-
-/// Adds `item` to `items`, unless a checkout of its name is there at its
-/// target already; one at another target is refused (`which` says what
-/// wants it).
-fn push_item(items: &mut Vec<Item>, item: Item, which: &str) -> Result<()> {
-    match items.iter().find(|i| i.name == item.name) {
-        Some(i) if i.target == item.target => Ok(()),
-        Some(i) => bail!(
-            "{which}: the checkout {} is wanted {} and {}",
-            item.name,
-            i.target.describe(),
-            item.target.describe()
-        ),
-        None => {
-            items.push(item);
-            Ok(())
-        }
-    }
-}
-
-/// The node of `lock` at the input path `path` (`lib/zwanenzang`) through
-/// inputs of its own: `None` when the path is missing or a `follows` on
-/// the way, which no override passes through.
-fn own_node<'a>(lock: &'a Lock, path: &str) -> Option<&'a Node> {
-    let mut node = lock.node(&lock.root)?;
-    for name in path.split('/') {
-        let InputRef::Node(key) = node.inputs.get(name)? else {
-            return None;
-        };
-        node = lock.node(key)?;
-    }
-    Some(node)
-}
-
-/// The checkouts a nested entry's override passes through that the MR's
-/// swl.toml names no MR for: for each input path above an entry's (`lib`
-/// above `lib/zwanenzang`, and so on up), without an entry of its own, a
-/// checkout `<repo>@<input>` of the repo the consumer's lock has there,
-/// detached at the rev it locks ([`Target::Locked`]), as CI, which
-/// overrides only the entries, leaves it; hop derivation passes the nested
-/// override through it. Those it cannot add (the lock has no node of its
-/// own or no rev there, or its URLs name no configured repo) come back as
-/// what the workspace needs, to say with the refusal of the layout.
-pub fn through_items(
-    config: &Config,
-    consumer: &str,
-    n: u64,
-    mr: &ConsumerMr,
-) -> (Vec<Item>, Vec<String>) {
-    let which = MrRef::new(consumer, n).link();
-    let mut through: BTreeMap<String, &str> = BTreeMap::new();
-    for path in mr.manifest.inputs.keys() {
-        let mut above = path.as_str();
-        while let Some((parent, _)) = above.rsplit_once('/') {
-            if !mr.manifest.inputs.contains_key(parent) {
-                through.entry(parent.to_string()).or_insert(path);
-            }
-            above = parent;
-        }
-    }
-    let mut items = Vec::new();
-    let mut needed = Vec::new();
-    for (parent, entry) in through {
-        let input = parent.rsplit('/').next().unwrap_or(&parent);
-        let why = format!(
-            "the override of {entry} passes through {parent}, for which {which} names no MR"
-        );
-        let node = mr.lock.as_ref().and_then(|l| own_node(l, &parent));
-        let rev = node
-            .and_then(|n| n.locked.as_ref()?.get("rev")?.as_str())
-            .map(str::to_string);
-        let urls = node.map(Node::urls).unwrap_or_default();
-        let repo = urls.iter().find_map(|u| config.repo_of_url(u));
-        let Some(rev) = rev else {
-            needed.push(format!(
-                "{why}: the workspace needs the checkout <repo>@{input} of the repo {consumer} \
-                 locks as {parent}, but its flake.lock at {} locks no {parent} of its own with a \
-                 rev",
-                short(&mr.head)
-            ));
-            continue;
-        };
-        let at = format!("detached at {}, the rev {consumer} locks", short(&rev));
-        match repo {
-            Some(repo) if config.repo(&repo).is_ok() => items.push(Item {
-                name: format!("{repo}@{input}"),
-                target: Target::Locked(rev),
-                note: Some(format!("added, as {why}: {at}, as in CI")),
-            }),
-            Some(repo) => needed.push(format!(
-                "{why}: the workspace needs the checkout {repo}@{input}, {at}, which swl start \
-                 adds once {repo} is in the swl config (a [repos.{repo}] table)"
-            )),
-            None => needed.push(format!(
-                "{why}: the workspace needs the checkout <repo>@{input}, {at}, <repo> the repo \
-                 of {}, which swl start adds once the swl config names that repo (a \
-                 [repos.<repo>] table, with that URL in its urls)",
-                urls.first().map_or("its lock node", String::as_str)
-            )),
-        }
-    }
-    (items, needed)
 }
 
 /// The checkouts of `swl start <name> <checkout>...`, all on `branch`.
@@ -472,7 +304,6 @@ pub fn new_items(config: &Config, checkouts: &[String], branch: &str) -> Result<
         items.push(Item {
             name: name.clone(),
             target: Target::Branch(branch.to_string()),
-            note: None,
         });
     }
     if !items
@@ -542,11 +373,9 @@ pub fn common_dir(dir: &Path) -> Option<PathBuf> {
 /// be a worktree of the repo's configured `source`. One on its branch that
 /// the head of `<remote>/<branch>` contains gets that head recorded
 /// ([`refresh_record`]). When joining an MR (`--from`), one on the
-/// target's branch, or detached for a detached target, whose HEAD does not
-/// contain the MR head is moved there when it is clean and all its commits
-/// came from the remote ([`move_to_mr_head`]); a joined checkout on another branch,
-/// or detached for a branch, stops it. One ahead of the rev the consumer
-/// locks ([`Target::Locked`]) is kept, said to be ahead of it.
+/// target's branch whose HEAD does not contain the MR head is moved there
+/// when it is clean and all its commits came from the remote
+/// ([`move_to_mr_head`]); a joined checkout elsewhere stops it.
 fn keep(
     dest: &Path,
     source: &Path,
@@ -613,9 +442,8 @@ fn keep(
                     let mr = MrHead {
                         tracking: tracking.as_deref(),
                         head: &theirs,
-                        locked: false,
                     };
-                    move_to_mr_head(dest, source, remote, Some(b), &head, &mr)?
+                    move_to_mr_head(dest, source, remote, b, &head, &mr)?
                 }
                 _ => format!("kept, on {cur}"),
             }
@@ -632,65 +460,30 @@ fn keep(
         (Target::Branch(b) | Target::Pull { branch: b, .. }, None) => {
             format!("kept, detached at {at}, not on {b}; not changed")
         }
-        (Target::Detached(rev) | Target::Locked(rev), _) if *rev == head => {
-            format!("kept, detached at {at}")
-        }
-        (Target::Detached(rev), None)
-            if joining && git_ok(dest, &["merge-base", "--is-ancestor", rev, &head]).is_some() =>
-        {
-            format!("kept, detached at {at}")
-        }
-        // Ahead of the rev the consumer locks, unlike CI: kept, as the user
-        // moved it there, but said so.
-        (Target::Locked(rev), None)
-            if joining && git_ok(dest, &["merge-base", "--is-ancestor", rev, &head]).is_some() =>
-        {
-            format!(
-                "kept, detached at {at}, ahead of {}, the rev the consumer locks, which CI \
-                 uses; not changed",
-                short(rev)
-            )
-        }
-        (Target::Detached(rev) | Target::Locked(rev), None) if joining => {
-            let mr = MrHead {
-                tracking: None,
-                head: rev,
-                locked: matches!(target, Target::Locked(_)),
-            };
-            move_to_mr_head(dest, source, remote, None, &head, &mr)?
-        }
-        (Target::Detached(rev) | Target::Locked(rev), branch) => format!(
-            "kept, at {} {at}, not {}; not changed",
-            branch.as_deref().unwrap_or("detached"),
-            short(rev)
-        ),
     })
 }
 
-/// The head of the MR that a joined checkout should be at: of a branch,
-/// `<remote>/<branch>` (`tracking`) at `head`; for a detached checkout, the
-/// revision alone, `locked` for the rev the consumer locks
-/// ([`Target::Locked`]) rather than a merge commit.
+/// The head of the MR that a joined checkout should be at: `<remote>/<branch>`
+/// (`tracking`; none for an AGit MR's) at `head`.
 struct MrHead<'a> {
     tracking: Option<&'a str>,
     head: &'a str,
-    locked: bool,
 }
 
-/// Moves the joined checkout at `dest`, on `branch` (`None`: detached) at
-/// `head`, to the MR head `mr` (or the rev the consumer locks), when it has
-/// no uncommitted or untracked files and its commits all came from the
-/// remote ([`unpushed`] against the base `remote`, the MR branch and the
-/// recorded remote commit it came from): a fast-forward when `head` is in the MR head, else a reset (for a
-/// branch, the MR was force-pushed); the MR head is recorded for it then.
-/// Says `moved from <old> to <new>…`. Otherwise it stops, naming the files and the
-/// commits of its own, with how to keep or drop them (for a branch whose
-/// MR was force-pushed, [`force_pushed_message`]); nothing is changed.
+/// Moves the joined checkout at `dest`, on `branch` at `head`, to the MR head
+/// `mr`, when it has no uncommitted or untracked files and its commits all
+/// came from the remote ([`unpushed`] against the base `remote`, the MR branch
+/// and the recorded remote commit it came from): a fast-forward when `head` is
+/// in the MR head, else a reset (the MR was force-pushed); the MR head is
+/// recorded for it then. Says `moved from <old> to <new>…`. Otherwise it
+/// stops, naming the files and the commits of its own, with how to keep or
+/// drop them (for a branch whose MR was force-pushed,
+/// [`force_pushed_message`]); nothing is changed.
 fn move_to_mr_head(
     dest: &Path,
     source: &Path,
     remote: Option<&str>,
-    branch: Option<&str>,
+    branch: &str,
     head: &str,
     mr: &MrHead,
 ) -> Result<String> {
@@ -712,19 +505,14 @@ fn move_to_mr_head(
         } else {
             git(dest, &["reset", "--quiet", "--keep", mr.head])?;
         }
-        record(dest, mr.head)?;
-        let how = match (behind, mr.tracking) {
-            (true, _) => ", a fast-forward",
-            (false, Some(_)) => ": the MR was force-pushed",
-            (false, None) if mr.locked => ", the rev the consumer locks",
-            (false, None) => ", the MR's merge commit",
+        record_branch(dest, branch, mr.head)?;
+        let how = match behind {
+            true => ", a fast-forward",
+            false => ": the MR was force-pushed",
         };
         return Ok(format!("moved from {from} to {to}{how}"));
     }
-    let what = match branch {
-        Some(b) => format!("{} (on {b} at {from})", dest.display()),
-        None => format!("{} (detached at {from})", dest.display()),
-    };
+    let what = format!("{} (on {branch} at {from})", dest.display());
     let files = if changed.is_empty() {
         String::new()
     } else {
@@ -733,39 +521,34 @@ fn move_to_mr_head(
             changed.join(", ")
         )
     };
-    let target = if mr.locked {
-        "the rev the consumer locks"
-    } else {
-        "the MR head"
-    };
-    let not_moved = format!("not moved to {target} {to}; nothing was changed");
-    match (branch, mr.tracking, &recorded) {
-        (Some(b), Some(t), Some(r)) if !commits.is_empty() && force_pushed(dest, r, mr.head) => {
+    let not_moved = format!("not moved to the MR head {to}; nothing was changed");
+    match (mr.tracking, &recorded) {
+        (Some(t), Some(r)) if !commits.is_empty() && force_pushed(dest, r, mr.head) => {
             bail!(
                 "{}{files}\n{not_moved}",
-                force_pushed_message(&what, &commits, source, b, t, r, Some(dest))
+                force_pushed_message(&what, &commits, source, branch, t, r, Some(dest))
             )
         }
         _ if commits.is_empty() => bail!(
-            "{what} is not at {target} {to}{files}\nstash or remove them, then rerun to \
+            "{what} is not at the MR head {to}{files}\nstash or remove them, then rerun to \
              move it; {not_moved}"
         ),
-        (Some(b), Some(t), _) => bail!(
-            "{what} is not at {target} {to}, and has commits on no remote branch:\n  {}{files}\n\
+        (Some(t), _) => bail!(
+            "{what} is not at the MR head {to}, and has commits on no remote branch:\n  {}{files}\n\
              to keep them: git -C {} rebase {t}, then swl publish; to drop them: swl ws remove \
-             --force, then git -C {} branch -D {b}; {not_moved}",
+             --force, then git -C {} branch -D {branch}; {not_moved}",
             commits.join("\n  "),
             dest.display(),
             source.display()
         ),
         _ => bail!(
-            "{what} is not at {target} {to}, and has commits on no remote branch:\n  {}{files}\n\
-             to keep them: git -C {} switch -c <branch>; to drop them: swl ws remove --force, \
-             then git -C {} branch -D {}; {not_moved}",
+            "{what} is not at the MR head {to}, and has commits on no remote branch:\n  {}{files}\n\
+             to keep them: git -C {} rebase {}, then swl publish; to drop them: swl ws remove \
+             --force, then git -C {} branch -D {branch}; {not_moved}",
             commits.join("\n  "),
             dest.display(),
-            source.display(),
-            ws_add::kept_branch_name(dest)
+            mr.head,
+            source.display()
         ),
     }
 }
@@ -773,8 +556,8 @@ fn move_to_mr_head(
 /// `direnv allow` for each consumer that has an `.envrc`, or a note when
 /// direnv is not on PATH. What direnv writes is read, never left to the
 /// terminal: its stdout as progress ([`style::out`]), its stderr as told
-/// lines ([`style::replay`]), so that `swl land --follow`, which captures
-/// both, keeps them in the run's lines instead of under its redraw.
+/// lines ([`style::replay`]), so that a run that captures both keeps them in
+/// its lines.
 fn direnv_allow(consumers: &[PathBuf]) {
     let consumers: Vec<&PathBuf> = consumers
         .iter()
@@ -846,21 +629,17 @@ fn start_of(target: &Target) -> Start<'_> {
     match target {
         Target::Branch(b) => Start::Branch(b),
         Target::Pull { branch, head, .. } => Start::BranchAt(branch, head),
-        Target::Detached(rev) | Target::Locked(rev) => Start::Detached(rev),
     }
 }
 
 /// Adds the missing checkouts, keeps the existing ones ([`keep`]; `joining`
 /// for `--from`), then `swl env` and `direnv allow`. First, a layout with a
 /// checkout that would override nothing it is meant to is refused, before
-/// anything is added, its refusal followed by `needed`, the checkouts it
-/// could not add ([`through_items`]); a layout that passes all the same
-/// gets each of `needed` as a warning, the workspace not as in CI.
+/// anything is added.
 pub fn execute(
     config: &Config,
     root: &Path,
     items: &[Item],
-    needed: &[String],
     fetcher: &Fetcher,
     swl: &Path,
     joining: bool,
@@ -869,25 +648,13 @@ pub fn execute(
         .iter()
         .map(|i| (i.name.as_str(), start_of(&i.target)))
         .collect();
-    if let Err(e) = ws_add::check_layout(config, root, &adding, fetcher, None) {
-        if needed.is_empty() {
-            return Err(e);
-        }
-        let text = format!("{e:#}\n{}", needed.join("\n"));
-        return Err(match ws_add::LastingRefusal::is_in(&e) {
-            true => ws_add::LastingRefusal(text).into(),
-            false => anyhow!(text),
-        });
-    }
+    ws_add::check_layout(config, root, &adding, fetcher, None)?;
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let root = root.canonicalize()?;
     if style::progress_to_stderr() && root.as_os_str().as_encoded_bytes().contains(&b'\n') {
         bail!("--print-workspace cannot emit a path containing a newline: {root:?}");
     }
     let report = Report::new("swl start");
-    for hint in needed {
-        report.say(Tone::Warn, format!("warning: {hint}"));
-    }
     let mut summary = Vec::new();
     for item in items {
         let dest = root.join(&item.name);
@@ -908,9 +675,6 @@ pub fn execute(
                 fetcher,
                 &report,
             )?;
-            if let Some(note) = &item.note {
-                style::out(format!("  {note}"));
-            }
         }
         let (branch, head) = describe_head(&dest)?;
         let at = branch.unwrap_or_else(|| format!("detached at {}", short(&head)));
@@ -969,16 +733,16 @@ pub fn run_new(
         if !e.is::<NoConsumer>() {
             return e;
         }
-        let Ok(running) = bump::running_experiments(config, fetcher, "swl start") else {
+        let Ok(running) = running_experiments(config, fetcher) else {
             return e;
         };
-        let master = bump::base_branch(config.base_for(COMMON_REPO));
+        let master = base_branch(config.base_for(COMMON_REPO));
         let mr = |b: &str| Some(reader.open_pr_from(COMMON_REPO, master, b).ok()??.number);
         no_consumer_refusal(&[name, &branch], &running, mr)
     })?;
     check_sources(config, &items)?;
     let root = crate::workspace_location::for_start(config, cwd, name, workspace)?;
-    execute(config, &root, &items, &[], fetcher, swl, false)
+    execute(config, &root, &items, fetcher, swl, false)
 }
 
 /// Refuses the sources of the repos of `items` that are not set up as swl
@@ -991,63 +755,33 @@ fn check_sources(config: &Config, items: &[Item]) -> Result<()> {
     crate::ws_clone::check(config, repos.iter().map(String::as_str))
 }
 
-/// Refuses, before anything is added, a checkout of `items` to detach at a
-/// rev ([`Target::Detached`], [`Target::Locked`]) that its repo's source
-/// does not have after fetching the base's remote (or, with `--no-fetch`,
-/// without), which `git worktree add` and the layout check could not use.
-fn check_detached_revs(
-    config: &Config,
-    consumer: &str,
-    items: &[Item],
-    fetcher: &Fetcher,
-) -> Result<()> {
+/// Refuses, before anything is added, a checkout of `items` at the head of an
+/// AGit MR ([`Target::Pull`]) that its repo's source does not have after
+/// fetching the MR's pull ref (not with `--no-fetch`): `git worktree add` and
+/// the layout check could not use it.
+fn check_agit_heads(config: &Config, items: &[Item], fetcher: &Fetcher) -> Result<()> {
     for item in items {
-        let (rev, what) = match &item.target {
-            Target::Branch(_) => continue,
-            Target::Pull { head, number, .. } => (
-                head,
-                format!("the head {} of its AGit MR #{number}", short(head)),
-            ),
-            Target::Detached(rev) => (rev, format!("the merge commit {}", short(rev))),
-            Target::Locked(rev) => (rev, format!("the rev {} that {consumer} locks", short(rev))),
+        let Target::Pull { head, number, .. } = &item.target else {
+            continue;
         };
         let rc = config.repo(&ws_add::checkout_repo(&item.name)?)?;
         let remote = ws_add::base_remote(&rc.source, rc.base())?;
-        if let Some(r) = &remote {
-            fetcher.fetch(&rc.source, r)?;
-        }
-        // An AGit MR's head is on no branch: its pull ref has it.
-        if let (Target::Pull { number, .. }, Some(r), true) =
-            (&item.target, &remote, fetcher.enabled())
-            && git_ok(
-                &rc.source,
-                &["cat-file", "-e", &format!("{rev}^{{commit}}")],
-            )
-            .is_none()
+        if let (Some(r), true) = (&remote, fetcher.enabled())
+            && rev_parse(&rc.source, head).is_none()
         {
             let _ = git(
                 &rc.source,
                 &["fetch", "--quiet", "--no-tags", r, &pull_ref(*number)],
             );
         }
-        if git_ok(
-            &rc.source,
-            &["cat-file", "-e", &format!("{rev}^{{commit}}")],
-        )
-        .is_some()
-        {
+        if rev_parse(&rc.source, head).is_some() {
             continue;
         }
+        let what = format!("the head {} of its AGit MR #{number}", short(head));
         let (name, source) = (&item.name, rc.source.display());
-        match remote {
-            _ if !fetcher.enabled() => {
-                bail!("{name}: {what} is not in {source} yet; rerun without --no-fetch")
-            }
-            Some(r) => bail!(
-                "{name}: {what} is not in {source}, nor on a branch of {r}: fetch it there, then \
-                 rerun; nothing was changed"
-            ),
-            None => bail!(
+        match fetcher.enabled() {
+            false => bail!("{name}: {what} is not in {source} yet; rerun without --no-fetch"),
+            true => bail!(
                 "{name}: {what} is not in {source}: fetch it there, then rerun; nothing was \
                  changed"
             ),
@@ -1068,31 +802,19 @@ pub fn run_from(
 ) -> Result<Started> {
     let (consumer, n) = parse_from(from)?;
     crate::ws_clone::check(config, [consumer.as_str()])?;
-    let mut mr = read_consumer_mr(config, &consumer, n, fetcher, reader)?;
+    let mr = read_consumer_mr(config, &consumer, n, fetcher, reader)?;
     style::out(format!(
         "{}: branch {} at {}",
         MrRef::new(&consumer, n).mention(),
         mr.branch,
         short(&mr.head)
     ));
-    // A consumer that declares common at its master names no MR in swl.toml.
-    let (source, _) = source_remote(config, &consumer)?;
-    if let Some(common) =
-        check::lock_at(&source, &mr.head)?.and_then(|l| switched::switched(config, &l))
-        && let Some(on) = switched::open_common_mr(reader, &MrRef::new(&consumer, n), &mr.branch)?
-    {
-        let entry = Entry {
-            repo: COMMON_REPO.to_string(),
-            mr: on.number,
-        };
-        mr.manifest.inputs.entry(common.input).or_insert(entry);
-    }
-    let mut items = from_items(&consumer, &mr, reader)?;
+    let mut items = from_items(&consumer, &mr)?;
     for item in &items[1..] {
         config.repo(&ws_add::checkout_repo(&item.name)?)?;
     }
     if consumer == COMMON_REPO && !mr.agit {
-        let running = bump::running_experiments(config, fetcher, "swl start")
+        let running = running_experiments(config, fetcher)
             .context("reading the running experiments, to tell whether the MR is one")?;
         let inputs = running.locked_by_bases(&mr.branch);
         if !inputs.is_empty() {
@@ -1111,21 +833,15 @@ pub fn run_from(
             items.splice(0..1, joined);
         }
     }
-    let (through, needed) = through_items(config, &consumer, n, &mr);
-    for item in through {
-        let which = MrRef::new(&consumer, n).mention();
-        push_item(&mut items, item, &which)?;
-    }
     check_sources(config, &items)?;
-    check_detached_revs(config, &consumer, &items, fetcher)?;
+    check_agit_heads(config, &items, fetcher)?;
     let root = crate::workspace_location::for_start_from(config, cwd, &mr.branch, workspace)?;
-    execute(config, &root, &items, &needed, fetcher, swl, true)
+    execute(config, &root, &items, fetcher, swl, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::{CiState, PrInfo};
 
     fn refs(lines: &[(&str, &str)]) -> Vec<(String, String)> {
         lines
@@ -1194,31 +910,6 @@ mod tests {
             .to_string();
         assert!(
             e.ends_with("is the head of master: the MR is merged; nothing to join"),
-            "{e}"
-        );
-    }
-
-    #[test]
-    fn the_merge_trains_branches_are_no_candidates() {
-        let shared = refs(&[
-            ("aaa", "refs/heads/master"),
-            ("bbb", "refs/heads/bump-all"),
-            ("bbb", "refs/heads/swl-train-next/bump-all"),
-            ("bbb", "refs/pull/331/head"),
-            ("ccc", "refs/heads/swl-train/swan-lake"),
-            ("ccc", "refs/pull/7/head"),
-        ]);
-        assert_eq!(
-            mr_branch(&shared, "swan-lake-common", 331, "master").unwrap(),
-            ("bbb".into(), "bump-all".into())
-        );
-        let e = mr_branch(&shared, "swan-lake", 7, "master")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.ends_with(
-                "is the head of the merge train's swl-train/swan-lake alone; nothing to join"
-            ),
             "{e}"
         );
     }
@@ -1312,227 +1003,29 @@ mod tests {
     }
 
     #[test]
-    fn entry_checkout_names() {
-        assert_eq!(
-            entry_checkout("swan-lake-common", "common"),
-            "swan-lake-common@common"
-        );
-        assert_eq!(
-            entry_checkout("zwanenzang", "common/zwanenzang"),
-            "zwanenzang@zwanenzang"
-        );
-    }
-
-    struct Reader;
-
-    impl PrReader for Reader {
-        fn pr(&self, _: &str, number: u64) -> Result<Option<PrInfo>> {
-            let (state, head_ref) = match number {
-                1 => (PrState::Open, "feature"),
-                2 => (
-                    PrState::Merged {
-                        merge_commit: "m2".into(),
-                    },
-                    "refs/pull/2/head",
-                ),
-                3 => (PrState::ClosedUnmerged, "x"),
-                _ => return Ok(None),
-            };
-            Ok(Some(PrInfo {
-                agit: None,
-                number,
-                state,
-                head_sha: "h".into(),
-                head_ref: head_ref.into(),
-                title: String::new(),
-                draft: false,
-                base_ref: None,
-                head_repo: None,
-                merge_base: None,
-            }))
-        }
-
-        fn commit_status(&self, _: &str, _: &str) -> Result<Option<CiState>> {
-            Ok(None)
-        }
-    }
-
-    fn consumer_mr(manifest: &str) -> ConsumerMr {
-        ConsumerMr {
+    fn items_from_a_consumer_mr() {
+        let mr = |head_ref: &str| ConsumerMr {
             branch: "sl-1-x".into(),
             agit: false,
             number: 1,
             head: "h".into(),
-            manifest: Manifest::parse(manifest).unwrap(),
-            lock: None,
-        }
-    }
-
-    /// Swan-lake's lock: common (with deep, with zwanenzang), other from a
-    /// repo no pattern names, and nixpkgs following common's.
-    fn through_lock() -> Lock {
-        let gh = |owner: &str, repo: &str, rev: &str| {
-            format!(
-                r#"{{ "type": "github", "owner": "{owner}", "repo": "{repo}", "rev": "{rev}" }}"#
-            )
+            common: Some((
+                "common".into(),
+                PrInfo {
+                    agit: None,
+                    number: 7,
+                    state: PrState::Open,
+                    head_sha: "h".into(),
+                    head_ref: head_ref.into(),
+                    title: String::new(),
+                    draft: false,
+                    base_ref: None,
+                    head_repo: None,
+                    merge_base: None,
+                },
+            )),
         };
-        Lock::parse(&format!(
-            r#"{{ "root": "root", "version": 7, "nodes": {{
-              "root": {{ "inputs": {{ "common": "common", "other": "other", "nixpkgs": ["common", "nixpkgs"] }} }},
-              "common": {{ "inputs": {{ "deep": "deep", "nixpkgs": "nixpkgs" }}, "locked": {}, "original": {} }},
-              "deep": {{ "inputs": {{ "zwanenzang": "zwanenzang" }}, "locked": {}, "original": {} }},
-              "zwanenzang": {{ "locked": {} }},
-              "nixpkgs": {{ "locked": {} }},
-              "other": {{ "inputs": {{ "x": "zwanenzang" }}, "locked": {} }}
-            }} }}"#,
-            gh("binarin", "swan-lake-common", "c0ffee"),
-            gh("binarin", "swan-lake-common", "c0ffee"),
-            gh("binarin", "deep-repo", "d00d"),
-            gh("binarin", "deep-repo", "d00d"),
-            gh("binarin", "zwanenzang", "beef"),
-            gh("nixos", "nixpkgs", "aaaa"),
-            gh("elsewhere", "other", "0123"),
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn through_items_add_the_parents_a_nested_entry_passes_through() {
-        let config = |repos: &[&str]| {
-            let text: String = repos
-                .iter()
-                .map(|r| format!("[repos.{r}]\nsource = \"/{r}\"\n"))
-                .collect();
-            Config::parse(&text).unwrap()
-        };
-        let all = config(&["swan-lake", "swan-lake-common", "deep-repo", "zwanenzang"]);
-        let mr = |manifest: &str| ConsumerMr {
-            lock: Some(through_lock()),
-            ..consumer_mr(manifest)
-        };
-        let got = |config: &Config, manifest: &str| {
-            let (items, needed) = through_items(config, "swan-lake", 5, &mr(manifest));
-            let items: Vec<(String, Target)> =
-                items.into_iter().map(|i| (i.name, i.target)).collect();
-            (items, needed)
-        };
-        let leaf = "[inputs.\"common/deep/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n";
-
-        // Both parents, each at the rev swan-lake locks, outermost first.
-        let (items, needed) = got(&all, leaf);
-        assert_eq!(
-            items,
-            [
-                (
-                    "swan-lake-common@common".to_string(),
-                    Target::Locked("c0ffee".into())
-                ),
-                ("deep-repo@deep".to_string(), Target::Locked("d00d".into())),
-            ]
-        );
-        assert_eq!(needed, Vec::<String>::new());
-        let (items, _) = through_items(&all, "swan-lake", 5, &mr(leaf));
-        assert_eq!(
-            items[0].note.as_deref(),
-            Some(
-                "added, as the override of common/deep/zwanenzang passes through common, for \
-                 which swan-lake#5 names no MR: detached at c0ffee, the rev swan-lake locks, as \
-                 in CI"
-            )
-        );
-
-        // A parent with an entry of its own is not added.
-        let named = format!("{leaf}[inputs.common]\nrepo = \"swan-lake-common\"\nmr = 1\n");
-        let (items, _) = got(&all, &named);
-        assert_eq!(
-            items,
-            [("deep-repo@deep".to_string(), Target::Locked("d00d".into()))]
-        );
-        assert_eq!(got(&all, "[inputs.common]\nrepo = \"x\"\nmr = 1\n").0, []);
-
-        // Its repo not configured: what to add, and what to configure.
-        let (items, needed) = got(&config(&["swan-lake-common"]), leaf);
-        assert_eq!(items.len(), 1);
-        assert_eq!(
-            needed,
-            [
-                "the override of common/deep/zwanenzang passes through common/deep, for which \
-              swan-lake#5 names no MR: the workspace needs the checkout deep-repo@deep, \
-              detached at d00d, the rev swan-lake locks, which swl start adds once deep-repo is \
-              in the swl config (a [repos.deep-repo] table)"
-            ]
-        );
-
-        // A URL no pattern names: the repo is not known.
-        let (items, needed) = got(
-            &all,
-            "[inputs.\"other/x\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
-        );
-        assert_eq!(items, []);
-        assert_eq!(
-            needed,
-            [
-                "the override of other/x passes through other, for which swan-lake#5 names no MR: \
-              the workspace needs the checkout <repo>@other, detached at 0123, the rev \
-              swan-lake locks, <repo> the repo of github:elsewhere/other, which swl start adds \
-              once the swl config names that repo (a [repos.<repo>] table, with that URL in \
-              its urls)"
-            ]
-        );
-
-        // Not locked as an input of its own: a follows, or none.
-        for parent in ["nixpkgs", "nope"] {
-            let manifest = format!("[inputs.\"{parent}/x\"]\nrepo = \"zwanenzang\"\nmr = 2\n");
-            let (items, needed) = got(&all, &manifest);
-            assert_eq!(items, []);
-            assert_eq!(
-                needed,
-                [format!(
-                    "the override of {parent}/x passes through {parent}, for which swan-lake#5 \
-                     names no MR: the workspace needs the checkout <repo>@{parent} of the repo \
-                     swan-lake locks as {parent}, but its flake.lock at h locks no {parent} of \
-                     its own with a rev"
-                )]
-            );
-        }
-    }
-
-    #[test]
-    fn push_item_refuses_a_checkout_wanted_at_two_targets_saying_them_plainly() {
-        let item = |target: Target| Item {
-            name: "swan-lake-common@lib".into(),
-            target,
-            note: None,
-        };
-        let mut items = vec![item(Target::Branch("feature".into()))];
-        push_item(&mut items, item(Target::Branch("feature".into())), "x").unwrap();
-        assert_eq!(items.len(), 1);
-        let e = push_item(
-            &mut items,
-            item(Target::Locked("c0ffee0123456789".into())),
-            "swan-lake#5",
-        )
-        .unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "swan-lake#5: the checkout swan-lake-common@lib is wanted on branch feature and \
-             detached at c0ffee012345, the rev the consumer locks"
-        );
-        let mut items = vec![item(Target::Detached("m2".into()))];
-        let e = push_item(&mut items, item(Target::Branch("b".into())), "w").unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "w: the checkout swan-lake-common@lib is wanted detached at m2 and on branch b"
-        );
-    }
-
-    #[test]
-    fn items_from_a_consumer_mr() {
-        let mr = consumer_mr(
-            "[inputs.common]\nrepo = \"swan-lake-common\"\nmr = 1\n\
-             [inputs.\"common/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
-        );
-        let items = from_items("swan-lake", &mr, &Reader).unwrap();
+        let items = from_items("swan-lake", &mr("feature")).unwrap();
         let got: Vec<(&str, &Target)> =
             items.iter().map(|i| (i.name.as_str(), &i.target)).collect();
         assert_eq!(
@@ -1540,15 +1033,9 @@ mod tests {
             [
                 ("swan-lake", &Target::Branch("sl-1-x".into())),
                 ("swan-lake-common@common", &Target::Branch("feature".into())),
-                ("zwanenzang@zwanenzang", &Target::Detached("m2".into())),
             ]
         );
-        assert!(items[2].note.as_deref().unwrap().contains("merged"));
-        let closed = consumer_mr("[inputs.common]\nrepo = \"swan-lake-common\"\nmr = 3\n");
-        let e = from_items("swan-lake", &closed, &Reader).unwrap_err();
-        assert!(e.to_string().contains("closed without merging"), "{e}");
-        let missing = consumer_mr("[inputs.common]\nrepo = \"swan-lake-common\"\nmr = 9\n");
-        assert!(from_items("swan-lake", &missing, &Reader).is_err());
+        assert!(from_items("swan-lake", &mr("refs/pull/7/head")).is_err());
     }
 
     #[test]

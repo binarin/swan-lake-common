@@ -1,41 +1,45 @@
-//! `swl experiment start <consumer> [<machine>...]`. Stateless, like
-//! `land`: each run reads the state, does what it can, and stops at the
-//! first step it cannot do, saying what it waits for and for whom.
+//! `swl experiment start <consumer> [<machine>...]`: each run reads the
+//! state, does what it can, and stops at the first step it cannot do,
+//! saying what it waits for and for whom.
 //!
 //! From a workspace whose common checkout is on the experiment's branch:
 //!
-//! 1. Checks, before anything is written: the consumer's input
-//!    (`common-next`, or `--input common-next-<label>`) is the idle slot
-//!    (it follows `common`, or is declared at the branch common is) or runs
-//!    this branch already;
-//!    the machines are in its `common-sets.toml`. Another experiment in the
-//!    slot is refused, so is a start branch of the input that starts
-//!    another, and so is an input that `flake.nix` does not declare (start
-//!    adds none).
+//! 1. Checks, before anything is written: the consumer's input (`common-next`,
+//!    or `--input common-next-<label>`) is the idle slot (it follows `common`,
+//!    or is declared at the branch common is) or runs this branch already; the
+//!    machines are in its `common-sets.toml`. Another experiment in the slot
+//!    is refused, so is a start branch of the input that starts another, and
+//!    so is an input that `flake.nix` does not declare (start adds none).
 //! 2. The branch pushed fast-forward.
 //! 3. The declared sources of common (the GitHub mirror) waited for, to
 //!    have the branch's head.
-//! 4. The consumer's start MR ([`Bumper::start_experiment`]), merged when
-//!    green. While it is open, its branch makes common's MR a starting
-//!    experiment, which `swl land` refuses ([`crate::experiment`]).
+//! 4. The consumer's start MR ([`ConsumerMrs::start_experiment`]), which the
+//!    owner merges. While it is open, its branch makes common's MR a
+//!    starting experiment ([`crate::experiment`]).
 //! 5. Common's draft MR found, or opened (titled as `swl publish` titles
-//!    it) once that guard is there: a consumer's start branch or base locks
-//!    the branch. Whatever step 4 ended with. No `swl.toml` entry anywhere:
-//!    the consumers lock the branch itself.
+//!    it) once a consumer's start branch or base locks the branch. Whatever
+//!    step 4 ended with.
 
 use std::{path::Path, process::ExitCode};
 
 use anyhow::{Result, anyhow, bail};
 
+use super::{
+    abandon_mr::SETS_FILE,
+    consumer_mr::ConsumerMrs,
+    machines::{Opt, set_machines},
+};
 use crate::{
-    ancestry::History,
-    bump::{self, Bumper, COMMON_REPO, Opt, SETS_FILE, base_branch, is_ancestor, set_machines},
+    config::Config,
+    consumers::{COMMON_REPO, mirrors, running_experiments},
     forge::{ForgeWriter, PrExists, PrReader},
-    git::{git, git_ok, record_push, short, valid_branch},
-    land::{self, Rejection, Repeated, Step, push_rejection},
+    git::{base_branch, git, git_ok, is_ancestor, record_push, short, valid_branch},
     mr_ref::MrRef,
     pin_policy, publish,
     status::Waits,
+    step::{
+        Options, Rejection, Step, exit, planned, push_rejection, say_waits, settle, waits_code,
+    },
     style::Tone,
     workspace::{Checkout, Workspace},
     ws_add::Fetcher,
@@ -85,12 +89,11 @@ pub struct StartArgs<'a> {
 
 /// `swl experiment start`.
 pub fn run_start(
-    config: &crate::config::Config,
+    config: &Config,
     args: &StartArgs,
     reader: &dyn PrReader,
     writer: &dyn ForgeWriter,
-    history: &dyn History,
-    opts: &bump::Options,
+    opts: &Options,
 ) -> Result<ExitCode> {
     let (consumer, input, machines) = (args.consumer, args.input, args.machines);
     if !pin_policy::is_next_name(input) {
@@ -98,14 +101,12 @@ pub fn run_start(
     }
     let ws = Workspace::scan(args.workspace)?;
     let checkout = common_checkout(&ws)?;
-    let bumper = Bumper::new(START, config, reader, writer, history, opts);
-    let lander = bumper.lander();
-    lander.set_rerun(args.rerun.clone());
-    let report = &lander.report;
-    let dry_run = opts.land.dry_run;
-    let consumers = bumper.consumers()?;
-    let target = bumper.experiment_target(&consumers)?;
-    let promoted = target.branch.as_str();
+    let mrs = ConsumerMrs::new(START, config, reader, writer, opts);
+    let steps = &mrs.steps;
+    steps.set_rerun(args.rerun.clone());
+    let report = &steps.report;
+    let dry_run = opts.dry_run;
+    let consumers = mrs.consumers()?;
     let c = consumers
         .iter()
         .find(|c| c.name == consumer)
@@ -117,7 +118,7 @@ pub fn run_start(
     publish::fetch_base(checkout, base)?;
     let b = publish::publishable(checkout, base)?;
     let branch = b.name.as_str();
-    if branch == promoted || !valid_branch(branch) {
+    if !valid_branch(branch) {
         bail!(
             "{}: {branch} is not an experiment's branch; check out a topic branch",
             checkout.name
@@ -137,7 +138,7 @@ pub fn run_start(
     publish::refuse_merged(checkout, COMMON_REPO, &b, reader, writer)?;
     // 1. The slot and the machines.
     let running = match c.next_branch(input) {
-        _ if c.idle(config, input, promoted) => false,
+        _ if c.idle(config, input) => false,
         Some(at) if at == branch => true,
         Some(at) => bail!(
             "{consumer}'s {input} is not idle: it runs {at}; start {branch} in another slot, \
@@ -146,11 +147,8 @@ pub fn run_start(
         ),
         None => bail!(
             "{consumer}'s flake.nix declares no {input} at a branch of {COMMON_REPO}; {START} \
-             adds none: declare it as the idle slot ({}) in an MR first, then rerun",
-            match c.switched(config) {
-                true => format!("{input}.follows = \"common\""),
-                false => format!("as common is, at {promoted}"),
-            }
+             adds none: declare it as the idle slot ({input}.follows = \"common\") in an MR \
+             first, then rerun"
         ),
     };
     if !machines.is_empty() {
@@ -165,10 +163,10 @@ pub fn run_start(
     }
     if running {
         let locked = c
-            .lock()
+            .lock
             .pointer(&format!(
                 "/nodes/{}/locked/rev",
-                crate::lock_change::resolve_path(c.lock(), input)
+                crate::lock_change::resolve_path(&c.lock, input)
                     .map_err(|e| anyhow!("{consumer}: {input}: {e}"))?
             ))
             .and_then(|v| v.as_str())
@@ -184,7 +182,7 @@ pub fn run_start(
             );
         }
     }
-    if !running && let Some((tip, other)) = bumper.other_start(c, input, branch, promoted)? {
+    if !running && let Some((tip, other)) = mrs.other_start(c, input, branch)? {
         bail!(
             "{consumer}'s swl-experiment-start-{input} at {} starts {other} in {input}: abandon \
              that one first (swl experiment abandon {other}), or start {branch} in another \
@@ -201,8 +199,8 @@ pub fn run_start(
             "push {branch} ({}) to origin (fast-forward)",
             short(&b.head)
         );
-        if !lander.act(&format!("push {branch}"), &what)? {
-            return Ok(land::planned(
+        if !steps.act(&format!("push {branch}"), &what)? {
+            return Ok(planned(
                 report,
                 &format!("wait for its mirror, {consumer}'s start MR, then its draft MR"),
             ));
@@ -216,7 +214,7 @@ pub fn run_start(
                     format!(
                         "origin's {branch} moved: fetch and merge it into {}, then rerun {}",
                         checkout.name,
-                        lander.rerun()
+                        steps.rerun()
                     ),
                 ),
                 Some(Rejection::Refused(reason)) => (
@@ -224,39 +222,32 @@ pub fn run_start(
                     format!("the push of {branch} was refused: {reason}"),
                 ),
             };
-            return Ok(land::exit(report, msg.0, &msg.1, dry_run));
+            return Ok(exit(report, msg.0, &msg.1, dry_run));
         }
         record_push(&checkout.dir, branch, &b.head)?;
         report.outcome(Tone::Good, format!("pushed {branch} ({})", short(&b.head)));
     }
     // 3. The mirror.
     let at = format!("{COMMON_REPO} {branch}");
-    for url in &target.mirrors {
-        match lander.mirror(&at, url, branch, &b.head)? {
+    for url in &mirrors(&consumers) {
+        match steps.mirror(&at, url, branch, &b.head)? {
             Step::Done => report.step(format!("{url} has {branch} at {}", short(&b.head))),
-            Step::Stop(waits, msg) => return Ok(land::exit(report, waits, &msg, dry_run)),
+            Step::Stop(waits, msg) => return Ok(exit(report, waits, &msg, dry_run)),
             step => bail!("waiting for {url}: an unexpected step {step:?}"),
         }
     }
     // 4. The consumer's start MR.
     report.section(consumer);
-    let step = match bumper.start_experiment(c, input, branch, &b.head, promoted, machines) {
-        Err(e) => match e.downcast_ref::<Repeated>() {
-            Some(r) => Step::Stop(Waits::Nobody, r.0.clone()),
-            None => return Err(e),
-        },
-        Ok(step) => step,
-    };
+    let step = settle(mrs.start_experiment(c, input, branch, &b.head, machines))?;
     match &step {
-        Step::Done | Step::Progress => {}
+        Step::Done => {}
         Step::Planned(then) => {
-            land::planned(report, then);
+            planned(report, then);
         }
-        Step::Stop(waits, msg) => land::say_waits(report, *waits, msg),
+        Step::Stop(waits, msg) => say_waits(report, *waits, msg),
     }
     // 5. Common's draft MR, only once a consumer's base or start branch
-    // locks the branch: an MR of it without that guard is an ordinary MR,
-    // which `swl land` would merge and promote.
+    // locks the branch: status then shows it as an experiment's.
     report.section(&checkout.name);
     let lookup = || reader.open_pr_from(COMMON_REPO, master, branch);
     match lookup()? {
@@ -265,28 +256,23 @@ pub fn run_start(
             MrRef::new(COMMON_REPO, info.number).mention()
         )),
         None => {
-            let guarded = !bump::running_experiments(config, &Fetcher::new(true), START)?
+            let guarded = !running_experiments(config, &Fetcher::new(true))?
                 .of_mr(COMMON_REPO, branch)
                 .is_empty();
-            let lands = match c.switched(config) {
-                true => format!(
-                    "it lands by its merge, then an MR of {consumer} that moves \
-                     common to it and restores `{input}.follows = \"common\"`"
-                ),
-                false => "swl experiment promote lands this MR".to_string(),
-            };
             let extra = format!(
-                "\nAn experiment: {consumer} runs it as {input} once its start MR lands; {lands}; \
-                 swl experiment abandon closes it.\n"
+                "\nAn experiment: {consumer} runs it as {input} once its start MR has \
+                 merged. To land it, merge this MR; an MR of {consumer} then moves common to it \
+                 and restores `{input}.follows = \"common\"`. To give it up, run swl experiment \
+                 abandon.\n"
             );
-            let (title, body) = publish::title_and_body(checkout, &b, &extra, START)?;
+            let (title, body) = publish::title_and_body(checkout, &b, &extra)?;
             let title = format!("WIP: {title}");
             if !guarded && !dry_run {
                 report.step(format!(
                     "no draft MR yet: it is opened once {consumer}'s \
                      swl-experiment-start-{input} is pushed"
                 ));
-            } else if lander.act(
+            } else if steps.act(
                 &format!("open {branch}"),
                 &format!("open the draft MR {title:?} of {branch}"),
             )? {
@@ -313,7 +299,7 @@ pub fn run_start(
     report.close();
     Ok(match step {
         _ if dry_run => ExitCode::SUCCESS,
-        Step::Done | Step::Progress => {
+        Step::Done => {
             report.say(
                 Tone::Good,
                 format!("done: {input} of {consumer} runs {branch}"),
@@ -321,6 +307,6 @@ pub fn run_start(
             ExitCode::SUCCESS
         }
         Step::Planned(_) => ExitCode::SUCCESS,
-        Step::Stop(waits, _) => ExitCode::from(land::waits_code(waits)),
+        Step::Stop(waits, _) => ExitCode::from(waits_code(waits)),
     })
 }

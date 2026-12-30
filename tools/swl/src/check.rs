@@ -1,19 +1,17 @@
-//! `swl check`: the CI gate. On an MR, `flake.lock` is unchanged against
-//! the merge base with the target branch, or changed only by a landing,
-//! forward moves, experiment retargets, fork inputs moved onto an
-//! experiment's `swan-lake-next…` branches or, on a merge train's leg, the
-//! train's relock of common (`lock_rules`), and `swl.toml` is valid. On
-//! master, there is no `swl.toml`, the common pin policy holds, and no root
-//! input declares a `swan-lake-next…` fork branch (MRs may, but the landing
-//! path refuses them).
+//! `swl check`: the CI gate. On an MR, `flake.lock` is unchanged against the
+//! merge base with the target branch, or changed only by forward moves,
+//! experiment retargets or fork inputs moved onto an experiment's
+//! `swan-lake-next…` branches (`lock_rules`). The common pin policy holds on
+//! master, and on an MR that changes `flake.lock` or `flake.nix`. On master,
+//! no root input declares a `swan-lake-next…` fork branch (MRs may). Neither
+//! has a file [`SWL_TOML`].
 //!
-//! A consumer that declares common at its master ([`switched`]) has no
-//! `swl.toml`, and its MRs may move `common` to any commit here: `swl ci
-//! landing-check` and `swl ci lock-check` judge the commit.
+//! A consumer's MR may move `common` ([`common_input`]) to any commit here:
+//! `swl ci landing-check` and `swl ci lock-check` judge the commit.
 //!
-//! Merge commits, on an MR or on its base (a merge train's), are commits
-//! like any other: an MR is compared with its one merge base, and a moved
-//! rev is judged by ancestry, never by a linear history.
+//! Merge commits, on an MR or on its base, are commits like any other: an MR
+//! is compared with its one merge base, and a moved rev is judged by
+//! ancestry, never by a linear history.
 
 use std::{collections::BTreeMap, fs, path::Path, process::ExitCode};
 
@@ -23,19 +21,30 @@ use serde_json::Value;
 
 use crate::{
     ancestry::History,
+    common_input,
     config::Config,
-    forge::{PrReader, PrState},
     git::{git, git_ok, short},
-    lock::{Lock, attrs_url},
+    lock::attrs_url,
     lock_change, lock_rules,
-    manifest::{Entry, MANIFEST_FILE, Manifest},
-    mr_ref::MrRef,
     nix::Nix,
     pin_policy,
     style::{self, Tone},
-    switched,
     tempdir::TempDir,
 };
+
+/// A file that no repo may have: `flake.lock` alone says what the inputs are
+/// built at.
+const SWL_TOML: &str = "swl.toml";
+
+/// The refusal of a repo at `root` that has [`SWL_TOML`].
+pub(crate) fn swl_toml_refusal(root: &Path) -> Option<String> {
+    root.join(SWL_TOML).exists().then(|| {
+        format!(
+            "{SWL_TOML}: remove it; flake.lock alone names the commits of the inputs, and swl \
+             publish locks the common MR there"
+        )
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Event {
@@ -110,24 +119,6 @@ pub(crate) fn merge_base(root: &Path, base: &str) -> Result<String> {
 /// Whether `file` at HEAD differs from the merge base `mb`.
 fn file_differs(root: &Path, mb: &str, file: &str) -> Result<bool> {
     Ok(!git(root, &["diff", "--name-only", mb, "HEAD", "--", file])?.is_empty())
-}
-
-/// The failure, if `flake.lock` at HEAD differs from the merge base of HEAD
-/// and `base`: `publish` pushes no lock change.
-pub fn lock_change(root: &Path, base: &str) -> Result<Option<String>> {
-    let mb = merge_base(root, base)?;
-    let changed = git(
-        root,
-        &["diff", "--name-only", &mb, "HEAD", "--", "flake.lock"],
-    )?;
-    Ok((!changed.is_empty()).then(|| {
-        format!(
-            "flake.lock differs from the merge base {} with {base}: an MR must not change \
-             flake.lock; name pending shared-repo MRs in {MANIFEST_FILE}, and lock changes land \
-             through swl finalize",
-            short(&mb)
-        )
-    }))
 }
 
 /// The lock at `rev`, parsed.
@@ -253,17 +244,11 @@ pub(crate) fn node_names_repo(config: &Config, node: &Value, repo: &str) -> bool
 }
 
 /// The lock rules for an MR whose `flake.lock` differs from the merge base
-/// `mb`: a landing, forward moves, experiment retargets or a train's relock
-/// on this repo's own train leg `train_leg` (`lock_rules`), and the pin
-/// policy.
-#[allow(clippy::too_many_arguments)]
+/// `mb` ([`lock_rules`]), and the pin policy.
 fn check_lock_change(
     root: &Path,
     mb: &str,
-    train_leg: Option<&str>,
-    head: &Manifest,
     config: &Config,
-    api: &dyn PrReader,
     history: &dyn History,
     decls: &mut Decls,
     out: &mut Outcome,
@@ -275,7 +260,7 @@ fn check_lock_change(
         ));
         return Ok(());
     };
-    if let Some(common) = switched::switched(config, &new)
+    if let Some(common) = common_input::common(config, &new)
         && lock_change::root_changes(&old, &new)?
             .changed
             .contains(&common.input)
@@ -293,8 +278,6 @@ fn check_lock_change(
             return Ok(());
         }
     }
-    let (removed, notes) = lock_rules::removed_entries(root, mb, head)?;
-    out.notes.extend(notes);
     let decls = std::cell::RefCell::new(decls);
     let base = std::cell::OnceCell::new();
     let declared = |input: &str, new: bool| {
@@ -310,17 +293,12 @@ fn check_lock_change(
         let (nix, _) = d.get().map_err(|e| format!("{e:#}"))?;
         relock(nix, root, reference, overrides)
     };
-    let names_repo = |node: &Value, repo: &str| node_names_repo(config, node, repo);
     let j = lock_rules::Rules {
         old: &old,
         new: &new,
-        removed: &removed,
         declared: &declared,
-        api,
         history,
-        names_repo: &names_repo,
         relock: &relock,
-        train_leg,
     }
     .judge()?;
     out.notes.extend(j.notes);
@@ -351,34 +329,6 @@ fn head_pin_policy(decls: &mut Decls, lock: &Value, out: &mut Outcome) {
     }
 }
 
-/// The MR states for CI: open and merged MRs are usable (merged with a note
-/// that the entry can land); a closed-unmerged or unknown MR, or a forge that
-/// cannot be asked, is a failure.
-pub fn usable_mr(
-    path: &str,
-    entry: &Entry,
-    lookup: Result<Option<crate::forge::PrInfo>>,
-) -> Result<(crate::forge::PrInfo, Option<String>), String> {
-    let which = format!("{path}: {}", MrRef::new(&entry.repo, entry.mr).mention());
-    match lookup {
-        Err(e) => Err(format!("{which}: cannot read the MR state: {e:#}")),
-        Ok(None) => Err(format!("{which}: {}", crate::forge::NOT_FOUND)),
-        Ok(Some(pr)) => match &pr.state {
-            PrState::Open => Ok((pr, None)),
-            PrState::Merged { .. } => {
-                let note = format!(
-                    "{which} is {}; the entry can land with swl finalize once promoted",
-                    pr.state.describe()
-                );
-                Ok((pr, Some(note)))
-            }
-            PrState::ClosedUnmerged => Err(format!(
-                "{which} is closed without merging; drop the entry or reopen the MR"
-            )),
-        },
-    }
-}
-
 /// Lazily evaluated `flake.nix` input declarations.
 struct Decls<'a> {
     root: &'a Path,
@@ -397,170 +347,45 @@ impl Decls<'_> {
     }
 }
 
-/// Whether the entry's input is one of `entry.repo`: by both of the lock
-/// node's sources, or for a root input not yet locked, by its `flake.nix`
-/// URL.
-fn entry_repo_error(
-    path: &str,
-    entry: &Entry,
-    lock: Option<&Lock>,
-    config: &Config,
-    decls: &mut Decls,
-) -> Result<Option<String>> {
-    let segments: Vec<String> = path.split('/').map(str::to_string).collect();
-    let node = lock.and_then(|l| l.resolve(&segments).and_then(|k| l.node(&k)));
-    let urls = match node {
-        Some(node) => node_urls(node.original.as_ref(), node.locked.as_ref()),
-        None if segments.len() == 1 => {
-            let (nix, d) = decls.get()?;
-            let Some(url) = d
-                .get(path)
-                .and_then(|v| v.get("url"))
-                .and_then(Value::as_str)
-            else {
-                return Ok(Some(format!(
-                    "{path}: neither in flake.lock nor declared with a url in flake.nix"
-                )));
-            };
-            vec![attrs_url(&nix.parse_flake_ref(url)?)]
-        }
-        None => return Ok(Some(format!("{path}: not in flake.lock"))),
-    };
-    if sources_name_repo(config, &urls, &entry.repo) {
-        return Ok(None);
-    }
-    let mut shown: Vec<&str> = urls
-        .iter()
-        .map(|u| u.as_deref().unwrap_or("(no URL)"))
-        .collect();
-    shown.sort();
-    shown.dedup();
-    Ok(Some(format!(
-        "{path}: the input is not the repo {:?} (its URLs: {})",
-        entry.repo,
-        shown.join(", ")
-    )))
-}
-
 pub struct Outcome {
     pub errors: Vec<String>,
     pub notes: Vec<String>,
 }
 
-/// The checks of an MR into `base`; `train_leg` is its head branch when that
-/// is this repo's own train leg ([`own_train_leg`]).
+/// The checks of an MR into `base`.
 pub fn check_mr(
     root: &Path,
     base: &str,
-    train_leg: Option<&str>,
     config: &Config,
-    api: &dyn PrReader,
     history: &dyn History,
     nix: &dyn Fn() -> Result<Nix>,
 ) -> Result<Outcome> {
     let mut out = Outcome {
-        errors: Vec::new(),
+        errors: swl_toml_refusal(root).into_iter().collect(),
         notes: Vec::new(),
     };
     let mb = merge_base(root, base)?;
-    let manifest = match Manifest::read(root) {
-        Ok(m) => m.unwrap_or_default(),
-        Err(e) => {
-            out.errors.push(format!("{e:#}"));
-            return Ok(out);
-        }
-    };
     let mut decls = Decls {
         root,
         nix,
         cache: None,
     };
     if file_differs(root, &mb, "flake.lock")? {
-        check_lock_change(
-            root, &mb, train_leg, &manifest, config, api, history, &mut decls, &mut out,
-        )?;
+        check_lock_change(root, &mb, config, history, &mut decls, &mut out)?;
     } else if file_differs(root, &mb, "flake.nix")? {
         // A declaration changed without its lock (a retarget not relocked)
         // would break master's pin policy once merged.
         let lock = lock_at(root, "HEAD")?.unwrap_or(Value::Null);
         head_pin_policy(&mut decls, &lock, &mut out);
     }
-    if root.join(MANIFEST_FILE).exists()
-        && lock_at(root, "HEAD")?.is_some_and(|l| switched::switched(config, &l).is_some())
-    {
-        out.errors.push(format!(
-            "{MANIFEST_FILE}: remove it; this repo declares common at its master, so flake.lock \
-             names the commit of the common MR (swl publish)"
-        ));
-    }
-    if let Some(why) = manifest.nested_refusal() {
-        out.errors.push(why);
-    }
-    let lock = Lock::read(root)?;
-    for (path, entry) in &manifest.inputs {
-        if let Some(e) = entry_repo_error(path, entry, lock.as_ref(), config, &mut decls)? {
-            out.errors.push(e);
-        }
-        match usable_mr(path, entry, api.pr(&entry.repo, entry.mr)) {
-            Ok((pr, note)) => {
-                let mr = MrRef::new(&entry.repo, entry.mr);
-                out.notes.push(format!(
-                    "{path}: {} {} at {}{}",
-                    mr.link(),
-                    pr.state.describe(),
-                    short(&pr.head_sha),
-                    mr.line_end()
-                ));
-                out.notes.extend(note);
-            }
-            Err(e) => out.errors.push(e),
-        }
-    }
-    if manifest.is_empty() {
-        out.notes
-            .push(format!("no pending entries in {MANIFEST_FILE}"));
-    }
     Ok(out)
-}
-
-/// The MR's head branch `head_ref` when it is the train leg of this repo,
-/// `repo` ([`crate::lander::train::branch`]): the only branch on which a
-/// train's relock is accepted. Another repo's leg, or a repo not known, is
-/// none.
-pub(crate) fn own_train_leg<'a>(head_ref: Option<&'a str>, repo: Option<&str>) -> Option<&'a str> {
-    let (head_ref, repo) = (head_ref?, repo?);
-    (head_ref == crate::lander::train::branch(repo)).then_some(head_ref)
-}
-
-/// The repo checked, in `root`: the name in `GITHUB_REPOSITORY`
-/// (`owner/repo`) in CI, else the configured repo that the `origin` URL
-/// names ([`Config::repo_of_url`]); `None` when neither tells.
-fn own_repo(root: &Path, config: &Config, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    if let Some(repo) = var("GITHUB_REPOSITORY")
-        .as_deref()
-        .and_then(|r| r.rsplit('/').next())
-        .filter(|r| !r.is_empty())
-    {
-        return Some(repo.to_string());
-    }
-    let url = git_ok(root, &["remote", "get-url", "origin"])?;
-    let mut candidates = vec![url.clone(), format!("git+{url}")];
-    if url.starts_with('/') {
-        candidates.push(format!("git+file://{url}"));
-    }
-    candidates.iter().find_map(|u| config.repo_of_url(u))
 }
 
 pub fn check_master(root: &Path, nix: &Nix) -> Result<Outcome> {
     let mut out = Outcome {
-        errors: Vec::new(),
+        errors: swl_toml_refusal(root).into_iter().collect(),
         notes: Vec::new(),
     };
-    if root.join(MANIFEST_FILE).exists() {
-        out.errors.push(format!(
-            "master has a {MANIFEST_FILE}: land its entries with swl finalize before pushing to master"
-        ));
-    }
     let path = root.join("flake.lock");
     let lock: Value = serde_json::from_str(
         &fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?,
@@ -588,17 +413,12 @@ pub fn check_master(root: &Path, nix: &Nix) -> Result<Outcome> {
     Ok(out)
 }
 
-/// `swl check` in `dir`: an MR's head branch is `head_ref`, else
-/// `GITHUB_HEAD_REF`; this repo is `GITHUB_REPOSITORY`'s, else the
-/// configured repo its `origin` names ([`own_repo`]).
-#[allow(clippy::too_many_arguments)]
+/// `swl check` in `dir`.
 pub fn run(
     dir: &Path,
     event: Option<Event>,
     base: Option<&str>,
-    head_ref: Option<&str>,
     config: &Config,
-    api: &dyn PrReader,
     history: &dyn History,
 ) -> Result<ExitCode> {
     let var = |k: &str| std::env::var(k).ok();
@@ -610,19 +430,7 @@ pub fn run(
     let out = match event {
         Event::Mr => {
             let base = mr_base(&root, base, &var)?;
-            let head_ref = head_ref
-                .map(str::to_string)
-                .or_else(|| var("GITHUB_HEAD_REF").filter(|h| !h.is_empty()));
-            let repo = own_repo(&root, config, &var);
-            check_mr(
-                &root,
-                &base,
-                own_train_leg(head_ref.as_deref(), repo.as_deref()),
-                config,
-                api,
-                history,
-                &Nix::find,
-            )?
+            check_mr(&root, &base, config, history, &Nix::find)?
         }
         Event::Master => check_master(&root, &Nix::find()?)?,
     };
@@ -648,7 +456,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{forge::PrInfo, tempdir::TempDir};
+    use crate::tempdir::TempDir;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: BTreeMap<String, String> = pairs
@@ -656,25 +464,6 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| map.get(k).cloned()
-    }
-
-    #[test]
-    fn a_trains_relock_counts_only_on_this_repos_own_leg() {
-        let leg = |h: Option<&'static str>, r: Option<&str>| own_train_leg(h, r);
-        assert_eq!(
-            leg(Some("swl-train/swan-lake"), Some("swan-lake")),
-            Some("swl-train/swan-lake")
-        );
-        for other in [
-            "swl-train/nixos-config",
-            "swl-train/x",
-            "swl-train/",
-            "sl-9-x",
-        ] {
-            assert_eq!(leg(Some(other), Some("swan-lake")), None, "{other}");
-        }
-        assert_eq!(leg(Some("swl-train/swan-lake"), None), None);
-        assert_eq!(leg(None, Some("swan-lake")), None);
     }
 
     #[test]
@@ -704,43 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_is_its_repo_by_both_sources_of_its_lock_node() {
-        let config = Config::default();
-        let common = "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common";
-        let lock = |locked: &str| {
-            Lock::parse(
-                &serde_json::json!({"version": 7, "root": "root", "nodes": {
-                    "root": {"inputs": {"lib": "lib"}},
-                    "lib": {"original": {"type": "git", "url": common},
-                            "locked": {"type": "git", "url": locked, "rev": "a".repeat(40)}},
-                }})
-                .to_string(),
-            )
-            .unwrap()
-        };
-        let no_nix = || -> Result<Nix> { bail!("not needed") };
-        let mut decls = Decls {
-            root: Path::new("/nonexistent"),
-            nix: &no_nix,
-            cache: None,
-        };
-        let e = Entry {
-            repo: "swan-lake-common".into(),
-            mr: 1,
-        };
-        let ok = lock(common);
-        assert_eq!(
-            entry_repo_error("lib", &e, Some(&ok), &config, &mut decls).unwrap(),
-            None
-        );
-        let elsewhere = lock("https://evil.example/c");
-        let err = entry_repo_error("lib", &e, Some(&elsewhere), &config, &mut decls)
-            .unwrap()
-            .unwrap();
-        assert!(err.contains("git+https://evil.example/c"), "{err}");
-    }
-
-    #[test]
     fn a_declaration_absent_at_the_merge_base_is_new_only_for_a_new_input() {
         let decl = serde_json::json!({"url": "github:binarin/swan-lake-common"});
         let other = serde_json::json!({"url": "github:binarin/swan-lake-common", "flake": true});
@@ -754,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn an_added_input_is_its_repo_by_every_url() {
+    fn a_node_is_its_repo_by_every_url() {
         let config = Config::default();
         let zw = "https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang";
         let node = |original: &str, locked: &str| {
@@ -780,52 +532,6 @@ mod tests {
         assert!(!node_names_repo(&config, &only_original, "zwanenzang"));
     }
 
-    fn entry() -> Entry {
-        Entry {
-            repo: "swan-lake-common".into(),
-            mr: 24,
-        }
-    }
-
-    fn pr(state: PrState) -> Result<Option<PrInfo>> {
-        Ok(Some(PrInfo {
-            agit: None,
-            number: 24,
-            state,
-            head_sha: "abc".into(),
-            head_ref: "b".into(),
-            title: String::new(),
-            draft: false,
-            base_ref: None,
-            head_repo: None,
-            merge_base: None,
-        }))
-    }
-
-    #[test]
-    fn mr_states() {
-        assert_eq!(
-            usable_mr("common", &entry(), pr(PrState::Open)).unwrap().1,
-            None
-        );
-        let (_, note) = usable_mr(
-            "common",
-            &entry(),
-            pr(PrState::Merged {
-                merge_commit: "def".into(),
-            }),
-        )
-        .unwrap();
-        assert!(note.unwrap().contains("can land"));
-        let closed = usable_mr("common", &entry(), pr(PrState::ClosedUnmerged)).unwrap_err();
-        assert!(closed.contains("closed without merging"), "{closed}");
-        let missing = usable_mr("common", &entry(), Ok(None)).unwrap_err();
-        assert!(missing.contains("no such MR"), "{missing}");
-        let offline =
-            usable_mr("common", &entry(), Err(anyhow::anyhow!("unreachable"))).unwrap_err();
-        assert!(offline.contains("cannot read the MR state"), "{offline}");
-    }
-
     fn g(dir: &Path, args: &[&str]) {
         let out = crate::git::command()
             .arg("-C")
@@ -838,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_diff_against_the_merge_base() {
+    fn a_lock_changed_on_the_base_is_not_the_mrs_change() {
         let tmp = TempDir::new("swl-check-test").unwrap();
         let r = tmp.path();
         g(r, &["init", "-q", "-b", "master"]);
@@ -854,10 +560,10 @@ mod tests {
         fs::write(r.join("flake.lock"), "{ \"master\": 1 }\n").unwrap();
         g(r, &["commit", "-qam", "bump on master"]);
         g(r, &["checkout", "-q", "mr"]);
-        assert_eq!(lock_change(r, "master").unwrap(), None);
+        let differs = || file_differs(r, &merge_base(r, "master").unwrap(), "flake.lock").unwrap();
+        assert!(!differs());
         fs::write(r.join("flake.lock"), "{ \"mr\": 1 }\n").unwrap();
         g(r, &["commit", "-qam", "lock change"]);
-        let e = lock_change(r, "master").unwrap().unwrap();
-        assert!(e.contains("must not change flake.lock"), "{e}");
+        assert!(differs());
     }
 }

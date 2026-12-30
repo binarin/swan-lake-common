@@ -1,11 +1,9 @@
-//! `swl ws prune`: removes every workspace whose checkouts hold nothing
-//! that is not in their bases. `swl ls` marks the same workspaces
-//! `removable`, and `swl land` removes a landed checkout by the same rule
-//! ([`judge_checkout`], [`remove_checkout`]); `swl ws remove` lets go of a
-//! branch merged rebased by it too ([`merged_rebased`],
-//! [`delete_rebased_branch`]). Read from git, with the refs the caller
-//! fetched; the forge is asked only about a branch whose commits are not in
-//! the base, for its MR.
+//! `swl ws prune`: removes every workspace whose checkouts hold nothing that
+//! is not in their bases. `swl ls` marks the same workspaces `removable`; `swl
+//! ws remove` lets go of a branch merged rebased by the same rule
+//! ([`merged_rebased`], [`delete_rebased_branch`]). Read from git, with the
+//! refs the caller fetched; the forge is asked only about a branch whose
+//! commits are not in the base, for its MR.
 
 use std::{
     fs,
@@ -20,7 +18,7 @@ use crate::{
     forge::{PrReader, PrState},
     git::{
         STATUS_PORCELAIN, changes_something, checkout_record, forget_branch_record, git, git_ok,
-        refresh_record, short, unpushed,
+        refresh_record, short,
     },
     mr_ref::MrRef,
     report::Report,
@@ -43,16 +41,6 @@ pub(crate) enum Merged {
     /// was rebased before it landed): its branch goes as `git branch -D`
     /// would delete it, but only from the HEAD that was judged.
     Rebased(u64),
-    /// Detached, its HEAD not in its base but in the remote commit recorded
-    /// for the checkout ([`checkout_record`]): its commits all came from the
-    /// remote (a merged MR's merge commit that a force-push of the base
-    /// dropped, say). It has no branch to delete.
-    Recorded,
-    /// Its HEAD is not in its base, but its MR, this one, was closed as
-    /// obsolete (its change in the base by other commits), and its commits
-    /// are on remote branches or in its record ([`judge_obsolete`]): its
-    /// branch goes as for [`Merged::Rebased`].
-    Obsolete(u64),
 }
 
 /// A checkout that [`judge_checkout`] lets go, as it was judged: removing
@@ -242,8 +230,7 @@ fn ignored_repository(dir: &Path) -> Result<Option<String>> {
 /// HEAD is in the base (also detached at the base), its branch is gone on
 /// the remote or in the base, and `git branch -d` would delete its branch
 /// (merged into its upstream, when that is known here). Or its HEAD is not
-/// in the base, but see [`merged_rebased`], or, detached, in the remote
-/// commit recorded for it ([`Merged::Recorded`]).
+/// in the base, but see [`merged_rebased`].
 pub(crate) fn judge_checkout(
     c: &Checkout,
     repo: &str,
@@ -316,13 +303,7 @@ pub(crate) fn judge_checkout(
         Merged::InBase
     } else {
         let not_in = format!("HEAD {} is not in {base}", short(&head));
-        let recorded = || {
-            checkout_record(dir)
-                .is_some_and(|r| git_ok(dir, &["merge-base", "--is-ancestor", &head, &r]).is_some())
-        };
-        if branch.is_none() && recorded() {
-            Merged::Recorded
-        } else if let (Some(b), Some(_), None) = (&branch, &remote, &tracking) {
+        if let (Some(b), Some(_), None) = (&branch, &remote, &tracking) {
             match merged_rebased(dir, repo, base, b, &not_in, reader)? {
                 Ok(n) => Merged::Rebased(n),
                 Err(why) => return keep(why),
@@ -423,63 +404,6 @@ fn rebased(repo: &str, n: u64) -> String {
     format!("{} merged it rebased", MrRef::new(repo, n).mention())
 }
 
-/// Why the branch of MR `n` of `repo` goes, which was closed as obsolete.
-fn closed_obsolete(repo: &str, n: u64) -> String {
-    format!(
-        "{} was closed as obsolete, and its commits came from the remote",
-        MrRef::new(repo, n).mention()
-    )
-}
-
-/// The checkout `c`, whose MR `n` was closed as obsolete (its change in
-/// `base` by other commits, so its HEAD is not in it), is kept as
-/// [`judge_checkout`] keeps one with uncommitted or untracked files, or an
-/// ignored repository; and when it has commits on no remote branch of the
-/// base's remote and not in its record, as `swl ws remove` tells them
-/// ([`unpushed`]). Else it goes, its branch with it ([`Merged::Obsolete`]).
-pub(crate) fn judge_obsolete(c: &Checkout, base: &str, n: u64) -> Result<Judgement> {
-    let dir = &c.dir;
-    let keep = |why: String| Ok(Judgement::Keep(why));
-    let changed = uncommitted(dir)?;
-    if !changed.is_empty() {
-        return keep(format!(
-            "uncommitted or untracked files: {}",
-            changed.join(", ")
-        ));
-    }
-    let head = git(dir, &["rev-parse", "HEAD"])?;
-    let branch = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let remote = base_remote(dir, base)?;
-    let tracking = match (&remote, &branch) {
-        (Some(r), Some(b)) => Some(format!("refs/remotes/{r}/{b}"))
-            .filter(|t| git_ok(dir, &["rev-parse", "--verify", "--quiet", t]).is_some()),
-        _ => None,
-    };
-    let commits = unpushed(
-        dir,
-        "HEAD",
-        remote.as_deref(),
-        tracking.as_deref(),
-        checkout_record(dir).as_deref(),
-    )?;
-    if !commits.is_empty() {
-        return keep(format!(
-            "its MR was closed as obsolete, but it has commits on no remote branch: {}",
-            commits.join("; ")
-        ));
-    }
-    if let Some(path) = ignored_repository(dir)? {
-        return keep(format!(
-            "the ignored {path} holds a git repository, which removing the checkout would delete"
-        ));
-    }
-    Ok(Judgement::Remove(Judged {
-        merged: Merged::Obsolete(n),
-        head,
-        branch,
-    }))
-}
-
 /// Deletes the branch `branch` of `repo` in `source`, which its MR `n`
 /// merged rebased ([`merged_rebased`]), from `head`, the HEAD that was
 /// judged, only (`git update-ref -d`), after its worktree is removed; said
@@ -493,18 +417,6 @@ pub(crate) fn delete_rebased_branch(
     head: &str,
     n: u64,
 ) {
-    delete_judged_branch(report, source, repo, branch, head, &rebased(repo, n));
-}
-
-/// [`delete_rebased_branch`] for the branch that goes because `why`.
-fn delete_judged_branch(
-    report: &Report,
-    source: &Path,
-    repo: &str,
-    branch: &str,
-    head: &str,
-    why: &str,
-) {
     let branch_ref = format!("refs/heads/{branch}");
     match git(source, &["update-ref", "-d", &branch_ref, head]) {
         Ok(_) => {
@@ -512,8 +424,9 @@ fn delete_judged_branch(
             report.outcome(
                 Tone::Good,
                 format!(
-                    "deleted the branch {branch} of {repo} (was {}): {why}",
-                    short(head)
+                    "deleted the branch {branch} of {repo} (was {}): {}",
+                    short(head),
+                    rebased(repo, n)
                 ),
             );
         }
@@ -531,20 +444,18 @@ fn still(dir: &Path, head: &str, branch: Option<&str>) -> Result<bool> {
         && uncommitted(dir)?.is_empty())
 }
 
-/// Removes the checkout of `r`, which [`judge_checkout`] or
-/// [`judge_obsolete`] let go, when it is still as judged (its HEAD, branch
-/// and files; else it is kept, and said so). A branch merged in its base is
-/// deleted first with `git branch -d`, off it, detached at the base, so
-/// that git checks it merged. Then swl's generated `.envrc.local` goes,
-/// and, the checkout checked once more, the worktree with `git worktree
-/// remove` from its source, its ignored files with it (named, but routine
-/// ones). Then a branch merged rebased, or of an MR closed as obsolete, is
-/// deleted in the source, from the HEAD that was judged only
-/// ([`delete_rebased_branch`]). A deleted branch is said so with its sha.
-/// Whether it was removed: a checkout that is not a worktree to remove
-/// ([`not_removable`]), whose branch git does not delete (it is switched
-/// back to it), or whose worktree git does not remove is kept, and said
-/// so. A dry run says what it would do.
+/// Removes the checkout of `r`, which [`judge_checkout`] let go, when it is
+/// still as judged (its HEAD, branch and files; else it is kept, and said so).
+/// A branch merged in its base is deleted first with `git branch -d`, off it,
+/// detached at the base, so that git checks it merged. Then swl's generated
+/// `.envrc.local` goes, and, the checkout checked once more, the worktree with
+/// `git worktree remove` from its source, its ignored files with it (named,
+/// but routine ones). Then a branch merged rebased is deleted in the source,
+/// from the HEAD that was judged only ([`delete_rebased_branch`]). A deleted
+/// branch is said so with its sha. Whether it was removed: a checkout that is
+/// not a worktree to remove ([`not_removable`]), whose branch git does not
+/// delete (it is switched back to it), or whose worktree git does not remove
+/// is kept, and said so. A dry run says what it would do.
 pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Result<bool> {
     let c = r.checkout;
     let dir = &c.dir;
@@ -563,18 +474,12 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
     let ignored = ignored_files(dir)?;
     if dry_run {
         let branch = match (&j.branch, j.merged) {
-            (None, _) | (Some(_), Merged::Recorded) => String::new(),
+            (None, _) => String::new(),
             (Some(b), Merged::InBase) => format!(" and its branch {b}"),
             (Some(b), Merged::Rebased(n)) => {
                 format!(
                     " and its branch {b} (git branch -D: {})",
                     rebased(&r.repo, n)
-                )
-            }
-            (Some(b), Merged::Obsolete(n)) => {
-                format!(
-                    " and its branch {b} (git branch -D: {})",
-                    closed_obsolete(&r.repo, n)
                 )
             }
         };
@@ -623,15 +528,8 @@ pub(crate) fn remove_checkout(report: &Report, r: &Removal, dry_run: bool) -> Re
         return keep(format!("{e:#}"));
     }
     report.outcome(Tone::Good, format!("removed {}", dir.display()));
-    match (j.merged, &j.branch) {
-        (Merged::Rebased(n), Some(b)) => {
-            delete_rebased_branch(report, &r.source, &r.repo, b, &j.head, n)
-        }
-        (Merged::Obsolete(n), Some(b)) => {
-            let why = closed_obsolete(&r.repo, n);
-            delete_judged_branch(report, &r.source, &r.repo, b, &j.head, &why)
-        }
-        _ => {}
+    if let (Merged::Rebased(n), Some(b)) = (j.merged, &j.branch) {
+        delete_rebased_branch(report, &r.source, &r.repo, b, &j.head, n);
     }
     Ok(true)
 }
@@ -1136,43 +1034,6 @@ mod tests {
             keep(&c),
             Some(format!("HEAD {} is not in origin/master", short(&head)))
         );
-    }
-
-    #[test]
-    fn a_checkout_of_an_mr_closed_as_obsolete_goes_when_clean_and_pushed() {
-        let tmp = TempDir::new("swl-ws-prune-test").unwrap();
-        let c = checkout(&tmp);
-        let judge = || judge_obsolete(&c, "origin/master", 7).unwrap();
-        g(&c.dir, &["switch", "-q", "-c", "sl-1-x"]);
-        g(&c.dir, &["commit", "-q", "--allow-empty", "-m", "a"]);
-        let head = g(&c.dir, &["rev-parse", "HEAD"]);
-        g(&c.dir, &["push", "-q", "origin", "sl-1-x"]);
-        let goes = Judgement::Remove(Judged {
-            merged: Merged::Obsolete(7),
-            head: head.clone(),
-            branch: Some("sl-1-x".into()),
-        });
-        assert_eq!(judge(), goes);
-        // Untracked files keep it.
-        fs::write(c.dir.join("notes.txt"), "x").unwrap();
-        assert_eq!(
-            judge(),
-            Judgement::Keep("uncommitted or untracked files: ?? notes.txt".into())
-        );
-        fs::remove_file(c.dir.join("notes.txt")).unwrap();
-        // Its branch gone on the remote: its commit is on no remote branch,
-        // unless recorded as one that came from the remote.
-        g(&c.dir, &["push", "-q", "origin", "--delete", "sl-1-x"]);
-        g(&c.dir, &["fetch", "-q", "--prune", "origin"]);
-        assert_eq!(
-            judge(),
-            Judgement::Keep(format!(
-                "its MR was closed as obsolete, but it has commits on no remote branch: {}",
-                g(&c.dir, &["log", "-1", "--format=%h %s"])
-            ))
-        );
-        crate::git::record_branch(&c.dir, "sl-1-x", &head).unwrap();
-        assert_eq!(judge(), goes);
     }
 
     #[test]

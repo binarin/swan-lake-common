@@ -132,13 +132,13 @@ fn explicit_path(path: &Path) -> bool {
 }
 
 /// The current directory; a clear error when it was removed (a workspace
-/// that a landing or `swl ws remove` removed while a shell or another run
+/// that `swl ws remove` or `swl ws prune` removed while a shell or another run
 /// was in it), in which git and direnv fail.
 pub fn current_dir() -> Result<PathBuf> {
     match std::env::current_dir() {
         Ok(dir) => Ok(dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
-            "the current directory is gone (removed, as a landed workspace is): cd to a \
+            "the current directory is gone (removed, with its workspace perhaps): cd to a \
              directory that exists, such as the workspaces directory, and run swl again"
         ),
         Err(e) => Err(e).context("reading the current directory"),
@@ -181,15 +181,6 @@ pub fn enclosing(config: &Config, cwd: &Path) -> Result<Option<PathBuf>> {
         return Ok(Some(parent.to_path_buf()));
     }
     Ok(None)
-}
-
-/// Whether `dir` is a workspace as swl makes them: a directory of the
-/// configured workspaces root, or one with the wrappers' `.swl`.
-pub fn is_workspace(config: &Config, dir: &Path) -> Result<bool> {
-    let root = config.workspaces()?;
-    let root = root.canonicalize().unwrap_or(root);
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    Ok(dir.is_dir() && (dir.parent() == Some(root.as_path()) || dir.join(".swl").is_dir()))
 }
 
 /// [`resolve`] with a selector.
@@ -272,21 +263,6 @@ pub fn for_start_from(
     for_start(config, cwd, branch, path)
 }
 
-/// `land --from` is an existing operation: reuse a unique branch-name match,
-/// otherwise use the same configured destination as `start --from`.
-pub fn for_land_from(
-    config: &Config,
-    cwd: &Path,
-    branch: &str,
-    selector: Option<&Path>,
-) -> Result<PathBuf> {
-    if let Some(selector) = selector {
-        return resolve(config, cwd, Some(selector));
-    }
-    let root = config.workspaces()?;
-    Ok(lookup(&root, branch, same_name)?.unwrap_or_else(|| root.join(branch)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,34 +291,6 @@ mod tests {
         assert_eq!(
             ticket_spelling("feature/sl-0094-x").as_deref(),
             Some("SL-0094")
-        );
-    }
-
-    #[test]
-    fn land_from_reuses_equivalent_names_and_reports_ambiguity() {
-        let tmp = crate::tempdir::TempDir::new("swl-location-land").unwrap();
-        let config = Config::parse(&format!(
-            "workspaces = {:?}",
-            tmp.path().display().to_string()
-        ))
-        .unwrap();
-        let existing = tmp.path().join("SL-0088-X");
-        fs::create_dir(&existing).unwrap();
-        assert_eq!(
-            for_land_from(&config, tmp.path(), "sl-88-x", None).unwrap(),
-            existing
-        );
-        assert_eq!(
-            for_land_from(&config, tmp.path(), "sl-99-new", None).unwrap(),
-            tmp.path().join("sl-99-new")
-        );
-        fs::create_dir(tmp.path().join("sl-88-x")).unwrap();
-        let err = for_land_from(&config, tmp.path(), "sl-88-x", None)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("ambiguous") && err.contains("SL-0088-X") && err.contains("sl-88-x"),
-            "{err}"
         );
     }
 
@@ -401,31 +349,6 @@ mod tests {
         assert_eq!(
             resolve(&config, &cwd, None).unwrap(),
             cwd.canonicalize().unwrap()
-        );
-    }
-    #[test]
-    fn implicit_land_branch_is_a_full_name_not_a_ticket_selector() {
-        let tmp = crate::tempdir::TempDir::new("swl-location-land-ticket").unwrap();
-        let config = Config::parse(&format!(
-            "workspaces = {:?}",
-            tmp.path().display().to_string()
-        ))
-        .unwrap();
-        let other = tmp.path().join("SL-0088-other");
-        fs::create_dir(&other).unwrap();
-        assert_eq!(
-            for_land_from(&config, tmp.path(), "sl-88", None).unwrap(),
-            tmp.path().join("sl-88")
-        );
-        assert_eq!(
-            resolve(&config, tmp.path(), Some(Path::new("sl-88"))).unwrap(),
-            other
-        );
-        let exact = tmp.path().join("SL-0088");
-        fs::create_dir(&exact).unwrap();
-        assert_eq!(
-            for_land_from(&config, tmp.path(), "sl-88", None).unwrap(),
-            exact
         );
     }
 

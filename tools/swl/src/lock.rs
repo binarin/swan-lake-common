@@ -116,7 +116,7 @@ mod tests {
         "common": {
           "inputs": { "zwanenzang": "zwanenzang" },
           "locked": { "type": "github", "owner": "binarin", "repo": "swan-lake-common", "rev": "c0ffee" },
-          "original": { "type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "swan-lake-current" }
+          "original": { "type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "master" }
         },
         "zwanenzang": {
           "locked": { "type": "git", "url": "https://forgejo.lynx-lizard.ts.net/binarin/zwanenzang", "rev": "beef" },

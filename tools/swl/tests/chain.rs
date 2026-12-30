@@ -490,8 +490,7 @@ fn three_level_chain_through_the_wrappers() {
             "\
 swan-lake                                     local  waits: anyone  next: git -C {consumer_dir} switch -c feature (a new branch), then swl publish swan-lake
 │  HEAD {consumer_rev}  detached  clean
-│  no pending swl.toml entries
-│  changed without a swl.toml entry: common, common/zwanenzang
+│  changed, not at the commit in flake.lock: common, common/zwanenzang
 └─ common: swan-lake-common@common            local  waits: anyone  {publish}
    │  input common  HEAD {common_rev}  feature  dirty
    │  swan-lake: common locked {common_rev}, ahead 0, behind 0

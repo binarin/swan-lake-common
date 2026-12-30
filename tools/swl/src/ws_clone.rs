@@ -2,23 +2,22 @@
 //! and the check of the sources that the commands needing them run first.
 //!
 //! A source fetches its remote's branches into remote-tracking branches
-//! (`+refs/heads/*:refs/remotes/origin/*`), so that the base
-//! (`origin/master`) is known and follows the remote, and keeps `master`
-//! as its only local branch when made, with the base as its upstream:
-//! `git clone --bare` alone sets no fetch refspec or upstream and copies
-//! every remote branch as a local one, which goes stale. The repo's `git_config` is set in the source, which its worktrees
-//! share. The check only reports; `swl ws clone` is the repair, since the
-//! source is shared by every workspace.
+//! (`+refs/heads/*:refs/remotes/origin/*`), so that the base (`origin/master`)
+//! is known and follows the remote, and keeps `master` as its only local
+//! branch when made, with the base as its upstream: `git clone --bare` alone
+//! sets no fetch refspec or upstream and copies every remote branch as a local
+//! one, which goes stale. The repo's `git_config` is set in the source, which
+//! its worktrees share. The check only reports; `swl ws clone` is the repair,
+//! since the source is shared by every workspace.
 
 use std::{collections::BTreeSet, fs, path::Path, process::ExitCode};
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
-    bump::rev_parse,
     config::{Config, RepoConfig},
     env::shell_quote,
-    git::{git, git_ok},
+    git::{git, git_ok, rev_parse},
     report::Report,
     style::{self, Tone},
     views::VIEW_BRANCH,
@@ -185,11 +184,6 @@ pub fn check<'a>(config: &Config, repos: impl IntoIterator<Item = &'a str>) -> R
         true => Ok(()),
         false => bail!("{}", lines.join("\n")),
     }
-}
-
-/// [`check`] of every configured repo.
-pub fn check_all(config: &Config) -> Result<()> {
-    check(config, config.repos().map(|(name, _)| name))
 }
 
 /// Clones the missing source of `rc` from its `remote_url`: bare, or, when

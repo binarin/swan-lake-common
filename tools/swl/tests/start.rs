@@ -326,14 +326,17 @@ fn a_hand_made_misnamed_checkout_is_warned_of_and_refused_by_a_rerun() {
     stdout(&f.swl(&work, &rerun));
 }
 
-/// The consumer branch `branch` on the forge with `manifest`, and its MR `n`.
-fn publish_consumer(f: &Forge, branch: &str, manifest: &str, n: u64) -> String {
+/// The consumer branch `branch` on the forge, and its MR `n`, which waits
+/// for common's MR `common`, its number and its head.
+fn publish_consumer(f: &Forge, branch: &str, common: Option<(u64, &str)>, n: u64) -> String {
     let dir = f.clone_elsewhere("swan-lake", &format!("consumer-{branch}"));
     f.git(&dir, &["checkout", "-qb", branch]);
     fs::write(dir.join("value.txt"), "consumer-2").unwrap();
-    fs::write(dir.join("swl.toml"), manifest).unwrap();
-    f.git(&dir, &["add", "value.txt", "swl.toml"]);
-    f.git(&dir, &["commit", "-qm", "consumer: use the MRs"]);
+    f.git(&dir, &["commit", "-qam", "consumer: a change"]);
+    if let Some((on, head)) = common {
+        f.lock_lib_at(&dir, head);
+        f.depend_on_common("swan-lake", n, on);
+    }
     f.git(&dir, &["push", "-q", "origin", branch]);
     let head = f.git(&dir, &["rev-parse", "HEAD"]);
     f.git(
@@ -349,12 +352,7 @@ fn start_print_workspace_joins_and_rejoins_a_published_mr() {
     let feature = f.commit_on_forge("swan-lake-common", "feature", "c2");
     f.api
         .set_pr("swan-lake-common", 1, "open", "feature", &feature, None);
-    let head = publish_consumer(
-        &f,
-        "sl-0004-print",
-        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
-        5,
-    );
+    let head = publish_consumer(&f, "sl-0004-print", Some((1, &feature)), 5);
     let ws = f.root.join("work/sl-0004-print");
     let cd_file = f.root.join("cd-file");
     let cd_env = [("SWL_CD_FILE", cd_file.to_str().unwrap())];
@@ -382,9 +380,9 @@ fn start_print_workspace_joins_and_rejoins_a_published_mr() {
 }
 
 #[test]
-fn start_from_joins_an_open_and_a_merged_mr() {
+fn start_from_joins_a_consumer_mr_and_the_common_mr_it_waits_for() {
     let f = Forge::new("start-from");
-    // The consumer repo is private: start --from reads it with git only.
+    // The consumer repo is private: its MR is read with git.
     f.api.make_private("swan-lake");
     let work = f.root.join("work");
     fs::create_dir_all(&work).unwrap();
@@ -399,32 +397,10 @@ fn start_from_joins_an_open_and_a_merged_mr() {
     );
     f.api
         .set_pr("swan-lake-common", 1, "open", "feature", &feature, None);
-    // A merged zwanenzang MR, in a private repo.
-    let merged = f.commit_on_forge("zwanenzang", "master", "z2");
-    f.api.set_pr(
-        "zwanenzang",
-        2,
-        "merged",
-        "refs/pull/2/head",
-        &merged,
-        Some(&merged),
-    );
-    f.api.make_private("zwanenzang");
-    let head = publish_consumer(
-        &f,
-        "sl-0003-join",
-        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n\n\
-         [inputs.\"lib/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
-        5,
-    );
+    let head = publish_consumer(&f, "sl-0003-join", Some((1, &feature)), 5);
 
-    // Without an fj login the private zwanenzang MR cannot be read: refused
-    // before anything is added.
     let from = ["start", "--from", "swan-lake#5"];
-    failed(&f.swl(&work, &from), 2, "no fj login");
     let ws = work.join("sl-0003-join");
-    assert!(!ws.exists());
-
     let keys = f.login();
     let login = [("SWL_FJ_KEYS", keys.to_str().unwrap())];
     let out = stdout(&f.swl_env(&unrelated, &from, &login));
@@ -435,7 +411,6 @@ fn start_from_joins_an_open_and_a_merged_mr() {
     );
     let consumer = ws.join("swan-lake");
     let common = ws.join("swan-lake-common@lib");
-    let zw = ws.join("zwanenzang@zwanenzang");
     assert_eq!(f.git(&consumer, &["rev-parse", "HEAD"]), head);
     assert_eq!(
         f.git(&consumer, &["rev-parse", "--abbrev-ref", "@{u}"]),
@@ -446,22 +421,14 @@ fn start_from_joins_an_open_and_a_merged_mr() {
         f.git(&common, &["rev-parse", "--abbrev-ref", "@{u}"]),
         "origin/feature"
     );
-    assert_eq!(f.git(&zw, &["rev-parse", "HEAD"]), merged);
-    assert!(
-        out.contains("is merged; detached at its merge commit"),
-        "{out}"
-    );
     let envrc = fs::read_to_string(consumer.join(".envrc.local")).unwrap();
-    assert!(
-        envrc.contains("--override-input lib/zwanenzang "),
-        "{envrc}"
-    );
+    assert!(envrc.contains("--override-input lib "), "{envrc}");
     assert_eq!(f.direnv_calls(), format!("allow {}\n", consumer.display()));
     // The token went only in the Authorization header.
     let seen = f.api.seen_auth.lock().unwrap().clone();
     assert!(
         seen.iter()
-            .any(|(p, a)| p.contains("/zwanenzang/pulls/2") && a.is_some()),
+            .any(|(p, a)| p.contains("/swan-lake/issues/5/dependencies") && a.is_some()),
         "{seen:?}"
     );
 
@@ -472,7 +439,7 @@ fn start_from_joins_an_open_and_a_merged_mr() {
         &from,
         &[login[0], ("SWL_CD_FILE", cd_file.to_str().unwrap())],
     ));
-    assert_eq!(out.matches(": kept,").count(), 3, "{out}");
+    assert_eq!(out.matches(": kept,").count(), 2, "{out}");
     assert!(out.contains(&format!("cd {}", consumer.display())), "{out}");
     assert_eq!(
         fs::read_to_string(&cd_file).unwrap(),
@@ -519,7 +486,7 @@ fn start_from_joins_an_open_and_a_merged_mr() {
 fn implicit_start_from_reuses_one_equivalent_workspace_without_switching_branches() {
     let f = Forge::new("start-from-equivalent");
     let branch = "sl-54-topic";
-    let head = publish_consumer(&f, branch, "", 5);
+    let head = publish_consumer(&f, branch, None, 5);
     let work = f.root.join("work");
     let ws = work.join("SL-0054-TOPIC");
     let consumer = ws.join("swan-lake");
@@ -577,12 +544,7 @@ fn start_from_rejoins_a_workspace_removed_by_hand() {
     );
     f.api
         .set_pr("swan-lake-common", 1, "open", "feature", &feature, None);
-    let head = publish_consumer(
-        &f,
-        "sl-0004-rejoin",
-        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
-        5,
-    );
+    let head = publish_consumer(&f, "sl-0004-rejoin", Some((1, &feature)), 5);
     let from = ["start", "--from", "swan-lake#5"];
     stdout(&f.swl(&work, &from));
     let ws = work.join("sl-0004-rejoin");
@@ -673,434 +635,6 @@ fn start_from_rejoins_a_workspace_removed_by_hand() {
     assert!(!support::text(&out).contains("pruned"));
 }
 
-/// The rev that swan-lake's flake.lock at `rev` locks the root input
-/// `input` at.
-fn locked_rev(f: &Forge, rev: &str, input: &str) -> String {
-    let lock = f.git(
-        &f.forge_repo("swan-lake"),
-        &["show", &format!("{rev}:flake.lock")],
-    );
-    let lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
-    let key = lock["nodes"]["root"]["inputs"][input].as_str().unwrap();
-    lock["nodes"][key]["locked"]["rev"]
-        .as_str()
-        .unwrap()
-        .to_string()
-}
-
-/// Zwanenzang's MR 2, merged, and swan-lake's MR 5 on `branch`, whose
-/// swl.toml names it as lib/zwanenzang and nothing for lib; the merge
-/// commit.
-fn publish_nested_only(f: &Forge, branch: &str) -> String {
-    let merged = f.commit_on_forge("zwanenzang", "master", "z2");
-    f.api.set_pr(
-        "zwanenzang",
-        2,
-        "merged",
-        "refs/pull/2/head",
-        &merged,
-        Some(&merged),
-    );
-    publish_consumer(
-        f,
-        branch,
-        "[inputs.\"lib/zwanenzang\"]\nrepo = \"zwanenzang\"\nmr = 2\n",
-        5,
-    );
-    merged
-}
-
-#[test]
-fn start_from_adds_the_parent_checkout_a_nested_entry_passes_through() {
-    let f = Forge::new("start-from-through");
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let merged = publish_nested_only(&f, "sl-0008-through");
-    let consumer_head = f.git(
-        &f.forge_repo("swan-lake"),
-        &["rev-parse", "sl-0008-through"],
-    );
-    let locked = locked_rev(&f, &consumer_head, "lib");
-    // Common's current moves on past the rev swan-lake locks.
-    let current = f.commit_on_forge("swan-lake-common", "current", "c2");
-    assert_ne!(locked, current);
-
-    let from = ["start", "--from", "swan-lake#5"];
-    let out = stdout(&f.swl(&work, &from));
-    let ws = work.join("sl-0008-through");
-    let consumer = ws.join("swan-lake");
-    let common = ws.join("swan-lake-common@lib");
-    let zw = ws.join("zwanenzang@zwanenzang");
-    assert_eq!(f.git(&common, &["rev-parse", "HEAD"]), locked);
-    assert!(support::git_in(&common, &["symbolic-ref", "-q", "HEAD"]).is_none());
-    assert_eq!(f.git(&zw, &["rev-parse", "HEAD"]), merged);
-    let short = &locked[..12];
-    assert!(
-        out.contains(&format!(
-            "{}: detached at {short} ({})\n  added, as the override of lib/zwanenzang passes \
-             through lib, for which swan-lake#5 names no MR: detached at {short}, the rev \
-             swan-lake locks, as in CI\n",
-            common.display(),
-            &locked[..7]
-        )),
-        "{out}"
-    );
-    assert!(
-        out.contains(
-            "\nswan-lake: lib←swan-lake-common@lib lib/zwanenzang←zwanenzang@zwanenzang\n"
-        ),
-        "{out}"
-    );
-    let envrc = fs::read_to_string(consumer.join(".envrc.local")).unwrap();
-    assert!(
-        envrc.contains("--override-input lib/zwanenzang "),
-        "{envrc}"
-    );
-    // Recorded as the remote commit it came from, as any detached checkout
-    // start adds.
-    let git_dir = f.git(&common, &["rev-parse", "--absolute-git-dir"]);
-    assert_eq!(
-        fs::read_to_string(std::path::Path::new(&git_dir).join("swl-remote")).unwrap(),
-        format!("{locked}\n")
-    );
-
-    // Status: in the rev swan-lake locks, no MR needed, nothing to publish.
-    let status = stdout(&f.swl(&consumer, &["status", "--no-fetch"]));
-    assert!(
-        status.contains(
-            "└─ lib: swan-lake-common@lib                 no MR needed (in the rev swan-lake \
-             locks)  waits: nobody  next: -\n"
-        ),
-        "{status}"
-    );
-    assert!(!status.contains("publish"), "{status}");
-    // ls goes by the consumer; land leaves it alone.
-    let ls = stdout(&f.swl(&work, &["ls"]));
-    assert!(
-        ls.contains("sl-0008-through  pushed  waits: owner  next: swl land\n"),
-        "{ls}"
-    );
-    let land = stdout(&f.swl(&consumer, &["land", "--foreground", "--dry-run"]));
-    assert!(!land.contains("swan-lake-common"), "{land}");
-    assert!(land.contains("swan-lake: pushed; next: swl land"), "{land}");
-
-    // Moved ahead of the rev swan-lake locks by hand: a rerun keeps it, but
-    // says so, as CI uses the locked rev.
-    f.git(&common, &["checkout", "-q", "--detach", &current]);
-    let out = stdout(&f.swl(&work, &from));
-    assert!(
-        out.contains(&format!(
-            "{}: kept, detached at {}, ahead of {short}, the rev the consumer locks, which CI \
-             uses; not changed\n",
-            common.display(),
-            &current[..12]
-        )),
-        "{out}"
-    );
-    assert_eq!(f.git(&common, &["rev-parse", "HEAD"]), current);
-    f.git(&common, &["checkout", "-q", "--detach", &locked]);
-
-    // The consumer's MR moves its lock of lib on: a rerun follows it.
-    let elsewhere = f.root.join("consumer-sl-0008-through");
-    stdout(&f.nix(&elsewhere, &["flake", "update", "lib"]));
-    f.git(&elsewhere, &["commit", "-qam", "lib: bump"]);
-    f.git(&elsewhere, &["push", "-q", "origin", "sl-0008-through"]);
-    let bumped = f.git(&elsewhere, &["rev-parse", "HEAD"]);
-    f.git(
-        &f.forge_repo("swan-lake"),
-        &["update-ref", "refs/pull/5/head", &bumped],
-    );
-    assert_eq!(locked_rev(&f, &bumped, "lib"), current);
-    let out = stdout(&f.swl(&work, &from));
-    assert!(
-        out.contains(&format!(
-            "{}: moved from {short} to {}, a fast-forward\n",
-            common.display(),
-            &current[..12]
-        )),
-        "{out}"
-    );
-    assert_eq!(f.git(&common, &["rev-parse", "HEAD"]), current);
-    assert!(!out.contains("added, as"), "{out}");
-
-    // ws remove takes it without --force: nothing of its own to keep.
-    let out = stdout(&f.swl(
-        &work,
-        &["ws", "remove", "--workspace", ws.to_str().unwrap()],
-    ));
-    assert!(
-        out.contains(&format!("removed {}\n", common.display())),
-        "{out}"
-    );
-    assert!(!ws.exists());
-}
-
-#[test]
-fn start_from_refuses_a_nested_entry_whose_parent_repo_is_not_configured() {
-    let f = Forge::new("start-from-through-unknown");
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    publish_nested_only(&f, "sl-0009-unknown");
-    let head = f.git(
-        &f.forge_repo("swan-lake"),
-        &["rev-parse", "sl-0009-unknown"],
-    );
-    let locked = locked_rev(&f, &head, "lib");
-    unconfigure_common(&f);
-
-    let out = f.swl(&work, &["start", "--from", "swan-lake#5"]);
-    failed(
-        &out,
-        2,
-        &format!(
-            "swl: zwanenzang@zwanenzang would override nothing: no checkout locks zwanenzang as \
-             zwanenzang\nthe override of lib/zwanenzang passes through lib, for which \
-             swan-lake#5 names no MR: the workspace needs the checkout swan-lake-common@lib, \
-             detached at {}, the rev swan-lake locks, which swl start adds once \
-             swan-lake-common is in the swl config (a [repos.swan-lake-common] table)\n",
-            &locked[..12]
-        ),
-    );
-    assert!(!work.join("sl-0009-unknown").exists());
-}
-
-/// The consumer MR on `branch` (published elsewhere, as `consumer-<branch>`)
-/// gets `edit` done, committed with `message` and pushed as its MR 5's
-/// head; returns the new head.
-fn push_consumer_mr(
-    f: &Forge,
-    branch: &str,
-    message: &str,
-    edit: impl Fn(&std::path::Path),
-) -> String {
-    let elsewhere = f.root.join(format!("consumer-{branch}"));
-    edit(&elsewhere);
-    f.git(&elsewhere, &["commit", "-qam", message]);
-    f.git(&elsewhere, &["push", "-q", "origin", branch]);
-    let head = f.git(&elsewhere, &["rev-parse", "HEAD"]);
-    f.git(
-        &f.forge_repo("swan-lake"),
-        &["update-ref", "refs/pull/5/head", &head],
-    );
-    head
-}
-
-/// Swan-lake-common's `[repos.…]` table dropped from the swl config.
-fn unconfigure_common(f: &Forge) {
-    let config = f.root.join("repos.toml");
-    let text = fs::read_to_string(&config).unwrap();
-    let common = format!(
-        "[repos.swan-lake-common]\nsource = \"{}\"\n",
-        f.source("swan-lake-common").display()
-    );
-    assert!(text.contains(&common));
-    fs::write(&config, text.replace(&common, "")).unwrap();
-}
-
-#[test]
-fn start_from_warns_of_a_parent_it_cannot_add_when_the_layout_passes() {
-    let f = Forge::new("start-from-through-warn");
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let branch = "sl-0010-warn";
-    let merged = publish_nested_only(&f, branch);
-    // Swan-lake locks zwanenzang as a root input of its own too: the
-    // checkout zwanenzang@zwanenzang overrides that, the layout passes.
-    let head = push_consumer_mr(&f, branch, "zwanenzang: an input", |dir| {
-        let flake = fs::read_to_string(dir.join("flake.nix")).unwrap();
-        let input = format!(
-            "  inputs.zwanenzang.url = \"git+file://{}\";\n",
-            f.forge_repo("zwanenzang").display()
-        );
-        fs::write(
-            dir.join("flake.nix"),
-            flake.replacen("  inputs.lib", &format!("{input}  inputs.lib"), 1),
-        )
-        .unwrap();
-        stdout(&f.nix(dir, &["flake", "lock"]));
-    });
-    let locked = locked_rev(&f, &head, "lib");
-    assert_eq!(locked_rev(&f, &head, "zwanenzang"), merged);
-    unconfigure_common(&f);
-
-    let out = stdout(&f.swl(&work, &["start", "--from", "swan-lake#5"]));
-    assert!(
-        out.contains(&format!(
-            "swl start: warning: the override of lib/zwanenzang passes through lib, for which \
-             swan-lake#5 names no MR: the workspace needs the checkout swan-lake-common@lib, \
-             detached at {}, the rev swan-lake locks, which swl start adds once \
-             swan-lake-common is in the swl config (a [repos.swan-lake-common] table)\n",
-            &locked[..12]
-        )),
-        "{out}"
-    );
-    let ws = work.join(branch);
-    assert!(ws.join("zwanenzang@zwanenzang").exists());
-    assert!(!ws.join("swan-lake-common@lib").exists());
-}
-
-#[test]
-fn start_from_says_when_a_rev_to_detach_at_is_not_in_the_source() {
-    let f = Forge::new("start-from-through-missing");
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let branch = "sl-0011-missing";
-    let merged = publish_nested_only(&f, branch);
-    // Common's current moves on, and the MR's lock of lib with it.
-    let current = f.commit_on_forge("swan-lake-common", "current", "c2");
-    let head = push_consumer_mr(&f, branch, "lib: bump", |dir| {
-        stdout(&f.nix(dir, &["flake", "update", "lib"]));
-    });
-    assert_eq!(locked_rev(&f, &head, "lib"), current);
-    f.git(&f.source("swan-lake"), &["fetch", "-q", "origin"]);
-    let from = ["start", "--no-fetch", "--from", "swan-lake#5"];
-
-    // Without fetching, neither the merge commit nor the locked rev is in
-    // its source.
-    failed(
-        &f.swl(&work, &from),
-        2,
-        &format!(
-            "swl: zwanenzang@zwanenzang: the merge commit {} is not in {} yet; rerun without \
-             --no-fetch\n",
-            &merged[..12],
-            f.source("zwanenzang").display()
-        ),
-    );
-    f.git(&f.source("zwanenzang"), &["fetch", "-q", "origin"]);
-    let common_source = f.source("swan-lake-common");
-    failed(
-        &f.swl(&work, &from),
-        2,
-        &format!(
-            "swl: swan-lake-common@lib: the rev {} that swan-lake locks is not in {} yet; rerun \
-             without --no-fetch\n",
-            &current[..12],
-            common_source.display()
-        ),
-    );
-    // Current is force-pushed back: the rev is on no branch to fetch.
-    let forge_common = f.forge_repo("swan-lake-common");
-    f.git(
-        &forge_common,
-        &["update-ref", "refs/heads/current", &format!("{current}~1")],
-    );
-    failed(
-        &f.swl(&work, &["start", "--from", "swan-lake#5"]),
-        2,
-        &format!(
-            "swl: swan-lake-common@lib: the rev {} that swan-lake locks is not in {}, nor on a \
-             branch of origin: fetch it there, then rerun; nothing was changed\n",
-            &current[..12],
-            common_source.display()
-        ),
-    );
-    assert!(!work.join(branch).exists());
-}
-
-#[test]
-fn start_from_refuses_the_parent_checkout_once_the_mr_names_it() {
-    let f = Forge::new("start-from-through-named");
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let branch = "sl-0012-named";
-    publish_nested_only(&f, branch);
-    let head = f.git(&f.forge_repo("swan-lake"), &["rev-parse", branch]);
-    let locked = locked_rev(&f, &head, "lib");
-    let from = ["start", "--from", "swan-lake#5"];
-    stdout(&f.swl(&work, &from));
-    let common = work.join(branch).join("swan-lake-common@lib");
-
-    // An open common MR from its branch `feature`, which the consumer's MR
-    // names for lib later.
-    let feature = f.commit_on_forge("swan-lake-common", "feature", "c2");
-    f.git(
-        &f.forge_repo("swan-lake-common"),
-        &["update-ref", "refs/pull/1/head", &feature],
-    );
-    f.api
-        .set_pr("swan-lake-common", 1, "open", "feature", &feature, None);
-    push_consumer_mr(&f, branch, "swl: lib", |dir| {
-        let manifest = fs::read_to_string(dir.join("swl.toml")).unwrap();
-        fs::write(
-            dir.join("swl.toml"),
-            format!("[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n{manifest}"),
-        )
-        .unwrap();
-    });
-    failed(
-        &f.swl(&work, &from),
-        2,
-        &format!(
-            "swl: {0} is detached at {1}, not on feature, the branch of the MR: git -C {0} \
-             switch feature, or swl ws remove the workspace, then rerun; nothing was changed\n",
-            common.display(),
-            &locked[..12]
-        ),
-    );
-    assert_eq!(f.git(&common, &["rev-parse", "HEAD"]), locked);
-
-    // Switched as it says: the rerun keeps it.
-    f.git(&common, &["switch", "-q", "feature"]);
-    let out = stdout(&f.swl(&work, &from));
-    assert!(
-        out.contains(&format!("{}: kept, on feature\n", common.display())),
-        "{out}"
-    );
-}
-
-#[test]
-fn ws_prune_drops_the_parent_checkout_start_from_added() {
-    let f = Forge::new("start-from-through-prune");
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let branch = "sl-0013-prune";
-    publish_nested_only(&f, branch);
-    stdout(&f.swl(&work, &["start", "--from", "swan-lake#5"]));
-    let ws = work.join(branch);
-    assert!(ws.join("swan-lake-common@lib").exists());
-
-    // The consumer's MR lands: nothing of the workspace is left to keep.
-    let forge_consumer = f.forge_repo("swan-lake");
-    let head = f.git(&forge_consumer, &["rev-parse", branch]);
-    f.git(&forge_consumer, &["update-ref", "refs/heads/master", &head]);
-    let out = stdout(&f.swl(&f.root, &["ws", "prune"]));
-    assert!(
-        out.contains(&format!("removed {}/swan-lake-common@lib\n", ws.display())),
-        "{out}"
-    );
-    assert!(!ws.exists(), "{out}");
-}
-
-#[test]
-fn land_from_refuses_a_nested_entry_before_it_starts_a_workspace() {
-    let f = Forge::new("start-from-through-land");
-    let keys = f.login().display().to_string();
-    let work = f.root.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let branch = "sl-0014-land";
-    publish_nested_only(&f, branch);
-    let head = f.git(&f.forge_repo("swan-lake"), &["rev-parse", branch]);
-    f.api.set_pr("swan-lake", 5, "open", branch, &head, None);
-    let args = [
-        "land",
-        "--foreground",
-        "--from",
-        "swan-lake#5",
-        "--timeout",
-        "0",
-    ];
-    // A zwanenzang MR is named in common's own swl.toml: the change is
-    // refused before its workspace is started.
-    failed(
-        &f.swl_env(&work, &args, &[("SWL_FJ_KEYS", &keys)]),
-        2,
-        "swan-lake#5: swl.toml names lib/zwanenzang = zwanenzang#2, a nested entry: name it in \
-         the swl.toml of lib's MR instead, as zwanenzang",
-    );
-    assert!(!work.join(branch).exists());
-}
-
 #[test]
 fn a_consumer_mr_argument_of_start_and_status_is_taken_as_from() {
     let f = Forge::new("start-mr-argument");
@@ -1113,12 +647,7 @@ fn a_consumer_mr_argument_of_start_and_status_is_taken_as_from() {
     );
     f.api
         .set_pr("swan-lake-common", 1, "open", "feature", &feature, None);
-    let head = publish_consumer(
-        &f,
-        "sl-0004-arg",
-        "[inputs.lib]\nrepo = \"swan-lake-common\"\nmr = 1\n",
-        5,
-    );
+    let head = publish_consumer(&f, "sl-0004-arg", Some((1, &feature)), 5);
     let ws = work.join("sl-0004-arg");
 
     // status: the MR read as with --from, without a workspace.
@@ -1133,13 +662,9 @@ fn a_consumer_mr_argument_of_start_and_status_is_taken_as_from() {
 
     // A consumer that is not configured: the error of --from, no workspace
     // lookup.
-    for command in [
-        vec!["start"],
-        vec!["status"],
-        vec!["land", "--foreground", "--dry-run", "--timeout", "0"],
-    ] {
-        let positional = f.swl(&work, &[command.as_slice(), &["nope#5"]].concat());
-        let flag = f.swl(&work, &[command.as_slice(), &["--from", "nope#5"]].concat());
+    for command in ["start", "status"] {
+        let positional = f.swl(&work, &[command, "nope#5"]);
+        let flag = f.swl(&work, &[command, "--from", "nope#5"]);
         assert_eq!(positional.status.code(), Some(2), "{}", text(&positional));
         assert_eq!(positional.stderr, flag.stderr, "{}", text(&positional));
         assert!(!text(&positional).is_empty());
@@ -1202,15 +727,11 @@ fn joining_a_running_experiments_common_mr_gives_its_consumers_and_its_input_che
     let work = f.root.join("work");
     fs::create_dir_all(&work).unwrap();
     // Common's MR of bump-all, which swan-lake's master locks as
-    // common-next, with a merge train's leg at its head.
+    // common-next.
     let branch = "bump-all";
     let head = f.commit_on_forge("swan-lake-common", branch, "c2");
     let forge_common = f.forge_repo("swan-lake-common");
     f.git(&forge_common, &["update-ref", "refs/pull/1/head", &head]);
-    f.git(
-        &forge_common,
-        &["update-ref", "refs/heads/swl-train-next/bump-all", &head],
-    );
     f.api
         .set_pr("swan-lake-common", 1, "draft", branch, &head, None);
     f.lock_experiment("swan-lake", "common-next", Some(branch));

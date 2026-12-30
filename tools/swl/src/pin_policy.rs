@@ -1,11 +1,9 @@
-//! The common pin policy for master: `common` is strictly the canonical
-//! promoted `swan-lake-current`, or common's `master` in a consumer whose
-//! common changes land by plain merges; each experiment input `common-next` or
+//! The common pin policy: `common` is declared exactly at common's
+//! `master` on GitHub; each experiment input `common-next` or
 //! `common-next-<label>` may be at any ref or rev of swan-lake-common, and is
 //! reported as based on the locked `common` or not; an idle one may follow
-//! `common`. With
-//! [`ancestry::ALLOW_FILE_URLS_ENV`] (tests only), a `file://` git source of
-//! swan-lake-common stands in for the GitHub and Forgejo forms
+//! `common`. With [`ancestry::ALLOW_FILE_URLS_ENV`] (tests only), a `file://`
+//! git source of swan-lake-common stands in for the GitHub and Forgejo forms
 //! ([`file_common`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,13 +13,12 @@ use serde_json::{Value, json};
 
 use crate::{ancestry, git::is_rev};
 
-pub const CANONICAL: &str = "github:binarin/swan-lake-common/swan-lake-current";
 /// Common's master, by its name or as the default branch.
-const MASTER: [&str; 2] = [
+const CANONICAL: [&str; 2] = [
     "github:binarin/swan-lake-common/master",
     "github:binarin/swan-lake-common",
 ];
-/// A temporary Forgejo branch pin, as the SL-34 workflow used.
+/// How a declaration of common at a Forgejo branch starts.
 const TEMP_PREFIX: &str = "git+https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common?ref=";
 const FORGEJO_URL: &str = "https://forgejo.lynx-lizard.ts.net/binarin/swan-lake-common";
 const GITHUB_URL: &str = "https://github.com/binarin/swan-lake-common";
@@ -187,17 +184,15 @@ fn check_common(
     }
     if url.starts_with(TEMP_PREFIX) {
         bail!(
-            "temporary pin present; keep common at {CANONICAL} and name the MR in swl.toml instead"
+            "common is declared at a Forgejo branch; declare it at {} and lock the MR's commit with swl publish",
+            CANONICAL[0]
         );
     }
-    if decl != &json!({ "url": url }) || (url != CANONICAL && !MASTER.contains(&url)) {
-        bail!(
-            "common declaration must be exactly {CANONICAL} or {}",
-            MASTER[0]
-        );
+    if decl != &json!({ "url": url }) || !CANONICAL.contains(&url) {
+        bail!("common declaration must be exactly {}", CANONICAL[0]);
     }
     let branch = url
-        .strip_prefix(MASTER[1])
+        .strip_prefix(CANONICAL[1])
         .and_then(|rest| rest.strip_prefix('/'));
     let node = direct_node(lock, "common")?;
     require_flake("common", node)?;
@@ -422,8 +417,6 @@ pub fn next_report(name: &str, locked: &Value, common_rev: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! Ported from test_workflow.py's `Guard` and `NextGuard`.
-
     use super::*;
 
     const REV: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -433,7 +426,7 @@ mod tests {
     fn lock() -> Value {
         json!({"version": 7, "root": "root", "nodes": {
             "root": {"inputs": {"common": "renamed", "dep": ["common", "dep"], "other": "other"}},
-            "renamed": {"original": canonical_original(Some("swan-lake-current")), "locked": {
+            "renamed": {"original": canonical_original(Some("master")), "locked": {
                 "type": "github", "owner": "binarin", "repo": "swan-lake-common",
                 "rev": REV, "narHash": HASH}, "inputs": {"dep": "dep"}},
             "dep": {"locked": {"rev": "dependency"}},
@@ -466,12 +459,12 @@ mod tests {
     /// Declarations and the attribute form builtins.parseFlakeRef gives.
     fn accepted() -> Vec<(String, Value)> {
         vec![
+            (CANONICAL[0].into(), canonical_original(Some("master"))),
+            (CANONICAL[1].into(), canonical_original(None)),
             (
-                CANONICAL.into(),
+                format!("{}/swan-lake-current", CANONICAL[1]),
                 canonical_original(Some("swan-lake-current")),
             ),
-            (MASTER[0].into(), canonical_original(Some("master"))),
-            (MASTER[1].into(), canonical_original(None)),
             (
                 "github:binarin/swan-lake-common/sl-0034-x".into(),
                 json!({"type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "sl-0034-x"}),
@@ -541,7 +534,7 @@ mod tests {
     }
 
     fn canonical_decl() -> Option<Value> {
-        Some(json!({ "url": CANONICAL }))
+        Some(json!({ "url": CANONICAL[0] }))
     }
 
     fn run(d: &BTreeMap<String, Value>, lock: &Value) -> Result<Option<Pins>> {
@@ -565,17 +558,24 @@ mod tests {
     }
 
     #[test]
-    fn common_at_its_master_needs_a_lock_of_the_same_declaration() {
-        for (url, branch) in [(MASTER[0], Some("master")), (MASTER[1], None)] {
-            let d = decls(Some(json!({ "url": url })), &[]);
-            assert!(err(run(&d, &lock())).contains("lock original"), "{url}");
-            let mut l = lock();
-            l["nodes"]["renamed"]["original"] = canonical_original(branch);
-            assert_eq!(run(&d, &l).unwrap().unwrap().common_rev, REV);
-            assert!(run(&decls(canonical_decl(), &[]), &l).is_err());
-            l["nodes"]["renamed"]["locked"]["ref"] = json!("swan-lake-current");
-            assert!(err(run(&d, &l)).contains("noncanonical locked ref"));
-        }
+    fn the_lock_has_the_original_of_the_declaration() {
+        let without_ref = decls(Some(json!({ "url": CANONICAL[1] })), &[]);
+        assert!(err(run(&without_ref, &lock())).contains("lock original"));
+        let mut l = lock();
+        l["nodes"]["renamed"]["original"] = canonical_original(None);
+        assert_eq!(run(&without_ref, &l).unwrap().unwrap().common_rev, REV);
+        assert!(run(&decls(canonical_decl(), &[]), &l).is_err());
+        l["nodes"]["renamed"]["locked"]["ref"] = json!("master");
+        assert!(err(run(&without_ref, &l)).contains("noncanonical locked ref"));
+    }
+
+    #[test]
+    fn common_is_declared_at_master_only() {
+        let url = format!("{}/swan-lake-current", CANONICAL[1]);
+        let d = decls(Some(json!({ "url": url })), &[]);
+        let mut l = lock();
+        l["nodes"]["renamed"]["original"] = canonical_original(Some("swan-lake-current"));
+        assert!(err(run(&d, &l)).contains("common declaration must be exactly"));
     }
 
     #[test]
@@ -596,9 +596,9 @@ mod tests {
                 &decls(Some(json!({"url": format!("{TEMP_PREFIX}feature")})), &[]),
                 &lock()
             ))
-            .contains("temporary pin present")
+            .contains("common is declared at a Forgejo branch")
         );
-        let with_follows = json!({"url": CANONICAL, "inputs": {"dep": {"follows": "other"}}});
+        let with_follows = json!({"url": CANONICAL[0], "inputs": {"dep": {"follows": "other"}}});
         assert!(run(&decls(Some(with_follows), &[]), &lock()).is_err());
         assert!(err(run(&decls(None, &[]), &lock())).contains("attribute set"));
     }
@@ -771,7 +771,7 @@ mod tests {
             assert_eq!(pins.next[0].0, name);
             assert_eq!(pins.next[0].1["rev"], REV);
             // Declared at a url, locked as a follows.
-            let at = decls(canonical_decl(), &[(name, json!({"url": MASTER[0]}))]);
+            let at = decls(canonical_decl(), &[(name, json!({"url": CANONICAL[0]}))]);
             assert!(err(run(&at, &l)).contains("not follows"));
             // The lock follows something else, or locks a node.
             for edge in [json!(["other"]), json!(["common", "dep"]), json!("renamed")] {
@@ -840,7 +840,7 @@ mod tests {
         let temp = json!({"url": format!("{TEMP_PREFIX}feature")});
         assert!(
             err(run(&decls(Some(temp), std::slice::from_ref(&next)), &l))
-                .contains("temporary pin present")
+                .contains("common is declared at a Forgejo branch")
         );
         let other = json!({"url": "github:binarin/swan-lake-common/other"});
         assert!(run(&decls(Some(other), &[next]), &l).is_err());

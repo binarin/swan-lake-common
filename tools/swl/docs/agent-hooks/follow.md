@@ -3,12 +3,11 @@
 ## `swl status [<workspace>|<consumer>#<MR>] --follow`, `swl ls --follow`
 
 They read again every `--interval` seconds (default 10, at least 1) what
-`swl status` (or `swl ls`) reads, and show what changed as CI, a mirror
-and the forge move. Read-only: they act on nothing, take no land or bump
-lock and write nothing, so agents may run them, also while the owner's
-lander (`swl land`) runs. `--no-fetch` reads as without `--follow`, but under
-`ls --no-fetch` a row `unknown` only as the forge is not read waits for
-anyone (rerun without it), not nobody. `ls --local` does not follow.
+`swl status` (or `swl ls`) reads, and show what changed as CI, a mirror and
+the forge move. Read-only: they act on nothing and write nothing, so agents
+may run them. `--no-fetch` reads as without `--follow`, but under `ls
+--no-fetch` a row `unknown` only as the forge is not read waits for anyone
+(rerun without it), not nobody. `ls --local` does not follow.
 
 - On a terminal: the status tree (for `ls`, its listing) redrawn in
   place, a log of the changes below it, until Ctrl-C or `--timeout`
@@ -29,8 +28,7 @@ swl status: swan-lake-common@lib: CI green, waits: owner, next: merge swan-lake-
 A look that fails is tried again at the next interval; three in a row,
 or one still failing at the deadline, fail the run (exit 2). A first look
 that fails is not tried again (exit 2). A followed workspace that is gone
-(landed or removed) ends `status --follow` at once, exit 0, as
-`swl land` takes it.
+ends `status --follow` at once, exit 0.
 
 ## Exit status
 

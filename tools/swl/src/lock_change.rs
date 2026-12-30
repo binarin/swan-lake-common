@@ -344,8 +344,6 @@ pub fn verify(old: &Value, new: &Value, updated: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    //! Ported from test_workflow.py's `Finalization` cases.
-
     use super::*;
 
     const HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -353,7 +351,7 @@ mod tests {
     fn lock() -> Value {
         json!({"version": 7, "root": "root", "nodes": {
             "root": {"inputs": {"common": "renamed", "dep": ["common", "dep"], "other": "other"}},
-            "renamed": {"original": {"type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "swan-lake-current"},
+            "renamed": {"original": {"type": "github", "owner": "binarin", "repo": "swan-lake-common", "ref": "master"},
                         "locked": {"type": "github", "owner": "binarin", "repo": "swan-lake-common",
                                    "rev": "a".repeat(40), "narHash": HASH}, "inputs": {"dep": "dep"}},
             "dep": {"locked": {"rev": "dependency"}},
@@ -477,7 +475,7 @@ mod tests {
                 .to_string()
                 .contains("stray")
         );
-        // A new input in flake.nix, landed through the manifest.
+        // A new input in flake.nix, retargeted.
         let mut new = lock();
         new["nodes"]["root"]["inputs"]["common-next-x"] = json!("nx");
         new["nodes"]["nx"] = json!({"locked": {"rev": "n"}});

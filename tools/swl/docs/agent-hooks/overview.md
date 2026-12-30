@@ -1,9 +1,10 @@
 # swl for agents
 
 swl gives each change side-by-side checkouts across swan-lake,
-swan-lake-common, nixos-config and beaking-cove (zwanenzang through common).
-Consumers build against each other; `swl.toml` ties MRs together. Docs
-match the running swl; `swl <cmd> --help` lists flags.
+swan-lake-common, nixos-config and beaking-cove (zwanenzang through
+common). Consumers build against the workspace's common; a consumer's
+`flake.lock` names the common MR it needs. Docs match the running swl; `swl
+<cmd> --help` lists flags.
 
 ## Rules
 
@@ -23,12 +24,10 @@ match the running swl; `swl <cmd> --help` lists flags.
   forks' `swan-lake-current*`/`swan-lake-next*` branches. Never hand-edit
   `common-sets.toml`. Agents use `--dry-run` only, and `swl fork set --auto`
   without `--apply` or named forks. Write runs are owner-only.
-- Owner only: `swl land` (all forms, including `--all`, queue for the
-  owner's lander daemon), `swl bump`, `swl promote`, `swl finalize`, and
-  experiment or fork runs that write. `land` or `bump` locks its repos;
-  another run stops, exit 2, naming the running command.
-- Never push master or `swan-lake-current`; never merge or promote. Your
-  work ends with the published MRs, which you report.
+- Changes land by the merge button, which is the owner's: common's MR
+  first, then the consumer's. `swl bump`: run it when asked to.
+- Never push to a master, and never merge. Your work ends with the
+  published MRs, which you report.
 
 ## Flow
 
@@ -37,8 +36,8 @@ match the running swl; `swl <cmd> --help` lists flags.
    three to test common. Or `swl start swan-lake#12`. Then work there.
 2. Edit and commit in the checkouts. Build and test from the consumer:
    `direnv exec . nix build ...`.
-3. `swl publish <consumer>`: pushes, finds or opens the MRs, writes
-   `swl.toml`. Rerun after new commits.
+3. `swl publish <consumer>`: pushes, finds or opens the MRs, locks
+   common's in the consumer. Rerun after new commits.
 4. `swl status`: each checkout's stage, who it waits for, the next step;
    `swl status swan-lake#12` for a published change.
    `swl ls`: all work in progress.
@@ -46,10 +45,10 @@ match the running swl; `swl <cmd> --help` lists flags.
 ## Exit status
 
 0 is done, even with a warning; anything else is not. 2 is an error or
-refusal (on stderr, `swl: ...`). Multi-step commands and `--follow` also
-use 3 (waits for the owner), 4 (anyone: you), 5 (nobody: CI, a mirror,
-the forge; rerun later). Progress is on stdout; errors and some warnings
-on stderr.
+refusal (on stderr, `swl: ...`), 1 a failed `swl check` or `swl ci` check. `experiment`, `fork` and `--follow` also
+use 3 (waits for the owner), 4 (anyone: you), 5 (nobody: CI, a mirror, the
+forge; rerun later). Progress is on stdout; errors and some warnings on
+stderr.
 
 ## Topics
 
@@ -58,7 +57,7 @@ on stderr.
 | layout, `ws`, `env`, selecting a workspace | `swl agent-hooks show-document workspace` |
 | `start`, joining an MR, rerunning them | `swl agent-hooks show-document start` |
 | building and testing, the wrappers, testing swl | `swl agent-hooks show-document testing` |
-| `publish`, `swl.toml`, `refresh` | `swl agent-hooks show-document publish` |
+| `publish`, keeping up with master, `bump` | `swl agent-hooks show-document publish` |
 | `status` and `ls`: stages, waits, next steps | `swl agent-hooks show-document status` |
 | following them: `--follow`, read-only | `swl agent-hooks show-document follow` |
 | forge logins, CI logs, "must be public" errors | `swl agent-hooks show-document forge` |

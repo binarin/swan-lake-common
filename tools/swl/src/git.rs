@@ -5,6 +5,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
+use crate::tempdir::TempDir;
+
 /// The git binary: the package sets `SWL_GIT` at build time.
 pub const GIT: &str = match option_env!("SWL_GIT") {
     Some(g) => g,
@@ -103,15 +105,6 @@ pub fn git_no_prompt(dir: &Path, args: &[&str]) -> Result<String> {
     run_git(cmd, dir, args)
 }
 
-/// [`git`] with `GIT_EDITOR=true`, whatever the caller's: a command that
-/// would open an editor (`git rebase --continue`) keeps the message as it
-/// is, and never waits for one.
-pub fn git_no_editor(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut cmd = command();
-    cmd.env("GIT_EDITOR", "true");
-    run_git(cmd, dir, args)
-}
-
 fn run_git(mut cmd: Command, dir: &Path, args: &[&str]) -> Result<String> {
     let out = crate::logging::output(cmd.arg("-C").arg(dir).args(args))
         .with_context(|| format!("running {GIT}"))?;
@@ -197,11 +190,6 @@ fn branch_record_key(branch: &str) -> String {
     format!("branch.{branch}.swlRemote")
 }
 
-/// The record of the remote commit a detached worktree came from: this file
-/// in the worktree's own git directory (`<common dir>/worktrees/<id>`),
-/// which goes with the worktree.
-const WORKTREE_RECORD: &str = "swl-remote";
-
 /// `sha` as a commit of the repository at `dir`, when it has it: a record
 /// whose commit is gone (garbage-collected) is no record.
 fn present_commit(dir: &Path, sha: &str) -> Option<String> {
@@ -241,63 +229,11 @@ pub fn forget_branch_record(dir: &Path, branch: &str) {
     let _ = git(dir, &["config", "--unset-all", &branch_record_key(branch)]);
 }
 
-/// The own git directory of the linked worktree at `dir`; `None` for a main
-/// working tree, whose git directory is the common one.
-fn worktree_git_dir(dir: &Path) -> Option<PathBuf> {
-    let own = PathBuf::from(git_ok(dir, &["rev-parse", "--absolute-git-dir"])?);
-    let common = dir.join(git_ok(dir, &["rev-parse", "--git-common-dir"])?);
-    let (own, common) = (own.canonicalize().ok()?, common.canonicalize().ok()?);
-    (own != common).then_some(own)
-}
-
-/// The remote commit recorded in the worktree git directory `git_dir`, of
-/// the repository at `dir`.
-fn worktree_record(dir: &Path, git_dir: &Path) -> Option<String> {
-    let sha = std::fs::read_to_string(git_dir.join(WORKTREE_RECORD)).ok()?;
-    present_commit(dir, &sha)
-}
-
-/// The remote commit recorded for the checkout at `dir`: its branch's
-/// ([`branch_record`]), or, detached, its worktree's.
+/// The remote commit recorded for the checkout at `dir`, by its branch
+/// ([`branch_record`]); none for a detached one.
 pub fn checkout_record(dir: &Path) -> Option<String> {
-    match git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
-        Some(b) => branch_record(dir, &b),
-        None => worktree_record(dir, &worktree_git_dir(dir)?),
-    }
-}
-
-/// Records that the checkout at `dir` is, or came from, the remote commit
-/// `sha`: on its branch ([`record_branch`]), or, detached, in its
-/// worktree's git directory. A detached main working tree gets no record.
-pub fn record(dir: &Path, sha: &str) -> Result<()> {
-    match git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
-        Some(b) => record_branch(dir, &b, sha),
-        None => {
-            let Some(git_dir) = worktree_git_dir(dir) else {
-                return Ok(());
-            };
-            let file = git_dir.join(WORKTREE_RECORD);
-            std::fs::write(&file, format!("{sha}\n"))
-                .with_context(|| format!("writing {}", file.display()))
-        }
-    }
-}
-
-/// The remote commit recorded for the worktree of `source` at `path`, whose
-/// directory may be gone: its git directory is the one under
-/// `<common dir>/worktrees/` whose `gitdir` points to `<path>/.git`.
-pub fn gone_worktree_record(source: &Path, path: &Path) -> Option<String> {
-    let common = source.join(git_ok(source, &["rev-parse", "--git-common-dir"])?);
-    let link = path.join(".git");
-    std::fs::read_dir(common.join("worktrees"))
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|d| {
-            std::fs::read_to_string(d.join("gitdir"))
-                .is_ok_and(|g| Path::new(g.trim_end_matches('\n')) == link)
-        })
-        .and_then(|d| worktree_record(source, &d))
+    let branch = git_ok(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    branch_record(dir, &branch)
 }
 
 /// Records HEAD for the checkout at `dir`, on `branch`, when the head of
@@ -416,14 +352,11 @@ pub struct Behind {
 
 impl Behind {
     /// `behind <base> by N`, and when the base moved `flake.lock` since the
-    /// merge base, `; <base> moved flake.lock since the merge base (a bump
-    /// or a landing)`.
+    /// merge base, `; <base> moved flake.lock since the merge base`.
     pub fn describe(&self, base: &str) -> String {
         let mut s = format!("behind {base} by {}", self.commits);
         if self.lock_moved {
-            s.push_str(&format!(
-                "; {base} moved flake.lock since the merge base (a bump or a landing)"
-            ));
+            s.push_str(&format!("; {base} moved flake.lock since the merge base"));
         }
         s
     }
@@ -444,8 +377,8 @@ pub fn behind(dir: &Path, head: &str, base: &str) -> Option<Behind> {
     })
 }
 
-/// Whether `base` changes `flake.lock` since its merge base with `head`: a
-/// bump (or a landing) that the head's CI did not test.
+/// Whether `base` changes `flake.lock` since its merge base with `head`,
+/// which the head's CI did not test.
 pub fn base_lock_moved(dir: &Path, head: &str, base: &str) -> Result<bool> {
     let mb = git(dir, &["merge-base", head, base])?;
     Ok(!git(dir, &["diff", "--name-only", &mb, base, "--", "flake.lock"])?.is_empty())
@@ -469,10 +402,74 @@ pub fn valid_branch(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// A worktree of a repo's source, detached at a revision in a scratch
+/// directory, checked out without the source's hooks; removed on drop.
+pub(crate) struct Scratch {
+    source: PathBuf,
+    pub(crate) dir: PathBuf,
+    _tmp: TempDir,
+}
+
+impl Scratch {
+    pub(crate) fn new(source: &Path, name: &str, rev: &str) -> Result<Self> {
+        let tmp = TempDir::new("swl-scratch")?;
+        let dir = tmp.path().join(name);
+        git(
+            source,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &dir.to_string_lossy(),
+                rev,
+            ],
+        )?;
+        Ok(Self {
+            source: source.to_path_buf(),
+            dir,
+            _tmp: tmp,
+        })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let dir = self.dir.to_string_lossy();
+        if git(&self.source, &["worktree", "remove", "--force", &dir]).is_err() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = git(&self.source, &["worktree", "prune"]);
+        }
+    }
+}
+
+pub(crate) fn rev_parse(dir: &Path, rev: &str) -> Option<String> {
+    git_ok(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+}
+
+pub(crate) fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
+    git_ok(dir, &["merge-base", "--is-ancestor", a, b]).is_some()
+}
+
+/// The branch of a base such as `origin/master`.
+pub(crate) fn base_branch(base: &str) -> &str {
+    base.split_once('/').map_or(base, |(_, b)| b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tempdir::TempDir;
 
     fn g(dir: &Path, args: &[&str]) -> String {
         let out = command()
@@ -557,7 +554,7 @@ mod tests {
         g(dir, &["switch", "-q", "-c", "feature"]);
         commit(dir, "notes", "a change", "a change");
         let joined = commit(dir, "version", "0.15.1", "version 0.15.1");
-        record(dir, &joined).unwrap();
+        record_branch(dir, "feature", &joined).unwrap();
         assert_eq!(branch_record(dir, "feature").as_deref(), Some(&*joined));
         assert_eq!(checkout_record(dir).as_deref(), Some(&*joined));
         // Rebased elsewhere: the bump redone with another version, the
@@ -605,56 +602,6 @@ mod tests {
             git_ok(dir, &["config", "--get", "branch.master.swlRemote"]),
             None
         );
-    }
-
-    #[test]
-    fn a_detached_worktree_keeps_its_record_in_its_own_git_dir() {
-        let tmp = TempDir::new("swl-git-test").unwrap();
-        let source = tmp.path().join("source");
-        std::fs::create_dir(&source).unwrap();
-        g(&source, &["init", "-q", "-b", "master"]);
-        let base = commit(&source, "a", "a", "base");
-        let joined = commit(&source, "b", "b", "merged");
-        g(&source, &["switch", "-q", "--detach", &base]);
-        g(&source, &["branch", "-q", "-f", "master", &base]);
-        g(
-            &source,
-            &["update-ref", "refs/remotes/origin/master", &base],
-        );
-        // A detached main working tree gets no record.
-        record(&source, &base).unwrap();
-        assert_eq!(checkout_record(&source), None);
-
-        let wt = tmp.path().join("ws").join("zw");
-        let wt_s = wt.to_string_lossy().into_owned();
-        g(
-            &source,
-            &["worktree", "add", "-q", "--detach", &wt_s, &joined],
-        );
-        record(&wt, &joined).unwrap();
-        let wt = wt.canonicalize().unwrap();
-        assert_eq!(checkout_record(&wt).as_deref(), Some(&*joined));
-        assert_eq!(
-            unpushed(&wt, "HEAD", Some("origin"), None, None)
-                .unwrap()
-                .len(),
-            1
-        );
-        let rec = checkout_record(&wt);
-        assert_eq!(
-            unpushed(&wt, "HEAD", Some("origin"), None, rec.as_deref()).unwrap(),
-            [""; 0]
-        );
-        // Its directory gone, the record is found by its registration.
-        std::fs::remove_dir_all(&wt).unwrap();
-        assert_eq!(
-            gone_worktree_record(&source, &wt).as_deref(),
-            Some(&*joined)
-        );
-        assert_eq!(gone_worktree_record(&source, &tmp.path().join("x")), None);
-        // And goes with it.
-        g(&source, &["worktree", "prune"]);
-        assert_eq!(gone_worktree_record(&source, &wt), None);
     }
 
     #[test]
