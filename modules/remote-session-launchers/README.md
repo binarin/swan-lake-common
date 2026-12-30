@@ -54,7 +54,7 @@ Host lists stay in consumers. Nothing in common uses the module yet.
 true; }` (`tmux -u new-session -A [-D] -s <session>`), `herdr = { }`, `exec = [
 argv ]` or `nixRun = { package; args ? [ ]; flake ? null; }`. `nixRun` runs
 `nix run <flake>#<package> -- <args>`; `flake` defaults to `nixRunFlake`
-(`github:binarin/swan-lake-common/swan-lake-current`). The remote host provides
+(`github:binarin/swan-lake-common/master`). The remote host provides
 tmux, herdr and nix.
 
 ## Titles, tags and focus

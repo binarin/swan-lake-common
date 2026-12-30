@@ -314,7 +314,7 @@
 
         nixRunFlake = mkOption {
           type = types.nonEmptyStr;
-          default = "github:binarin/swan-lake-common/swan-lake-current";
+          default = "github:binarin/swan-lake-common/master";
           description = "Default flake reference that `nixRun` items prepend to their package.";
         };
 

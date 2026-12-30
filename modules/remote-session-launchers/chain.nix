@@ -61,7 +61,7 @@
         ""
         "-leading"
       ];
-      defaultFlake = "github:binarin/swan-lake-common/swan-lake-current";
+      defaultFlake = "github:binarin/swan-lake-common/master";
 
       launchers =
         settings:
