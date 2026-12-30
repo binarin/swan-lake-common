@@ -57,5 +57,25 @@
             bash "$fixture" ${lib.getExe config.legacyPackages.pr-matrix-entries}
             touch $out
           '';
+
+      tests.ci-matrix-gate-fixture-lock =
+        pkgs.runCommand "ci-matrix-gate-fixture-lock-test"
+          {
+            nativeBuildInputs = [
+              pkgs.gitMinimal
+              pkgs.python3
+            ];
+            src = lib.fileset.toSource {
+              root = ../tools/ci-matrix-gate;
+              fileset = lib.fileset.unions [
+                ../tools/ci-matrix-gate/ci-matrix-gate.py
+                ../tools/ci-matrix-gate/test_fixture_lock.py
+              ];
+            };
+          }
+          ''
+            python3 $src/test_fixture_lock.py
+            touch $out
+          '';
     };
 }

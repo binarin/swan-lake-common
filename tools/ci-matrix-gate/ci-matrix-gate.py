@@ -343,6 +343,75 @@ def snapshot_source(commit, env, *, fixture=False):
     return source, metadata.get("locks")
 
 
+def forge_copy(locked, committed, repo):
+    """Whether locked is committed's GitHub commit, fetched from the public Forgejo."""
+    return (
+        isinstance(locked, dict)
+        and isinstance(committed, dict)
+        and committed.get("type") == "github"
+        and committed.get("owner") == "binarin"
+        and committed.get("repo") == repo
+        and locked.keys()
+        <= {
+            "type",
+            "url",
+            "ref",
+            "rev",
+            "shallow",
+            "narHash",
+            "lastModified",
+            "revCount",
+        }
+        and locked.get("type") == "git"
+        and locked.get("url") == SWL_PUBLIC_REPOS + repo
+        and isinstance(locked.get("rev"), str)
+        and SHA.fullmatch(locked["rev"])
+        and isinstance(locked.get("narHash"), str)
+        and NAR_HASH.fullmatch(locked["narHash"])
+        and all(
+            locked.get(key) == committed.get(key)
+            for key in ("rev", "narHash", "lastModified")
+        )
+    )
+
+
+def prove_fixture_graph(lock, committed, reason):
+    """Require the committed graph; common and its zwanenzang may be from the forge.
+
+    `swl ci env` fetches these two from there. An equal rev and narHash prove
+    that the sources are the same.
+    """
+    require(
+        all(
+            isinstance(graph, dict)
+            and isinstance(graph.get("nodes"), dict)
+            and all(isinstance(node, dict) for node in graph["nodes"].values())
+            and isinstance(graph.get("root"), str)
+            and graph["root"] in graph["nodes"]
+            for graph in (lock, committed)
+        ),
+        reason,
+    )
+    expected = committed["nodes"].copy()
+    name = committed["root"]
+    for part, repo in (("common", "swan-lake-common"), ("zwanenzang", "zwanenzang")):
+        inputs = committed["nodes"][name].get("inputs", {})
+        require(isinstance(inputs, dict), reason)
+        name = inputs.get(part)
+        # A follows is a list. The node it leads to belongs to another input.
+        if not isinstance(name, str):
+            break
+        require(name in expected, reason)
+        locked = lock["nodes"].get(name, {}).get("locked")
+        if forge_copy(locked, expected[name].get("locked"), repo):
+            expected[name] = expected[name] | {"locked": locked}
+    require(
+        json.dumps(lock, sort_keys=True)
+        == json.dumps(committed | {"nodes": expected}, sort_keys=True),
+        reason,
+    )
+
+
 def locked_source(commit, env):
     reason = "fixture_source_metadata"
     metadata = json_data(
@@ -362,8 +431,11 @@ def locked_source(commit, env):
     require(metadata.get("dirtyRevision") == commit + "-dirty", reason)
     # Metadata can identify a lazy source that hasn't been copied into the
     # store yet. Compare the lock to Git; ncf checks the acquired files after eval.
-    lock = json_data(checked(reason, "git", "show", f"{commit}:flake.lock"), reason)
-    require(isinstance(lock, dict) and metadata.get("locks") == lock, reason)
+    committed = json_data(
+        checked(reason, "git", "show", f"{commit}:flake.lock"), reason
+    )
+    lock = metadata.get("locks")
+    prove_fixture_graph(lock, committed, reason)
     check_fixture_lock(lock, reason)
     return source, lock
 
