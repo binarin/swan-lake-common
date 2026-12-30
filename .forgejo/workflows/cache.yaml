@@ -10,6 +10,18 @@ on:
     - cron: '57 3 * * *'
   workflow_dispatch: {}
 jobs:
+  # What `swl check` holds master to, such as no fork input of an experiment.
+  swl-check:
+    name: swl check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.forgejo/actions/ci-gcroot-inputs
+      - run: nix run --no-write-lock-file .#swl -- check
   inputs:
     if: github.ref == 'refs/heads/master'
     runs-on: native
