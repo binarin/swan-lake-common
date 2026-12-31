@@ -33,7 +33,7 @@ class MergeToolbarTest(unittest.TestCase):
         self.assertEqual(state["placements"]["unified-extensions-area"], [UBO])
         self.assertEqual(state["newElementCount"], 2)
         self.assertEqual(state["currentVersion"], fps.TOOLBAR_STATE_VERSION)
-        self.assertEqual(set(state["seen"]), {"back-button", "urlbar-container", BW, "downloads-button", UBO})
+        self.assertEqual(state["seen"], sorted([BW, UBO]))
         self.assertEqual(fps.merge_toolbar(state, TOOLBAR), state)
 
     def test_merges_into_existing_state(self):
@@ -79,8 +79,7 @@ class MergeToolbarTest(unittest.TestCase):
         self.assertEqual(merged["newElementCount"], 8)
         self.assertEqual(merged["currentVersion"], 23)
         self.assertEqual(merged["dirtyAreaCache"], ["nav-bar"])
-        self.assertEqual(merged["seen"][0], "developer-button")
-        self.assertIn(UBO, merged["seen"])
+        self.assertEqual(merged["seen"], ["developer-button"] + sorted([BW, UBO]))
         self.assertEqual(fps.merge_toolbar(merged, TOOLBAR), merged)
         # The input is not modified.
         self.assertEqual(state["newElementCount"], 7)
@@ -146,6 +145,38 @@ class ToolbarPrefTest(unittest.TestCase):
         self.assertEqual(lines[3], 'user_pref("c.d", "\\u00e9");')
         self.assertTrue(lines[2].startswith(f'user_pref("{fps.TOOLBAR_PREF}", '))
         self.assertEqual(self.state()["placements"]["nav-bar"][2:4], ["urlbar-container", 'a"b'])
+
+    def test_drops_declared_builtins_from_seen(self):
+        old = {
+            "placements": {"nav-bar": ["back-button", "urlbar-container", BW, "downloads-button"]},
+            "seen": ["profiler-button", "back-button", BW, "downloads-button", "urlbar-container", UBO],
+            "currentVersion": 23,
+        }
+        with open(self.prefs, "w") as f:
+            f.write(f"user_pref({json.dumps(fps.TOOLBAR_PREF)}, {json.dumps(json.dumps(old))});\n")
+        report = self.run_setup()
+        self.assertIn("toolbar: dropped from seen: back-button, downloads-button, urlbar-container", report)
+        # Firefox's own entries and the extension buttons stay.
+        self.assertEqual(self.state()["seen"], ["profiler-button", BW, UBO])
+        self.assertEqual(fps.Prefs(self.profile).get_raw(fps.SEEN_CLEANED_PREF), "true")
+        self.assertEqual(
+            self.run_setup(),
+            ["toolbar: nav-bar set (unchanged)", "toolbar: unified-extensions-area set (unchanged)"],
+        )
+
+    def test_cleaned_profile_keeps_seen(self):
+        # Firefox puts API built-ins it registers, such as developer-button,
+        # back into seen; a cleaned profile leaves them there.
+        toolbar = {"nav-bar": ["developer-button", BW]}
+        self.run_setup(toolbar)
+        self.assertEqual(self.state()["seen"], [BW])
+        state = self.state()
+        state["seen"].append("developer-button")
+        prefs = fps.Prefs(self.profile)
+        prefs.set_string(fps.TOOLBAR_PREF, json.dumps(state))
+        prefs.write()
+        self.assertEqual(self.run_setup(toolbar), ["toolbar: nav-bar set (unchanged)"])
+        self.assertEqual(self.state()["seen"], [BW, "developer-button"])
 
     def test_refuses_duplicates_and_bad_state(self):
         with self.assertRaises(fps.Refusal):

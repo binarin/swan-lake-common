@@ -209,8 +209,9 @@ pkgs.runCommand "firefox-profile-setup-test"
     grep -qx 'toolbar: nav-bar set (unchanged)' report3
     grep -qx 'toolbar: unified-extensions-area set (unchanged)' report3
     grep -qx 'toolbar: TabsToolbar set (unchanged)' report3
-    # A state Firefox wrote, rearranged as if by hand: the helper puts the
-    # declared buttons back.
+    # A state Firefox wrote, rearranged as if by hand, and with built-in
+    # buttons marked seen as by an earlier helper that marked every declared
+    # widget: the helper puts the declared buttons back and unmarks them.
     python3 - "$dir/prefs.js" spec.json <<'EOF'
     import json, re, sys
     path, spec = sys.argv[1:]
@@ -222,13 +223,19 @@ pkgs.runCommand "firefox-profile-setup-test"
     nav.remove(first)
     nav.append(first)
     state["placements"]["unified-extensions-area"].reverse()
+    state["seen"] += ["back-button", "downloads-button"]
     line = "user_pref(\"browser.uiCustomization.state\", %s);" % json.dumps(json.dumps(state))
-    open(path, "w").write(re.sub(pattern, lambda _: line, text))
+    text = re.sub(pattern, lambda _: line, text)
+    text, n = re.subn(r'(?m)^user_pref\("swan-lake\.profile-setup\.toolbar-seen-cleaned", true\);\n', "", text)
+    assert n == 1, "no cleanup marker in prefs.js"
+    open(path, "w").write(text)
     EOF
     setup | tee report3b
     grep -qx 'toolbar: nav-bar set' report3b
     grep -qx 'toolbar: unified-extensions-area set' report3b
     grep -qx 'toolbar: TabsToolbar set (unchanged)' report3b
+    # Firefox has put developer-button, an API widget, back into seen too.
+    grep -qx 'toolbar: dropped from seen: back-button, .*downloads-button' report3b
     [ ! -e "$idb" ] || { echo "IndexedDB of SingleFile not removed"; exit 1; }
     check --quit --toolbar --local ${lib.escapeShellArg singleFileId}=standInKept='"first-run"'
     [ -d "$idb" ] || { echo "storage.js not imported again"; exit 1; }

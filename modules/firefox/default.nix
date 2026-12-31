@@ -135,7 +135,7 @@ let
     in
     stdenvNoCC.mkDerivation {
       pname = "firefox-profile-setup";
-      version = "0.3.0";
+      version = "0.3.1";
       src = ../../tools/firefox-profile-setup;
       nativeBuildInputs = [ python ];
       buildInputs = [ python ];

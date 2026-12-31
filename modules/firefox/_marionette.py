@@ -11,7 +11,8 @@ each --local ID=KEY=JSON is in the extension's storage.local. The
 storage checks open the stand-in extensions' check.html. --blank-pages
 checks that a new tab and the home page are blank and show no bookmarks
 toolbar. --toolbar checks that the profile's declared nav-bar and
-extensions panel buttons are there in the declared order. --quit shuts
+extensions panel buttons are there in the declared order, and that
+Firefox's own lookup finds each declared nav-bar widget there. --quit shuts
 Firefox down afterwards, so that it writes its prefs.
 """
 
@@ -91,11 +92,15 @@ return {
 # Where each widget is: the nav-bar's widgets as shown, and the area and
 # position of each of the given widgets, from the browser window's
 # CustomizableUI, counting unregistered widgets and areas: the tab strip and
-# its buttons are found only that way.
+# its buttons are found only that way. registered is the placement of each
+# of the second list's widgets as Firefox's own code looks it up: null for
+# a widget CustomizableUI does not know, such as a built-in button marked
+# seen, whose panel then fails to open.
 TOOLBAR_SCRIPT = """
 return {
   navBar: CustomizableUI.getWidgetIdsInArea("nav-bar"),
   placements: Object.fromEntries(arguments[0].map(id => [id, CustomizableUI.getPlacementOfWidget(id, false, true)])),
+  registered: Object.fromEntries(arguments[1].map(id => [id, CustomizableUI.getPlacementOfWidget(id)])),
 };
 """
 
@@ -210,8 +215,11 @@ def check_blank_pages(m, failures):
         failures.append(f"home: not blank: {page['uri']}")
 
 
+SPECIAL_TYPES = ("spring", "spacer", "separator")
+
+
 def special_type(widget_id):
-    for t in ("spring", "spacer", "separator"):
+    for t in SPECIAL_TYPES:
         if widget_id.startswith("customizableui-special-" + t):
             return t
     return None
@@ -222,12 +230,16 @@ def check_toolbar(m, toolbar, failures):
     declared = toolbar.get("nav-bar", [])
     panel = toolbar.get("unified-extensions-area", [])
     others = {w: a for a, ws in toolbar.items() if a not in ("nav-bar", "unified-extensions-area") for w in ws}
-    seen = m.script(TOOLBAR_SCRIPT, [panel + list(others)])
+    widgets = [w for w in declared if w not in SPECIAL_TYPES and not special_type(w)]
+    seen = m.script(TOOLBAR_SCRIPT, [panel + list(others), widgets])
     shown = [special_type(w) or w for w in seen["navBar"]]
     shown = [w for w in shown if w in declared]
     print(f"nav-bar: {shown}")
     if shown != declared:
         failures.append(f"nav-bar: want {declared}, got {seen['navBar']}")
+    for widget, placement in seen["registered"].items():
+        if not placement or placement["area"] != "nav-bar":
+            failures.append(f"{widget}: registered placement: want nav-bar, got {placement}")
     positions = []
     for widget in panel:
         placement = seen["placements"][widget]

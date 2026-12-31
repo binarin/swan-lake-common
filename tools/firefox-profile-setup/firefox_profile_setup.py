@@ -64,6 +64,10 @@ INTRODUCED_PREF = "browser.toolbarbuttons.introduced."
 # starts without a saved state gets this version and is left alone.
 PROTON_PREF = "browser.proton.toolbar.version"
 PROTON_VERSION = 3
+# Set once declared built-in widgets have been taken out of the state's
+# seen list. The cleanup runs only once because Firefox puts API built-ins
+# such as developer-button back into seen on every start.
+SEEN_CLEANED_PREF = "swan-lake.profile-setup.toolbar-seen-cleaned"
 SPECIAL_TYPES = ("spring", "spacer", "separator")
 
 
@@ -269,6 +273,10 @@ def special_type(widget_id):
     return None
 
 
+def is_extension_widget(widget_id):
+    return widget_id.endswith("-browser-action")
+
+
 def place(existing, declared, owned):
     """The area's widgets: the declared ones in their order, with each
     undeclared widget the area had kept after the declared widget it
@@ -290,7 +298,7 @@ def place(existing, declared, owned):
     return out
 
 
-def merge_toolbar(state, toolbar):
+def merge_toolbar(state, toolbar, clean_seen=True):
     """The customization state with the declared areas applied.
 
     state is the parsed pref, or None for a profile that has none. Declared
@@ -298,9 +306,12 @@ def merge_toolbar(state, toolbar):
     area; undeclared widgets stay where they were. Special widgets
     (spring, spacer, separator) in a declared area belong to the
     declaration: the declared ones take over the area's existing ids in
-    order, and Firefox-style new ids beyond that. Declared widgets are
-    marked seen, so Firefox does not place them again when their extension
-    installs. Everything else in the state is kept."""
+    order, and Firefox-style new ids beyond that. Declared extension
+    buttons are marked seen, so Firefox does not place them again when
+    their extension installs. With clean_seen, other declared widgets are
+    taken out of seen: Firefox treats a seen widget that is not
+    API-registered as destroyed, and stops finding the built-in buttons.
+    Everything else in the state is kept."""
     fresh = state is None
     state = json.loads(json.dumps(state)) if state else {}
     placements = state.get("placements")
@@ -342,7 +353,9 @@ def merge_toolbar(state, toolbar):
 
     seen = state.get("seen")
     seen = list(seen) if isinstance(seen, list) else []
-    seen += sorted(w for w in owned if not special_type(w) and w not in seen)
+    if clean_seen:
+        seen = [w for w in seen if not (isinstance(w, str) and w in owned and not is_extension_widget(w))]
+    seen += sorted(w for w in owned if is_extension_widget(w) and w not in seen)
     state["seen"] = seen
     if fresh:
         state["dirtyAreaCache"] = sorted(resolved)
@@ -367,14 +380,17 @@ def plan_toolbar(prefs, toolbar):
             raise Refusal(f"{prefs.path}: cannot parse {TOOLBAR_PREF}: {e}")
         if not isinstance(state, dict):
             raise Refusal(f"{prefs.path}: {TOOLBAR_PREF} is not an object")
-    merged = merge_toolbar(state, toolbar)
+    clean_seen = prefs.get_raw(SEEN_CLEANED_PREF) != "true"
+    merged = merge_toolbar(state, toolbar, clean_seen)
     if merged != state:
         prefs.set_string(TOOLBAR_PREF, json.dumps(merged, separators=(",", ":"), ensure_ascii=False))
+    if clean_seen:
+        prefs.set_raw(SEEN_CLEANED_PREF, "true")
     other = []
     if state is None and prefs.get_raw(PROTON_PREF) is None:
         prefs.set_raw(PROTON_PREF, str(PROTON_VERSION))
     for widget in sorted(set(declared)):
-        if not widget.endswith("-browser-action") and prefs.get_raw(INTRODUCED_PREF + widget) != "true":
+        if not is_extension_widget(widget) and prefs.get_raw(INTRODUCED_PREF + widget) != "true":
             prefs.set_raw(INTRODUCED_PREF + widget, "true")
             other.append(widget)
     before = (state or {}).get("placements") or {}
@@ -384,6 +400,11 @@ def plan_toolbar(prefs, toolbar):
         report.append(f"toolbar: {area} set{suffix}")
     if other:
         report.append(f"toolbar: marked introduced: {', '.join(other)}")
+    old_seen = (state or {}).get("seen")
+    old_seen = old_seen if isinstance(old_seen, list) else []
+    dropped = sorted({w for w in old_seen if isinstance(w, str) and w not in merged["seen"]})
+    if dropped:
+        report.append(f"toolbar: dropped from seen: {', '.join(dropped)}")
     return report
 
 
