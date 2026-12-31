@@ -209,9 +209,9 @@ pkgs.runCommand "firefox-profile-setup-test"
     grep -qx 'toolbar: nav-bar set (unchanged)' report3
     grep -qx 'toolbar: unified-extensions-area set (unchanged)' report3
     grep -qx 'toolbar: TabsToolbar set (unchanged)' report3
-    # A state Firefox wrote, rearranged as if by hand, and with built-in
-    # buttons marked seen as by an earlier helper that marked every declared
-    # widget: the helper puts the declared buttons back and unmarks them.
+    # A state Firefox wrote, rearranged as if by hand, with built-in buttons
+    # marked seen (as helper versions before 0.3.1 did): the helper puts the
+    # declared buttons back and unmarks them.
     python3 - "$dir/prefs.js" spec.json <<'EOF'
     import json, re, sys
     path, spec = sys.argv[1:]
@@ -234,7 +234,7 @@ pkgs.runCommand "firefox-profile-setup-test"
     grep -qx 'toolbar: nav-bar set' report3b
     grep -qx 'toolbar: unified-extensions-area set' report3b
     grep -qx 'toolbar: TabsToolbar set (unchanged)' report3b
-    # Firefox has put developer-button, an API widget, back into seen too.
+    # .* covers developer-button, which Firefox puts back into seen on every start.
     grep -qx 'toolbar: dropped from seen: back-button, .*downloads-button' report3b
     [ ! -e "$idb" ] || { echo "IndexedDB of SingleFile not removed"; exit 1; }
     check --quit --toolbar --local ${lib.escapeShellArg singleFileId}=standInKept='"first-run"'

@@ -94,8 +94,8 @@ return {
 # CustomizableUI, counting unregistered widgets and areas: the tab strip and
 # its buttons are found only that way. registered is the placement of each
 # of the second list's widgets as Firefox's own code looks it up: null for
-# a widget CustomizableUI does not know, such as a built-in button marked
-# seen, whose panel then fails to open.
+# a widget CustomizableUI does not know, such as a built-in button wrongly
+# marked seen.
 TOOLBAR_SCRIPT = """
 return {
   navBar: CustomizableUI.getWidgetIdsInArea("nav-bar"),
