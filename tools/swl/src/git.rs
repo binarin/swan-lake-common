@@ -105,6 +105,15 @@ pub fn git_no_prompt(dir: &Path, args: &[&str]) -> Result<String> {
     run_git(cmd, dir, args)
 }
 
+/// [`git`] with more environment, which may hold a secret, unlike arguments;
+/// it never prompts for credentials.
+pub fn git_with_env(dir: &Path, env: &[(String, String)], args: &[&str]) -> Result<String> {
+    let mut cmd = command();
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    run_git(cmd, dir, args)
+}
+
 fn run_git(mut cmd: Command, dir: &Path, args: &[&str]) -> Result<String> {
     let out = crate::logging::output(cmd.arg("-C").arg(dir).args(args))
         .with_context(|| format!("running {GIT}"))?;

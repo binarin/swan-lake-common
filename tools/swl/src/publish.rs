@@ -446,8 +446,8 @@ fn push_to_pull_ref(report: &Report, repo: &str, c: &Checkout, b: &Branch, n: u6
     Ok(())
 }
 
-/// `s` encoded as base64 (RFC 4648, padded), for a push option.
-fn base64(s: &str) -> String {
+/// `s` encoded as base64 (RFC 4648, padded).
+pub(crate) fn base64(s: &str) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in s.as_bytes().chunks(3) {

@@ -8,6 +8,7 @@ mod ci_common;
 mod ci_link;
 mod ci_log;
 mod ci_rerun;
+mod ci_update;
 mod common_input;
 mod common_next;
 mod common_repo;
@@ -743,6 +744,35 @@ Exit status:
         interval: u64,
     },
     #[command(
+        about = "Start the consumers' update-common.yaml, which runs swl ci update-common",
+        after_long_help = "\
+Uses $SWL_FORGE_TOKEN, else fj's login; it needs write access to the consumers.
+
+Exit status:
+  0  done; a consumer without the workflow is a warning
+  1  a workflow could not be started
+  2  error"
+    )]
+    StartUpdates {
+        #[arg(
+            required = true,
+            value_name = "CONSUMER",
+            help = "Consumers' repo names"
+        )]
+        consumers: Vec<String>,
+    },
+    #[command(
+        about = "Keep a consumer's MR that moves common to the tip of its master",
+        after_long_help = "\
+Needs $SWL_FORGE_TOKEN. Commits with git's identity: GIT_AUTHOR_NAME and the like."
+    )]
+    UpdateCommon {
+        #[arg(help = "Consumer's repo name [default: the repo CI runs in]")]
+        consumer: Option<String>,
+        #[arg(long, help = "Print the changes, write nothing")]
+        dry_run: bool,
+    },
+    #[command(
         about = "Print CI's runs and jobs, and the failed jobs' logs; read-only",
         after_long_help = "\
 Exit status:
@@ -1383,6 +1413,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             return ci_rerun::run(&consumers, &options, &Config::load(config_flag)?);
         }
+        Commands::Ci {
+            command: CiCommands::StartUpdates { consumers },
+        } => return ci_update::start(&consumers),
+        Commands::Ci {
+            command: CiCommands::UpdateCommon { consumer, dry_run },
+        } => return ci_update::update(consumer, dry_run, &Config::load(config_flag)?),
         Commands::Ci {
             command: CiCommands::Env { dir, snapshot },
         } => {

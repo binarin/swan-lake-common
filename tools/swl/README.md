@@ -27,6 +27,10 @@ each one merges unchanged:
    check of swan-lake's MR runs again by itself.
 5. The owner merges swan-lake's MR.
 
+Each push to common's `master` also refreshes one MR per consumer, "update
+common", which moves that consumer to it. Nothing waits for it; when it is
+red, the consumer does not work with common's `master` yet.
+
 A change of one repo is one MR. A change of zwanenzang lands first; `swl
 bump` then opens the common MR that moves common to it, as it does for every
 other input of common.
@@ -76,6 +80,8 @@ swl ci landing-check                      # common's master has the commit that 
 swl ci lock-check                         # flake.lock's entry of common is what its commit gives
 swl ci link                               # the MR depends on the common MR that it locks
 swl ci rerun-landing swan-lake            # on common's master: the landing checks that waited for it
+swl ci start-updates swan-lake            # on common's master: the consumers' "update common" MRs
+swl ci update-common                      # in a consumer: that MR, refreshed
 swl ci log swan-lake#12 [JOB] [--full]    # why CI failed, from anywhere
 
 # Plumbing
@@ -681,7 +687,7 @@ checkout: it reads the MR's `flake.lock` through the API, as data.
 ### `swl ci rerun-landing <consumer>... [--dry-run]`
 
 Reruns the landing checks of the consumers' MRs once common's `master` has
-the commit they wait for. Common's `landing-rerun.yaml` runs it on each push
+the commit they wait for. Common's `consumers.yaml` runs it on each push
 to `master`; by hand it does the same, with fj's login when `SWL_FORGE_TOKEN`
 is not set. The user needs write access to the consumers (scope
 `write:repository`).
@@ -699,6 +705,35 @@ their name:
 What cannot be read or rerun is a warning, the rest is still done, and the
 exit status is 1. As common's CI log is public, the output names only repos,
 MR numbers and jobs; run it by hand with `SWL_LOG=debug` to see the errors.
+
+### `swl ci start-updates <consumer>...`
+
+Starts the workflow `update-common.yaml` on each consumer's `master`. Common's
+`consumers.yaml` runs it on each push to `master`; it takes the same login as
+`rerun-landing`, and its output is as fit for a public log. A consumer without
+the workflow is a warning. When one cannot be started, the others still are,
+and the exit status is 1.
+
+### `swl ci update-common [<consumer>] [--dry-run]`
+
+Refreshes the consumer's "update common" MR. The consumer's
+`update-common.yaml` runs it, with a swl from common's `master`, and can also
+be started by hand on the forge's Actions page. It needs `SWL_FORGE_TOKEN`
+(scopes `write:repository`, `write:issue`) and git's identity in the
+environment (`GIT_AUTHOR_NAME` and the like), but no checkout.
+
+The branch `update-common` gets one commit on the consumer's `master`, with
+`common` at the tip of common's `master` (`lock-entry write`), and one open MR.
+The next run replaces the commit, by a force-push with a lease on the commit
+that it read. It leaves alone:
+
+- a branch with any other commit, such as a fix of the consumer. The command's
+  own commit is one that comes out the same, message and files, when it is made
+  again from its parent; its author does not count;
+- a consumer whose `master` locks the tip already. An open MR is closed.
+
+A branch that was left alone is refreshed again once its MR has merged or the
+branch is deleted.
 
 ### `swl ci log <repo>#<MR>|<repo>@<commit>|<url>|<repo> --run <id> [JOB] [--full]`
 
@@ -781,10 +816,10 @@ it. A conflict in `flake.lock` alone is resolved by taking master's and
 moving the inputs again; any other stops the run, to be merged by hand. The
 branch only moves forward.
 
-The owner merges the MR. The consumers follow with their next change of
-common, or by hand with `lock-entry write`, which `swl publish` prints. For
-new upstream versions, move the forks first: `swl fork set --auto --apply`,
-then `swl bump`.
+The owner merges the MR. The consumers follow with their "update common" MRs
+([`swl ci update-common`](#swl-ci-update-common-consumer---dry-run)) or their
+next change of common. For new upstream versions, move the forks first:
+`swl fork set --auto --apply`, then `swl bump`.
 
 ```
 swl bump: common
@@ -1234,9 +1269,11 @@ it needs fj only for its login (`fj auth login`), the token for
   `experiment abandon` closes one, `publish` sets dependencies. Without a
   usable login they refuse before anything is pushed. Dry runs need none.
 - **CI** reads common anonymously, so common and zwanenzang must be public.
-  `ci link` and `ci rerun-landing` take a token from `SWL_FORGE_TOKEN`.
+  `ci link`, `ci rerun-landing`, `ci start-updates` and `ci update-common` take
+  a token from `SWL_FORGE_TOKEN`.
 
-The token goes to curl on stdin, never on a command line or into the output.
+The token goes to curl on stdin, and to git in the environment, never on a
+command line or into the output.
 It is sent only to `https://` on the forge's host, and follows no redirect.
 Each URL is asked once per run by `status`, `ls` and `ws prune`, and curl
 gives up connecting after 5 s.
@@ -1321,5 +1358,5 @@ mention exists.
 - The forge's lookup of a branch's MR answers with one MR of that name, for a
   name used again possibly an older one.
 - `ls` lists up to 20 pages of 50 open MRs per repo.
-- `swl ci rerun-landing` and the dependencies between MRs are tested against
-  the tests' fake forge.
+- `swl ci rerun-landing`, the "update common" MRs and the dependencies between
+  MRs are tested against the tests' fake forge.

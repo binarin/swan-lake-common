@@ -812,6 +812,13 @@ impl FakeApi {
         {
             return self.rerun_job(repo, id);
         }
+        if let Some(file) = path
+            .strip_prefix(&format!("/api/v1/repos/binarin/{repo}/actions/workflows/"))
+            .and_then(|r| r.strip_suffix("/dispatches"))
+            .filter(|_| method == "POST")
+        {
+            return self.dispatch(repo, file, &req);
+        }
         if let Some(n) = dependencies_of(path, repo).filter(|_| method == "POST") {
             return self.add_dependency(repo, n, &req);
         }
@@ -1054,7 +1061,33 @@ impl FakeApi {
         ("204 No Content".into(), String::new())
     }
 
-    /// Rerunning the jobs of `repo`'s runs is refused (403).
+    /// `POST .../actions/workflows/{file}/dispatches`: 204, or 404 when the
+    /// branch has no such workflow; 403 in a repo of
+    /// [`FakeApi::refuse_rerun`].
+    fn dispatch(&self, repo: &str, file: &str, req: &serde_json::Value) -> (String, String) {
+        if self.unrerunnable.lock().unwrap().contains(repo) {
+            return ("403 Forbidden".into(), r#"{"message":"forbidden"}"#.into());
+        }
+        let forge = self
+            .forge
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the forge is set");
+        let workflow = format!(
+            "{}:.forgejo/workflows/{file}",
+            req["ref"].as_str().unwrap_or("")
+        );
+        match git_in(
+            &forge.join("binarin").join(repo),
+            &["cat-file", "-e", &workflow],
+        ) {
+            Some(_) => ("204 No Content".into(), String::new()),
+            None => ("404 Not Found".into(), r#"{"message":"not found"}"#.into()),
+        }
+    }
+
+    /// Rerunning the jobs of `repo`'s runs, or starting one, is refused (403).
     pub fn refuse_rerun(&self, repo: &str, refused: bool) {
         let mut repos = self.unrerunnable.lock().unwrap();
         match refused {

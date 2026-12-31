@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::{
     memo::Memo,
     mr_ref::MrRef,
+    publish::base64,
     remote_hosts::{self, STALL_SECONDS},
 };
 
@@ -391,6 +392,37 @@ impl ActionJob {
 /// What a 404 from the anonymous API means: Forgejo answers 404 for a
 /// private repo too.
 pub const NOT_FOUND: &str = "no such MR (or the repo is not public)";
+
+/// The environment in which git sends [`TOKEN_ENV`]'s token to the forge
+/// ([`git_base`]), and nowhere else. Empty for a `file://` test forge.
+pub fn git_token_env() -> Result<Vec<(String, String)>> {
+    let base = git_base();
+    if base.starts_with("file://") {
+        return Ok(Vec::new());
+    }
+    let credentials = base64(&format!("x-access-token:{}", env_token(&base)?));
+    let config = [
+        (
+            format!("http.{}/.extraHeader", base.trim_end_matches('/')),
+            format!("Authorization: Basic {credentials}"),
+        ),
+        // A redirect would get the header too.
+        ("http.followRedirects".to_string(), "false".to_string()),
+    ];
+    let before = env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut vars = vec![(
+        "GIT_CONFIG_COUNT".to_string(),
+        (before + config.len()).to_string(),
+    )];
+    for (i, (key, value)) in config.into_iter().enumerate() {
+        vars.push((format!("GIT_CONFIG_KEY_{}", before + i), key));
+        vars.push((format!("GIT_CONFIG_VALUE_{}", before + i), value));
+    }
+    Ok(vars)
+}
 
 /// Reads MR state and commit status. `Ok(None)` is a 404: no such MR or
 /// revision, or a repo this reader may not see; an error is a forge that
@@ -1522,6 +1554,21 @@ impl FjWriter {
         let path = format!("repos/{}/actions/jobs/{job}/rerun", slug(repo));
         match self.send("POST", &path, None)? {
             (200 | 204, _) => Ok(()),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
+        }
+    }
+
+    /// Starts `workflow` (a file name) on the branch `branch`; false when the
+    /// forge finds no such workflow or repo.
+    pub fn dispatch(&self, repo: &str, workflow: &str, branch: &str) -> Result<bool> {
+        let path = format!(
+            "repos/{}/actions/workflows/{workflow}/dispatches",
+            slug(repo)
+        );
+        match self.send("POST", &path, Some(&serde_json::json!({ "ref": branch })))? {
+            (201 | 204, _) => Ok(true),
+            (404, _) => Ok(false),
             (401, _) => bail!(LOGIN_REJECTED),
             (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
         }

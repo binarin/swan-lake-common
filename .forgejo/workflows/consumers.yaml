@@ -1,0 +1,40 @@
+# What a push to master starts in the consumers (tools/swl/README.md, "How a
+# change lands"): the landing checks that waited for it run again, and the
+# merge requests that move the consumers to it are refreshed.
+name: Consumers
+on:
+  push:
+    branches: [master]
+# A group per push: by default the next push would cancel this run.
+concurrency:
+  group: consumers-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  rerun:
+    name: rerun landing checks
+    runs-on: native
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: nix build --no-write-lock-file --out-link "$RUNNER_TEMP/swl" .#swl
+      # The log is public: do not set SWL_LOG.
+      - env:
+          SWL_FORGE_TOKEN: ${{ secrets.LANDING_BOT_TOKEN }}
+        run: '"$RUNNER_TEMP/swl/bin/swl" ci rerun-landing swan-lake nixos-config beaking-cove'
+  update:
+    name: start update-common
+    runs-on: native
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: nix build --no-write-lock-file --out-link "$RUNNER_TEMP/swl" .#swl
+      # The log is public: do not set SWL_LOG.
+      - env:
+          SWL_FORGE_TOKEN: ${{ secrets.LANDING_BOT_TOKEN }}
+        run: '"$RUNNER_TEMP/swl/bin/swl" ci start-updates swan-lake nixos-config beaking-cove'
