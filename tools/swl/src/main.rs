@@ -762,7 +762,7 @@ Exit status:
         consumers: Vec<String>,
     },
     #[command(
-        about = "Keep a consumer's MR that moves common to the tip of its master",
+        about = "Refresh a consumer's MR that moves common to common's newest commit",
         after_long_help = "\
 Needs $SWL_FORGE_TOKEN. Commits with git's identity: GIT_AUTHOR_NAME and the like."
     )]

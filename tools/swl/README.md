@@ -726,15 +726,13 @@ environment (`GIT_AUTHOR_NAME` and the like), but no checkout.
 The branch `update-common` gets one commit on the consumer's `master`, with
 `common` at the tip of common's `master` (`lock-entry write`), and one open MR.
 The next run replaces the commit, by a force-push with a lease on the commit
-that it read. It leaves alone:
+that it read. When the consumer's `master` locks the tip already, it pushes
+nothing and closes an open MR.
 
-- a branch with any other commit, such as a fix of the consumer. The command's
-  own commit is one that comes out the same, message and files, when it is made
-  again from its parent; its author does not count;
-- a consumer whose `master` locks the tip already. An open MR is closed.
-
-A branch that was left alone is refreshed again once its MR has merged or the
-branch is deleted.
+It leaves alone a branch with any other commit, such as a fix of the consumer,
+until its MR has merged or the branch is deleted. The command's own commit is
+one that comes out the same, message and files, when it is made again from its
+parent.
 
 ### `swl ci log <repo>#<MR>|<repo>@<commit>|<url>|<repo> --run <id> [JOB] [--full]`
 
