@@ -2,6 +2,7 @@
 # change lands"): the landing checks that waited for it run again, and the
 # merge requests that move the consumers to it are refreshed.
 name: Consumers
+enable-email-notifications: true
 on:
   push:
     branches: [master]

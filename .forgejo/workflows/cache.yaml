@@ -3,6 +3,7 @@ name: Publish Nix cache
 # swan-lake's niks3-cache into the public cache (swan-lake's
 # docs/nix-cache.md).
 enable-openid-connect: true
+enable-email-notifications: true
 on:
   push:
     branches: [master]
