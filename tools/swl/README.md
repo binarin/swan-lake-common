@@ -410,7 +410,8 @@ swan-lake-common`.
 
 MRs are opened ready to merge. A new MR is titled by its first commit's
 subject, its body lists the commits, and both name the ticket ID of the
-branch (`sl-0123-x`: `SL-123: <subject>`, `Ticket: SL-123`). The title and
+branch (`sl-0123-x`: `SL-123: <subject>`, `Ticket: SL-123`), unless the repo's
+[config](#config) has `ticket_ids = false`. The title and
 body of an existing MR are left as they are.
 
 **zwanenzang.** With a `zwanenzang@zwanenzang` checkout, its MR is opened
@@ -1097,6 +1098,7 @@ remote_url = "https://forgejo.lynx-lizard.ts.net/binarin/nixos-config"   # optio
 source = "/home/binarin/personal-workspace/bare-repos/beaking-cove.git"
 remote_url = "https://forgejo.lynx-lizard.ts.net/binarin/beaking-cove"
 view = "/home/binarin/personal-workspace/swan-lake-umbrella/beaking-cove"
+ticket_ids = false            # optional: its MRs name no ticket
 [repos.beaking-cove.git_config]   # optional: repo-local git config of the source
 user.name = "…"
 user.email = "…"
@@ -1119,6 +1121,9 @@ GitHub repos, `<owner>/<repo>`, compared case-insensitively; under a fork,
 either `ref` (an upstream branch, else a tag, of that name) or `follow =
 "tag:<glob>"` (the highest upstream tag matching `<glob>`, `*` any run of
 characters and `?` one), not both.
+
+`ticket_ids = false` leaves the ticket ID of the branch out of the title and
+the text of the MRs that `swl publish` opens in the repo.
 
 The key `cancel_after_merge` of a repo is accepted and has no effect. Any
 other unknown key is an error; workspace wrappers run the swl they were made

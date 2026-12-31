@@ -54,6 +54,9 @@ pub struct RepoConfig {
     /// The git URL that `swl ws clone` clones a missing source from, as the
     /// remote its base names.
     pub remote_url: Option<String>,
+    /// Whether the title and body of the repo's MRs name the ticket of the
+    /// branch; true when not set.
+    pub ticket_ids: Option<bool>,
     /// Repo-local git config of the source, which its worktrees share, by
     /// key (`user.email`): `swl ws clone` sets it, and the commands that
     /// need the source refuse one where it differs. Nested tables flatten
@@ -258,6 +261,14 @@ impl Config {
             .get(repo)
             .map(RepoConfig::base)
             .unwrap_or(DEFAULT_BASE)
+    }
+
+    /// Whether the title and body of `repo`'s MRs name the ticket.
+    pub fn ticket_ids(&self, repo: &str) -> bool {
+        self.repos
+            .get(repo)
+            .and_then(|r| r.ticket_ids)
+            .unwrap_or(true)
     }
 
     fn url_patterns(&self) -> Vec<&str> {

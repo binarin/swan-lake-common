@@ -16,7 +16,8 @@ committed. For the consumer checkout `<consumer>`:
 MRs are opened ready to merge, titled by the first commit's subject. A
 ticket ID in the branch name is named in a new MR's title and body
 (`SL-123: <subject>`, `Ticket: SL-123`); the title names it once when the
-subject has it already.
+subject has it already. In a repo with `ticket_ids = false` in the config
+(beaking-cove) they name none; leave the ID out of its branch name too.
 
 Everything is checked before anything is pushed. It refuses a detached
 HEAD, the base branch itself, uncommitted changes to tracked files, and a

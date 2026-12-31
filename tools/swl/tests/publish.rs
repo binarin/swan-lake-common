@@ -343,6 +343,25 @@ fn publish_names_the_branch_ticket_in_the_mrs_it_opens() {
 }
 
 #[test]
+fn publish_names_no_ticket_in_the_mrs_of_a_repo_without_ticket_ids() {
+    let w = World::new("publish-no-ticket");
+    let config = w.f.root.join("repos.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let table = "[repos.swan-lake]\n";
+    assert!(text.contains(table), "{text}");
+    let text = text.replace(table, &format!("{table}ticket_ids = false\n"));
+    fs::write(&config, text).unwrap();
+    w.git(&w.common, &["branch", "-m", "sl-0349-mr-id"]);
+    w.git(&w.consumer, &["branch", "-m", "sl-0349-mr-id"]);
+    stdout(&w.publish());
+    assert_eq!(w.mr("swan-lake-common", 1)["title"], "SL-349: common: c2");
+    let mr = w.mr("swan-lake", 1);
+    assert_eq!(mr["title"], "consumer: use c2");
+    let body = mr["body"].as_str().unwrap();
+    assert!(!body.to_lowercase().contains("sl-"), "{body}");
+}
+
+#[test]
 fn publish_takes_the_open_mr_the_forge_has_when_it_refuses_to_open_one() {
     let w = World::new("publish-exists");
     // Common's MR, opened meanwhile, is not in the list yet: the forge

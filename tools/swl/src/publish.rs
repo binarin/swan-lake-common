@@ -55,6 +55,8 @@ pub(crate) struct Branch {
     pub(crate) base_branch: String,
     /// The local ref of the base, e.g. `origin/master`.
     pub(crate) base_ref: String,
+    /// The ticket that the MR's title and body name.
+    pub(crate) ticket: Option<String>,
     /// The branch on origin is already at `head`.
     pub(crate) pushed: bool,
     /// The branch is on origin.
@@ -125,6 +127,7 @@ fn branch_at(c: &Checkout, name: String, base: &str) -> Result<Branch> {
         );
     }
     Ok(Branch {
+        ticket: ticket_in(&name),
         name,
         head,
         base_branch: base_branch(base).to_string(),
@@ -568,22 +571,31 @@ pub(crate) fn title_and_body(c: &Checkout, b: &Branch, extra: &str) -> Result<(S
     let range = format!("{}..HEAD", b.base_ref);
     let subjects = git(&c.dir, &["log", "--reverse", "--format=%s", &range])?;
     let subjects: Vec<&str> = subjects.lines().collect();
-    Ok(compose_title_and_body(&b.name, &subjects, extra))
+    Ok(compose_title_and_body(
+        &b.name,
+        b.ticket.as_deref(),
+        &subjects,
+        extra,
+    ))
 }
 
 /// The MR title and body for `branch` with commit `subjects`, oldest
-/// first. A ticket ID in the branch name ([`ticket_in`]), written as
-/// `SL-349`, prefixes the title unless the subject names it already
+/// first. The `ticket` (as [`ticket_in`] gives it), written as `SL-349`,
+/// prefixes the title unless the subject names it already
 /// ([`names_ticket`]), and is a `Ticket:` line before the subjects in the
 /// body.
-fn compose_title_and_body(branch: &str, subjects: &[&str], extra: &str) -> (String, String) {
-    let ticket = ticket_in(branch);
+fn compose_title_and_body(
+    branch: &str,
+    ticket: Option<&str>,
+    subjects: &[&str],
+    extra: &str,
+) -> (String, String) {
     let subject = subjects
         .first()
         .map(|s| s.to_string())
         .unwrap_or_else(|| branch.to_string());
     let mut body = String::new();
-    let title = match &ticket {
+    let title = match ticket {
         Some(ticket) => {
             let id = ticket.to_uppercase();
             body.push_str(&format!("Ticket: {id}\n\n"));
@@ -947,6 +959,9 @@ pub fn run(
             }
         }
         let mut branch = publishable(checkout, base)?;
+        if !config.ticket_ids(repo) {
+            branch.ticket = None;
+        }
         if let Some(w) = behind_warning(&branch.name, &checkout.dir, base) {
             report.section(&checkout.name);
             report.warn(format!("warning: {w}"));
@@ -1020,6 +1035,9 @@ pub fn run(
 
     // Again, now that the lock's commit may be on top.
     let mut consumer_branch = publishable(target, config.base_for(consumer))?;
+    if !config.ticket_ids(consumer) {
+        consumer_branch.ticket = None;
+    }
     if let Some(info) = consumer_agit {
         consumer_branch.pushed = info.head_sha == consumer_branch.head;
         consumer_branch.agit = Some(info);
@@ -1087,7 +1105,8 @@ mod tests {
 
     #[test]
     fn title_and_body_name_the_branch_ticket_without_zero_padding() {
-        let (title, body) = compose_title_and_body("sl-0349-foo", &["swl: a", "swl: b"], "");
+        let (title, body) =
+            compose_title_and_body("sl-0349-foo", Some("sl-349"), &["swl: a", "swl: b"], "");
         assert_eq!(title, "SL-349: swl: a");
         assert_eq!(
             body,
@@ -1097,7 +1116,7 @@ mod tests {
 
     #[test]
     fn title_and_body_are_the_commits_alone_without_a_ticket() {
-        let (title, body) = compose_title_and_body("feature", &["swl: a"], "");
+        let (title, body) = compose_title_and_body("feature", None, &["swl: a"], "");
         assert_eq!(title, "swl: a");
         assert_eq!(body, "- swl: a\n\nOpened by swl.\n");
     }
@@ -1114,7 +1133,8 @@ mod tests {
             "foo: bar (sl-00349)",
             "x (SL-3490, SL-349)",
         ] {
-            let (title, body) = compose_title_and_body("sl-0349-foo", &[subject], "");
+            let (title, body) =
+                compose_title_and_body("sl-0349-foo", Some("sl-349"), &[subject], "");
             assert_eq!(title, subject);
             assert!(body.starts_with("Ticket: SL-349\n"), "{body}");
         }
@@ -1127,14 +1147,14 @@ mod tests {
             "xSL-349",
             "x SL-349a",
         ] {
-            let (title, _) = compose_title_and_body("sl-0349-foo", &[subject], "");
+            let (title, _) = compose_title_and_body("sl-0349-foo", Some("sl-349"), &[subject], "");
             assert_eq!(title, format!("SL-349: {subject}"));
         }
     }
 
     #[test]
     fn title_falls_back_to_the_branch() {
-        let (title, _) = compose_title_and_body("sl-0007-x", &[], "");
+        let (title, _) = compose_title_and_body("sl-0007-x", Some("sl-7"), &[], "");
         assert_eq!(title, "sl-0007-x");
     }
 }
