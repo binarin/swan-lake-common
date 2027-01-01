@@ -629,9 +629,9 @@ let
         substituteInPlace "$out/bin/pi" \
           --replace-fail 'exec "${piPatched}/libexec/pi/pi"' \
             "exec \"$out/libexec/pi/pi\""
-        # pi-web-access reads web-search.json from $XDG_CONFIG_HOME/pi/ unless
-        # PI_CODING_AGENT_DIR is set, so set it to pi's own default dir, where
-        # the home module merges web-search.json.
+        # pi-web-access prefers $XDG_CONFIG_HOME/pi/ when XDG_CONFIG_HOME is
+        # set; pin it to ~/.pi/agent, where the home module merges
+        # web-search.json.
         agentDirExport='export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"'
         wrapProgram "$out/bin/pi" \
           --run "$agentDirExport" \

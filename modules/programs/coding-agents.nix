@@ -150,10 +150,9 @@
 
         swanLake.pi.agentJsonOverrides."settings.json".overrides = piSettings;
 
-        # pi-web-access's search providers. The file stays writable for
-        # /curator; a saved provider would override searchRouting, so it is
-        # deleted. Every Pi host needs a DeepSeek key: a missing key is a
-        # configuration error, not a fallback condition.
+        # pi-web-access's search providers. A saved provider would override
+        # searchRouting, so it is deleted. A missing DeepSeek key fails the
+        # search instead of falling back (it is not in fallbackOn).
         swanLake.pi.agentJsonOverrides."web-search.json" = {
           overrides = {
             webSearch.allowedProviders = [
