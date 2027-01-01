@@ -557,12 +557,14 @@ fn link_makes_the_mr_wait_for_common_and_for_the_mr_below() {
     );
     s.f.api
         .set_pr("swan-lake", 7, "open", "above", &above, None);
-    s.f.api.set_pr_base("swan-lake", 7, "sl-0010-x");
+    s.f.api.set_pr_base("swan-lake", 7, "gone");
     failed(
         &s.ci(&s.f.root, &["link", "swan-lake#7"], &env),
         1,
-        "targets sl-0010-x",
+        "targets gone, which has no open MR",
     );
+    s.f.api.set_pr_base("swan-lake", 7, "sl-0010-x");
+    stdout(&s.ci(&s.f.root, &["link", "swan-lake#7"], &env));
     assert_eq!(
         s.dependencies("swan-lake#7"),
         [
