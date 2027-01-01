@@ -23,9 +23,8 @@
     sops-nix.url = "github:binarin/sops-nix/swan-lake-current";
     sops-nix.inputs.nixpkgs.follows = "nixpkgs";
 
-    # Unused: the package is in modules/binarin/emacs/_niri-awareness. Kept
-    # until swl check lets an MR remove a root input, since nix drops an
-    # undeclared input from flake.lock on its own.
+    # Unused (the package lives in modules/binarin/emacs/_niri-awareness);
+    # remove once swl check allows an MR to drop a root input from flake.lock.
     emacs-niri-awareness.url = "github:binarin/emacs-niri-awareness";
     emacs-niri-awareness.flake = false;
 

@@ -7,17 +7,17 @@ In a tabbed column only the active tile is visible; the other tiles report
 false. Reduced from binarin/niri@8845282c, rebased onto v26.12, which
 computes tile_pos_in_workspace_view itself.
 ---
- niri-ipc/src/lib.rs     | 9 +++++++++
+ niri-ipc/src/lib.rs     | 6 ++++++
  src/ipc/client.rs       | 1 +
- src/layout/scrolling.rs | 4 ++++
+ src/layout/scrolling.rs | 3 +++
  src/layout/tile.rs      | 1 +
- 4 files changed, 15 insertions(+)
+ 4 files changed, 11 insertions(+)
 
 diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
 index c4ba9e55..d716179d 100644
 --- a/niri-ipc/src/lib.rs
 +++ b/niri-ipc/src/lib.rs
-@@ -1739,6 +1739,15 @@ pub struct WindowLayout {
+@@ -1739,6 +1739,12 @@ pub struct WindowLayout {
      ///
      /// This is the same "workspace view" as in gradients' `relative-to` in the niri config.
      pub tile_pos_in_workspace_view: Option<(f64, f64)>,
@@ -26,9 +26,6 @@ index c4ba9e55..d716179d 100644
 +    /// For columns in [`ColumnDisplay::Tabbed`] mode, only the active tile is visible;
 +    /// all other tiles in the column are hidden. In [`ColumnDisplay::Normal`] mode,
 +    /// all tiles in the column are visible.
-+    ///
-+    /// This field is `false` when the window is in a tabbed column and is not the
-+    /// active (focused) tile. It is `true` in all other cases.
 +    pub is_visible_in_column: bool,
      /// Location of the window's visual geometry within its tile.
      ///
@@ -58,11 +55,10 @@ index 045722b5..cafb899f 100644
  
                  col.tiles()
                      .enumerate()
-@@ -2508,6 +2510,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+@@ -2508,6 +2510,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                              // Our indices are 1-based, consistent with the actions.
                              pos_in_scrolling_layout: Some((col_idx + 1, tile_idx + 1)),
                              tile_pos_in_workspace_view: Some(pos.into()),
-+                            // In tabbed columns, only the active tile is visible.
 +                            is_visible_in_column: !is_tabbed || tile_idx == active_idx,
                              ..tile.ipc_layout_template()
                          };

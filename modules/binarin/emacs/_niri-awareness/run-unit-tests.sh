@@ -4,9 +4,7 @@
 # Usage:
 #   ./run-unit-tests.sh
 #
-# This loads niri-rpc.el, niri-frame.el, niri-frame-visible.el and all
-# three test files, then runs every ert test tagged with :unit or listed
-# in the hardcoded unit-test name list.
+# This loads the three sources and test files and runs the tests in the list below.
 #
 # Unlike integration-tests.sh, this does NOT start niri or Emacs daemon.
 
@@ -100,7 +98,5 @@ emacs --batch --eval "
       (unless (ert-test-boundp name)
         (message \"no such test: %s\" name)
         (kill-emacs 1)))
-    ;; Exits non-zero when any test failed: plain (ert ...) does not
-    ;; signal failures in batch mode.
     (ert-run-tests-batch-and-exit (cons 'member names))))
 " 2>&1

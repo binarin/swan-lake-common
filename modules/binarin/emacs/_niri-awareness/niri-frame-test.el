@@ -14,9 +14,8 @@
 
 (defvar niri-frame-test-mapping-timeout 10.0
   "Seconds to wait for niri to report a frame's window.
-The waits return as soon as the condition holds; the bound only
-matters on a loaded machine (nested niri with software rendering
-took up to 1.35 s at 3x CPU oversubscription).")
+Generous because a nested niri with software rendering is slow on a
+loaded machine.")
 
 (defun niri-frame-test--setup ()
   "Connect to niri, enable frame tracking, and wait for initial mapping."
@@ -191,9 +190,9 @@ Return that title, or nil."
 (ert-deftest niri-frame-title-follows-buffer ()
   "The window title niri sees keeps following buffer switches after enable.
 
-Regression test: enable used to set the `title' parameter on every
-frame, which on PGTK overrides the name computed from
-`frame-title-format' and froze the window title."
+On PGTK a `title' parameter overrides the name from
+`frame-title-format', so enable must not set one on frames without
+an explicit name."
   (niri-frame-test--setup)
   (let* ((frame (selected-frame))
          (prev (window-buffer (frame-selected-window frame)))

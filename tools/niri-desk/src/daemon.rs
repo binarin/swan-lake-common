@@ -169,9 +169,8 @@ pub fn run(
     }
 }
 
-/// The next event niri-ipc can decode. A newer niri sends events this
-/// niri-ipc does not know; they are skipped, not taken for the end of the
-/// stream.
+/// Reads the next event niri-ipc can decode, logging and skipping events from a
+/// newer niri that it does not know.
 fn next_event(read_event: &mut impl FnMut() -> io::Result<Event>) -> io::Result<Event> {
     loop {
         match read_event() {

@@ -43,8 +43,7 @@ which only our niri patch (~modules/niri/is-visible-in-column.patch~)
 provides, to see hidden tabs of tabbed columns.
 
 The package lives in ~modules/binarin/emacs/_niri-awareness~ and is built
-into every ~my-emacs*~ package from there. Edit it in place, as any other
-part of this repository.
+into every ~my-emacs*~ package from there.
 
 Unit tests (no niri needed):
 
@@ -61,11 +60,8 @@ session and an Emacs inside it, so they run by hand, not in CI:
     ./integration-tests.sh
 #+end_src
 
-The script's header lists its options: a single test (~--test NAME~),
-keeping niri and Emacs running for exploration (~--keep-running~, then
-~--reuse-running~ or ~emacsclient -s niri-frame-test~). Results go to
-~test-results/<test>/~ (~result~, ~messages~, ~warnings~); the exit code
-is 0 only when every test passed.
+The script's header lists its options (a single test, keeping niri and
+Emacs running for exploration). Per-test results go to ~test-results/~.
 
 ** tramp-rpc
 

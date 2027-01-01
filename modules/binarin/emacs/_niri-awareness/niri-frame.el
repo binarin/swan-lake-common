@@ -427,7 +427,7 @@ suffix, but that's invisible and harmless)."
   ;; so frame-title-format takes over again.
   (dolist (frame (frame-list))
     (when (or (frame-parameter frame 'explicit-name)
-              ;; a `title' left behind by older versions of enable
+              ;; a `title' set by an older niri-frame-enable earlier in this session
               (niri-frame--frame-id-decode (frame-parameter frame 'title)))
       (set-frame-parameter frame 'title nil)))
 
