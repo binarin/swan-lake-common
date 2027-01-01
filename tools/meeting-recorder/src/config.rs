@@ -57,7 +57,7 @@ pub struct Transcriber {
 impl Default for Transcriber {
     fn default() -> Self {
         Self {
-            url: "https://llm-runner.lynx-lizard.ts.net".into(),
+            url: "https://marchosias.sl.binarin.info".into(),
             model: "whisper-large-v3-turbo".into(),
             languages: vec!["en".into()],
             project_languages: BTreeMap::new(),
