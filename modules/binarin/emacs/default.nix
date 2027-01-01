@@ -108,7 +108,7 @@ in
               (epkgs.melpaBuild {
                 pname = "niri-rpc";
                 version = "0.0.0";
-                src = inputs.emacs-niri-awareness;
+                src = ./_niri-awareness;
               })
               (epkgs.melpaBuild {
                 pname = "tramp-rpc";

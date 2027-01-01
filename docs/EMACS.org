@@ -36,31 +36,36 @@ In ~/personal-workspace/emacs
 
 ** Emacs niri awareness
 
-Custom package to give emacs more insigth into niri state - the
+Custom package to give emacs more insight into niri state - the
 primary function is the ability to determine the factual emacs frame
-visibility. Note that this also depends on a custom niri patch that's
-applied within this configuration to work properly.
+visibility. It relies on ~is_visible_in_column~ in niri's window layouts,
+which only our niri patch (~modules/niri/is-visible-in-column.patch~)
+provides, to see hidden tabs of tabbed columns.
 
-Checked out in ~/personal-workspace/emacs-niri-awareness.
+The package lives in ~modules/binarin/emacs/_niri-awareness~ and is built
+into every ~my-emacs*~ package from there. Edit it in place, as any other
+part of this repository.
 
-As the remote repo is fully controlled by me, it's not pinned to a
-commit in .nix files - only in ~flake.lock~. And whatever ~HEAD~ of
-the remote repo is, it's good for me personally.
-
-Can be freely edited/pushed.
-
-When changes are made in that repo, it MUST be pushed upstream. The
-flake input is configured to track ~master~ of that repo, so the only
-way to pull the new changes in is pushing and re-locking onto the new revision with:
+Unit tests (no niri needed):
 
 #+begin_src sh
-  nix flake update emacs-niri-awareness
+  nix build -L .#legacyPackages.x86_64-linux.tests.emacs-niri-awareness
 #+end_src
 
-Then the output of the following command MUST have the expected git commit id:
+The integration tests start a nested niri inside the running Wayland
+session and an Emacs inside it, so they run by hand, not in CI:
+
 #+begin_src sh
-  nix flake metadata --json | jq '.locks.nodes.["emacs-niri-awareness"].locked.rev'
+  cd modules/binarin/emacs/_niri-awareness
+  NIRI_BIN=$(nix build --no-link --print-out-paths .#configured-pkgs.x86_64-linux.nixos.niri-patched)/bin/niri \
+    ./integration-tests.sh
 #+end_src
+
+The script's header lists its options: a single test (~--test NAME~),
+keeping niri and Emacs running for exploration (~--keep-running~, then
+~--reuse-running~ or ~emacsclient -s niri-frame-test~). Results go to
+~test-results/<test>/~ (~result~, ~messages~, ~warnings~); the exit code
+is 0 only when every test passed.
 
 ** tramp-rpc
 
