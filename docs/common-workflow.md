@@ -21,4 +21,7 @@ swl runs this workflow; `tools/swl/README.md` is its reference:
   matching its lock, or follows `common`.
 - Each push to zwanenzang's `master` refreshes common's MR "update zwanenzang".
   `swl bump` moves all of common's inputs forward, as one MR of common.
-- Experiments are started and abandoned with `swl experiment`.
+- Experiments are branches `experiment/<name>` of common, started and abandoned
+  with `swl experiment`. Each push to common's `master` is merged into them, and
+  a push to one refreshes the "update common-next" MR of each consumer that
+  runs it.

@@ -318,7 +318,7 @@ const ABANDON: &str = "swl-experiment-abandon-common-next";
 #[test]
 fn start_opt_in_opt_out_and_abandon_over_reruns() {
     let t = T::new("experiment-start");
-    let branch = "sl-0147-exp";
+    let branch = "experiment/exp";
     let next = "swan-lake-next/nixos-26.11";
     let u05 = t.commit("NixOS/nixpkgs", "nixos-26.05", "26.05");
     t.f.git(
@@ -363,7 +363,16 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
     // not pushed yet.
     let work = t.f.root.join("work");
     fs::create_dir_all(&work).unwrap();
-    stdout(&t.f.swl(&work, &["start", "SL-0147-exp", "swan-lake-common"]));
+    stdout(&t.f.swl(
+        &work,
+        &[
+            "start",
+            "SL-0147-exp",
+            "swan-lake-common",
+            "--branch",
+            branch,
+        ],
+    ));
     let ws = work.join("SL-0147-exp");
     let checkout = ws.join("swan-lake-common");
     fs::write(checkout.join("exp.txt"), "e2").unwrap();
@@ -376,9 +385,16 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
         t.experiment(&args, false)
     };
 
-    // Refused before anything is written: an unknown machine, a labelled
-    // input that swan-lake does not declare.
+    // Refused before anything is written: a branch outside `experiment/`, an
+    // unknown machine, a labelled input that swan-lake does not declare.
     let refs = t.refs();
+    t.f.git(&checkout, &["checkout", "-qb", "sl-0147-exp"]);
+    failed(
+        &start(&["beta"]),
+        2,
+        "an experiment's branch is named experiment/<name>, not sl-0147-exp",
+    );
+    t.f.git(&checkout, &["checkout", "-q", branch]);
     failed(
         &start(&["beta", "omega"]),
         2,
@@ -497,14 +513,14 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
         "{log}"
     );
     // Another branch now finds the slot taken.
-    t.f.git(&checkout, &["checkout", "-qb", "sl-0147-other"]);
+    t.f.git(&checkout, &["checkout", "-qb", "experiment/other"]);
     fs::write(checkout.join("exp.txt"), "o1").unwrap();
     t.f.git(&checkout, &["commit", "-qam", "o1"]);
     failed(
         &start(&[]),
         2,
         &format!(
-            "swan-lake's common-next is not idle: it runs {branch}; start sl-0147-other in \
+            "swan-lake's common-next is not idle: it runs {branch}; start experiment/other in \
              another slot, swl experiment start swan-lake --input common-next-<label>"
         ),
     );
@@ -583,7 +599,7 @@ fn start_opt_in_opt_out_and_abandon_over_reruns() {
             "└─ 3. delete, once no base lock references them: {branch}, binarin/nixpkgs {next}\n"
         ),
         "would close swan-lake-common#1 without merging it".to_string(),
-        "would push swan-lake's abandonment of sl-0147-exp".to_string(),
+        "would push swan-lake's abandonment of experiment/exp".to_string(),
     ] {
         assert!(log.contains(&want), "{want:?} in\n{log}");
     }
@@ -694,7 +710,7 @@ const IDLE: &str = r#"{
 #[test]
 fn an_experiment_in_a_slot_that_follows_common() {
     let t = T::new("experiment-follows");
-    let branch = "sl-0753-exp";
+    let branch = "experiment/follows";
     let u05 = t.commit("NixOS/nixpkgs", "nixos-26.05", "26.05");
     let fork = "swan-lake-current/nixos-26.05";
     let c1 = t.common("master", None, fork, &u05, "value.txt", "c1");
@@ -713,7 +729,16 @@ fn an_experiment_in_a_slot_that_follows_common() {
     assert_eq!(edge("master"), json!(["common"]));
     let work = t.f.root.join("work");
     fs::create_dir_all(&work).unwrap();
-    stdout(&t.f.swl(&work, &["start", "SL-0753-exp", "swan-lake-common"]));
+    stdout(&t.f.swl(
+        &work,
+        &[
+            "start",
+            "SL-0753-exp",
+            "swan-lake-common",
+            "--branch",
+            branch,
+        ],
+    ));
     let w = work.join("SL-0753-exp").display().to_string();
     let start = |extra: &[&str]| {
         let mut args = vec!["start", "swan-lake", "--workspace", &w];
@@ -797,7 +822,7 @@ fn an_experiment_in_a_slot_that_follows_common() {
     let refs = t.refs();
     let log = stdout(&t.experiment(&["abandon", "--dry-run"], false));
     assert!(
-        log.contains("would push swan-lake's abandonment of sl-0753-exp"),
+        log.contains("would push swan-lake's abandonment of experiment/follows"),
         "{log}"
     );
     assert_eq!(t.refs(), refs);
@@ -838,8 +863,8 @@ fn an_experiment_in_a_slot_that_follows_common() {
 #[test]
 fn abandon_closes_an_open_start_mr_and_its_branch() {
     let t = T::new("experiment-abandon-start");
-    let branch = "sl-0147-early";
-    let other = "sl-0147-later";
+    let branch = "experiment/early";
+    let other = "experiment/later";
     let next = "swan-lake-next/nixos-26.11";
     t.common(
         "master",
@@ -864,7 +889,16 @@ fn abandon_closes_an_open_start_mr_and_its_branch() {
     t.f.follow_pull_refs(COMMON);
     let work = t.f.root.join("work");
     fs::create_dir_all(&work).unwrap();
-    stdout(&t.f.swl(&work, &["start", "SL-0147-early", "swan-lake-common"]));
+    stdout(&t.f.swl(
+        &work,
+        &[
+            "start",
+            "SL-0147-early",
+            "swan-lake-common",
+            "--branch",
+            branch,
+        ],
+    ));
     let ws = work.join("SL-0147-early");
     let checkout = ws.join("swan-lake-common");
     fs::write(checkout.join("exp.txt"), "x1").unwrap();
@@ -983,7 +1017,7 @@ const SWAN_LAKE_SET: &str = r#"{
 #[test]
 fn start_opens_common_mr_only_with_its_guard() {
     let t = T::new("experiment-start-guard");
-    let branch = "sl-0147-guard";
+    let branch = "experiment/guard";
     t.common(
         "master",
         None,
@@ -1007,8 +1041,8 @@ fn start_opens_common_mr_only_with_its_guard() {
         .as_str()
         .unwrap()
         .to_string();
-    lock["nodes"][&key]["original"]["ref"] = "sl-0147-other".into();
-    lock["nodes"][&key]["locked"]["ref"] = "sl-0147-other".into();
+    lock["nodes"][&key]["original"]["ref"] = "experiment/other".into();
+    lock["nodes"][&key]["locked"]["ref"] = "experiment/other".into();
     fs::write(
         dir.join("flake.lock"),
         serde_json::to_string_pretty(&lock).unwrap() + "\n",
@@ -1016,7 +1050,7 @@ fn start_opens_common_mr_only_with_its_guard() {
     .unwrap();
     t.f.git(
         &dir,
-        &["commit", "-qam", "swl: start experiment sl-0147-other"],
+        &["commit", "-qam", "swl: start experiment experiment/other"],
     );
     t.f.git(
         &dir,
@@ -1028,7 +1062,16 @@ fn start_opens_common_mr_only_with_its_guard() {
     t.f.follow_pull_refs(COMMON);
     let work = t.f.root.join("work");
     fs::create_dir_all(&work).unwrap();
-    stdout(&t.f.swl(&work, &["start", "SL-0147-guard", "swan-lake-common"]));
+    stdout(&t.f.swl(
+        &work,
+        &[
+            "start",
+            "SL-0147-guard",
+            "swan-lake-common",
+            "--branch",
+            branch,
+        ],
+    ));
     let ws = work.join("SL-0147-guard");
     let checkout = ws.join("swan-lake-common");
     fs::write(checkout.join("exp.txt"), "g1").unwrap();
@@ -1043,7 +1086,7 @@ fn start_opens_common_mr_only_with_its_guard() {
         &start(),
         2,
         &format!(
-            "swan-lake's {START} at {} starts sl-0147-other in common-next: abandon that one \
+            "swan-lake's {START} at {} starts experiment/other in common-next: abandon that one \
              first",
             short(&t.rev("swan-lake", START))
         ),

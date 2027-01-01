@@ -29,7 +29,9 @@ each one merges unchanged:
 
 Each push to common's `master` also refreshes one MR per consumer, "update
 common", which moves that consumer to it. Nothing waits for it; when it is
-red, the consumer does not work with common's `master` yet.
+red, the consumer does not work with common's `master` yet. A running
+[experiment](#experiments) gets the same push merged into its branch, and has
+an MR of its own, "update common-next".
 
 A change of one repo is one MR. A change of zwanenzang lands first. Each push
 to its `master` refreshes one MR of common, "update zwanenzang", in the same
@@ -81,8 +83,9 @@ swl ci lock-check                         # flake.lock's entry of common is what
 swl ci link                               # the MR depends on the common MR that it locks
 swl ci override --by <user>...            # the label override-checks: an MR's failed required checks pass
 swl ci rerun-landing swan-lake            # on common's master: the landing checks that waited for it
-swl ci start-updates swan-lake            # on a master: start the named repos' update MRs
-swl ci update-common                      # in a consumer: its "update common" MR, refreshed
+swl ci start-updates swan-lake            # in an upstream's CI: start the named repos' update MRs
+swl ci update-common                      # in a consumer: its "update common" and "update common-next" MRs, refreshed
+swl ci merge-experiments                  # on common's master: merge it into the experiment/* branches
 swl ci update-zwanenzang                  # in common: its "update zwanenzang" MR, refreshed
 swl ci log swan-lake#12 [JOB] [--full]    # why CI failed, from anywhere
 
@@ -580,10 +583,10 @@ when the deadline came while a row waited for nobody.
 
 A consumer's CI runs these. The job gets swl from the forge, at the commit of
 common that the checkout locks when that is in common's `master`, else at
-`master`. For `swl ci link`, `swl ci override`, `swl ci update-common` and
-`swl ci update-zwanenzang`, whose jobs have a token, it is always
-`ref=master`. `--refresh` makes nix ask the forge for the branch each time;
-otherwise it reuses an answer for up to an hour.
+`master`. For `swl ci link`, `swl ci override`, `swl ci update-common`,
+`swl ci update-zwanenzang` and `swl ci merge-experiments`, whose jobs have a
+token, it is always `ref=master`. `--refresh` makes nix ask the forge for the
+branch each time; otherwise it reuses an answer for up to an hour.
 
 ```sh
 forge=https://forgejo.lynx-lizard.ts.net
@@ -737,14 +740,16 @@ MR numbers and jobs; run it by hand with `SWL_LOG=debug` to see the errors.
 
 Starts a workflow on each repo's `master`: `update-zwanenzang.yaml` in common,
 `update-common.yaml` in the others. Common's `consumers.yaml` runs it for the
-consumers on each push to `master`, and zwanenzang's `update-common.yaml` for
-common. It takes the same login as `rerun-landing`, and its output is as fit
-for a public log. A repo without the workflow is a warning. When one cannot be
-started, the others still are, and the exit status is 1.
+consumers on each push to `master`, its `experiments.yaml` on each push to an
+`experiment/*` branch, and zwanenzang's `update-common.yaml` for common. It
+takes the same login as `rerun-landing`, and its output is as fit for a public
+log. A repo without the workflow is a warning. When one cannot be started, the
+others still are, and the exit status is 1.
 
-### `swl ci update-common [<consumer>] [--dry-run]`
+### `swl ci update-common [<consumer>] [--dry-run] [--timeout <s>] [--interval <s>]`
 
-Refreshes the consumer's "update common" MR. The consumer's
+Refreshes the consumer's "update common" MR, and one "update common-next" MR
+for each experiment that it runs. The consumer's
 `update-common.yaml` runs it, with a swl from common's `master`, and can also
 be started by hand on the forge's Actions page. It needs `SWL_FORGE_TOKEN`
 (scopes `write:repository`, `write:issue`) and git's identity in the
@@ -760,6 +765,40 @@ It leaves alone a branch with any other commit, such as a fix of the consumer,
 until its MR has merged or the branch is deleted. The command's own commit is
 one that comes out the same, message and files, when it is made again from its
 parent.
+
+An experiment's input, `common-next` or `common-next-<label>`, gets the same on
+a branch `update-<input>`, at the tip of the branch that it is declared at. As
+`swl check` reads that branch from GitHub, the push waits until the mirror has
+the commit, up to `--timeout` seconds. When the experiment ends (the input is
+idle, or common no longer has the branch), its MR is closed and its branch
+deleted. The MRs are independent: each is done whatever becomes of the others,
+and the exit status is 2 when one failed.
+
+### `swl ci merge-experiments [--dry-run]`
+
+Merges common's `master` into each `experiment/*` branch that lacks it, and
+pushes the merge, never by force. Common's `experiments.yaml` runs it on each
+push to `master`. It needs `SWL_FORGE_TOKEN`, whose user may push to those
+branches, and git's identity, but no checkout.
+
+`flake.lock` is merged by root input, never as text:
+
+- an input that one side changed is taken from that side;
+- one that both changed is the experiment's if the experiment changed its
+  declaration to one unlike `master`'s, else `master`'s;
+- nix then locks the merged `flake.nix` from that, which settles nested inputs
+  and `follows`.
+
+Any other conflict, `flake.nix` included, leaves the branch as it is, and so
+does a branch that moved meanwhile. Each is a warning, with the files of a
+conflict; the other experiments are still merged, and the exit status is 1.
+
+After a conflict, merge `master` into that branch by hand, and look at the
+inputs in `flake.lock` that both sides changed: git's text merge may combine one
+side's declaration with the other's commit without a conflict. `nix flake lock
+--override-input <input> <flake ref at the commit>` puts one right.
+
+A branch that `master` contains, such as one that has landed, is left alone.
 
 ### `swl ci update-zwanenzang [--dry-run] [--timeout <s>] [--interval <s>]`
 
@@ -853,7 +892,7 @@ moving the inputs again; any other stops the run, to be merged by hand. The
 branch only moves forward.
 
 The owner merges the MR. The consumers follow with their "update common" MRs
-([`swl ci update-common`](#swl-ci-update-common-consumer---dry-run)) or their
+([`swl ci update-common`](#swl-ci-update-common-consumer---dry-run---timeout-s---interval-s)) or their
 next change of common. For new upstream versions, move the forks first:
 `swl fork set --auto --apply`, then `swl bump`.
 
@@ -866,14 +905,14 @@ swl bump: common
 
 ## Experiments
 
-An experiment runs a branch of common on some machines before it lands, for
-example with new versions of its inputs. The consumer has a second input of
-common for it, the slot `common-next` (or `common-next-<label>`), idle as
-`common-next.follows = "common"`. While the experiment runs, the slot is
-declared at the branch, and the machines on it are the lines
-`<machine> = "common-next"` of the consumer's `common-sets.toml`. The
-branch's own inputs may point at the forks' `swan-lake-next/<X>` branches
-(see [Forks](#forks)).
+An experiment runs a branch of common, `experiment/<name>`, on some machines
+before it lands, for example with new versions of its inputs. The consumer has
+a second input of common for it, the slot `common-next` (or
+`common-next-<label>`), idle as `common-next.follows = "common"`. While the
+experiment runs, the slot is declared at the branch, and the machines on it are
+the lines `<machine> = "common-next"` of the consumer's `common-sets.toml`. The
+branch's own inputs may point at the forks' `swan-lake-next/<X>` branches (see
+[Forks](#forks)).
 
 Each command reads the state afresh, does what it can, and stops at the first
 step it cannot do, saying who it waits for (see [Exit
@@ -883,15 +922,18 @@ write, and writes nothing.
 
 The branch holds only its input declarations, its `flake.lock` and merges of
 master. A fix for what the new versions break goes to master, written so that
-it works with both (a version check, an option probe), and master is then
-merged into the branch: `swl publish` refuses local work on an experiment's
-branch. `swl ls` lists the experiments that are behind common. To build or
-inspect one, join it: `swl start swan-lake-common#<MR>`.
+it works with both (a version check, an option probe): `swl publish` refuses
+local work on an experiment's branch. CI merges each push to master into the
+branch ([`swl ci merge-experiments`](#swl-ci-merge-experiments---dry-run)), and
+keeps the consumer's "update common-next" MR at the branch's tip. `swl ls` lists
+the experiments that are behind common. To build or inspect one, join it:
+`swl start swan-lake-common#<MR>`.
 
 ### `swl experiment start <consumer> [<machine>...] [--input common-next-<label>]`
 
 In a workspace whose common checkout is on the experiment's branch, clean and
-with commits that master lacks:
+with commits that master lacks (`swl start NAME swan-lake-common --branch
+experiment/<name>` makes one):
 
 1. It checks that the slot is idle or runs this branch already. A slot that
    runs another experiment is refused, and so are an input that `flake.nix`
@@ -917,9 +959,9 @@ An experiment that works lands with the merge button:
 1. `swl fork promote origin/<branch>` creates or moves the forks'
    `swan-lake-current/<X>` branches to what the experiment locks.
 2. On the branch, declare those inputs at `swan-lake-current/<X>` again and
-   relock them; merge master when it is behind. Push the branch with git.
-   Until then its MR passes `swl check`, which refuses `swan-lake-next…` only
-   on master, after a merge.
+   relock them; if CI could not merge master, merge it. Push the branch with
+   git. Until then its MR passes `swl check`, which refuses `swan-lake-next…`
+   only on master, after a merge.
 3. Mark common's MR ready, and merge it.
 4. An MR of the consumer moves `common` to the merged commit, restores
    `common-next.follows = "common"`, and puts the machines back on `common`.
@@ -1310,7 +1352,8 @@ it needs fj only for its login (`fj auth login`), the token for
   usable login they refuse before anything is pushed. Dry runs need none.
 - **CI** reads common anonymously, so common and zwanenzang must be public.
   `ci link`, `ci override`, `ci rerun-landing`, `ci start-updates`, `ci
-  update-common` and `ci update-zwanenzang` take a token from `SWL_FORGE_TOKEN`.
+  update-common`, `ci update-zwanenzang` and `ci merge-experiments` take a
+  token from `SWL_FORGE_TOKEN`.
 
 The token goes to curl on stdin, and to git in the environment, never on a
 command line or into the output.

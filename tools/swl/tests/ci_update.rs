@@ -56,16 +56,53 @@ impl World {
             repo: "swan-lake-common",
             input: "zwanenzang",
         };
-        w.mirror();
+        w.mirror("zwanenzang");
         w
     }
 
-    /// GitHub gets what the forge has of zwanenzang.
-    fn mirror(&self) {
-        let github = self.f.root.join("github/binarin/zwanenzang.git");
+    /// Swan-lake runs common's `branch` as its `common-next`; without one the
+    /// slot is idle.
+    fn run_experiment(&self, branch: Option<&str>) {
+        let dir = self.f.clone_elsewhere("swan-lake", "slot");
+        let next = match branch {
+            Some(b) => format!("url = \"github:binarin/swan-lake-common/{b}\""),
+            None => "follows = \"common\"".into(),
+        };
+        let flake = format!(
+            "{{\n  inputs.common.url = \"github:binarin/swan-lake-common/master\";\n  \
+             inputs.common-next.{next};\n  outputs = _: {{ }};\n}}\n"
+        );
+        fs::write(dir.join("flake.nix"), flake).unwrap();
+        self.f.lock(&dir);
+        self.f
+            .git(&dir, &["commit", "-qam", &format!("slot: {branch:?}")]);
+        self.f.git(&dir, &["push", "-q", "origin", "HEAD:master"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `update-common` with GitHub's mirror.
+    fn update_mirrored(&self) -> Output {
+        let github = format!("file://{}", self.f.root.join("github").display());
+        self.ci(
+            &["update-common", "--timeout", "0", "--interval", "1"],
+            &[("SWL_GITHUB_GIT", &github)],
+        )
+    }
+
+    fn locked_next(&self, rev: &str) -> String {
+        let lock = self.git(&["show", &format!("{rev}:flake.lock")]);
+        let lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
+        let key = lock["nodes"]["root"]["inputs"]["common-next"].as_str();
+        let node = &lock["nodes"][key.unwrap()];
+        node["locked"]["rev"].as_str().unwrap().into()
+    }
+
+    /// GitHub gets what the forge has of `repo`.
+    fn mirror(&self, repo: &str) {
+        let github = self.f.root.join(format!("github/binarin/{repo}.git"));
         fs::create_dir_all(&github).unwrap();
         self.f.git(&github, &["init", "-q", "--bare"]);
-        let forge = self.f.forge_repo("zwanenzang").display().to_string();
+        let forge = self.f.forge_repo(repo).display().to_string();
         self.f.git(
             &github,
             &["fetch", "-q", &forge, "+refs/heads/*:refs/heads/*"],
@@ -268,7 +305,7 @@ fn update_zwanenzang_waits_until_github_has_the_commit() {
     let out = thread::scope(|t| {
         let run = t.spawn(|| w.update_zwanenzang("600"));
         thread::sleep(Duration::from_secs(2));
-        w.mirror();
+        w.mirror("zwanenzang");
         run.join().unwrap()
     });
     assert!(out.status.success(), "{}", text(&out));
@@ -286,7 +323,7 @@ fn update_zwanenzang_waits_until_github_has_the_commit() {
 
     // The next commit replaces this one, in the same MR.
     let z3 = w.f.commit_on_forge("zwanenzang", "master", "z3");
-    w.mirror();
+    w.mirror("zwanenzang");
     stdout(&w.update_zwanenzang("0"));
     assert_eq!(w.locked(BRANCH), z3);
     assert_eq!(
@@ -299,6 +336,75 @@ fn update_zwanenzang_waits_until_github_has_the_commit() {
     stdout(&w.update_zwanenzang("0"));
     assert_eq!(w.mr(1), Some(("closed".into(), title)));
     assert!(w.mr(2).is_none());
+}
+
+#[test]
+fn a_running_experiment_has_an_mr_of_its_own() {
+    const NEXT: &str = "update-common-next";
+    const EXPERIMENT: &str = "experiment/x";
+    let w = World::new("update-common-next");
+    w.f.commit_on_forge("swan-lake-common", EXPERIMENT, "e1");
+    w.run_experiment(Some(EXPERIMENT));
+    w.mirror("swan-lake-common");
+    stdout(&w.update_mirrored());
+    assert!(w.mr(1).is_none());
+
+    // The mirror lags: the MR of common comes all the same.
+    let c2 = w.f.commit_on_forge("swan-lake-common", "master", "c2");
+    let e2 = w.f.commit_on_forge("swan-lake-common", EXPERIMENT, "e2");
+    let out = w.update_mirrored();
+    failed(&out, 2, &format!("does not have {}", &e2[..12]));
+    assert_eq!(w.locked(BRANCH), c2);
+    assert_eq!(w.mr(1).unwrap().1, "flake.lock: update common");
+    assert!(w.mr(2).is_none());
+
+    w.mirror("swan-lake-common");
+    stdout(&w.update_mirrored());
+    let open = Some(("open".into(), "flake.lock: update common-next".into()));
+    assert_eq!(w.mr(2), open);
+    assert_eq!(w.locked_next(NEXT), e2);
+    assert_eq!(w.locked(NEXT), w.locked("master"));
+    assert_eq!(
+        w.git(&["log", "--format=%s", &format!("master..{NEXT}")]),
+        format!("flake.lock: common-next at {}", &e2[..12])
+    );
+
+    // Somebody works on the MR of common; the experiment goes on.
+    w.git(&["update-ref", "refs/heads/update-common", NEXT]);
+    let e3 = w.f.commit_on_forge("swan-lake-common", EXPERIMENT, "e3");
+    w.mirror("swan-lake-common");
+    let out = w.update_mirrored();
+    assert!(text(&out).contains("not this command's"), "{}", text(&out));
+    assert!(out.status.success());
+    assert_eq!(w.locked_next(NEXT), e3);
+    assert_eq!(w.mr(2), open);
+    assert!(w.mr(3).is_none());
+
+    // The experiment ends: first its branch, then the consumer's slot.
+    w.f.git(
+        &w.f.forge_repo("swan-lake-common"),
+        &["update-ref", "-d", &format!("refs/heads/{EXPERIMENT}")],
+    );
+    let out = stdout(&w.update_mirrored());
+    assert!(out.contains("has no experiment/x any more"), "{out}");
+    assert_eq!(w.mr(2).unwrap().0, "closed");
+    assert_eq!(w.git(&["branch", "--list", NEXT]), "");
+    assert_eq!(w.mr(1).unwrap().0, "open");
+    w.run_experiment(None);
+    stdout(&w.update_mirrored());
+
+    // Another one in the same slot.
+    w.f.commit_on_forge("swan-lake-common", "experiment/y", "y1");
+    w.run_experiment(Some("experiment/y"));
+    let y2 =
+        w.f.commit_on_forge("swan-lake-common", "experiment/y", "y2");
+    w.mirror("swan-lake-common");
+    stdout(&w.update_mirrored());
+    assert_eq!(w.locked_next(NEXT), y2);
+    assert_eq!(w.mr(3).unwrap().0, "open");
+    w.run_experiment(None);
+    stdout(&w.update_mirrored());
+    assert_eq!(w.mr(3).unwrap().0, "closed");
 }
 
 #[test]
