@@ -108,7 +108,7 @@ in
               (epkgs.melpaBuild {
                 pname = "niri-rpc";
                 version = "0.0.0";
-                src = inputs.emacs-niri-awareness;
+                src = ./_niri-awareness;
               })
               (epkgs.melpaBuild {
                 pname = "tramp-rpc";
@@ -233,6 +233,18 @@ in
           tramp-rpc-server
           ;
       };
+
+      # emacs-niri-awareness's unit tests; its integration tests need a
+      # running niri (docs/EMACS.org).
+      tests.emacs-niri-awareness =
+        pkgs.runCommand "emacs-niri-awareness-tests"
+          {
+            nativeBuildInputs = [ pkgs.bleeding.emacs-nox ];
+          }
+          ''
+            HOME=$TMPDIR bash ${./_niri-awareness}/run-unit-tests.sh
+            touch $out
+          '';
 
       devShells.emacs-test = emacsPkgs.mkShell {
         name = "emacs-test-devshell";

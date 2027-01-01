@@ -4,26 +4,18 @@
   ...
 }:
 {
-  # niri from unstable with two patches, beside nixpkgs' niri: the compositor
-  # of the niri module below, and the niri that the home modules' scripts run
-  # `niri msg` with, so they speak its IPC.
+  # niri from unstable, beside nixpkgs' niri: the compositor of the niri
+  # module below, and the niri that the home modules' scripts run `niri msg`
+  # with, so they speak its IPC.
+  #
+  # The patch adds `is_visible_in_column` to the IPC window layout, which
+  # emacs-niri-awareness needs to tell a hidden tab of a tabbed column from a
+  # visible window; upstream has no such field.
   flake.overlays.niri-patched =
     final: prev:
     lib.optionalAttrs (prev ? bleeding) {
-      # from unstable to get 26.04
       niri-patched = final.bleeding.niri.overrideAttrs (prevAttrs: {
-        patches = prevAttrs.patches ++ [
-          # my experimental patch for tile coords exposure
-          (final.fetchpatch {
-            url = "https://github.com/binarin/niri/commit/8845282c78d1c2742c0adf53bdfadbf5d87e503d.patch";
-            hash = "sha256-qQ8CPDIHUzX5cGAsdTiyC3vSjyfyDYjOROQ0K9NgZRg=";
-          })
-          # https://github.com/niri-wm/niri/pull/3910
-          (final.fetchpatch {
-            url = "https://github.com/niri-wm/niri/commit/164c9575cdb37ee8e57951eea7dac3ce957579c2.patch";
-            hash = "sha256-at6S/DeGwdhsJ+zicSFezE71/KbiNo8FMTsZ6hVYN9c=";
-          })
-        ];
+        patches = prevAttrs.patches or [ ] ++ [ ./is-visible-in-column.patch ];
       });
     };
 

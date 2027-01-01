@@ -3,6 +3,7 @@
 //! project, desk and pin requests on a unix socket.
 
 use std::collections::HashSet;
+use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,7 +129,7 @@ pub fn run(
     let mut initial_config = true;
     let mut dynamic_binds_file = dynamic_binds_file.map(DynamicBindsFile::new);
     loop {
-        let event = read_event().context("reading niri's event stream")?;
+        let event = next_event(&mut read_event).context("reading niri's event stream")?;
         if let Event::ConfigLoaded { failed } = event {
             if initial_config {
                 initial_config = false;
@@ -164,6 +165,21 @@ pub fn run(
             && let Err(e) = file.update(binds)
         {
             log::error!("{e:#}");
+        }
+    }
+}
+
+/// Reads the next event niri-ipc can decode, logging and skipping events from a
+/// newer niri that it does not know.
+fn next_event(read_event: &mut impl FnMut() -> io::Result<Event>) -> io::Result<Event> {
+    loop {
+        match read_event() {
+            // niri-ipc reports a line serde cannot decode as InvalidData; the
+            // end of the stream comes as UnexpectedEof.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                log::warn!("skipping an event from niri that niri-ipc cannot decode: {e}");
+            }
+            other => return other,
         }
     }
 }
@@ -404,5 +420,36 @@ impl Daemon {
             Err(e) => log::warn!("running {}: {e}", self.kanshictl),
             Ok(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Events as niri-ipc's `read_events` returns them for these lines.
+    fn reader(lines: &[&str]) -> impl FnMut() -> io::Result<Event> {
+        let mut lines: Vec<String> = lines.iter().rev().map(|l| l.to_string()).collect();
+        move || {
+            let line = lines.pop().unwrap_or_default();
+            Ok(serde_json::from_str(&line)?)
+        }
+    }
+
+    #[test]
+    fn next_event_skips_events_it_cannot_decode() {
+        let mut read = reader(&[
+            r#"{"SomeFutureEvent":{"enabled":true}}"#,
+            r#"{"ConfigLoaded":{"failed":false}}"#,
+        ]);
+        let event = next_event(&mut read).unwrap();
+        assert!(matches!(event, Event::ConfigLoaded { failed: false }));
+    }
+
+    #[test]
+    fn next_event_ends_at_the_end_of_the_stream() {
+        let mut read = reader(&[r#"{"SomeFutureEvent":{}}"#]);
+        let err = next_event(&mut read).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

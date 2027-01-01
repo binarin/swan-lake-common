@@ -198,6 +198,7 @@ impl DeskAction {
             },
             DeskAction::FocusWorkspace { workspace } => Action::FocusWorkspace {
                 reference: name(workspace),
+                skip_animation: false,
             },
             DeskAction::FocusMonitor { output } => Action::FocusMonitor {
                 output: output.clone(),
@@ -319,6 +320,7 @@ pub mod tests {
                 scale: 1.0,
                 transform: Transform::Normal,
             }),
+            max_bpc: None,
         }
     }
 
