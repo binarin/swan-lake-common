@@ -175,6 +175,67 @@ explicit name, so checking `name' alone misses it."
       (delete-frame new-frame)))
   (niri-frame-test--teardown))
 
+(defun niri-frame-test--wait-for-niri-title (frame substring timeout)
+  "Wait up to TIMEOUT s until niri reports FRAME's window title containing SUBSTRING.
+Return that title, or nil."
+  (let ((start (float-time)) title)
+    (while (and (< (- (float-time) start) timeout)
+                (not (and (setq title
+                                (let* ((id (niri-frame-niri-id frame))
+                                       (win (and id (niri-rpc-window-by-id id))))
+                                  (and win (niri-rpc-window-title win))))
+                          (string-search substring title))))
+      (accept-process-output niri-rpc--async-process 0.1))
+    (and title (string-search substring title) title)))
+
+(ert-deftest niri-frame-title-follows-buffer ()
+  "The window title niri sees keeps following buffer switches after enable.
+
+Regression test: enable used to set the `title' parameter on every
+frame, which on PGTK overrides the name computed from
+`frame-title-format' and froze the window title."
+  (niri-frame-test--setup)
+  (let* ((frame (selected-frame))
+         (prev (window-buffer (frame-selected-window frame)))
+         (buf (get-buffer-create "niri-frame-test-follow")))
+    (unwind-protect
+        (progn
+          (should (niri-frame-niri-id frame))
+          (with-selected-frame frame (switch-to-buffer buf))
+          (force-mode-line-update t)
+          (redisplay t)
+          (let ((title (niri-frame-test--wait-for-niri-title
+                        frame "niri-frame-test-follow"
+                        niri-frame-test-mapping-timeout)))
+            (should title)
+            (should (equal (niri-frame--frame-id-decode title) (frame-id frame)))))
+      (with-selected-frame frame (switch-to-buffer prev))
+      (kill-buffer buf)))
+  (niri-frame-test--teardown))
+
+(ert-deftest niri-frame-new-unnamed-frame-mapped ()
+  "A new frame without an explicit name gets mapped and follows its buffer."
+  (niri-frame-test--setup)
+  (sit-for 0.1)
+  (let* ((buf (get-buffer-create "niri-frame-test-unnamed"))
+         (new-frame (make-frame)))
+    (unwind-protect
+        (progn
+          (niri-frame-test--wait-for-mapping niri-frame-test-mapping-timeout)
+          (should (niri-frame-niri-id new-frame))
+          (should-not (frame-parameter new-frame 'title))
+          (with-selected-frame new-frame (switch-to-buffer buf))
+          (force-mode-line-update t)
+          (redisplay t)
+          (let ((title (niri-frame-test--wait-for-niri-title
+                        new-frame "niri-frame-test-unnamed"
+                        niri-frame-test-mapping-timeout)))
+            (should title)
+            (should (equal (niri-frame--frame-id-decode title) (frame-id new-frame)))))
+      (delete-frame new-frame)
+      (kill-buffer buf)))
+  (niri-frame-test--teardown))
+
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ;; Tests: Frame deletion cleanup
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -349,6 +410,8 @@ parsing by a shell script."
                  "niri-frame-title-has-zws-encoding"
                  "niri-frame-new-frame-mapped"
                  "niri-frame-new-frame-pending-then-mapped"
+                 "niri-frame-title-follows-buffer"
+                 "niri-frame-new-unnamed-frame-mapped"
                  "niri-frame-delete-clears-mappings"
                  "niri-frame-explicit-name-has-encoding"
                  "niri-frame-explicit-name-clear-removes-encoding-via-title"

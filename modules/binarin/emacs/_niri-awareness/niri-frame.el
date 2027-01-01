@@ -209,6 +209,27 @@ comes from `frame-title-format')."
        (concat clean-name
                (niri-frame--frame-id-encode (frame-id frame)))))))
 
+(defun niri-frame--push-title (frame)
+  "Make FRAME's Wayland title carry the frame-id encoding now.
+
+Frames with an explicit name get `title' = name + encoding (see
+`niri-frame--after-modify-frame-params').  Frames without one must
+not get a `title' parameter: on PGTK `title' overrides the name that
+`frame-title-format' produces, which would freeze the window title
+\(buffer switches would no longer show up in niri).  For them, let
+redisplay recompute the name from `frame-title-format' (which has
+the suffix), then set and clear `title' once so the toolkit is told
+the current name even if redisplay considered it unchanged (e.g. it
+was computed before the GTK widget existed)."
+  (if (frame-parameter frame 'explicit-name)
+      (niri-frame--inject-title-suffix-on-frame frame)
+    (force-mode-line-update t)
+    (redisplay t)
+    (let ((name (frame-parameter frame 'name)))
+      (when (and name (not (frame-parameter frame 'title)))
+        (set-frame-parameter frame 'title name))
+      (set-frame-parameter frame 'title nil))))
+
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ;;; Frame creation / deletion hooks
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -231,13 +252,10 @@ can reliably set the Wayland title.
 If niri connection has died, disable tracking silently."
   (when niri-frame--enabled
     (if (niri-frame--connection-alive-p)
-        (let* ((raw-name (or (frame-parameter frame 'name) ""))
-               (clean-name (niri-frame--strip-encoding raw-name))
-               (encoded (concat clean-name
-                                (niri-frame--frame-id-encode (frame-id frame)))))
-          ;; Set title to trigger x_set_title on the now-existing
-          ;; GTK widget.  This sends the encoding to niri via Wayland.
-          (set-frame-parameter frame 'title encoded)
+        (progn
+          ;; Push the title to the now-existing GTK widget.  This
+          ;; sends the encoding to niri via Wayland.
+          (niri-frame--push-title frame)
           ;; Flush pending GDK events so niri sees the title
           (sit-for 0))
       ;; Connection lost — disable tracking.
@@ -366,18 +384,12 @@ Requires that `niri-rpc-connect' has been called first."
   (add-hook 'delete-frame-functions #'niri-frame--on-frame-deleted)
   (add-hook 'niri-rpc-event-hook #'niri-frame--on-niri-event)
 
-  ;; 4. Force Wayland title update on ALL existing frames.
-  ;;    Set title = effective-name + encoding for every frame.
-  ;;    This triggers x_set_title on PGTK which pushes the encoded
-  ;;    title to niri immediately.  Future name changes (buffer
-  ;;    switches, etc.) update the Wayland title via x_set_name
-  ;;    with frame-title-format which already includes the suffix.
+  ;; 4. Push the encoded title of ALL existing frames to niri now.
+  ;;    Future name changes (buffer switches, etc.) update the
+  ;;    Wayland title via x_set_name with frame-title-format, which
+  ;;    already includes the suffix; only explicit names use `title'.
   (dolist (frame (frame-list))
-    (let* ((raw-name (or (frame-parameter frame 'name) ""))
-           (clean-name (niri-frame--strip-encoding raw-name))
-           (encoded (concat clean-name
-                            (niri-frame--frame-id-encode (frame-id frame)))))
-      (set-frame-parameter frame 'title encoded)))
+    (niri-frame--push-title frame))
   ;; Flush pending GDK/Wayland events so niri sees our title updates
   (sit-for 0)
 
@@ -414,7 +426,9 @@ suffix, but that's invisible and harmless)."
   ;; Clear title overrides on frames with explicit names
   ;; so frame-title-format takes over again.
   (dolist (frame (frame-list))
-    (when (frame-parameter frame 'explicit-name)
+    (when (or (frame-parameter frame 'explicit-name)
+              ;; a `title' left behind by older versions of enable
+              (niri-frame--frame-id-decode (frame-parameter frame 'title)))
       (set-frame-parameter frame 'title nil)))
 
   ;; Clear mappings
