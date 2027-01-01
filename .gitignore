@@ -3,3 +3,4 @@ result-*
 .direnv
 *.elc
 /.envrc.local
+__pycache__/
