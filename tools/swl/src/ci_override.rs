@@ -2,9 +2,9 @@
 //! commit it had when a trusted user added the label [`LABEL`]. For a
 //! `pull_request_target` job on `labeled`.
 //!
-//! The forge makes the event, so its label, sender and head commit are not
-//! the MR author's to choose. The names of the checks are: they are printed
-//! on one line, and as code in the comment.
+//! The label, sender and head commit come from the forge's event, so the MR's
+//! author cannot forge them. The author does choose the names of the checks,
+//! so those are printed on one line, and as code in the comment.
 
 use std::process::ExitCode;
 
@@ -36,7 +36,7 @@ struct Labeled {
 impl Labeled {
     /// `None` for an event that adds no label.
     fn from_event(repo: &str, event: &Value) -> Result<Option<Self>> {
-        // Forgejo's name for it, and the one that workflows use.
+        // Forgejo sends `label_updated`; workflows call it `labeled`.
         let action = event["action"].as_str();
         if !matches!(action, Some("label_updated" | "labeled")) {
             return Ok(None);

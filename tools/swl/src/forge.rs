@@ -696,8 +696,8 @@ fn status_checks_at(get: Get, path: &str) -> Result<Option<Vec<StatusCheck>>> {
     }
 }
 
-/// Each status of the commit `sha`, page by page (up to 20 pages);
-/// [`read_status_checks`] reads the first 30.
+/// Each status of the commit `sha`; [`read_status_checks`] gets only the
+/// first page.
 fn read_all_status_checks(get: Get, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
     let mut out = Vec::new();
     for page in 1..=20 {
@@ -1474,7 +1474,7 @@ impl ForgeReader {
         self.found(read_commit_sha(&|p| self.get(p), repo, rev))
     }
 
-    /// Each status of a commit, however many there are.
+    /// Each status of a commit, up to 20 pages of them.
     pub fn all_status_checks(&self, repo: &str, sha: &str) -> Result<Vec<StatusCheck>> {
         self.found(read_all_status_checks(&|p| self.get(p), repo, sha))?
             .with_context(|| self.missing(repo, &format!("commit {sha}")))
@@ -1651,7 +1651,6 @@ impl FjWriter {
         }
     }
 
-    /// Gives the check `context` of the commit `sha` the status `success`.
     pub fn pass_check(&self, repo: &str, sha: &str, context: &str, why: &str) -> Result<()> {
         let status = serde_json::json!({
             "context": context, "state": "success", "description": why,

@@ -581,7 +581,8 @@ A consumer's CI runs these. The job gets swl from the forge, at the commit of
 common that the checkout locks when that is in common's `master`, else at
 `master`. For `swl ci link`, `swl ci override` and `swl ci update-common`,
 whose jobs have a token, it is always `ref=master`. `--refresh` makes nix ask
-the forge for that branch, which it otherwise does once an hour.
+the forge for the branch each time; otherwise it reuses an answer for up to an
+hour.
 
 ```sh
 forge=https://forgejo.lynx-lizard.ts.net
@@ -698,9 +699,8 @@ merge. The label has to exist in the repo.
   there passes only when every check that it matches does, so each failed one
   is overridden under its own name.
 - Checks that are pending or not reported yet stay as they are.
-- It holds for the commit that the MR had when the label was added. The next
-  commit has to pass its checks, and a label whose MR has moved on meanwhile
-  is refused.
+- It holds only for the commit that the MR had when the label was added. If
+  the MR has moved on by the time the job runs, the override is refused.
 - Conflicts, drafts and open dependencies still block the MR.
 
 A comment says what was overridden, or why nothing was, and the label is

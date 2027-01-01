@@ -32,7 +32,6 @@ pub fn ci_event() -> Result<(String, Value)> {
     Ok((repo, event))
 }
 
-/// The MR that the CI job runs for.
 fn mr_of_event() -> Result<MrRef> {
     let (repo, event) = ci_event().context("no MR named, and none from CI")?;
     let number = event
