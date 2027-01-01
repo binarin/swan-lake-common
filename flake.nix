@@ -50,6 +50,11 @@
     impermanence.inputs.nixpkgs.follows = "nixpkgs";
     impermanence.inputs.home-manager.follows = "home-manager";
 
+    preservation.url = "github:binarin/preservation/swan-lake-current";
+
+    lanzaboote.url = "github:binarin/lanzaboote/swan-lake-current";
+    lanzaboote.inputs.nixpkgs.follows = "nixpkgs";
+
     nixos-hardware.url = "github:binarin/nixos-hardware/swan-lake-current";
 
     nix-index-database.url = "github:binarin/nix-index-database/swan-lake-current";
