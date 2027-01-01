@@ -667,8 +667,11 @@ fn read_commit_status(get: Get, repo: &str, sha: &str) -> Result<Option<CiState>
 }
 
 fn read_status_checks(get: Get, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
-    let path = format!("repos/{}/commits/{sha}/status", slug(repo));
-    let answer = get(&path)?;
+    status_checks_at(get, &format!("repos/{}/commits/{sha}/status", slug(repo)))
+}
+
+fn status_checks_at(get: Get, path: &str) -> Result<Option<Vec<StatusCheck>>> {
+    let answer = get(path)?;
     match answer.code {
         200 => {
             let v: Value = serde_json::from_str(&answer.body)
@@ -689,8 +692,61 @@ fn read_status_checks(get: Get, repo: &str, sha: &str) -> Result<Option<Vec<Stat
             ))
         }
         404 => Ok(None),
-        _ => Err(http_error(&path, &answer)),
+        _ => Err(http_error(path, &answer)),
     }
+}
+
+/// Each status of the commit `sha`; [`read_status_checks`] gets only the
+/// first page.
+fn read_all_status_checks(get: Get, repo: &str, sha: &str) -> Result<Option<Vec<StatusCheck>>> {
+    let mut out = Vec::new();
+    for page in 1..=20 {
+        let path = format!(
+            "repos/{}/commits/{sha}/status?limit={OPEN_PAGE_LIMIT}&page={page}",
+            slug(repo)
+        );
+        let Some(checks) = status_checks_at(get, &path)? else {
+            return Ok(None);
+        };
+        let last = checks.len() < OPEN_PAGE_LIMIT;
+        out.extend(checks);
+        if last {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The patterns of the checks that an MR into `branch` needs, from `GET
+/// /repos/{owner}/{repo}/branches/{branch}`.
+fn read_required_checks(get: Get, repo: &str, branch: &str) -> Result<Option<Vec<String>>> {
+    let path = format!(
+        "repos/{}/branches/{}",
+        slug(repo),
+        encode_path(branch, true)
+    );
+    let answer = get(&path)?;
+    match answer.code {
+        200 => {}
+        404 => return Ok(None),
+        _ => return Err(http_error(&path, &answer)),
+    }
+    let v: Value =
+        serde_json::from_str(&answer.body).with_context(|| format!("GET {path}: not JSON"))?;
+    let enabled = v["enable_status_check"]
+        .as_bool()
+        .with_context(|| format!("GET {path}: no enable_status_check"))?;
+    let patterns = v["status_check_contexts"].as_array().into_iter().flatten();
+    let patterns: Vec<String> = patterns
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    Ok(Some(match (enabled, patterns.is_empty()) {
+        (false, _) => Vec::new(),
+        // Without a pattern Forgejo needs every check.
+        (true, true) => vec!["*".to_string()],
+        (true, false) => patterns,
+    }))
 }
 
 /// Pages of `GET /repos/{owner}/{repo}/pulls?state=open` hold this many MRs.
@@ -1418,6 +1474,19 @@ impl ForgeReader {
         self.found(read_commit_sha(&|p| self.get(p), repo, rev))
     }
 
+    /// Each status of a commit, up to 20 pages of them.
+    pub fn all_status_checks(&self, repo: &str, sha: &str) -> Result<Vec<StatusCheck>> {
+        self.found(read_all_status_checks(&|p| self.get(p), repo, sha))?
+            .with_context(|| self.missing(repo, &format!("commit {sha}")))
+    }
+
+    /// The patterns of the checks that an MR into `branch` needs; none when
+    /// the branch requires none.
+    pub fn required_checks(&self, repo: &str, branch: &str) -> Result<Vec<String>> {
+        self.found(read_required_checks(&|p| self.get(p), repo, branch))?
+            .with_context(|| self.missing(repo, &format!("branch {branch}")))
+    }
+
     /// What a 404 of `what` (`run 12`, `commit abc`) of `repo` means for
     /// this reader.
     pub fn missing(&self, repo: &str, what: &str) -> String {
@@ -1572,6 +1641,33 @@ impl FjWriter {
             (401, _) => bail!(LOGIN_REJECTED),
             (code, text) => bail!("POST {path}: {}", api_why(code, &text)),
         }
+    }
+
+    fn write(&self, method: &str, path: &str, body: &Value) -> Result<()> {
+        match self.send(method, path, Some(body))? {
+            (200 | 201 | 204, _) => Ok(()),
+            (401, _) => bail!(LOGIN_REJECTED),
+            (code, text) => bail!("{method} {path}: {}", api_why(code, &text)),
+        }
+    }
+
+    pub fn pass_check(&self, repo: &str, sha: &str, context: &str, why: &str) -> Result<()> {
+        let status = serde_json::json!({
+            "context": context, "state": "success", "description": why,
+        });
+        let path = format!("repos/{}/statuses/{sha}", slug(repo));
+        self.write("POST", &path, &status)
+    }
+
+    pub fn comment(&self, repo: &str, number: u64, text: &str) -> Result<()> {
+        let path = format!("repos/{}/issues/{number}/comments", slug(repo));
+        self.write("POST", &path, &serde_json::json!({ "body": text }))
+    }
+
+    pub fn remove_label(&self, repo: &str, number: u64, label: &str) -> Result<()> {
+        let label = encode_path(label, false);
+        let path = format!("repos/{}/issues/{number}/labels/{label}", slug(repo));
+        self.write("DELETE", &path, &serde_json::json!({}))
     }
 
     /// `PATCH /repos/{owner}/{repo}/pulls/{n}` with `fields`.

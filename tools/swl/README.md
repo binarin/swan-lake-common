@@ -79,6 +79,7 @@ swl ci snapshot                           # the commits for that, once for all j
 swl ci landing-check                      # common's master has the commit that the MR moves common to
 swl ci lock-check                         # flake.lock's entry of common is what its commit gives
 swl ci link                               # the MR depends on the common MR that it locks
+swl ci override --by <user>...            # the label override-checks: an MR's failed required checks pass
 swl ci rerun-landing swan-lake            # on common's master: the landing checks that waited for it
 swl ci start-updates swan-lake            # on common's master: the consumers' "update common" MRs
 swl ci update-common                      # in a consumer: that MR, refreshed
@@ -578,8 +579,10 @@ when the deadline came while a row waited for nobody.
 
 A consumer's CI runs these. The job gets swl from the forge, at the commit of
 common that the checkout locks when that is in common's `master`, else at
-`master`. For `swl ci link`, whose job has a token, it is always
-`ref=master`.
+`master`. For `swl ci link`, `swl ci override` and `swl ci update-common`,
+whose jobs have a token, it is always `ref=master`. `--refresh` makes nix ask
+the forge for the branch each time; otherwise it reuses an answer for up to an
+hour.
 
 ```sh
 forge=https://forgejo.lynx-lizard.ts.net
@@ -589,7 +592,7 @@ at='ref=master'
 if [ "$(curl -fsS "$forge/api/v1/repos/$common/compare/master...$rev" | jq .total_commits)" = 0 ]; then
   at="rev=$rev"
 fi
-nix run --no-write-lock-file "git+$forge/$common?$at&shallow=1#swl" -- ci env
+nix run --refresh --no-write-lock-file "git+$forge/$common?$at&shallow=1#swl" -- ci env
 ```
 
 ### `swl check [DIR] [--event mr|master] [--base REV]`
@@ -684,6 +687,27 @@ that branch's open MR, and the command exits 1, so that the job stays red
 until the MR is retargeted. It needs `SWL_FORGE_TOKEN`, whose user may write
 to the consumer's repo (scopes `write:issue`, `read:repository`), and no
 checkout: it reads the MR's `flake.lock` through the API, as data.
+
+### `swl ci override --by <user> [--by <user>]...`
+
+For a `pull_request_target` job on `labeled`. When one of the users that
+`--by` names adds the label `override-checks` to an MR, its failed required
+checks get the status `success`, "overridden by" that user, and the MR can
+merge. The label has to exist in the repo.
+
+- The required checks are those of the branch that the MR targets. A pattern
+  there passes only when every check that it matches does, so each failed one
+  is overridden under its own name.
+- Checks that are pending or not reported yet stay as they are.
+- It holds only for the commit that the MR had when the label was added. If
+  the MR has moved on by the time the job runs, the override is refused.
+- Conflicts, drafts and open dependencies still block the MR.
+
+A comment says what was overridden, or why nothing was, and the label is
+removed in either case, so that it can be added again. A refusal and a write
+that failed exit 1; the other writes are still done. It needs
+`SWL_FORGE_TOKEN`, whose user may write to the repo (scopes
+`write:repository`, `write:issue`), and no checkout.
 
 ### `swl ci rerun-landing <consumer>... [--dry-run]`
 
@@ -1272,8 +1296,8 @@ it needs fj only for its login (`fj auth login`), the token for
   `experiment abandon` closes one, `publish` sets dependencies. Without a
   usable login they refuse before anything is pushed. Dry runs need none.
 - **CI** reads common anonymously, so common and zwanenzang must be public.
-  `ci link`, `ci rerun-landing`, `ci start-updates` and `ci update-common` take
-  a token from `SWL_FORGE_TOKEN`.
+  `ci link`, `ci override`, `ci rerun-landing`, `ci start-updates` and `ci
+  update-common` take a token from `SWL_FORGE_TOKEN`.
 
 The token goes to curl on stdin, and to git in the environment, never on a
 command line or into the output.
@@ -1361,5 +1385,5 @@ mention exists.
 - The forge's lookup of a branch's MR answers with one MR of that name, for a
   name used again possibly an older one.
 - `ls` lists up to 20 pages of 50 open MRs per repo.
-- `swl ci rerun-landing`, the "update common" MRs and the dependencies between
-  MRs are tested against the tests' fake forge.
+- `swl ci rerun-landing`, `swl ci override`, the "update common" MRs and the
+  dependencies between MRs are tested against the tests' fake forge.

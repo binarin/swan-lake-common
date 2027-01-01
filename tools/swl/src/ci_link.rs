@@ -22,14 +22,18 @@ use crate::{
 
 const CMD: &str = "swl ci link";
 
-/// The MR that the CI job runs for: `GITHUB_REPOSITORY`, and the number in
-/// the event's payload.
-fn mr_of_event() -> Result<MrRef> {
-    let repo = env::var("GITHUB_REPOSITORY").context("no GITHUB_REPOSITORY; name the MR")?;
-    let repo = repo.rsplit('/').next().unwrap_or(&repo);
-    let path = env::var_os("GITHUB_EVENT_PATH").context("no GITHUB_EVENT_PATH; name the MR")?;
-    let event: Value = serde_json::from_str(&fs::read_to_string(&path)?)
+/// The CI job's repo, from `GITHUB_REPOSITORY`, and the payload of its event.
+pub fn ci_event() -> Result<(String, Value)> {
+    let repo = env::var("GITHUB_REPOSITORY").context("no GITHUB_REPOSITORY")?;
+    let repo = repo.rsplit('/').next().unwrap_or(&repo).to_string();
+    let path = env::var_os("GITHUB_EVENT_PATH").context("no GITHUB_EVENT_PATH")?;
+    let event = serde_json::from_str(&fs::read_to_string(&path)?)
         .with_context(|| format!("parsing {}", path.to_string_lossy()))?;
+    Ok((repo, event))
+}
+
+fn mr_of_event() -> Result<MrRef> {
+    let (repo, event) = ci_event().context("no MR named, and none from CI")?;
     let number = event
         .pointer("/pull_request/number")
         .and_then(Value::as_u64)
