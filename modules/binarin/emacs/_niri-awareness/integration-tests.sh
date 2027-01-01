@@ -75,7 +75,13 @@ fi
 
 # ── Clean previous results (always) ───────────────────────────────────
 
-rm -rf "$RESULTS_DIR"
+# A single-test run only replaces its own test's directory, so a
+# --reuse-running --test invocation doesn't wipe a batch run's results.
+if [[ -n "$TEST_NAME" ]]; then
+    rm -rf "${RESULTS_DIR:?}/$TEST_NAME"
+else
+    rm -rf "$RESULTS_DIR"
+fi
 mkdir -p "$RESULTS_DIR"
 
 # ── Niri startup (skip if --reuse-running) ───────────────────────────
@@ -277,14 +283,18 @@ if [[ -n "$TEST_NAME" ]]; then
           ;; Run setup → test → teardown.
           (funcall setup-fn)
           (unwind-protect
-              (let ((stats (ert test-name)))
-                (if (> (ert--stats-skipped stats) 0)
-                    (progn
-                      (with-temp-file results-file (insert \"SKIP\"))
-                      (format \"SKIP %s\" test-name))
-                  (progn
-                    (with-temp-file results-file (insert \"PASS\"))
-                    (format \"PASS %s\" test-name))))
+              ;; (intern ...): a string selector would be a regexp.
+              (let ((stats (ert (intern test-name))))
+                (cond
+                 ((> (ert-stats-completed-unexpected stats) 0)
+                  (with-temp-file results-file (insert \"FAIL (assertions)\"))
+                  (format \"FAIL %s (assertions)\" test-name))
+                 ((> (ert--stats-skipped stats) 0)
+                  (with-temp-file results-file (insert \"SKIP\"))
+                  (format \"SKIP %s\" test-name))
+                 (t
+                  (with-temp-file results-file (insert \"PASS\"))
+                  (format \"PASS %s\" test-name))))
             (funcall teardown-fn)))))
   (error
    (let ((results-dir \"$RESULTS_DIR\")
@@ -345,33 +355,6 @@ while IFS= read -r line; do
         *)         echo "  $line" ;;
     esac
 done <<< "$output"
-
-# ── Re-run flaky frame tests individually for reliability ────────────
-if [[ -z "$TEST_NAME" ]]; then
-    FLAKY_TESTS=(
-        niri-frame-new-frame-mapped
-        niri-frame-new-frame-pending-then-mapped
-        niri-frame-explicit-name-has-encoding
-        niri-frame-explicit-name-clear-removes-encoding-via-title
-    )
-    for test_name in "${FLAKY_TESTS[@]}"; do
-        # Skip if already passed in the batch run
-        result_file="$RESULTS_DIR/$test_name/result"
-        if [[ -f "$result_file" ]] && grep -q "^PASS$" "$result_file"; then
-            continue
-        fi
-        echo "  (retrying $test_name individually)"
-        "$0" --reuse-running --test "$test_name" || true
-    done
-    # Recalculate exit code from actual result files (retries may have fixed failures)
-    exit_code=0
-    for result_file in "$RESULTS_DIR"/*/result; do
-        if [[ -f "$result_file" ]] && grep -q "^FAIL" "$result_file"; then
-            exit_code=1
-            break
-        fi
-    done
-fi
 
 echo ""
 echo "Per-test results and logs saved to: $RESULTS_DIR"

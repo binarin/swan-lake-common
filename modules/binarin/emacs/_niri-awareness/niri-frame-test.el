@@ -12,6 +12,12 @@
 ;; Helpers
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+(defvar niri-frame-test-mapping-timeout 10.0
+  "Seconds to wait for niri to report a frame's window.
+The waits return as soon as the condition holds; the bound only
+matters on a loaded machine (nested niri with software rendering
+took up to 1.35 s at 3x CPU oversubscription).")
+
 (defun niri-frame-test--setup ()
   "Connect to niri, enable frame tracking, and wait for initial mapping."
   (niri-rpc-connect)
@@ -26,7 +32,7 @@
   ;; Wait for pending frames to become mapped (niri emits
   ;; WindowOpenedOrChanged when it sees our title changes)
   (let ((start (float-time)))
-    (while (and (< (- (float-time) start) 3.0)
+    (while (and (< (- (float-time) start) niri-frame-test-mapping-timeout)
                 (niri-frame-pending-frames))
       (accept-process-output niri-rpc--async-process 0.1))))
 
@@ -34,6 +40,15 @@
   "Disable frame tracking and disconnect from niri."
   (ignore-errors (niri-frame-disable))
   (ignore-errors (niri-rpc-disconnect)))
+
+(defun niri-frame-test--wayland-title (frame)
+  "Return the title FRAME's toplevel actually has on Wayland.
+On PGTK the `title' frame parameter overrides `name' (see
+`pgtk_set_name' in pgtkfns.c: \"Title overrides explicit name\"), and
+niri-frame puts the frame-id encoding into `title' for frames with an
+explicit name, so checking `name' alone misses it."
+  (or (frame-parameter frame 'title)
+      (frame-parameter frame 'name)))
 
 (defun niri-frame-test--wait-for-mapping (timeout)
   "Wait up to TIMEOUT seconds for all pending frames to be mapped."
@@ -103,7 +118,7 @@
 (ert-deftest niri-frame-title-has-zws-encoding ()
   "Test that the frame title contains zero-width encoding after enable."
   (niri-frame-test--setup)
-  (let ((title (frame-parameter (selected-frame) 'name)))
+  (let ((title (niri-frame-test--wayland-title (selected-frame))))
     (should title)
     ;; The title should end with zero-width characters encoding our frame-id
     (let ((id (niri-frame--frame-id-decode title)))
@@ -124,7 +139,7 @@
     (unwind-protect
         (progn
           ;; Wait for niri to emit WindowOpenedOrChanged and our hook to match
-          (niri-frame-test--wait-for-mapping 2.0)
+          (niri-frame-test--wait-for-mapping niri-frame-test-mapping-timeout)
           ;; After mapping, the frame should be in the mappings
           (let ((niri-id (niri-frame-niri-id new-frame)))
             (should niri-id)
@@ -132,7 +147,7 @@
             ;; The reverse lookup works
             (should (eq (niri-frame-get-frame niri-id) new-frame))
             ;; Title should contain zero-width encoding
-            (let ((title (frame-parameter new-frame 'name)))
+            (let ((title (niri-frame-test--wayland-title new-frame)))
               (should (niri-frame--frame-id-decode title))))
           ;; Total mapped frames should have increased
           (should (= (length (niri-frame-frames)) (1+ count-before))))
@@ -150,10 +165,10 @@
           (let ((pending (niri-frame-pending-frames)))
             (should (memq new-frame pending)))
           ;; The title should already have zero-width encoding
-          (let ((title (frame-parameter new-frame 'name)))
+          (let ((title (niri-frame-test--wayland-title new-frame)))
             (should (niri-frame--frame-id-decode title)))
           ;; After waiting, it should no longer be pending
-          (niri-frame-test--wait-for-mapping 2.0)
+          (niri-frame-test--wait-for-mapping niri-frame-test-mapping-timeout)
           (should-not (memq new-frame (niri-frame-pending-frames)))
           ;; And it should be in the mappings
           (should (niri-frame-niri-id new-frame)))
@@ -171,7 +186,7 @@
   (let ((new-frame (make-frame '((name . "niri-frame-test-delete"))))
         niri-id)
     ;; Wait for mapping
-    (niri-frame-test--wait-for-mapping 2.0)
+    (niri-frame-test--wait-for-mapping niri-frame-test-mapping-timeout)
     (setq niri-id (niri-frame-niri-id new-frame))
     (should niri-id)
     ;; Delete the frame
@@ -198,7 +213,7 @@ title parameter."
   (let* ((frame (selected-frame))
          (custom "My Custom Emacs Title"))
     (set-frame-parameter frame 'name custom)
-    (let ((title (frame-parameter frame 'name)))
+    (let ((title (niri-frame-test--wayland-title frame)))
       (should title)
       (let ((id (niri-frame--frame-id-decode title)))
         (should id)
@@ -214,11 +229,18 @@ from frame-title-format again."
   (sit-for 0.1)
   (let ((frame (selected-frame)))
     (set-frame-parameter frame 'name "temp")
-    (let ((title-with-name (frame-parameter frame 'name)))
+    (let ((title-with-name (niri-frame-test--wayland-title frame)))
       (should (niri-frame--frame-id-decode title-with-name)))
     ;; Clear name
     (set-frame-parameter frame 'name nil)
-    (let ((title-after (frame-parameter frame 'name)))
+    ;; The `title' override is gone ...
+    (should-not (frame-parameter frame 'title))
+    ;; ... and the implicit name is only recomputed from
+    ;; frame-title-format by redisplay (`gui_consider_frame_title');
+    ;; until then `name' is the bare app name ("Emacs").
+    (force-mode-line-update t)
+    (redisplay t)
+    (let ((title-after (niri-frame-test--wayland-title frame)))
       ;; After clearing name, frame-title-format provides the title
       ;; (which includes the encoding suffix)
       (should title-after)
@@ -296,7 +318,7 @@ from frame-title-format again."
   (niri-frame-test--setup)
   ;; A freshly deleted frame should have no mapping
   (let ((temp (make-frame '((name . "niri-frame-test-transient")))))
-    (niri-frame-test--wait-for-mapping 2.0)
+    (niri-frame-test--wait-for-mapping niri-frame-test-mapping-timeout)
     (delete-frame temp)
     (should-not (niri-frame-niri-id temp)))
   (niri-frame-test--teardown))
