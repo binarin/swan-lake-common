@@ -1,0 +1,42 @@
+# Keeps the running experiments, the branches experiment/<name>, up to date
+# (tools/swl/README.md, "Experiments"): a push to master is merged into each,
+# and a push to one refreshes the merge requests that move the consumers to it.
+#
+# The jobs have a token that may write, so they check out nothing: swl comes
+# from master.
+name: Experiments
+enable-email-notifications: true
+on:
+  push:
+    branches: [master, 'experiment/**']
+# A run waits for the one before it.
+concurrency:
+  group: experiments-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  merge:
+    name: merge master
+    if: github.ref == 'refs/heads/master'
+    runs-on: native
+    timeout-minutes: 60
+    steps:
+      # The log is public: do not set SWL_LOG.
+      - env:
+          SWL_FORGE_TOKEN: ${{ secrets.LANDING_BOT_TOKEN }}
+          GIT_AUTHOR_NAME: landing-bot
+          GIT_AUTHOR_EMAIL: landing-bot@forgejo.lynx-lizard.ts.net
+          GIT_COMMITTER_NAME: landing-bot
+          GIT_COMMITTER_EMAIL: landing-bot@forgejo.lynx-lizard.ts.net
+        # --refresh: nix otherwise reuses a master up to an hour old.
+        run: nix run --refresh "git+$GITHUB_SERVER_URL/binarin/swan-lake-common?ref=master&shallow=1#swl" -- ci merge-experiments
+  update:
+    name: start update-common
+    if: startsWith(github.ref, 'refs/heads/experiment/')
+    runs-on: native
+    timeout-minutes: 60
+    steps:
+      # The log is public: do not set SWL_LOG.
+      - env:
+          SWL_FORGE_TOKEN: ${{ secrets.LANDING_BOT_TOKEN }}
+        # --refresh: nix otherwise reuses a master up to an hour old.
+        run: nix run --refresh "git+$GITHUB_SERVER_URL/binarin/swan-lake-common?ref=master&shallow=1#swl" -- ci start-updates swan-lake nixos-config beaking-cove

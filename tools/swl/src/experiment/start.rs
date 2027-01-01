@@ -2,7 +2,8 @@
 //! state, does what it can, and stops at the first step it cannot do,
 //! saying what it waits for and for whom.
 //!
-//! From a workspace whose common checkout is on the experiment's branch:
+//! From a workspace whose common checkout is on the experiment's branch,
+//! `experiment/<name>`:
 //!
 //! 1. Checks, before anything is written: the consumer's input (`common-next`,
 //!    or `--input common-next-<label>`) is the idle slot (it follows `common`,
@@ -25,6 +26,7 @@ use std::{path::Path, process::ExitCode};
 use anyhow::{Result, anyhow, bail};
 
 use super::{
+    BRANCH_PREFIX,
     abandon_mr::SETS_FILE,
     consumer_mr::ConsumerMrs,
     machines::{Opt, set_machines},
@@ -118,9 +120,14 @@ pub fn run_start(
     publish::fetch_base(checkout, base)?;
     let b = publish::publishable(checkout, base)?;
     let branch = b.name.as_str();
-    if !valid_branch(branch) {
+    if !branch
+        .strip_prefix(BRANCH_PREFIX)
+        .is_some_and(|name| !name.is_empty())
+        || !valid_branch(branch)
+    {
         bail!(
-            "{}: {branch} is not an experiment's branch; check out a topic branch",
+            "{}: an experiment's branch is named {BRANCH_PREFIX}<name>, not {branch}: rename it \
+             (git branch -m {BRANCH_PREFIX}<name>), then rerun",
             checkout.name
         );
     }

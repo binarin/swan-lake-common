@@ -29,6 +29,10 @@ use crate::{
     pin_policy,
 };
 
+/// The prefix of an experiment's branch in common; CI merges master only into
+/// these.
+pub(crate) const BRANCH_PREFIX: &str = "experiment/";
+
 /// The branch of a consumer's start MR (`swl experiment start`) is this,
 /// then the input it retargets.
 pub(crate) const START_BRANCH_PREFIX: &str = "swl-experiment-start-";
@@ -284,7 +288,7 @@ impl UnderExperiment {
 /// experiment's branch holds only what swl writes, and fixes go to master.
 pub(crate) const FIX_ON_MASTER: &str = "an experiment's branch holds only what swl writes: make \
      the fix on master instead, in a workspace off master, conditional where the experiment's \
-     dependencies differ, and merge master into the experiment's branch";
+     dependencies differ; CI merges master into the experiment's branch";
 
 #[cfg(test)]
 mod tests {

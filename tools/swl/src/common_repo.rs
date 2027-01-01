@@ -93,9 +93,10 @@ impl CommonRepo {
     /// Its identity and dates come from the two commits, so that every job
     /// that makes it has the same commit.
     pub fn merge(&self, master: &str, locked: &str) -> Result<Option<String>> {
-        let Some(tree) = self.merge_tree(master, locked)? else {
+        let (tree, conflicts) = self.merge_tree(master, locked, master)?;
+        if !conflicts.is_empty() {
             return Ok(None);
-        };
+        }
         let times = git(
             &self.dir,
             &["log", "--no-walk", "--format=%ct", master, locked],
@@ -136,23 +137,37 @@ impl CommonRepo {
         Ok(Some(commit))
     }
 
-    fn merge_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>> {
+    /// The tree of the merge of `theirs` into `ours`, and the files in
+    /// conflict. `.gitattributes` is read from `attributes`.
+    pub fn merge_tree(
+        &self,
+        ours: &str,
+        theirs: &str,
+        attributes: &str,
+    ) -> Result<(String, Vec<String>)> {
         let mut cmd = own_config(command());
         cmd.arg("-C")
             .arg(&self.dir)
-            .args(git_args_with_attr_source(ours)?)
-            .args(["merge-tree", "--write-tree", "--no-messages", ours, theirs]);
+            .args(git_args_with_attr_source(attributes)?)
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                ours,
+                theirs,
+            ]);
         let out = crate::logging::output(&mut cmd).context("running git merge-tree")?;
-        match out.status.code() {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            )),
-            Some(1) => Ok(None),
-            _ => bail!(
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            bail!(
                 "git merge-tree {ours} {theirs} failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            );
         }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines().filter(|l| !l.is_empty()).map(str::to_string);
+        let tree = lines.next().context("git merge-tree printed no tree")?;
+        Ok((tree, lines.collect()))
     }
 
     pub fn ahead(&self, of: &str, tip: &str) -> Result<u64> {

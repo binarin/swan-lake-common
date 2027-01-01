@@ -5,6 +5,7 @@ mod cd;
 mod check;
 mod ci;
 mod ci_common;
+mod ci_experiments;
 mod ci_link;
 mod ci_log;
 mod ci_override;
@@ -28,6 +29,7 @@ mod hook;
 mod inherited_failure;
 mod lock;
 mod lock_change;
+mod lock_merge;
 mod lock_rules;
 mod logging;
 mod ls;
@@ -517,7 +519,7 @@ Exit status:
 #[derive(Subcommand)]
 enum ExperimentCommands {
     #[command(
-        about = "Start an experiment of the workspace's common branch in a consumer's idle slot",
+        about = "Start the workspace's common branch, experiment/<name>, in a consumer's idle slot",
         after_long_help = EXPERIMENT_AFTER_LONG_HELP
     )]
     Start {
@@ -780,12 +782,12 @@ Exit status:
         #[arg(
             required = true,
             value_name = "REPO",
-            help = "Repos whose update MR to refresh"
+            help = "Repos whose update MRs to refresh"
         )]
         repos: Vec<String>,
     },
     #[command(
-        about = "Refresh a consumer's MR that moves common to common's newest commit",
+        about = "Refresh a consumer's MRs that move common and its running experiments",
         after_long_help = "\
 Needs $SWL_FORGE_TOKEN. Commits with git's identity: GIT_AUTHOR_NAME and the like."
     )]
@@ -793,6 +795,34 @@ Needs $SWL_FORGE_TOKEN. Commits with git's identity: GIT_AUTHOR_NAME and the lik
         #[arg(help = "Consumer's repo name [default: the repo CI runs in]")]
         consumer: Option<String>,
         #[arg(long, help = "Print the changes, write nothing")]
+        dry_run: bool,
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_name = "SECONDS",
+            help = "Seconds to wait for GitHub's mirror to have an experiment's commit"
+        )]
+        timeout: u64,
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
+        interval: u64,
+    },
+    #[command(
+        about = "Merge common's master into the experiment/* branches that lack it",
+        after_long_help = "\
+Needs $SWL_FORGE_TOKEN. Commits with git's identity: GIT_AUTHOR_NAME and the like.
+
+Exit status:
+  0  done
+  1  an experiment was left as it is: a conflict, or a push that failed
+  2  error"
+    )]
+    MergeExperiments {
+        #[arg(long, help = "Print the merges, push nothing")]
         dry_run: bool,
     },
     #[command(
@@ -1466,11 +1496,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             command: CiCommands::StartUpdates { repos },
         } => return ci_update::start(&repos),
         Commands::Ci {
-            command: CiCommands::UpdateCommon { consumer, dry_run },
+            command:
+                CiCommands::UpdateCommon {
+                    consumer,
+                    dry_run,
+                    timeout,
+                    interval,
+                },
         } => {
-            let config = Config::load(config_flag)?;
-            return ci_update::update(&ci_update::COMMON, consumer, None, dry_run, &config);
+            let wait = ci_update::MirrorWait {
+                timeout: Duration::from_secs(timeout),
+                interval: Duration::from_secs(interval),
+            };
+            return ci_update::update_common(consumer, &wait, dry_run, &Config::load(config_flag)?);
         }
+        Commands::Ci {
+            command: CiCommands::MergeExperiments { dry_run },
+        } => return ci_experiments::run(dry_run),
         Commands::Ci {
             command:
                 CiCommands::UpdateZwanenzang {
@@ -1483,15 +1525,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 timeout: Duration::from_secs(timeout),
                 interval: Duration::from_secs(interval),
             };
-            let common = Some(consumers::COMMON_REPO.to_string());
-            let config = Config::load(config_flag)?;
-            return ci_update::update(
-                &ci_update::ZWANENZANG,
-                common,
-                Some(&wait),
-                dry_run,
-                &config,
-            );
+            return ci_update::update_zwanenzang(&wait, dry_run, &Config::load(config_flag)?);
         }
         Commands::Ci {
             command: CiCommands::Env { dir, snapshot },

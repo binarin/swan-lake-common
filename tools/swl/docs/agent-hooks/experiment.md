@@ -10,12 +10,12 @@ fj login, and exits 0 (2 on errors).
 
 ## Experiments
 
-An experiment is a branch of common that a consumer's base locks as a
-`common-next` input (or `common-next-<label>`), with its common MR into
-master as a draft. Machines opt in through the lines `<machine> = "<set>"`
-of the consumer's `common-sets.toml`. Each command is stateless and
-rerunnable: it reads the state, does what it can and stops at the first
-step it cannot do (exit 3 owner, 4 anyone, 5 nobody, 2 error).
+An experiment is a branch `experiment/<name>` of common that a consumer's
+base locks as a `common-next` input (or `common-next-<label>`), with its
+common MR into master as a draft. Machines opt in through the lines
+`<machine> = "<set>"` of the consumer's `common-sets.toml`. Each command is
+stateless and rerunnable: it reads the state, does what it can and stops at
+the first step it cannot do (exit 3 owner, 4 anyone, 5 nobody, 2 error).
 
 ```
 swl experiment start swan-lake [<machine>...] [--input common-next-<label>] --dry-run
@@ -25,16 +25,19 @@ swl experiment opt-out swan-lake <machine>... [--input <input>] --dry-run
 swl experiment abandon [<experiment>] --dry-run
 ```
 
-- `start` runs in a workspace whose common checkout is on a branch with
-  commits master lacks, and clean. A real run pushes the branch,
-  opens the consumer's MR retargeting its idle slot (`common-next`, declared
-  as `common` or following it) to the branch with the machines set, then
-  common's draft MR. A slot already running another experiment is
-  refused, naming `--input common-next-<label>`.
+- `start` runs in a workspace whose common checkout is on a branch
+  `experiment/<name>` with commits master lacks, and clean (`swl start
+  <NAME> swan-lake-common --branch experiment/<name>`). A real run pushes
+  the branch, opens the consumer's MR retargeting its idle slot
+  (`common-next`, declared as `common` or following it) to the branch with
+  the machines set, then common's draft MR. A slot already running another
+  experiment is refused, naming `--input common-next-<label>`.
 - `opt-in`/`opt-out` move machines onto the running experiment or back to
   common, by an MR of `common-sets.toml` alone.
-- A running experiment follows master by hand: the owner merges master into
-  its branch. `swl ls` shows one that is behind common.
+- CI merges each push to master into the `experiment/*` branches, and keeps
+  an MR "flake.lock: update common-next" per consumer that runs one. On a
+  conflict it leaves the branch and mails the owner, who merges master by
+  hand. `swl ls` shows an experiment that is behind common.
 - One that works lands by the merge button: the owner promotes its fork
   branches (`swl fork promote`), declares its inputs at
   `swan-lake-current…` again, merges common's MR, then a consumer MR that
