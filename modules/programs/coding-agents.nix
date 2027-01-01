@@ -45,6 +45,13 @@
       jsonFormat = pkgs.formats.json { };
       cfg = config.swanLake.pi.agentJsonOverrides;
 
+      # pi-web-access resolves a "!" key source by running it; the keys stay
+      # in pi's auth.json (/login). -e fails on a missing key instead of
+      # sending "null".
+      authJsonKey =
+        provider:
+        "!${lib.getExe pkgs.jq} -er .${provider}.key ${lib.escapeShellArg "${config.home.homeDirectory}/.pi/agent/auth.json"}";
+
       # pi and its extensions rewrite their JSON files (/model, changelog
       # tracking), so a read-only Home Manager symlink would break
       # them: merge the overrides into the regular file and delete the listed
@@ -142,6 +149,39 @@
         home.file.".pi/agent/agents/worker.md".source = ./_pi-worker.md;
 
         swanLake.pi.agentJsonOverrides."settings.json".overrides = piSettings;
+
+        # pi-web-access's search providers. The file stays writable for
+        # /curator; a saved provider would override searchRouting, so it is
+        # deleted. Every Pi host needs a DeepSeek key: a missing key is a
+        # configuration error, not a fallback condition.
+        swanLake.pi.agentJsonOverrides."web-search.json" = {
+          overrides = {
+            webSearch.allowedProviders = [
+              "openai"
+              "deepseek"
+              "zai"
+            ];
+            searchRouting = {
+              providers = [
+                "deepseek"
+                "openai"
+                "zai"
+              ];
+              fallbackOn = [
+                "transient"
+                "quota"
+                "network"
+                "empty"
+              ];
+            };
+            deepseekApiKey = authJsonKey "deepseek";
+            zaiApiKey = authJsonKey "zai";
+          };
+          delete = [
+            "provider"
+            "searchProvider"
+          ];
+        };
 
         home.activation.pi-agent-settings = lib.hm.dag.entryAfter [ "writeBoundary" ] (
           lib.concatStrings (
