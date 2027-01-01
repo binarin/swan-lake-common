@@ -666,7 +666,11 @@ pub fn shared_verdict(f: &SharedFacts) -> Verdict {
             let stage = Stage::NoMrNeeded(format!("in {}", f.base));
             return match f.repo == COMMON_REPO {
                 true => verdict(stage, "-", Waits::Nobody),
-                false => verdict(stage, "swl bump", Waits::Anyone),
+                false => verdict(
+                    stage,
+                    format!("merge {COMMON_REPO}'s MR \"update zwanenzang\""),
+                    Waits::Owner,
+                ),
             };
         }
     }
@@ -2919,8 +2923,8 @@ mod tests {
             }),
             (
                 "no MR needed (in origin/master)".into(),
-                "swl bump".into(),
-                Waits::Anyone
+                "merge swan-lake-common's MR \"update zwanenzang\"".into(),
+                Waits::Owner
             )
         );
         assert_eq!(

@@ -31,9 +31,9 @@ Each push to common's `master` also refreshes one MR per consumer, "update
 common", which moves that consumer to it. Nothing waits for it; when it is
 red, the consumer does not work with common's `master` yet.
 
-A change of one repo is one MR. A change of zwanenzang lands first; `swl
-bump` then opens the common MR that moves common to it, as it does for every
-other input of common.
+A change of one repo is one MR. A change of zwanenzang lands first. Each push
+to its `master` refreshes one MR of common, "update zwanenzang", in the same
+way. `swl bump` moves all of common's inputs, zwanenzang included.
 
 `swl status` says where a change stands and who has the next step, `swl ls`
 the same for all work in progress. `swl experiment` tries new versions of
@@ -81,8 +81,9 @@ swl ci lock-check                         # flake.lock's entry of common is what
 swl ci link                               # the MR depends on the common MR that it locks
 swl ci override --by <user>...            # the label override-checks: an MR's failed required checks pass
 swl ci rerun-landing swan-lake            # on common's master: the landing checks that waited for it
-swl ci start-updates swan-lake            # on common's master: the consumers' "update common" MRs
-swl ci update-common                      # in a consumer: that MR, refreshed
+swl ci start-updates swan-lake            # on a master: start the named repos' update MRs
+swl ci update-common                      # in a consumer: its "update common" MR, refreshed
+swl ci update-zwanenzang                  # in common: its "update zwanenzang" MR, refreshed
 swl ci log swan-lake#12 [JOB] [--full]    # why CI failed, from anywhere
 
 # Plumbing
@@ -417,7 +418,7 @@ body of an existing MR are left as they are.
 
 **zwanenzang.** With a `zwanenzang@zwanenzang` checkout, its MR is opened
 too, and common's lock stays as it is: common moves to the change once it has
-merged, by `swl bump`.
+merged, by the "update zwanenzang" MR.
 
 Everything is checked before anything is pushed. Refused are:
 
@@ -579,10 +580,10 @@ when the deadline came while a row waited for nobody.
 
 A consumer's CI runs these. The job gets swl from the forge, at the commit of
 common that the checkout locks when that is in common's `master`, else at
-`master`. For `swl ci link`, `swl ci override` and `swl ci update-common`,
-whose jobs have a token, it is always `ref=master`. `--refresh` makes nix ask
-the forge for the branch each time; otherwise it reuses an answer for up to an
-hour.
+`master`. For `swl ci link`, `swl ci override`, `swl ci update-common` and
+`swl ci update-zwanenzang`, whose jobs have a token, it is always
+`ref=master`. `--refresh` makes nix ask the forge for the branch each time;
+otherwise it reuses an answer for up to an hour.
 
 ```sh
 forge=https://forgejo.lynx-lizard.ts.net
@@ -732,13 +733,14 @@ What cannot be read or rerun is a warning, the rest is still done, and the
 exit status is 1. As common's CI log is public, the output names only repos,
 MR numbers and jobs; run it by hand with `SWL_LOG=debug` to see the errors.
 
-### `swl ci start-updates <consumer>...`
+### `swl ci start-updates <repo>...`
 
-Starts the workflow `update-common.yaml` on each consumer's `master`. Common's
-`consumers.yaml` runs it on each push to `master`; it takes the same login as
-`rerun-landing`, and its output is as fit for a public log. A consumer without
-the workflow is a warning. When one cannot be started, the others still are,
-and the exit status is 1.
+Starts a workflow on each repo's `master`: `update-zwanenzang.yaml` in common,
+`update-common.yaml` in the others. Common's `consumers.yaml` runs it for the
+consumers on each push to `master`, and zwanenzang's `update-common.yaml` for
+common. It takes the same login as `rerun-landing`, and its output is as fit
+for a public log. A repo without the workflow is a warning. When one cannot be
+started, the others still are, and the exit status is 1.
 
 ### `swl ci update-common [<consumer>] [--dry-run]`
 
@@ -758,6 +760,16 @@ It leaves alone a branch with any other commit, such as a fix of the consumer,
 until its MR has merged or the branch is deleted. The command's own commit is
 one that comes out the same, message and files, when it is made again from its
 parent.
+
+### `swl ci update-zwanenzang [--dry-run] [--timeout <s>] [--interval <s>]`
+
+The same for common's "update zwanenzang" MR, on the branch
+`update-zwanenzang`; common's `update-zwanenzang.yaml` runs it.
+
+Common's CI and `swl check` read zwanenzang from GitHub, so before the push it
+waits until the mirror has the commit, up to `--timeout` seconds. When the
+mirror is later than that, it pushes nothing and the exit status is 2; start
+the workflow again once GitHub has the commit.
 
 ### `swl ci log <repo>#<MR>|<repo>@<commit>|<url>|<repo> --run <id> [JOB] [--full]`
 
@@ -1297,8 +1309,8 @@ it needs fj only for its login (`fj auth login`), the token for
   `experiment abandon` closes one, `publish` sets dependencies. Without a
   usable login they refuse before anything is pushed. Dry runs need none.
 - **CI** reads common anonymously, so common and zwanenzang must be public.
-  `ci link`, `ci override`, `ci rerun-landing`, `ci start-updates` and `ci
-  update-common` take a token from `SWL_FORGE_TOKEN`.
+  `ci link`, `ci override`, `ci rerun-landing`, `ci start-updates`, `ci
+  update-common` and `ci update-zwanenzang` take a token from `SWL_FORGE_TOKEN`.
 
 The token goes to curl on stdin, and to git in the environment, never on a
 command line or into the output.
@@ -1386,5 +1398,3 @@ mention exists.
 - The forge's lookup of a branch's MR answers with one MR of that name, for a
   name used again possibly an older one.
 - `ls` lists up to 20 pages of 50 open MRs per repo.
-- `swl ci rerun-landing`, `swl ci override`, the "update common" MRs and the
-  dependencies between MRs are tested against the tests' fake forge.

@@ -112,6 +112,38 @@ pub(crate) fn push_rejection(msg: &str) -> Option<Rejection> {
     }))
 }
 
+/// Waits for the repository at `url` to have `commit` in `branch`; `Err`
+/// with why it does not when `timeout` is over.
+pub(crate) fn await_commit(
+    url: &str,
+    branch: &str,
+    commit: &str,
+    timeout: Duration,
+    interval: Duration,
+    progress: impl Fn(String),
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let refname = format!("refs/heads/{branch}");
+    loop {
+        let has = ancestry::remote_head(url, &refname)
+            .and_then(|tip| ancestry::is_ancestor(url, commit, &tip, false));
+        let why = match has {
+            Ok(true) => return Ok(()),
+            Ok(false) => "not yet".into(),
+            Err(e) => format!("cannot tell yet: {e}"),
+        };
+        if Instant::now() + interval > deadline {
+            return Err(why);
+        }
+        progress(format!(
+            "{url} {branch} does not have {} yet; checking again in {}s",
+            short(commit),
+            interval.as_secs()
+        ));
+        thread::sleep(interval);
+    }
+}
+
 /// The steps of one run of a command: its report, and the writes it did.
 pub(crate) struct Steps<'a> {
     /// The command, for the messages.
@@ -172,34 +204,23 @@ impl<'a> Steps<'a> {
         branch: &str,
         commit: &str,
     ) -> Result<Step> {
-        let deadline = Instant::now() + self.opts.timeout;
-        let refname = format!("refs/heads/{branch}");
-        loop {
-            let has = ancestry::remote_head(url, &refname)
-                .and_then(|tip| ancestry::is_ancestor(url, commit, &tip, false));
-            if has == Ok(true) {
-                return Ok(Step::Done);
-            }
-            let why = match has {
-                Err(e) => format!("cannot tell yet: {e}"),
-                _ => "not yet".into(),
-            };
-            if self.opts.dry_run || Instant::now() + self.opts.interval > deadline {
-                return stop(
-                    Waits::Nobody,
-                    format!(
-                        "{which}: waiting for {url} {branch} to have {} ({why}); rerun {}",
-                        short(commit),
-                        self.rerun()
-                    ),
-                );
-            }
-            self.report.detail(format!(
-                "{which}: {url} {branch} does not have {} yet; checking again in {}s",
-                short(commit),
-                self.opts.interval.as_secs()
-            ));
-            thread::sleep(self.opts.interval);
+        let Options {
+            dry_run,
+            timeout,
+            interval,
+        } = *self.opts;
+        let timeout = if dry_run { Duration::ZERO } else { timeout };
+        let progress = |m| self.report.detail(format!("{which}: {m}"));
+        match await_commit(url, branch, commit, timeout, interval, progress) {
+            Ok(()) => Ok(Step::Done),
+            Err(why) => stop(
+                Waits::Nobody,
+                format!(
+                    "{which}: waiting for {url} {branch} to have {} ({why}); rerun {}",
+                    short(commit),
+                    self.rerun()
+                ),
+            ),
         }
     }
 

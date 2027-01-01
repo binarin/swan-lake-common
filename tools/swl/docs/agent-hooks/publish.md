@@ -40,8 +40,8 @@ Common alone (no consumer beside it) is published with
 ## zwanenzang
 
 With a `zwanenzang@zwanenzang` checkout, `publish` opens its MR too, and
-leaves common's `flake.lock` alone. The change lands first; `swl bump` then
-opens the common MR that moves common to it.
+leaves common's `flake.lock` alone. The change lands first; CI then
+opens or refreshes common's MR "flake.lock: update zwanenzang".
 
 ## After publishing
 

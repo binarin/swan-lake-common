@@ -1553,30 +1553,41 @@ impl Forge {
         fs::write(config, text).unwrap();
     }
 
-    /// Locks the inputs of common that `dir`'s `flake.nix` declares from
-    /// GitHub at the forge's heads of the declared branches, and any other
-    /// input as `nix flake lock` does.
+    /// Locks the inputs of common and zwanenzang that `dir`'s `flake.nix`
+    /// declares from GitHub at the forge's heads of the declared branches,
+    /// and any other input as `nix flake lock` does. Common is always
+    /// locked as a GitHub input, even when `flake.nix` declares it on the forge.
     pub fn lock(&self, dir: &Path) {
-        const GITHUB: &str = "github:binarin/swan-lake-common/";
-        let common = self.forge_repo("swan-lake-common").display().to_string();
-        let on_forge = format!("git+file://{common}?ref=");
         let flake = fs::read_to_string(dir.join("flake.nix")).unwrap();
-        fs::write(dir.join("flake.nix"), flake.replace(GITHUB, &on_forge)).unwrap();
+        let declared: Vec<(&str, String)> = ["swan-lake-common", "zwanenzang"]
+            .into_iter()
+            .filter(|repo| {
+                *repo == "swan-lake-common" || flake.contains(&format!("github:binarin/{repo}/"))
+            })
+            .map(|repo| (repo, format!("file://{}", self.forge_repo(repo).display())))
+            .collect();
+        let mut on_forge = flake.clone();
+        for (repo, url) in &declared {
+            let github = format!("github:binarin/{repo}/");
+            on_forge = on_forge.replace(&github, &format!("git+{url}?ref="));
+        }
+        fs::write(dir.join("flake.nix"), on_forge).unwrap();
         stdout(&self.nix(dir, &["flake", "lock"]));
         fs::write(dir.join("flake.nix"), flake).unwrap();
         let path = dir.join("flake.lock");
         let mut lock: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         for node in lock["nodes"].as_object_mut().unwrap().values_mut() {
-            if node["original"]["url"] != format!("file://{common}") {
+            let url = &node["original"]["url"];
+            let Some((repo, _)) = declared.iter().find(|(_, u)| url == u.as_str()) else {
                 continue;
-            }
+            };
             for (of, keys) in [
                 ("original", &["ref"][..]),
                 ("locked", &["lastModified", "narHash", "rev"]),
             ] {
                 let mut source = serde_json::json!({
-                    "type": "github", "owner": "binarin", "repo": "swan-lake-common",
+                    "type": "github", "owner": "binarin", "repo": repo,
                 });
                 for k in keys {
                     source[k] = node[of][k].clone();

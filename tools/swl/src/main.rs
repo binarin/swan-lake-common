@@ -766,22 +766,23 @@ Exit status:
         interval: u64,
     },
     #[command(
-        about = "Start the consumers' update-common.yaml, which runs swl ci update-common",
+        about = "Start the workflows that refresh the repos' update MRs",
         after_long_help = "\
-Uses $SWL_FORGE_TOKEN, else fj's login; it needs write access to the consumers.
+update-zwanenzang.yaml in swan-lake-common, update-common.yaml in the others.
+Uses $SWL_FORGE_TOKEN, else fj's login; it needs write access to the repos.
 
 Exit status:
-  0  done; a consumer without the workflow is a warning
+  0  done; a repo without the workflow is a warning
   1  a workflow could not be started
   2  error"
     )]
     StartUpdates {
         #[arg(
             required = true,
-            value_name = "CONSUMER",
-            help = "Consumers' repo names"
+            value_name = "REPO",
+            help = "Repos whose update MR to refresh"
         )]
-        consumers: Vec<String>,
+        repos: Vec<String>,
     },
     #[command(
         about = "Refresh a consumer's MR that moves common to common's newest commit",
@@ -793,6 +794,29 @@ Needs $SWL_FORGE_TOKEN. Commits with git's identity: GIT_AUTHOR_NAME and the lik
         consumer: Option<String>,
         #[arg(long, help = "Print the changes, write nothing")]
         dry_run: bool,
+    },
+    #[command(
+        about = "Refresh common's MR that moves zwanenzang to its newest commit",
+        after_long_help = "\
+Needs $SWL_FORGE_TOKEN. Commits with git's identity: GIT_AUTHOR_NAME and the like."
+    )]
+    UpdateZwanenzang {
+        #[arg(long, help = "Print the changes, write nothing")]
+        dry_run: bool,
+        #[arg(
+            long,
+            default_value_t = 900,
+            value_name = "SECONDS",
+            help = "Seconds to wait for GitHub's mirror to have the commit"
+        )]
+        timeout: u64,
+        #[arg(
+            long,
+            default_value_t = 10,
+            value_name = "SECONDS",
+            help = "Seconds between checks"
+        )]
+        interval: u64,
     },
     #[command(
         about = "Print CI's runs and jobs, and the failed jobs' logs; read-only",
@@ -1439,11 +1463,36 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return ci_rerun::run(&consumers, &options, &Config::load(config_flag)?);
         }
         Commands::Ci {
-            command: CiCommands::StartUpdates { consumers },
-        } => return ci_update::start(&consumers),
+            command: CiCommands::StartUpdates { repos },
+        } => return ci_update::start(&repos),
         Commands::Ci {
             command: CiCommands::UpdateCommon { consumer, dry_run },
-        } => return ci_update::update(consumer, dry_run, &Config::load(config_flag)?),
+        } => {
+            let config = Config::load(config_flag)?;
+            return ci_update::update(&ci_update::COMMON, consumer, None, dry_run, &config);
+        }
+        Commands::Ci {
+            command:
+                CiCommands::UpdateZwanenzang {
+                    dry_run,
+                    timeout,
+                    interval,
+                },
+        } => {
+            let wait = ci_update::MirrorWait {
+                timeout: Duration::from_secs(timeout),
+                interval: Duration::from_secs(interval),
+            };
+            let common = Some(consumers::COMMON_REPO.to_string());
+            let config = Config::load(config_flag)?;
+            return ci_update::update(
+                &ci_update::ZWANENZANG,
+                common,
+                Some(&wait),
+                dry_run,
+                &config,
+            );
+        }
         Commands::Ci {
             command: CiCommands::Env { dir, snapshot },
         } => {
