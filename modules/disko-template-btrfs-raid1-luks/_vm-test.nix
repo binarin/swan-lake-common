@@ -325,7 +325,8 @@ pkgs.testers.runNixOSTest {
         time.sleep(120)
         initrd_succeed("test -e /etc/initrd-release")
         initrd_succeed("! systemctl is-active emergency.target && ! systemctl is-failed sysroot.mount btrfs-root-rollback.service")
-        initrd_succeed("systemctl list-jobs | grep -F sysroot.mount")
+        # The initrd has no grep.
+        assert "sysroot.mount" in initrd_succeed("systemctl list-jobs --no-legend"), "sysroot.mount is not waiting"
         initrd_succeed("btrfs-boot-degraded")
         degraded.wait_for_unit("multi-user.target")
         assert secure_boot(degraded), "Secure Boot is off in a degraded boot"
@@ -336,7 +337,8 @@ pkgs.testers.runNixOSTest {
             "test ! -e /root-marker-2",
             "test -e /persist/persist-marker",
             "findmnt /var/lib/docker",
-            "systemctl is-system-running --wait | grep -E 'running|degraded'",
+            # `degraded` too: the missing disk's ESP does not mount.
+            "state=$(systemctl is-system-running --wait || true); echo \"$state\" | grep -Ex 'running|degraded'",
             "! systemctl is-active emergency.target",
         )
         # systemd-boot's LoaderDevicePartUUID: the ESP it was started from.
@@ -364,8 +366,13 @@ pkgs.testers.runNixOSTest {
                 f"printf %s {shlex.quote(passphrase)} | cryptsetup luksFormat --batch-mode --iter-time=1 --key-file - /dev/disk/by-partlabel/disk-disk{missing}-luks",
                 f"printf %s {shlex.quote(passphrase)} | cryptsetup open --allow-discards --key-file - /dev/disk/by-partlabel/disk-disk{missing}-luks cryptroot{missing}",
             )
-            devid = degraded.succeed("btrfs filesystem show / | awk '/missing/ { print $2 }'").strip()
-            assert devid, "no missing device in btrfs filesystem show"
+            # The missing device is the devid that no present device has.
+            shown = degraded.succeed("btrfs filesystem show /")
+            print(shown)
+            present_devids = {l.split()[1] for l in shown.splitlines() if l.split()[:1] == ["devid"] and "/dev/" in l}
+            missing_devids = {"1", "2"} - present_devids
+            assert len(missing_devids) == 1, f"devids present: {present_devids}"
+            devid = missing_devids.pop()
             degraded.succeed(
                 f"btrfs replace start -B {devid} /dev/mapper/cryptroot{missing} /",
                 "btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft /",
