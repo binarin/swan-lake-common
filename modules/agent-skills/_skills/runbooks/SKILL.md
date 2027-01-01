@@ -29,6 +29,10 @@ procedure with significant privileged or manual involvement, such as an
 owner-only cutover, hardware interaction or dashboard work. Command
 count alone is not a reason to write one.
 
+Don't rehearse a runbook in a nested or throwaway environment before
+handing it over unless the human asks: their run is the test, and a
+failed step is fixed in place.
+
 ## Make it standalone
 
 Declare the starting state, goal and success criteria (or what to
