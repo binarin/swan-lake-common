@@ -1,0 +1,81 @@
+From 4574e97e7e7b957d83ce31ec30b1f7a24ec39bc5 Mon Sep 17 00:00:00 2001
+From: Alexey Lebedeff <binarin@binarin.info>
+Date: Fri, 1 Jan 2027 12:12:23 +0100
+Subject: [PATCH] Add is_visible_in_column to WindowLayout for tabbed columns
+
+In a tabbed column only the active tile is visible; the other tiles report
+false. Reduced from binarin/niri@8845282c, rebased onto v26.12, which
+computes tile_pos_in_workspace_view itself.
+---
+ niri-ipc/src/lib.rs     | 9 +++++++++
+ src/ipc/client.rs       | 1 +
+ src/layout/scrolling.rs | 4 ++++
+ src/layout/tile.rs      | 1 +
+ 4 files changed, 15 insertions(+)
+
+diff --git a/niri-ipc/src/lib.rs b/niri-ipc/src/lib.rs
+index c4ba9e55..d716179d 100644
+--- a/niri-ipc/src/lib.rs
++++ b/niri-ipc/src/lib.rs
+@@ -1739,6 +1739,15 @@ pub struct WindowLayout {
+     ///
+     /// This is the same "workspace view" as in gradients' `relative-to` in the niri config.
+     pub tile_pos_in_workspace_view: Option<(f64, f64)>,
++    /// Whether the window is currently visible in its column.
++    ///
++    /// For columns in [`ColumnDisplay::Tabbed`] mode, only the active tile is visible;
++    /// all other tiles in the column are hidden. In [`ColumnDisplay::Normal`] mode,
++    /// all tiles in the column are visible.
++    ///
++    /// This field is `false` when the window is in a tabbed column and is not the
++    /// active (focused) tile. It is `true` in all other cases.
++    pub is_visible_in_column: bool,
+     /// Location of the window's visual geometry within its tile.
+     ///
+     /// This includes things like border sizes. For fullscreened fixed-size windows this includes
+diff --git a/src/ipc/client.rs b/src/ipc/client.rs
+index 10830c92..7914cafc 100644
+--- a/src/ipc/client.rs
++++ b/src/ipc/client.rs
+@@ -745,6 +745,7 @@ fn print_window(window: &Window) {
+         tile_size,
+         window_size,
+         tile_pos_in_workspace_view,
++        is_visible_in_column: _,
+         window_offset_in_tile,
+     } = window.layout;
+ 
+diff --git a/src/layout/scrolling.rs b/src/layout/scrolling.rs
+index 045722b5..cafb899f 100644
+--- a/src/layout/scrolling.rs
++++ b/src/layout/scrolling.rs
+@@ -2495,6 +2495,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+             .flat_map(move |(col_idx, (col, col_x))| {
+                 // Do not include animated render offset here consistently with floating.
+                 let col_off = Point::from((col_x - view_pos, 0.));
++                let is_tabbed = col.display_mode == ColumnDisplay::Tabbed;
++                let active_idx = col.active_tile_idx;
+ 
+                 col.tiles()
+                     .enumerate()
+@@ -2508,6 +2510,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+                             // Our indices are 1-based, consistent with the actions.
+                             pos_in_scrolling_layout: Some((col_idx + 1, tile_idx + 1)),
+                             tile_pos_in_workspace_view: Some(pos.into()),
++                            // In tabbed columns, only the active tile is visible.
++                            is_visible_in_column: !is_tabbed || tile_idx == active_idx,
+                             ..tile.ipc_layout_template()
+                         };
+ 
+diff --git a/src/layout/tile.rs b/src/layout/tile.rs
+index 2ff84fa2..abf5a6f5 100644
+--- a/src/layout/tile.rs
++++ b/src/layout/tile.rs
+@@ -909,6 +909,7 @@ impl<W: LayoutElement> Tile<W> {
+             tile_size: self.tile_size().into(),
+             window_size: self.window().size().into(),
+             tile_pos_in_workspace_view: None,
++            is_visible_in_column: true,
+             window_offset_in_tile: self.window_loc().into(),
+         }
+     }
