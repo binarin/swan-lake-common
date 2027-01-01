@@ -77,8 +77,6 @@ cd "$SCRIPT_DIR"
 
 emacs --batch --eval "
 (progn
-  (setq debug-on-error t)
-
   ;; Load sources
   (load-file \"niri-rpc.el\")
   (load-file \"niri-frame.el\")
@@ -89,25 +87,13 @@ emacs --batch --eval "
   (load-file \"niri-frame-test.el\")
   (load-file \"niri-frame-visible-test.el\")
 
-  ;; Run each unit test individually
-  (let ((passed 0)
-        (failed 0)
-        (errors '()))
-    (dolist (name '(${all_tests[*]}))
-      (condition-case err
-          (progn
-            (ert name)
-            (message \"  PASS %s\" name)
-            (setq passed (1+ passed)))
-        (error
-         (message \"  FAIL %s: %s\" name (error-message-string err))
-         (push (cons name err) errors)
-         (setq failed (1+ failed)))))
-    (message \"\n=== SUMMARY %d passed, %d failed ===\" passed failed)
-    (when errors
-      (message \"Failures:\")
-      (dolist (e (nreverse errors))
-        (message \"  %s: %s\" (car e) (error-message-string (cdr e)))))
-    (when (> failed 0)
-      (kill-emacs 1))))
+  ;; A name in the list without a test would otherwise just not run.
+  (let ((names '(${all_tests[*]})))
+    (dolist (name names)
+      (unless (ert-test-boundp name)
+        (message \"no such test: %s\" name)
+        (kill-emacs 1)))
+    ;; Exits non-zero when any test failed: plain (ert ...) does not
+    ;; signal failures in batch mode.
+    (ert-run-tests-batch-and-exit (cons 'member names))))
 " 2>&1

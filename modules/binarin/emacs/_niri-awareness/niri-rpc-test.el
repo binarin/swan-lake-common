@@ -314,12 +314,12 @@
                  (cl-incf event-count))))
       ;; Simulate a partial read split across multiple chunks
       (let ((full-json "{\"WorkspacesChanged\":{\"workspaces\":[]}}\n{\"WindowsChanged\":{\"windows\":[]}}\n"))
-        ;; Send first half
-        (niri-rpc--async-filter nil (substring full-json 0 40))
+        ;; Send the first line without its newline
+        (niri-rpc--async-filter nil (substring full-json 0 30))
         (should (= event-count 0))  ;; No complete lines yet
         (should (> (length niri-rpc--async-line-buffer) 0))
-        ;; Send second half
-        (niri-rpc--async-filter nil (substring full-json 40))
+        ;; Send the rest
+        (niri-rpc--async-filter nil (substring full-json 30))
         (should (= event-count 2))  ;; Two complete events
         (should (string-empty-p niri-rpc--async-line-buffer))))))
 
@@ -348,9 +348,9 @@
 
 (ert-deftest niri-rpc-json-parse-window ()
   "Test parsing a window from JSON."
-  (let ((json "{\"id\":123,\"title\":\"My Window\",\"app_id\":\"my.app\",\"pid\":5555,\"workspace_id\":3,\"is_focused\":true,\"is_floating\":false,\"is_urgent\":false,\"layout\":{\"pos_in_scrolling_layout\":[1,2],\"tile_size\":[100.0,200.0],\"window_size\":[99,199],\"tile_pos_in_workspace_view\":null,\"window_offset_in_tile\":[0.5,0.5]},\"focus_timestamp\":{\"secs\":100,\"nanos\":500}}")
-        (alist (niri-rpc--json-read json))
-        (win (niri-rpc--parse-window alist)))
+  (let* ((json "{\"id\":123,\"title\":\"My Window\",\"app_id\":\"my.app\",\"pid\":5555,\"workspace_id\":3,\"is_focused\":true,\"is_floating\":false,\"is_urgent\":false,\"layout\":{\"pos_in_scrolling_layout\":[1,2],\"tile_size\":[100.0,200.0],\"window_size\":[99,199],\"tile_pos_in_workspace_view\":null,\"window_offset_in_tile\":[0.5,0.5]},\"focus_timestamp\":{\"secs\":100,\"nanos\":500}}")
+         (alist (niri-rpc--json-read json))
+         (win (niri-rpc--parse-window alist)))
     (should (niri-rpc-window-p win))
     (should (= (niri-rpc-window-id win) 123))
     (should (equal (niri-rpc-window-title win) "My Window"))
@@ -394,9 +394,9 @@
 
 (ert-deftest niri-rpc-json-parse-workspace ()
   "Test parsing a workspace from JSON."
-  (let ((json "{\"id\":10,\"idx\":3,\"name\":\"coding\",\"output\":\"DP-1\",\"is_urgent\":false,\"is_active\":true,\"is_focused\":true,\"active_window_id\":42}")
-        (alist (niri-rpc--json-read json))
-        (ws (niri-rpc--parse-workspace alist)))
+  (let* ((json "{\"id\":10,\"idx\":3,\"name\":\"coding\",\"output\":\"DP-1\",\"is_urgent\":false,\"is_active\":true,\"is_focused\":true,\"active_window_id\":42}")
+         (alist (niri-rpc--json-read json))
+         (ws (niri-rpc--parse-workspace alist)))
     (should (niri-rpc-workspace-p ws))
     (should (= (niri-rpc-workspace-id ws) 10))
     (should (= (niri-rpc-workspace-idx ws) 3))
@@ -409,9 +409,9 @@
 
 (ert-deftest niri-rpc-json-null-names ()
   "Test that JSON null values are converted to nil."
-  (let ((json "{\"id\":5,\"idx\":1,\"name\":null,\"output\":null,\"is_urgent\":true,\"is_active\":false,\"is_focused\":false,\"active_window_id\":null}")
-        (alist (niri-rpc--json-read json))
-        (ws (niri-rpc--parse-workspace alist)))
+  (let* ((json "{\"id\":5,\"idx\":1,\"name\":null,\"output\":null,\"is_urgent\":true,\"is_active\":false,\"is_focused\":false,\"active_window_id\":null}")
+         (alist (niri-rpc--json-read json))
+         (ws (niri-rpc--parse-workspace alist)))
     (should-not (niri-rpc-workspace-name ws))
     (should-not (niri-rpc-workspace-output ws))
     (should-not (niri-rpc-workspace-active-window-id ws))
