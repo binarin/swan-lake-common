@@ -152,7 +152,9 @@ systemctl is-active app
   followed by a health check of what it deployed.
 - **Expect** states success: `contains "..."`, `not_contains "..."`,
   `regex "..."` (Emacs regexp, backslashes doubled), `lines ">=1"`. A
-  failed expect fails the step even with exit 0.
+  failed expect fails the step even with exit 0. A count (`grep -c`,
+  `wc -l`) prints one line: expect `regex "^N$"`, not `lines "N"`. List
+  files one per line with `ls -1`: plain `ls` may print columns.
 - **Errexit:** blocks run with `set -euo pipefail`. No `|| true` to hide
   failures; `:errexit no` only when a non-zero exit is expected and
   checked.
@@ -174,7 +176,9 @@ systemctl is-active app
   `~/` returns execution to the Emacs host. For a remote location use a
   TRAMP name supported by the human's Emacs, e.g. `/rpc:host:dir`;
   `host:dir` means `/ssh:host:dir`. No variables in `WHERE`.
-  A command can also call `ssh` explicitly (see `patterns.md`).
+  A command can also call `ssh` explicitly (see `patterns.md`). A block
+  that feeds ssh's stdin (`ssh host cmd <file`, a pipe) must not use
+  `ssh -n`, nor a helper that adds it: the command would read nothing.
 - **Fresh shell per block:** shell-local assignments are fine within a
   block; they don't carry to the next one. The default directory is the
   runbook's directory, or the human's home when the file is remote. Use
@@ -196,7 +200,10 @@ systemctl is-active app
 - **Secrets** (PIN, token, passphrase) go into `:VAR-x+sensitive:` slots,
   filled by `:INPUT: x+sensitive` or an `:extract` on a `:sensitive t`
   block. The file shows `••••`; the value never reaches you. Never write
-  a real secret into the file yourself.
+  a real secret into the file yourself. A secret the human types or
+  pastes (a key from a web console, a password to hash) is such an input
+  step, feeding the block that writes it; not a manual step whose pasted
+  output an `:expect` judges.
 - **Long prefixes** go into a shell function in a `* Library` heading
   tagged `:library:`, pulled in with `<<name>>` on its own line. No noweb
   inside a line, no `<<name(args)>>`.
