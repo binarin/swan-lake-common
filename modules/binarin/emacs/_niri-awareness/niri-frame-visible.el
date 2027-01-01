@@ -154,6 +154,17 @@ Returns nil (conservatively treating the window as visible) when:
       (when-let* ((ws (gethash ws-id niri-rpc--workspaces)))
         (niri-rpc-workspace-is-active ws)))))
 
+(defun niri-frame-visible--tile-outside-view-p (win)
+  "Return non-nil if WIN is a tiled window outside its workspace view.
+WIN is a `niri-rpc-window' struct.  niri sends no position for a
+tiled window scrolled out of the workspace view; older niri sends
+none for any tiled window, so this holds only when
+`niri-rpc-has-tile-pos-p'."
+  (when-let* ((layout (niri-rpc-window-layout win)))
+    (and (niri-rpc-has-tile-pos-p)
+         (niri-rpc-window-layout-pos-in-scrolling-layout layout)
+         (not (niri-rpc-window-layout-tile-pos-in-workspace-view layout)))))
+
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ;;; Advice for frame-visible-p
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -183,9 +194,11 @@ Calls the original function, then filters the result:
     in niri's scrolling tiling layout).  Finally checks if the
     window geometry is sufficiently visible (per
     `niri-frame-visible-threshold').
-    If the geometry is unavailable (e.g. older niri without tile
-    position info, niri connection lost), the original non-nil
-    result is passed through unchanged.
+    A tiled window without a position is outside its workspace
+    view, once niri is known to send positions of tiled windows.
+    Otherwise, if the geometry is unavailable (e.g. older niri
+    without tile position info, niri connection lost), the
+    original non-nil result is passed through unchanged.
 
 All errors in the geometry check are caught and silently degrade
 to the original `frame-visible-p' result.  This ensures that a
@@ -217,7 +230,9 @@ stale or missing niri connection never breaks Emacs display code
                       ;; Now check geometry-based visibility.
                       (if-let* ((rect (niri-rpc-window-absolute-rect niri-id)))
                           (niri-frame-visible--rect-visible-p rect)
-                        original-result))))
+                        (if (and win (niri-frame-visible--tile-outside-view-p win))
+                            nil
+                          original-result)))))
               ;; No niri-id — trust the original result.
               original-result)
           (error

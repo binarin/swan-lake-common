@@ -30,6 +30,10 @@ rpc_unit=(
   niri-rpc-json-null-names
   niri-rpc-connected-p-disconnected
   niri-rpc-connected-p-connected
+  niri-rpc-parse-version
+  niri-rpc-version-at-least
+  niri-rpc-detect-tile-pos-by-version
+  niri-rpc-detect-tile-pos-by-window
 )
 
 # Tests from niri-frame-test.el (zero-width encoding, no niri needed):
@@ -66,6 +70,9 @@ visible_unit=(
   niri-frame-visible-advice-inactive-workspace
   niri-frame-visible-advice-active-workspace
   niri-frame-visible-advice-no-workspace-id
+  niri-frame-visible-advice-tiled-null-pos-outside-view
+  niri-frame-visible-advice-tiled-null-pos-unsupported
+  niri-frame-visible-advice-floating-null-pos
 )
 
 all_tests=("${rpc_unit[@]}" "${frame_unit[@]}" "${visible_unit[@]}")

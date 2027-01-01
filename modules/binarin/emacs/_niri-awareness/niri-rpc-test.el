@@ -534,5 +534,52 @@ Uses a pipe process as a stand-in so no niri socket is required."
       (when (process-live-p proc)
         (delete-process proc)))))
 
+(ert-deftest niri-rpc-parse-version ()
+  "niri's version string gives (MAJOR MINOR), or nil without one."
+  (should (equal (niri-rpc--parse-version "26.12 (Nixpkgs)") '(26 12)))
+  (should (equal (niri-rpc--parse-version "26.04.1 (abc1234)") '(26 4)))
+  (should-not (niri-rpc--parse-version "abc1234"))
+  (should-not (niri-rpc--parse-version nil)))
+
+(ert-deftest niri-rpc-version-at-least ()
+  "Versions compare by major, then minor."
+  (should (niri-rpc--version-at-least-p '(26 12) '(26 12)))
+  (should (niri-rpc--version-at-least-p '(27 1) '(26 12)))
+  (should-not (niri-rpc--version-at-least-p '(26 4) '(26 12)))
+  (should-not (niri-rpc--version-at-least-p nil '(26 12))))
+
+(defun niri-rpc-test--detect-tile-pos (version tile-pos)
+  "Return what feature detection finds for tile positions.
+niri reports VERSION (nil: the request fails) and has one tiled
+window at TILE-POS (nil: no position)."
+  (let ((niri-rpc--has-tile-pos nil)
+        (niri-rpc--windows (make-hash-table :test 'eql)))
+    (puthash 1 (make-niri-rpc-window
+                :id 1
+                :is-floating nil
+                :layout (make-niri-rpc-window-layout
+                         :pos-in-scrolling-layout '(1 . 1)
+                         :tile-pos-in-workspace-view tile-pos))
+             niri-rpc--windows)
+    (cl-letf (((symbol-function 'niri-rpc-command)
+               (lambda (request)
+                 (should (equal request '(:Version)))
+                 (or version (error "niri-rpc: not connected")))))
+      (niri-rpc--detect-features)
+      niri-rpc--has-tile-pos)))
+
+(ert-deftest niri-rpc-detect-tile-pos-by-version ()
+  "niri 26.12 has tile positions even with no tiled window in view."
+  (should (niri-rpc-test--detect-tile-pos "26.12 (Nixpkgs)" nil))
+  (should (niri-rpc-test--detect-tile-pos "27.02 (Nixpkgs)" nil))
+  (should-not (niri-rpc-test--detect-tile-pos "26.04 (Nixpkgs)" nil)))
+
+(ert-deftest niri-rpc-detect-tile-pos-by-window ()
+  "Without a known version, a tiled window with a position tells."
+  (should (niri-rpc-test--detect-tile-pos "26.04 (Nixpkgs)" '(10.0 . 20.0)))
+  (should (niri-rpc-test--detect-tile-pos "abc1234" '(10.0 . 20.0)))
+  (should (niri-rpc-test--detect-tile-pos nil '(10.0 . 20.0)))
+  (should-not (niri-rpc-test--detect-tile-pos nil nil)))
+
 (provide 'niri-rpc-test)
 ;;; niri-rpc-test.el ends here

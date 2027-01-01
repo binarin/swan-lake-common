@@ -217,8 +217,13 @@ Used to detect output configuration changes.")
 ;; ── Feature detection ────────────────────────────────────────────────
 
 (defvar niri-rpc--has-tile-pos nil
-  "Non-nil if niri provides `tile_pos_in_workspace_view' in window layouts.
-Detected automatically during `niri-rpc-connect'.")
+  "Non-nil if niri provides `tile_pos_in_workspace_view' for tiled windows.
+Detected automatically during `niri-rpc-connect'.  When non-nil, a
+tiled window without a position is outside its workspace view.")
+
+(defconst niri-rpc--tile-pos-min-version '(26 12)
+  "The first niri release that sends tile positions of tiled windows.
+Older niri sends the key as null for every tiled window.")
 
 (defvar niri-rpc--has-visible-in-column nil
   "Non-nil if niri provides `is_visible_in_column' field in window layouts.
@@ -1135,17 +1140,42 @@ niri instance provides."
   ;; Detect is_visible_in_column support
   (setq niri-rpc--has-visible-in-column
         niri-rpc--is-visible-in-column-field-seen)
-  ;; Detect tile_pos_in_workspace_view support.
-  ;; Check all non-floating windows — if any have a non-nil
-  ;; tile_pos_in_workspace_view, the feature is available.
-  (setq niri-rpc--has-tile-pos nil)
-  (maphash
-   (lambda (_id win)
-     (unless (niri-rpc-window-is-floating win)
-       (when (niri-rpc-window-layout-tile-pos-in-workspace-view
-              (niri-rpc-window-layout win))
-         (setq niri-rpc--has-tile-pos t))))
-   niri-rpc--windows))
+  ;; Detect tile_pos_in_workspace_view support for tiled windows.  niri
+  ;; sends the key for every window, as null for tiled windows outside
+  ;; the workspace view, and older niri as null for all tiled windows:
+  ;; neither the key nor a null says anything.  Go by the version, or
+  ;; by a tiled window with a position (a patched older niri).
+  (setq niri-rpc--has-tile-pos
+        (or (niri-rpc--version-at-least-p
+             (niri-rpc--parse-version
+              (condition-case nil (niri-rpc-command '(:Version)) (error nil)))
+             niri-rpc--tile-pos-min-version)
+            (catch 'found
+              (maphash
+               (lambda (_id win)
+                 (unless (niri-rpc-window-is-floating win)
+                   (when (niri-rpc-window-layout-tile-pos-in-workspace-view
+                          (niri-rpc-window-layout win))
+                     (throw 'found t))))
+               niri-rpc--windows)
+              nil))))
+
+(defun niri-rpc--parse-version (string)
+  "Return (MAJOR MINOR) from niri's version STRING, or nil.
+niri reports e.g. \"26.12 (Nixpkgs)\" or \"26.04.1 (abc1234)\"; a
+build from a commit may report only the commit."
+  (when (and (stringp string)
+             (string-match "\\`\\([0-9]+\\)\\.\\([0-9]+\\)" string))
+    (list (string-to-number (match-string 1 string))
+          (string-to-number (match-string 2 string)))))
+
+(defun niri-rpc--version-at-least-p (version minimum)
+  "Return non-nil if VERSION (MAJOR MINOR) is at least MINIMUM.
+A nil VERSION is not."
+  (and version
+       (or (> (car version) (car minimum))
+           (and (= (car version) (car minimum))
+                (>= (cadr version) (cadr minimum))))))
 
 ;;;###autoload
 (defun niri-rpc-has-tile-pos-p ()

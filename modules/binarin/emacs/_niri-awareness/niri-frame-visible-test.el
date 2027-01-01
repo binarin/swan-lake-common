@@ -510,6 +510,43 @@ geometry check, which passes, so the result is t."
                        (lambda (_frame) t) (selected-frame))))))
       (niri-frame-visible-test--restore-outputs))))
 
+(defun niri-frame-visible-test--null-pos-advice (has-tile-pos pos-in-scrolling)
+  "Run the advice for a window on an active workspace with no position.
+HAS-TILE-POS is what feature detection found; POS-IN-SCROLLING is
+the window's place in the scrolling layout, nil for a floating one.
+The original `frame-visible-p' says visible."
+  (let ((niri-rpc--has-tile-pos has-tile-pos)
+        (niri-rpc--windows (make-hash-table :test 'eql))
+        (niri-rpc--workspaces (make-hash-table :test 'eql)))
+    (puthash 1 (make-niri-rpc-workspace :id 1 :is-active t) niri-rpc--workspaces)
+    (puthash 42 (make-niri-rpc-window
+                 :id 42
+                 :workspace-id 1
+                 :layout (make-niri-rpc-window-layout
+                          :pos-in-scrolling-layout pos-in-scrolling
+                          :is-visible-in-column t
+                          :tile-size '(500 . 400)
+                          :window-size '(500 . 400)
+                          :window-offset-in-tile '(0 . 0)
+                          :tile-pos-in-workspace-view nil))
+             niri-rpc--windows)
+    (cl-letf (((symbol-function 'niri-frame-niri-id) (lambda (_frame) 42))
+              ;; No position, so no rect.
+              ((symbol-function 'niri-rpc-window-absolute-rect) (lambda (_id) nil)))
+      (niri-frame-visible--advice (lambda (_frame) t) (selected-frame)))))
+
+(ert-deftest niri-frame-visible-advice-tiled-null-pos-outside-view ()
+  "A tiled window without a position is outside the view: not visible."
+  (should-not (niri-frame-visible-test--null-pos-advice t '(3 . 1))))
+
+(ert-deftest niri-frame-visible-advice-tiled-null-pos-unsupported ()
+  "Without tile positions from niri, a missing position says nothing."
+  (should (niri-frame-visible-test--null-pos-advice nil '(3 . 1))))
+
+(ert-deftest niri-frame-visible-advice-floating-null-pos ()
+  "A floating window without a position keeps the original result."
+  (should (niri-frame-visible-test--null-pos-advice t nil)))
+
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ;; Tests: Minor mode (integration, needs niri connection)
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -641,7 +678,9 @@ then scrolls right to push it off-screen, then scrolls back."
             ;; Check frame1 visibility after scrolling right
             (let ((rect1 (niri-rpc-window-absolute-rect id1)))
               (message "niri-visible-scroll: after scroll-right, frame1 rect=%S" rect1)
-              (when rect1
+              (if (not rect1)
+                  ;; Out of the workspace view: niri sends no position.
+                  (should-not (frame-visible-p frame1))
                 (if (< (nth 0 rect1) 0)
                     ;; Frame is off-screen to the left → advice should return nil
                     (should-not (frame-visible-p frame1))
@@ -657,6 +696,35 @@ then scrolls right to push it off-screen, then scrolls back."
             (should (frame-visible-p frame1))))
       (delete-frame frame2)
       (delete-frame frame3)))
+  (niri-frame-visible-test--teardown))
+
+(ert-deftest niri-frame-visible-scrolled-out-of-view ()
+  "A frame whose column is scrolled out of the workspace view is not visible.
+
+niri sends no tile position for it; with three more columns to its
+right and the rightmost focused, the first column is out of view."
+  (niri-frame-visible-test--setup)
+  (unless niri-rpc--has-tile-pos
+    (ert-skip "niri does not provide tile_pos_in_workspace_view"))
+  (let* ((frame1 (selected-frame))
+         (others (mapcar (lambda (n)
+                           (make-frame `((name . ,(format "niri-visible-out-%d" n)))))
+                         '(2 3 4))))
+    (unwind-protect
+        (progn
+          (niri-frame-visible-test--wait-for-mapping 10.0)
+          (let ((id1 (niri-frame-niri-id frame1)))
+            (should id1)
+            (niri-rpc-action '(:FocusColumnLast))
+            (niri-frame-visible-test--wait-for-events 0.5)
+            (let ((layout (niri-rpc-window-layout (gethash id1 niri-rpc--windows))))
+              (should (niri-rpc-window-layout-pos-in-scrolling-layout layout))
+              (should-not (niri-rpc-window-layout-tile-pos-in-workspace-view layout)))
+            (should-not (frame-visible-p frame1))
+            (niri-rpc-action '(:FocusColumnFirst))
+            (niri-frame-visible-test--wait-for-events 0.5)
+            (should (frame-visible-p frame1))))
+      (mapc #'delete-frame others)))
   (niri-frame-visible-test--teardown))
 
 ;; ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1013,6 +1081,9 @@ Returns a string with PASS/FAIL lines and a summary."
                  "niri-frame-visible-advice-inactive-workspace"
                  "niri-frame-visible-advice-active-workspace"
                  "niri-frame-visible-advice-no-workspace-id"
+                 "niri-frame-visible-advice-tiled-null-pos-outside-view"
+                 "niri-frame-visible-advice-tiled-null-pos-unsupported"
+                 "niri-frame-visible-advice-floating-null-pos"
                  "niri-frame-visible-mode-enable-disable"
                  "niri-frame-visible-mode-disables-advice"
                  "niri-frame-visible-mapped-frame-is-visible"
@@ -1020,6 +1091,7 @@ Returns a string with PASS/FAIL lines and a summary."
                  "niri-frame-visible-toggle-floating"
                  "niri-frame-visible-workspace-switch"
                  "niri-frame-visible-scroll-off-screen"
+                 "niri-frame-visible-scrolled-out-of-view"
                  "niri-frame-visible-tabbed-column-hidden"
                  "niri-frame-visible-tabbed-column-switch-tabs"
                  "niri-frame-visible-tabbed-column-untabbed"))
