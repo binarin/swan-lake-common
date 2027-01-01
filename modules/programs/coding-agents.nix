@@ -40,6 +40,11 @@
         outputPad = 0;
         markdown.codeBlockIndent = "";
         terminal.hyperlinks = true;
+
+        # Subagents don't get the wrapper's --extension flags (detached ones
+        # start with --no-extensions), so web access reaches them through
+        # pi-subagents' own default for agents that declare no extensions.
+        subagents.defaultSubagentOnlyExtensions = [ "${pkgs.pi-web-access}/web-access/index.js" ];
       };
 
       jsonFormat = pkgs.formats.json { };
