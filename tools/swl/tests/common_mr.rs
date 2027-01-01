@@ -301,7 +301,7 @@ fn publish_refuses_a_swl_toml_and_a_common_behind_the_lock() {
 }
 
 #[test]
-fn publish_opens_zwanenzangs_mr_and_leaves_commons_lock_to_the_bump() {
+fn publish_opens_zwanenzangs_mr_and_leaves_commons_lock_to_ci() {
     let s = Change::new("common-mr-zwanenzang");
     let (consumer, common) = s.workspace();
     let ws = consumer.parent().unwrap().to_path_buf();

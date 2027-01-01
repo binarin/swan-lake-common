@@ -19,5 +19,6 @@ swl runs this workflow; `tools/swl/README.md` is its reference:
   moves, a move of `common` or an experiment's changes. `common` is declared at
   common's `master`, and each experiment input is a plain swan-lake-common URL
   matching its lock, or follows `common`.
-- `swl bump` moves common's own inputs forward, as one MR of common.
+- Each push to zwanenzang's `master` refreshes common's MR "update zwanenzang".
+  `swl bump` moves all of common's inputs forward, as one MR of common.
 - Experiments are started and abandoned with `swl experiment`.

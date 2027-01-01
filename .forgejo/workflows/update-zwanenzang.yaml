@@ -1,0 +1,27 @@
+# Refreshes the merge request that moves zwanenzang to its newest commit (`swl
+# ci update-zwanenzang`). zwanenzang's CI starts it on each push to its master;
+# it can also be started by hand.
+#
+# The job has a token that may write, so it checks out nothing: swl comes from
+# master.
+name: Update zwanenzang
+on:
+  workflow_dispatch: {}
+concurrency:
+  group: update-zwanenzang
+  cancel-in-progress: false
+jobs:
+  update:
+    name: update zwanenzang
+    runs-on: native
+    timeout-minutes: 60
+    steps:
+      # The log is public: do not set SWL_LOG.
+      - env:
+          SWL_FORGE_TOKEN: ${{ secrets.LANDING_BOT_TOKEN }}
+          GIT_AUTHOR_NAME: landing-bot
+          GIT_AUTHOR_EMAIL: landing-bot@forgejo.lynx-lizard.ts.net
+          GIT_COMMITTER_NAME: landing-bot
+          GIT_COMMITTER_EMAIL: landing-bot@forgejo.lynx-lizard.ts.net
+        # --refresh: nix otherwise reuses a master up to an hour old.
+        run: nix run --refresh "git+$GITHUB_SERVER_URL/binarin/swan-lake-common?ref=master&shallow=1#swl" -- ci update-zwanenzang

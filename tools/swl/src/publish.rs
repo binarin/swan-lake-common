@@ -5,8 +5,8 @@
 //! alone. The forge is asked and written through its REST API with fj's
 //! login, never through `fj` itself.
 //!
-//! An MR of zwanenzang changes no lock: `swl bump` moves common to it once
-//! it has merged.
+//! An MR of zwanenzang changes no lock: common's "update zwanenzang" MR
+//! ([`crate::ci_update`]) moves common to it once it has merged.
 //!
 //! A checkout of common on a running experiment's branch, or on a branch made
 //! from one ([`crate::experiment`]), is not published: an experiment's branch
@@ -923,7 +923,7 @@ pub fn run(
                     common.input,
                     checkout.dir.display()
                 ),
-                _ => ", which swl bump makes".to_string(),
+                _ => "; CI's MR \"update zwanenzang\" moves common to it".to_string(),
             };
             report.section(&checkout.name);
             report.end(
@@ -1021,8 +1021,8 @@ pub fn run(
             None => report.end(
                 Tone::Plain,
                 format!(
-                    "{}: {COMMON_REPO}'s flake.lock is unchanged: once {} has merged, swl bump \
-                     moves it",
+                    "{}: {COMMON_REPO}'s flake.lock is unchanged: once {} has merged, CI \
+                     opens the MR \"update zwanenzang\"",
                     checkout.name,
                     MrRef::new(*repo, mr).link()
                 ),
