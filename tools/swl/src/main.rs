@@ -704,7 +704,7 @@ Needs $SWL_FORGE_TOKEN, a token that may edit the MR.
 
 Exit status:
   0  done
-  1  the MR targets another branch than master
+  1  the MR's target is not master and has no open MR
   2  error"
     )]
     Link {

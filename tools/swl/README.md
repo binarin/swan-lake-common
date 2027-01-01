@@ -682,11 +682,12 @@ gives (`lock-entry check`). For MRs and for master.
 
 For a `pull_request_target` job. It makes the MR depend on the open common MR
 that has the locked commit (of several, the one with the fewest commits after
-it). When the MR targets another branch than `master`, it also depends on
-that branch's open MR, and the command exits 1, so that the job stays red
-until the MR is retargeted. It needs `SWL_FORGE_TOKEN`, whose user may write
-to the consumer's repo (scopes `write:issue`, `read:repository`), and no
-checkout: it reads the MR's `flake.lock` through the API, as data.
+it). An MR that targets a branch other than `master` also depends on that
+branch's open MR, and so merges after it. If that branch has no open MR, the
+command exits 1: retarget the MR to `master`. It needs `SWL_FORGE_TOKEN`,
+whose user may write to the consumer's repo (scopes `write:issue`,
+`read:repository`), and no checkout: it reads the MR's `flake.lock` through
+the API, as data.
 
 ### `swl ci override --by <user> [--by <user>]...`
 

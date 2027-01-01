@@ -153,12 +153,13 @@ pub fn run(mr: Option<&str>, config: &Config) -> Result<ExitCode> {
         .find(|p| p.number != mr.number && p.branch() == target);
     if let Some(p) = below {
         link(&reader, &writer, &mr, &MrRef::new(&mr.repo, p.number))?;
+        return Ok(ExitCode::SUCCESS);
     }
     style::tell(
         CMD,
         Tone::Error,
         format!(
-            "error: {} targets {target}; it can merge once it targets master",
+            "error: {} targets {target}, which has no open MR to wait for; retarget it to master",
             mr.link()
         ),
     );
