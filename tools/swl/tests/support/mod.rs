@@ -93,7 +93,8 @@ pub struct Seen {
 /// the state, `POST .../pulls` to open an MR) need the token; the merge
 /// call is a 404. Actions runs ([`FakeApi::add_run`]) are listed (`GET
 /// .../actions/runs`), and jobs ([`FakeApi::set_job`]) read and rerun, as
-/// Forgejo 17 does.
+/// Forgejo 17 does. `POST .../statuses/{sha}` sets a status; a comment and
+/// the removal of a label are only noted ([`FakeApi::writes`]).
 #[derive(Clone, Default)]
 pub struct FakeApi {
     pub port: u16,
@@ -118,6 +119,9 @@ pub struct FakeApi {
     /// The repos whose jobs the user may not rerun, with
     /// [`FakeApi::refuse_rerun`].
     pub unrerunnable: Arc<Mutex<BTreeSet<String>>>,
+    /// What the path or body of a refused write contains, with
+    /// [`FakeApi::refuse_writes`].
+    pub refused: Arc<Mutex<Vec<String>>>,
     /// How long the answer to a GET of a path takes, with
     /// [`FakeApi::delay`].
     pub delays: Arc<Mutex<BTreeMap<String, std::time::Duration>>>,
@@ -432,6 +436,15 @@ impl FakeApi {
             return (format!("{code} Failing"), r#"{"message":"failing"}"#.into());
         }
         let allowed = !self.private.lock().unwrap().contains(&repo) || good;
+        if let Some((path, query)) = path
+            .split_once("/status?")
+            .filter(|(p, _)| allowed && p.contains("/commits/"))
+        {
+            return (
+                "200 OK".into(),
+                self.page_statuses(&format!("{path}/status"), query),
+            );
+        }
         // Like Forgejo, a commit without statuses has an empty
         // combined status, not a 404.
         let no_status = path
@@ -777,6 +790,20 @@ impl FakeApi {
                 r#"{"message":"not found"}"#.to_string(),
             )
         };
+        let refused = self.refused.lock().unwrap().clone();
+        if refused.iter().any(|r| path.contains(r) || body.contains(r)) {
+            return ("403 Forbidden".into(), r#"{"message":"forbidden"}"#.into());
+        }
+        let below = path.strip_prefix(&format!("/api/v1/repos/binarin/{repo}/"));
+        let below: Vec<&str> = below.unwrap_or("").split('/').collect();
+        match (method, &below[..]) {
+            ("POST", ["statuses", sha]) => return self.post_status(repo, sha, &req),
+            ("POST", ["issues", _, "comments"]) => return ("201 Created".into(), "{}".into()),
+            ("DELETE", ["issues", _, "labels", _]) => {
+                return ("204 No Content".into(), String::new());
+            }
+            _ => {}
+        }
         if method == "PATCH" {
             let mut responses = self.responses.lock().unwrap();
             let Some(pr) = responses.get_mut(path) else {
@@ -1169,6 +1196,59 @@ impl FakeApi {
         let mut v: serde_json::Value = serde_json::from_str(pr).unwrap();
         v["base"]["ref"] = base.into();
         *pr = v.to_string();
+    }
+
+    /// A page of the statuses at `path`, as `?limit=L&page=P` asks.
+    fn page_statuses(&self, path: &str, query: &str) -> String {
+        let param = |name: &str| {
+            let value = query.split('&').find_map(|p| p.strip_prefix(name));
+            value.and_then(|v| v.parse::<usize>().ok()).unwrap()
+        };
+        let (limit, page) = (param("limit=").min(50), param("page="));
+        let body = self.responses.lock().unwrap().get(path).cloned();
+        let all: serde_json::Value = serde_json::from_str(&body.unwrap_or("{}".into())).unwrap();
+        let all = all["statuses"].as_array().cloned().unwrap_or_default();
+        let page: Vec<_> = all
+            .into_iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .collect();
+        serde_json::json!({ "total_count": page.len(), "statuses": page }).to_string()
+    }
+
+    /// `POST .../statuses/{sha}`: the newest status of a context replaces the
+    /// one before.
+    fn post_status(&self, repo: &str, sha: &str, req: &serde_json::Value) -> (String, String) {
+        let path = format!("/api/v1/repos/binarin/{repo}/commits/{sha}/status");
+        let mut responses = self.responses.lock().unwrap();
+        let all = responses.entry(path).or_insert_with(|| "{}".into());
+        let mut v: serde_json::Value = serde_json::from_str(all).unwrap();
+        let mut statuses = v["statuses"].as_array().cloned().unwrap_or_default();
+        statuses.retain(|s| s["context"] != req["context"]);
+        statuses.push(serde_json::json!({
+            "context": req["context"], "status": req["state"], "description": req["description"],
+        }));
+        v["statuses"] = statuses.into();
+        *all = v.to_string();
+        ("201 Created".into(), "{}".into())
+    }
+
+    /// The branch `branch` of `repo` requires checks that match `patterns`.
+    pub fn require_checks(&self, repo: &str, branch: &str, enabled: bool, patterns: &[&str]) {
+        self.responses.lock().unwrap().insert(
+            format!("/api/v1/repos/binarin/{repo}/branches/{branch}"),
+            serde_json::json!({
+                "name": branch,
+                "enable_status_check": enabled,
+                "status_check_contexts": patterns,
+            })
+            .to_string(),
+        );
+    }
+
+    /// The writes whose path or body contains `what` are refused (403).
+    pub fn refuse_writes(&self, what: &str) {
+        self.refused.lock().unwrap().push(what.to_string());
     }
 
     /// The combined commit status of `sha`: `pending`, `success`, `failure`.

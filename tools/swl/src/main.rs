@@ -7,6 +7,7 @@ mod ci;
 mod ci_common;
 mod ci_link;
 mod ci_log;
+mod ci_override;
 mod ci_rerun;
 mod ci_update;
 mod common_input;
@@ -22,6 +23,7 @@ mod forge;
 mod fork;
 mod git;
 mod github;
+mod glob;
 mod hook;
 mod inherited_failure;
 mod lock;
@@ -708,6 +710,26 @@ Exit status:
     Link {
         #[arg(value_name = "REPO#MR", help = "The MR [default: the one CI runs for]")]
         mr: Option<String>,
+    },
+    #[command(
+        about = "Pass an MR's failed required checks when a trusted user adds override-checks",
+        after_long_help = "\
+For a pull_request_target job on labeled. Needs $SWL_FORGE_TOKEN, a token
+that may write to the repo.
+
+Exit status:
+  0  done, also when there is nothing to override
+  1  refused, or a write failed
+  2  error"
+    )]
+    Override {
+        #[arg(
+            long,
+            required = true,
+            value_name = "USER",
+            help = "User who may override; repeatable"
+        )]
+        by: Vec<String>,
     },
     #[command(
         about = "Rerun the consumers' landing checks that waited for common's master",
@@ -1397,6 +1419,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Ci {
             command: CiCommands::Link { mr },
         } => return ci_link::run(mr.as_deref(), &Config::load(config_flag)?),
+        Commands::Ci {
+            command: CiCommands::Override { by },
+        } => return ci_override::run(&by),
         Commands::Ci {
             command:
                 CiCommands::RerunLanding {
