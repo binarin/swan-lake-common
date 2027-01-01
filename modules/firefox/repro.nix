@@ -2,9 +2,8 @@
   perSystem =
     { pkgs, lib, ... }:
     {
-      # nix is deliberately not a runtime input: the caller's nix (a
-      # workspace's wrapper, say) evaluates the machine. grim is there for
-      # screenshots from inside the session.
+      # nix is deliberately not a runtime input, so the caller's nix
+      # (with its overrides) evaluates the machine.
       packages.firefox-repro = pkgs.stdenvNoCC.mkDerivation {
         pname = "firefox-repro";
         version = "0.1.0";
