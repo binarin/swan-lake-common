@@ -14,6 +14,12 @@ when the human asks for the conversation itself to be carried on ("fork",
 task or ticket means a fresh session. An ambiguous request also means a
 fresh session, without asking.
 
+A fork carries the parent's recorded tool set: tools from extensions added
+since the parent session started (such as pi-web-access's `web_search`) do
+not appear in the fork, and pi-web-access does not offer `web_enable` there
+either. When the new session needs such tools, hand off fresh with a
+self-contained brief instead, and say so.
+
 ## Find the caller's core and space
 
 ```sh
