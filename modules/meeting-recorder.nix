@@ -180,7 +180,7 @@ in
           };
           url = mkOption {
             type = types.str;
-            default = "https://llm-runner.lynx-lizard.ts.net";
+            default = "https://marchosias.sl.binarin.info";
             description = "Base URL of the OpenAI-compatible whisper server that meeting audio is sent to.";
           };
           model = mkOption {
