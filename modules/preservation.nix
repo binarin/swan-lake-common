@@ -13,8 +13,8 @@
   # theirs in the home module's `swanLake.preservation.{persist,local}.
   # {directories,files}`, relative to the home directory.
   #
-  # This is not a backend of common's impermanence module: a module that
-  # keeps state declares it for each of the two it supports.
+  # Independent of common's impermanence module: a module that keeps state
+  # declares it for impermanence and preservation separately.
   flake.nixosModules.preservation =
     {
       config,

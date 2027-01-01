@@ -71,10 +71,10 @@
   #        btrfs replace start -B DEVID /dev/mapper/cryptroot1 /
   #        btrfs balance start -dconvert=raid1,soft -mconvert=raid1,soft /
   #   4. Mount its ESP and reinstall the bootloader, which copies the ESP to it
-  #      (for disk0, mount boot.mount: the install puts the bootloader back):
+  #      (for disk0, start boot.mount instead: the install puts the bootloader back):
   #        systemctl start boot1.mount
   #        NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot
-  #   The JWE stays valid, as the passphrase is the same. Set the machine's
+  #   A clevis JWE (encrypted-root) stays valid: the passphrase is unchanged. Set the machine's
   #   disko.devices.disk.disk1.device to the new disk for any later
   #   formatting, and delete a UEFI boot entry left for the old one
   #   (efibootmgr --bootnum NUM --delete-bootnum).

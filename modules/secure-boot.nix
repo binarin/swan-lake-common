@@ -3,10 +3,9 @@
   # UEFI Secure Boot with the machine's own keys, through lanzaboote, in place
   # of the systemd-boot module: every bootloader install signs systemd-boot
   # and one unified kernel image per generation with the db key of
-  # `pkiBundle` (sbctl's layout: keys/{PK,KEK,db}/{PK,KEK,db}.{key,pem} and
-  # GUID). The keys must be there before the first install, so that the first
-  # boot is already signed; a machine typically decrypts them from sops there
-  # before the bootloader install (swan-lake's initrd-sops).
+  # `pkiBundle`. The keys must be there before the first install, so that
+  # the first boot is already signed (decrypted from sops before the
+  # bootloader install, for example).
   #
   # Enrolment is systemd-boot's, from setup mode: once the system runs,
   # prepare-sb-auto-enroll.service writes the keys as signed EFI variables to

@@ -1,20 +1,8 @@
-# Installs a system on disko-template-btrfs-raid1-luks with common's
-# preservation and secure-boot modules onto two empty disks, as swan-lake's
-# provision does (disko with the passphrase file, the Secure Boot keys and
-# the initrd host key as extra files, nixos-install's bootloader step), and
-# boots it under OVMF in setup mode. Every boot is unlocked by the passphrase
-# typed over the initrd's SSH, which ssh trusts by its host certificate.
-#   1. The first boot is signed already; it prepares the keys' enrolment.
-#   2. The second boot enrolls them (systemd-boot, then a reboot) and runs
-#      with Secure Boot on. `/` was rolled back, /persist and /local kept;
-#      old roots are aged by the time they were rotated out.
-#   3. Without disk1: the boot waits past the device timeouts without
-#      emergency mode, the initrd's SSH answers, btrfs-boot-degraded
-#      completes the boot, rollback included; a new disk then replaces the
-#      missing one and a soft balance gives raid1 back.
-#   4. Without disk0: the same from disk1's ESP, still signed.
-# The degraded boots run on throwaway overlays of the disks and a copy of
-# the firmware variables.
+# Installs the template, with common's preservation and secure-boot, onto
+# two empty disks as a provisioner would, then boots it under OVMF in setup
+# mode, unlocked over the initrd's SSH: the key enrolment, the rollback, and
+# boots with either disk missing (on throwaway overlays of the disks and the
+# firmware variables).
 {
   pkgs,
   inputs,
